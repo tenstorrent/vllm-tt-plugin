@@ -20,8 +20,8 @@ The current TT path is more specialized than upstream vLLM:
 
 - A TT step is treated as either all-prefill or all-decode.
 - TT does not support mixed prefill+decode batches.
-- Token-chunked prefill is supported, but only for model types whose tt-metal
-  generator can resume a prefill; a chunk continuation is prefill work and only
+- Token-chunked prefill is supported, but only for models whose tt-metal
+  generator can resume a prefill and declares `supports_chunked_prefill`; a chunk continuation is prefill work and only
   ever runs in a prefill step.
 - CPU-device work overlap is a decode optimization.
 - Standard multi-process DP runs independent per-rank engines.
@@ -157,7 +157,7 @@ The reason for this policy is simple: TT wants a homogeneous batch type per
 step.
 
 At configuration time the platform turns requested chunked prefill off for
-every model type whose tt-metal generator cannot resume a prefill, and zeroes
+every model that does not declare `supports_chunked_prefill`, and zeroes
 `long_prefill_token_threshold` (the base scheduler applies that cap before it
 consults `enable_chunked_prefill`, so leaving it set would still split a
 prefill). When chunked prefill is off and `max_num_batched_tokens` is smaller
@@ -167,7 +167,7 @@ prompt can be admitted instead of leaving an unschedulable request in
 
 ### Chunked prefill
 
-For a model type that supports it, the base scheduler may give a long prompt
+For a model that supports it, the base scheduler may give a long prompt
 only part of the token budget. The request then moves to `running` with
 `is_prefill_chunk` set, and later prefill steps schedule the next chunk until
 the prompt is fully computed.
@@ -373,10 +373,10 @@ if any lane breaks them pending async decode work is drained before the next
 step.
 
 For single-execute models, `--data_parallel_size N` is transparently folded
-into `N` in-process lanes. This covers Galaxy generators selected with
-`TT_LLAMA_TEXT_VER=llama3_70b_galaxy` or
-`TT_QWEN3_TEXT_VER=qwen3_32b_galaxy`, and GPT-OSS selected by its model
-architecture. The user-provided `--max_num_seqs M` remains the capacity per
+into `N` in-process lanes. A model opts in by declaring `supports_tt_lane_dp`
+(see [MODEL_CAPABILITIES.md](MODEL_CAPABILITIES.md)); today this covers the
+Galaxy generators selected with `TT_LLAMA_TEXT_VER=llama3_70b_galaxy` or
+`TT_QWEN3_TEXT_VER=qwen3_32b_galaxy`, and GPT-OSS. The user-provided `--max_num_seqs M` remains the capacity per
 lane, so the engine's global capacity becomes `N * M`.
 
 Lane-DP does not currently support request-specific RoPE state, including mRoPE

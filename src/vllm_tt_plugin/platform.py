@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 import torch
 from vllm.platforms.interface import Platform, PlatformEnum
 
+from vllm_tt_plugin.capabilities import (
+    supports_chunked_prefill,
+    supports_tt_lane_dp,
+)
 from vllm_tt_plugin.config import (
     get_tt_config,
     get_tt_data_parallel_size,
@@ -43,38 +47,26 @@ _STANDARD_DP_VISIBLE_GROUPS_KEY = "_tt_standard_dp_visible_groups"
 TT_SCHEDULER_CLS = "vllm_tt_plugin.scheduler.TTScheduler"
 TT_LANE_SCHEDULER_CLS = "vllm_tt_plugin.lane_scheduler.TTLaneCoordinator"
 
-# TT model versions backed by the single-execute Galaxy generator
-# (models.demos.llama3_70b_galaxy.tt.generator:Generator). For these,
-# --data_parallel_size folds into single-process TT lanes. Maps the selecting
-# env var to the version value that routes through that generator.
-_GALAXY_GENERATOR_VERSIONS = {
-    "TT_LLAMA_TEXT_VER": "llama3_70b_galaxy",
-    "TT_QWEN3_TEXT_VER": "qwen3_32b_galaxy",
-}
 
-# HF ``model_type`` values whose tt-metal generator accepts a ``chunk_start_idx``
-# prefill, i.e. the ones token-chunked prefill has been validated against.
-_CHUNKED_PREFILL_MODEL_TYPES = {"gemma4", "gemma4_unified"}
-
-
-def _apply_chunked_prefill_policy(vllm_config: "VllmConfig") -> None:
-    """Restrict token-chunked prefill to the model types that support it."""
+def _apply_chunked_prefill_policy(vllm_config: "VllmConfig", model_class) -> None:
+    """Restrict token-chunked prefill to models that declare support for it."""
     scheduler_config = vllm_config.scheduler_config
     model_config = vllm_config.model_config
     model_type = getattr(model_config.hf_config, "model_type", None)
 
-    if model_type in _CHUNKED_PREFILL_MODEL_TYPES:
+    if supports_chunked_prefill(model_class, model_type):
         # A chunk boundary inside a multimodal item would split its embeddings
         # from their positions. Only meaningful while prefill can be split, and
         # vLLM rejects the flag outright when one item exceeds the token budget,
-        # so it stays off for every model type below.
+        # so it stays off for every other model below.
         scheduler_config.disable_chunked_mm_input = True
         return
 
     if scheduler_config.enable_chunked_prefill:
         logger.info(
-            "Chunked prefill is not supported for `model_type=%s`; disabling it.",
-            model_type,
+            "Chunked prefill is not supported by TT model %s (no "
+            "`model_capabilities['supports_chunked_prefill']`); disabling it.",
+            getattr(model_class, "__name__", model_class),
         )
         scheduler_config.enable_chunked_prefill = False
 
@@ -96,18 +88,6 @@ def _apply_chunked_prefill_policy(vllm_config: "VllmConfig") -> None:
     # ``enable_chunked_prefill``, so leaving it nonzero still splits prefills
     # for a model that cannot resume one.
     scheduler_config.long_prefill_token_threshold = 0
-
-
-def _galaxy_generator_version() -> str | None:
-    """Return the active Galaxy-generator model version, or None.
-
-    Both ``llama3_70b_galaxy`` (Llama3 70B) and ``qwen3_32b_galaxy`` (Qwen3-32B)
-    are served by ``models.demos.llama3_70b_galaxy.tt.generator:Generator``.
-    """
-    for env_var, version in _GALAXY_GENERATOR_VERSIONS.items():
-        if os.getenv(env_var) == version:
-            return version
-    return None
 
 
 def _uses_explicit_tt_mpi_launch(vllm_config: "VllmConfig") -> bool:
@@ -293,26 +273,6 @@ def _resolve_standard_dp_visible_device_groups(
     return payload
 
 
-# GPT-OSS is served by the tt_transformers generator, which drives data
-# parallelism inside a single process -- either user-row sharding on multi-row
-# meshes or one Generator over per-DP submeshes. Multi-process DP is therefore
-# unnecessary: --data_parallel_size folds into in-process TT lanes, the same as
-# the Galaxy generators.
-_GPT_OSS_ARCH = "GptOssForCausalLM"
-
-
-def _model_folds_dp_into_lanes(model_class) -> bool:
-    """Whether the model's ``--data_parallel_size`` folds into in-process lanes.
-
-    True for the Galaxy generators and for GPT-OSS, both of which drive data
-    parallelism within a single process. Other models keep standard
-    multi-process DP.
-    """
-    if _galaxy_generator_version() is not None:
-        return True
-    return getattr(model_class, "__name__", None) == _GPT_OSS_ARCH
-
-
 def _collapse_parallel_config_to_single_process(parallel_config) -> None:
     """Reset DP-derived ParallelConfig fields to single-process values.
 
@@ -355,7 +315,8 @@ def _convert_dp_to_lanes(vllm_config: "VllmConfig", model_class=None) -> None:
 
     Models that run as a single shared device execute on one mesh -- the Galaxy
     generators (``llama3_70b_galaxy``, ``qwen3_32b_galaxy``) and GPT-OSS under
-    user-row sharding -- do not need multi-process DP. Rather than asking users
+    user-row sharding -- do not need multi-process DP, and declare
+    ``model_capabilities['supports_tt_lane_dp']``. Rather than asking users
     to migrate flags, we run ``--data_parallel_size N`` as ``N`` in-process
     lanes: record the resolved lane count and reset ``data_parallel_size`` to 1.
 
@@ -366,14 +327,14 @@ def _convert_dp_to_lanes(vllm_config: "VllmConfig", model_class=None) -> None:
     --max_num_seqs 8`` becomes 4 lanes, each with max 8 seqs, global max 32).
 
     No-op unless ``data_parallel_size > 1`` and the model folds DP into lanes
-    (``_model_folds_dp_into_lanes``). Idempotent: after conversion
+    (``capabilities.supports_tt_lane_dp``). Idempotent: after conversion
     ``data_parallel_size == 1``, so re-entry short-circuits.
     """
     parallel_config = vllm_config.parallel_config
     data_parallel_size = parallel_config.data_parallel_size
     if data_parallel_size <= 1:
         return
-    if not _model_folds_dp_into_lanes(model_class):
+    if not supports_tt_lane_dp(model_class):
         return
 
     lanes = data_parallel_size
@@ -404,6 +365,21 @@ def _register_model_if_missing(ModelRegistry, model_arch: str, model_path: str) 
     """
     if model_arch not in ModelRegistry.get_supported_archs():
         ModelRegistry.register_model(model_arch, model_path)
+
+
+def _register_model_and_tt_alias(ModelRegistry, model_arch: str, model_path: str):
+    """Register the plain HF arch and its ``TT``-prefixed alias, if missing.
+
+    vLLM resolves the plain name from the checkpoint before the plugin applies
+    the ``TT`` prefix, so for an arch vLLM has no upstream model for, both names
+    must point at the same adapter. Upstream archs keep their vLLM entry.
+    Returns the ``TT``-prefixed name.
+    """
+    plain_arch = model_arch[2:] if model_arch.startswith("TT") else model_arch
+    tt_arch = "TT" + plain_arch
+    for arch in (plain_arch, tt_arch):
+        _register_model_if_missing(ModelRegistry, arch, model_path)
+    return tt_arch
 
 
 def _should_pre_register_tt_test_models_from_cli() -> bool:
@@ -530,7 +506,9 @@ def _register_models_from_extra_dir(ModelRegistry) -> int:
     ``insert(0)``, so an installed package of the same name always wins and
     nothing is shadowed); built-in adapters given as a full dotted path resolve
     normally and need no path entry. The arch is registered under the plugin's
-    ``TT``-prefixed convention (mirroring ``check_and_update_config``).
+    ``TT``-prefixed convention (mirroring ``check_and_update_config``) and under
+    its plain HF name. This runs before the built-in map, so a bundle's adapter
+    takes both names.
     """
     count = 0
 
@@ -538,8 +516,7 @@ def _register_models_from_extra_dir(ModelRegistry) -> int:
         if folder not in sys.path:
             sys.path.append(folder)
 
-        tt_arch = arch if arch.startswith("TT") else "TT" + arch
-        _register_model_if_missing(ModelRegistry, tt_arch, main_class)
+        tt_arch = _register_model_and_tt_alias(ModelRegistry, arch, main_class)
 
         logger.info(
             "Registered TT model %s -> %s (from EXTRA_MODELS_DIR/%s)",
@@ -641,6 +618,17 @@ def register_tt_models(register_test_models=False) -> None:
 
     _register_model_if_missing(
         ModelRegistry, "TTQwen3_5ForConditionalGeneration", path_qwen35_text
+    )
+
+    # Qwen3.8 Flash-Next -- text-only TT bridge, registered like Gemma4 below:
+    # the checkpoint declares ``Qwen4ExpForConditionalGeneration`` with a nested
+    # ``text_config``, which vLLM's upstream resolver would otherwise send to
+    # ``TransformersMultiModalForCausalLM`` before the ``TT`` prefix applies. The
+    # TT class does not use ``SupportsMultiModal``, so requests stay text-only.
+    _register_model_and_tt_alias(
+        ModelRegistry,
+        "Qwen4ExpForConditionalGeneration",
+        "models.demos.qwen38_flash_next.tt.qwen38_vllm:Qwen38FlashNextForCausalLM",
     )
 
     # Qwen2.5 - Vision
@@ -842,7 +830,6 @@ class TTPlatform(Platform):
         _install_tt_harmony_truncation_patch()
         cls._standard_dp_visible_device_groups = None
         cls._standard_dp_mesh_grids = {}
-        _apply_chunked_prefill_policy(vllm_config)
 
         assert not vllm_config.speculative_config, (
             "Speculative decoding is not yet supported for TT backend"
@@ -1002,12 +989,16 @@ class TTPlatform(Platform):
             )
             vllm_config.scheduler_config.async_scheduling = False
 
+        # Token-chunked prefill needs a model that can resume a prefill from
+        # `chunk_start_idx`, which the model class declares.
+        _apply_chunked_prefill_policy(vllm_config, model_class)
+
         # Single-execute models (Galaxy generators, GPT-OSS under user-row
         # sharding) run one shared device execute on the full mesh, so
         # multi-process DP is folded transparently into single-process TT lanes
         # -- users keep passing --data_parallel_size with no other flag changes.
         # Must run before the validation/routing below so the lane path is
-        # selected. model_class carries the single-execute decision for GPT-OSS.
+        # selected. model_class declares `supports_tt_lane_dp`.
         _convert_dp_to_lanes(vllm_config, model_class)
 
         is_lane_mode = uses_tt_lane_coordinator(vllm_config)

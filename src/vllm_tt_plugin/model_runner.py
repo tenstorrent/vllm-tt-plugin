@@ -13,6 +13,7 @@ import regex as re
 import torch
 import ttnn
 from vllm.config import VllmConfig
+from vllm.model_executor.model_loader import get_model_architecture
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.tasks import GenerationTask, PoolingTask, SupportedTask
 from vllm.utils.math_utils import cdiv
@@ -36,6 +37,10 @@ from vllm_tt_plugin.async_decode import (
     CompletedDecodeStep,
     DeferredDecodeOutput,
     TTAsyncDecodeController,
+)
+from vllm_tt_plugin.capabilities import (
+    needs_request_rope_deltas,
+    supports_topk_logprobs,
 )
 from vllm_tt_plugin.config import (
     get_tt_data_parallel_size,
@@ -137,9 +142,15 @@ class TTModelRunner:
         if self.model_config.is_encoder_decoder:
             raise ValueError("Encoder-decoder models aren't yet supported for TT")
 
+        # Resolved without loading the model, so available to all DP ranks.
+        model_class, _ = get_model_architecture(self.model_config)
+
         # Detect if the model has "mrope" rope_scaling type.
-        # mrope requires keeping "rope_deltas" between prefill/decode phases.
-        self.request_specific_rope = bool(self.model_config.uses_mrope)
+        # mrope requires keeping "rope_deltas" between prefill/decode phases,
+        # unless the model applies them itself.
+        self.request_specific_rope = needs_request_rope_deltas(
+            model_class, self.model_config.uses_mrope
+        )
         if self.request_specific_rope:
             self.previous_req_ids: set[str] = set()
 
@@ -151,14 +162,12 @@ class TTModelRunner:
         # Whether to sample on device
         self.sample_on_device_mode = getattr(TTPlatform, "sample_on_device_mode", None)
         assert self.sample_on_device_mode in (None, "all", "decode_only")
-        # Whether the model supports top-K logprobs on device.
-        # Detected from model_type (available to all DP ranks without
-        # requiring the model to be loaded). Models like gpt-oss-120b
-        # set use_topk_logprobs=True and return top-32 logprobs from device.
-        # TODO: Update this check as more models add top-K logprobs support.
+        # Whether the model supports top-K logprobs on device, as declared by
+        # the model class. Models like gpt-oss-120b set use_topk_logprobs=True
+        # and return top-32 logprobs from device.
         # https://github.com/tenstorrent/tt-metal/issues/40810
-        self.supports_topk_logprobs = (
-            self.model_config.hf_config.model_type == "gpt_oss"
+        self.supports_topk_logprobs = supports_topk_logprobs(
+            model_class, self.model_config.hf_config.model_type
         )
 
         logger.info(
@@ -1361,11 +1370,15 @@ class TTModelRunner:
         # Lane-DP lays requests out at sparse stable slots. Request-specific
         # RoPE (mrope/vision models) instead assumes front-packed request rows,
         # so the two are incompatible until the RoPE delta mapping is made
-        # slot-aware. No lane-DP model needs it.
+        # slot-aware. An M-RoPE model that applies its deltas itself (e.g. a
+        # text-only one, whose deltas are 0) declares
+        # `supports_model_owned_rope_deltas` and does not reach this.
         if self.request_specific_rope:
             raise NotImplementedError(
                 "lane-DP does not support request-specific RoPE "
-                "(mrope/vision models) yet"
+                "(mrope/vision models) yet; a model that applies its own "
+                "M-RoPE deltas can declare "
+                "`model_capabilities['supports_model_owned_rope_deltas']`"
             )
 
         lane_batch = self.lane_batch

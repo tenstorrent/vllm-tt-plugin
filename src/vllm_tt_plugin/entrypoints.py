@@ -1,18 +1,81 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import importlib
+
 from vllm_tt_plugin.logger import init_tt_logger
 
 logger = init_tt_logger(__name__)
 
+# Config shims for HF ``model_type`` values the pinned ``transformers`` does not
+# know yet, as ``model_type -> "module:function"``. The function registers the
+# model's config classes with ``AutoConfig``. It is only imported while
+# ``transformers`` lacks the model type, so upgrading ``transformers`` retires
+# the shim without an edit here.
+_TT_CONFIG_SHIMS = {
+    # Qwen3.8 Flash-Next
+    "qwen4_exp": (
+        "models.demos.qwen38_flash_next.tt.qwen4_exp_config:register_qwen4_exp_config"
+    ),
+}
+
 
 def register() -> None:
-    """Register TT models, reasoning parsers and tool parsers in every vLLM process."""
+    """Register TT config shims, models and parsers in every vLLM process."""
     from vllm_tt_plugin.model_registry import register_tt_models_from_plugin
 
+    _register_tt_config_shims()
     register_tt_models_from_plugin()
     _register_tt_reasoning_parsers()
     _register_tt_tool_parsers()
+
+
+def _register_tt_config_shims() -> None:
+    """Register config classes for TT-served model types ``transformers`` lacks.
+
+    vLLM reads a model's config through ``transformers.AutoConfig``, which fails
+    on an unknown ``model_type`` before any TT code runs. Registering the shim in
+    every process lets vLLM load the config without upgrading ``transformers``.
+    A shim that is missing from the installed tt-metal, or fails, is skipped so
+    every other model keeps loading; only its own model type stays unknown.
+    """
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    for model_type, target in _TT_CONFIG_SHIMS.items():
+        if model_type in CONFIG_MAPPING:
+            continue
+
+        module_name, func_name = target.split(":")
+        try:
+            getattr(importlib.import_module(module_name), func_name)()
+        except ModuleNotFoundError as exc:
+            if exc.name is None or not (
+                module_name == exc.name or module_name.startswith(exc.name + ".")
+            ):
+                _warn_config_shim_failed(model_type, target, exc)
+                continue
+            logger.debug(
+                "Config shim for model_type=%s is not in this tt-metal (%s); skipping.",
+                model_type,
+                exc,
+            )
+            continue
+        except Exception as exc:
+            _warn_config_shim_failed(model_type, target, exc)
+            continue
+
+        logger.debug("Registered config shim for model_type=%s", model_type)
+
+
+def _warn_config_shim_failed(model_type: str, target: str, exc: Exception) -> None:
+    logger.warning(
+        "Config shim %s for model_type=%s failed (%s: %s); models of this type "
+        "will not load.",
+        target,
+        model_type,
+        type(exc).__name__,
+        exc,
+    )
 
 
 def _register_tt_reasoning_parsers() -> None:
