@@ -15,7 +15,8 @@ import ttnn
 from vllm.v1.core.sched import interface as sched_interface
 
 from vllm_tt_plugin import worker
-from vllm_tt_plugin.platform import TTPlatform
+from vllm_tt_plugin.config import get_tt_data_parallel_size
+from vllm_tt_plugin.platform import TT_LANE_SCHEDULER_CLS, TTPlatform
 from vllm_tt_plugin.worker import TTWorker
 
 if not hasattr(sched_interface, "PauseState"):
@@ -131,6 +132,43 @@ class TestDPModes:
             vllm_config.parallel_config.dp_engine_core_proc_cls
             == "vllm.v1.engine.core.DPEngineCoreProc"
         )
+
+    def test_declared_capabilities_enable_chunked_prefill_and_lane_dp(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        vllm_config: SimpleNamespace,
+    ) -> None:
+        # A non-Gemma, non-GPT-OSS model opts in by declaration alone.
+        monkeypatch.delenv("TT_LLAMA_TEXT_VER", raising=False)
+        monkeypatch.delenv("TT_QWEN3_TEXT_VER", raising=False)
+        model_class = type(
+            "Qwen4ExpForCausalLM",
+            (),
+            {
+                "__module__": "models.demos.qwen38_flash_next.tt.generator_vllm",
+                "model_capabilities": {
+                    "supports_chunked_prefill": True,
+                    "supports_tt_lane_dp": True,
+                },
+            },
+        )
+        vllm_config.model_config.hf_config.model_type = "qwen4_exp"
+        vllm_config.model_config.max_model_len = 8192
+        vllm_config.parallel_config.data_parallel_size = 8
+        vllm_config.scheduler_config.enable_chunked_prefill = True
+        vllm_config.scheduler_config.max_num_batched_tokens = 2048
+        vllm_config.scheduler_config.long_prefill_token_threshold = 512
+        vllm_config.scheduler_config.disable_chunked_mm_input = False
+
+        self.register_dummy_model(monkeypatch, vllm_config, model_class)
+
+        scheduler_config = vllm_config.scheduler_config
+        assert scheduler_config.enable_chunked_prefill is True
+        assert scheduler_config.max_num_batched_tokens == 2048
+        assert scheduler_config.long_prefill_token_threshold == 512
+        assert vllm_config.parallel_config.data_parallel_size == 1
+        assert get_tt_data_parallel_size(vllm_config) == 8
+        assert scheduler_config.scheduler_cls == TT_LANE_SCHEDULER_CLS
 
     def test_collapsed_standard_dp_rank_warms_up_model(self) -> None:
         worker = TTWorker.__new__(TTWorker)

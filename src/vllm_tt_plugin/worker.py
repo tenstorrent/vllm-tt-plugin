@@ -635,6 +635,8 @@ def get_fabric_config(tt_config, num_devices):
             "FABRIC_1D": ttnn.FabricConfig.FABRIC_1D,
             "FABRIC_1D_RING": ttnn.FabricConfig.FABRIC_1D_RING,
             "FABRIC_2D": ttnn.FabricConfig.FABRIC_2D,
+            # Blackhole Galaxy 4x8 torus (Qwen3.8 Flash-Next).
+            "FABRIC_2D_TORUS_XY": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
             "CUSTOM": ttnn.FabricConfig.CUSTOM,
         }
         fabric_config = fabric_config_map.get(fabric_config_str)

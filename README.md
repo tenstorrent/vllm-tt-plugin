@@ -19,6 +19,7 @@ here. Nothing TT-specific needs to touch vLLM core.
 +-- src/vllm_tt_plugin/
 |   +-- entrypoints.py       # vLLM plugin entry points
 |   +-- platform.py          # TTPlatform and config validation
+|   +-- capabilities.py      # Model capabilities the plugin reads
 |   +-- model_registry.py    # TT model architecture registration
 |   +-- worker.py            # TT worker implementation
 |   +-- model_runner.py      # TT model execution bridge
@@ -281,7 +282,7 @@ Common options:
 | `trace_region_size` | Trace region size for TT runtime tracing. |
 | `worker_l1_size` | Worker L1 size override. |
 | `l1_small_size` | Small L1 size override. |
-| `fabric_config` | Fabric config such as `DISABLED`, `FABRIC_1D`, `FABRIC_2D`, `FABRIC_1D_RING`, or `CUSTOM`. |
+| `fabric_config` | Fabric config such as `DISABLED`, `FABRIC_1D`, `FABRIC_2D`, `FABRIC_1D_RING`, `FABRIC_2D_TORUS_XY`, or `CUSTOM`. |
 | `fabric_reliability_mode` | Fabric reliability mode, such as `STRICT_INIT` or `RELAXED_INIT`. |
 | `dispatch_core_axis` | Dispatch core axis, `row` or `col`. |
 | `always_compat_sampling` | Use vLLM's LogitProcessor and sampler path even when not required by the batch. Default: `false`. |
@@ -333,13 +334,13 @@ selects the TT-owned runtime classes through vLLM's extension points:
 The execution model matches TT hardware characteristics:
 
 - A TT step is either prefill-only or decode-only.
-- Token-chunked prefill is available for Gemma 4: a long prompt is split across
-  prefill steps and only the chunk that completes the prompt emits a token.
-  Every other model type keeps prefill unsplit.
+- Token-chunked prefill is available for models that declare it (today Gemma
+  4): a long prompt is split across prefill steps and only the chunk that
+  completes the prompt emits a token. Every other model keeps prefill unsplit.
 - Async scheduling overlaps decode submission with host-side scheduling when
   the model declares support.
-- For Galaxy-generator models (Llama3 70B, Qwen3-32B) and GPT-OSS,
-  `--data_parallel_size N` runs as `N` in-process TT lanes scheduled by
+- For models that declare single-process lane DP (the Galaxy-generator models
+  Llama3 70B and Qwen3-32B, and GPT-OSS), `--data_parallel_size N` runs as `N` in-process TT lanes scheduled by
   `TTLaneCoordinator` (one engine, one device mesh); see
   [Single-Process Galaxy Serving](#single-process-galaxy-serving).
 - For other models, `--data_parallel_size N` uses standard multi-process DP:
@@ -379,8 +380,9 @@ python examples/server_example_tt.py \
 
 `--data_parallel_size 4 --max_num_seqs 8` runs `4` TT lanes of `8` requests
 each (`32` concurrent total); `--max_num_seqs` is the per-lane capacity. This
-conversion is specific to the Galaxy generators and GPT-OSS; other model
-families still run `--data_parallel_size` as multi-process DP.
+conversion applies to models that declare `supports_tt_lane_dp` (today the
+Galaxy generators and GPT-OSS); other model families still run
+`--data_parallel_size` as multi-process DP.
 At startup the backend logs that it is running single-process lane-DP.
 
 ## Supported Model Families
@@ -404,6 +406,11 @@ implementations. Current families:
 Model availability, supported device shapes, max sequence limits, and required
 environment variables are documented in the corresponding tt-metal model demos.
 
+Features such as chunked prefill, lane DP, prefix caching and async decode are
+enabled per model from the capabilities its TT model class declares; see
+[docs/MODEL_CAPABILITIES.md](docs/MODEL_CAPABILITIES.md) for what a new model
+class should declare.
+
 ### Registering models dynamically (`EXTRA_MODELS_DIR`)
 
 Instead of adding a hard-coded line to `platform.py`, a model can be registered at
@@ -421,6 +428,9 @@ $EXTRA_MODELS_DIR/
 At import time the plugin scans `EXTRA_MODELS_DIR`, appends each folder to `sys.path`
 (so an installed package of the same name is never shadowed), and registers `arch`
 under the plugin's `TT`-prefixed convention (`TT<HFArch>`) pointing at `main_class`.
+The plain `<HFArch>` name points at the same class unless vLLM has its own model for
+it, since vLLM resolves the plain name first; a bundle takes both names over the
+built-in map.
 This lets a distribution tool (e.g. `tt-kernel`) deliver a ready-to-serve model with no
 source edit to the plugin. The built-in map above stays enabled by default; set
 `TT_VLLM_BUILTIN_MODELS=0` to rely solely on `EXTRA_MODELS_DIR`.
@@ -433,7 +443,7 @@ clear error before anything reaches the device:
 - Tensor parallel and pipeline parallel execution are not supported.
 - Speculative decoding is not currently supported.
 - LoRA is not currently supported.
-- Chunked prefill is disabled for every model type except Gemma 4, and
+- Chunked prefill is disabled unless the model declares it, and
   `max_num_batched_tokens` is bumped to `max_model_len` when it is disabled.
 - Where chunked prefill is active, multimodal inputs are never split across a
   chunk boundary.
