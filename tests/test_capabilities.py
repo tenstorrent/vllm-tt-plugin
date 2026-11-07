@@ -106,3 +106,10 @@ def test_galaxy_env_var_needs_the_galaxy_version(monkeypatch):
     monkeypatch.setenv("TT_LLAMA_TEXT_VER", "tt_transformers")
 
     assert not capabilities.supports_tt_lane_dp(_model_class("LlamaForCausalLM"))
+
+
+def test_prefill_occupied_slots_only_when_declared():
+    accepts = capabilities.accepts_prefill_occupied_slots
+    assert accepts(_model_class(accepts_prefill_occupied_slots=True)) is True
+    assert accepts(_model_class(accepts_prefill_occupied_slots=False)) is False
+    assert accepts(_model_class()) is False

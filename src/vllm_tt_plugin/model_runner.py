@@ -39,6 +39,7 @@ from vllm_tt_plugin.async_decode import (
     TTAsyncDecodeController,
 )
 from vllm_tt_plugin.capabilities import (
+    accepts_prefill_occupied_slots,
     needs_request_rope_deltas,
     supports_topk_logprobs,
 )
@@ -168,6 +169,10 @@ class TTModelRunner:
         # https://github.com/tenstorrent/tt-metal/issues/40810
         self.supports_topk_logprobs = supports_topk_logprobs(
             model_class, self.model_config.hf_config.model_type
+        )
+        # Whether prefill_forward takes the slots other live requests hold.
+        self.accepts_prefill_occupied_slots = accepts_prefill_occupied_slots(
+            model_class
         )
 
         logger.info(
@@ -1841,6 +1846,11 @@ class TTModelRunner:
                     empty_slots.append(dp_rank * stride + i)
         if empty_slots is not None:
             kwargs["empty_slots"] = list(empty_slots)
+        if (
+            self.accepts_prefill_occupied_slots
+            and model_input.prefill_occupied_slots is not None
+        ):
+            kwargs["occupied_slots"] = list(model_input.prefill_occupied_slots)
 
         if self.request_specific_rope:
             tt_out, rope_deltas = self.model.prefill_forward(**kwargs)

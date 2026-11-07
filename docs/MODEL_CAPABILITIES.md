@@ -15,6 +15,7 @@ class MyModelForCausalLM(Generator):
         "supports_tt_lane_dp": True,
         "supports_topk_logprobs": False,
         "supports_model_owned_rope_deltas": False,
+        "accepts_prefill_occupied_slots": False,
     }
 ```
 
@@ -28,6 +29,7 @@ class MyModelForCausalLM(Generator):
 | `supports_chunked_prefill` | Can resume a prefill: `prefill_forward` gets a nonzero `start_pos` (the first position of the chunk) and continues from the KV already in the paged cache, as a tt-metal `chunk_start_idx` prefill does. | Chunked prefill is off and `max_num_batched_tokens` is raised to `max_model_len`, so a full prompt is one prefill. |
 | `supports_tt_lane_dp` | Drives data parallelism inside one process on one shared device execute: `initialize_vllm_model` gets `tt_data_parallel=N` and the global batch `N * max_num_seqs`. | `--data_parallel_size N` runs as `N` separate engine processes, each with its own submesh. |
 | `supports_topk_logprobs` | Returns top-32 logprobs from device as a `(logprobs, indices)` tuple (`use_topk_logprobs=True`). | Requests for top-N logprobs fall back to host sampling. |
+| `accepts_prefill_occupied_slots` | Takes `occupied_slots` in `prefill_forward` (lane DP only): the global slots that other live requests hold, i.e. the step plan's assigned rows minus the ones being prefilled. An empty list means the prefill has the device to itself, which a model can use to spread one prompt over the whole device. | `prefill_forward` gets no `occupied_slots`. |
 | `supports_model_owned_rope_deltas` | Uses M-RoPE (`mrope_section` in its config) but applies each request's position delta itself: `prefill_forward` returns logits only, not `(logits, rope_deltas)`, and `decode_forward` gets no `rope_deltas_all_users`. A text-only model qualifies trivially, since its deltas are always 0. | The plugin tracks the deltas per request, which lane DP cannot do yet, so an M-RoPE model fails in lane DP. |
 
 Chunked prefill, lane DP and top-K logprobs were keyed on model names before

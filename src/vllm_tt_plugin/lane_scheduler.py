@@ -73,6 +73,10 @@ class TTStepPlan:
     req_id_to_row: dict[str, int]
     batch_size_per_dp: tuple[int, ...]
     prefill_empty_slots: tuple[int, ...] | None
+    # Prefill only: the rows other live requests hold (assigned rows minus the
+    # ones being prefilled), so a model can tell whether a prefill has the
+    # device to itself. ``None`` for decode.
+    prefill_occupied_slots: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -499,12 +503,19 @@ class TTLaneCoordinator(SchedulerInterface):
         if is_decode:
             batch_size_per_dp = tuple([self._per_lane_max] * self.num_lanes)
             prefill_empty_slots = None
+            prefill_occupied_slots = None
         else:
             per_lane_counts = [0] * self.num_lanes
             for row in scheduled_rows:
                 per_lane_counts[row // self._per_lane_max] += 1
             batch_size_per_dp = tuple(per_lane_counts)
             prefill_empty_slots = scheduled_rows
+            prefilling = set(scheduled_rows)
+            prefill_occupied_slots = tuple(
+                sorted(
+                    row for row in self._req_to_row.values() if row not in prefilling
+                )
+            )
         return TTStepPlan(
             is_decode=is_decode,
             capacity=capacity,
@@ -514,6 +525,7 @@ class TTLaneCoordinator(SchedulerInterface):
             req_id_to_row=dict(self._req_to_row),
             batch_size_per_dp=batch_size_per_dp,
             prefill_empty_slots=prefill_empty_slots,
+            prefill_occupied_slots=prefill_occupied_slots,
         )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:

@@ -373,6 +373,7 @@ def test_schedule_attaches_runner_step_plan_with_stable_rows():
     assert plan.input_rows == tuple(range(8))
     assert plan.batch_size_per_dp == (4, 4)
     assert plan.prefill_empty_slots is None
+    assert plan.prefill_occupied_slots is None
 
 
 def test_prefill_step_plan_exposes_empty_slots_without_lane_metadata():
@@ -393,6 +394,25 @@ def test_prefill_step_plan_exposes_empty_slots_without_lane_metadata():
     assert plan.input_rows == (4,)
     assert plan.batch_size_per_dp == (0, 1)
     assert plan.prefill_empty_slots == (4,)
+    assert plan.prefill_occupied_slots == ()
+
+
+def test_prefill_step_plan_lists_the_rows_other_live_requests_hold():
+    # "b" decodes in lane 0 but is not scheduled in this prefill step; "a" is
+    # prefilled in lane 1. Only b's row is occupied: a's own row is not.
+    lane0 = FakeLane()
+    lane1 = FakeLane(waiting=1)
+    coordinator = _make_coordinator([lane0, lane1], per_lane_max=4)
+    lane0.schedule = SchedulerOutput.make_empty
+    lane1.schedule = lambda: _scheduled_output(["a"])
+    coordinator._req_to_lane = {"a": 1, "b": 0}
+    coordinator._assign_slot("b", 0)
+
+    plan = get_tt_step_plan(coordinator.schedule())
+
+    assert plan.is_decode is False
+    assert plan.prefill_empty_slots == (4,)
+    assert plan.prefill_occupied_slots == (0,)
 
 
 def test_preempted_request_releases_its_row_to_its_lane():
