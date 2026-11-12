@@ -15,7 +15,10 @@ import ttnn
 from vllm.v1.core.sched import interface as sched_interface
 
 from vllm_tt_plugin import worker
-from vllm_tt_plugin.config import get_tt_data_parallel_size
+from vllm_tt_plugin.config import (
+    get_tt_data_parallel_size,
+    uses_tt_row_local_kv_cache,
+)
 from vllm_tt_plugin.platform import TT_LANE_SCHEDULER_CLS, TTPlatform
 from vllm_tt_plugin.worker import TTWorker
 
@@ -350,3 +353,59 @@ class TestDPModes:
                 match="TT standard DP does not support MoE models yet",
             ):
                 TTPlatform.check_and_update_config(vllm_config)
+
+    @staticmethod
+    def _row_local_kv_model() -> type:
+        return type(
+            "RowLocalKVModel",
+            (),
+            {
+                "__module__": "models.demos.dummy.tt.dummy_vllm",
+                "model_capabilities": {
+                    "supports_prefix_caching": True,
+                    "has_row_local_kv_cache": True,
+                },
+            },
+        )
+
+    def test_row_local_kv_cache_is_recorded_for_lane_mode(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        vllm_config: SimpleNamespace,
+    ) -> None:
+        vllm_config.additional_config = {"_tt_resolved_lane_count": 2}
+        vllm_config.cache_config.enable_prefix_caching = True
+
+        self.register_dummy_model(monkeypatch, vllm_config, self._row_local_kv_model())
+
+        assert vllm_config.cache_config.enable_prefix_caching is True
+        assert uses_tt_row_local_kv_cache(vllm_config) is True
+
+    def test_row_local_kv_cache_disables_prefix_caching_without_lanes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        vllm_config: SimpleNamespace,
+    ) -> None:
+        # One scheduler has no rows to keep a hit on, so a hit could land on a
+        # row whose KV does not hold the prefix: prefix caching goes off.
+        vllm_config.cache_config.enable_prefix_caching = True
+
+        self.register_dummy_model(monkeypatch, vllm_config, self._row_local_kv_model())
+
+        assert vllm_config.cache_config.enable_prefix_caching is False
+        assert uses_tt_row_local_kv_cache(vllm_config) is False
+
+    def test_paged_kv_model_does_not_cap_hits_per_row(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        vllm_config: SimpleNamespace,
+    ) -> None:
+        model = self._row_local_kv_model()
+        model.model_capabilities = {"supports_prefix_caching": True}
+        vllm_config.additional_config = {"_tt_resolved_lane_count": 2}
+        vllm_config.cache_config.enable_prefix_caching = True
+
+        self.register_dummy_model(monkeypatch, vllm_config, model)
+
+        assert vllm_config.cache_config.enable_prefix_caching is True
+        assert uses_tt_row_local_kv_cache(vllm_config) is False

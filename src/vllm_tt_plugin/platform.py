@@ -11,6 +11,8 @@ import torch
 from vllm.platforms.interface import Platform, PlatformEnum
 
 from vllm_tt_plugin.capabilities import (
+    HAS_ROW_LOCAL_KV_CACHE,
+    declared_capability,
     supports_chunked_prefill,
     supports_tt_lane_dp,
 )
@@ -18,6 +20,7 @@ from vllm_tt_plugin.config import (
     get_tt_config,
     get_tt_data_parallel_size,
     store_tt_lane_count,
+    store_tt_row_local_kv_cache,
     uses_tt_lane_coordinator,
     validate_tt_lane_config,
 )
@@ -1081,6 +1084,22 @@ class TTPlatform(Platform):
                         "Prefix caching is not supported in TT backend for "
                         "models with sliding window, disabling it"
                     )
+
+        if vllm_config.cache_config.enable_prefix_caching and declared_capability(
+            model_class, HAS_ROW_LOCAL_KV_CACHE
+        ):
+            # The model's KV is per row, not in vLLM's paged pool, so a hit is
+            # real only where the request's own row holds the prefix. The lane
+            # coordinator tracks that; a single scheduler does not.
+            if is_lane_mode:
+                store_tt_row_local_kv_cache(vllm_config)
+            else:
+                vllm_config.cache_config.enable_prefix_caching = False
+                logger.warning(
+                    "Prefix caching for %s keeps hits on the row that holds the "
+                    "KV, which needs lane DP; disabling it",
+                    model_class.__name__,
+                )
 
         logger.info(
             "Automatic prefix caching is %s",

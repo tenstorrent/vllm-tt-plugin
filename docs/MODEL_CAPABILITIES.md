@@ -16,6 +16,7 @@ class MyModelForCausalLM(Generator):
         "supports_topk_logprobs": False,
         "supports_model_owned_rope_deltas": False,
         "accepts_prefill_occupied_slots": False,
+        "has_row_local_kv_cache": False,
     }
 ```
 
@@ -31,6 +32,7 @@ class MyModelForCausalLM(Generator):
 | `supports_topk_logprobs` | Returns top-32 logprobs from device as a `(logprobs, indices)` tuple (`use_topk_logprobs=True`). | Requests for top-N logprobs fall back to host sampling. |
 | `accepts_prefill_occupied_slots` | Takes `occupied_slots` in `prefill_forward` (lane DP only): the global slots that other live requests hold, i.e. the step plan's assigned rows minus the ones being prefilled. An empty list means the prefill has the device to itself, which a model can use to spread one prompt over the whole device. | `prefill_forward` gets no `occupied_slots`. |
 | `supports_model_owned_rope_deltas` | Uses M-RoPE (`mrope_section` in its config) but applies each request's position delta itself: `prefill_forward` returns logits only, not `(logits, rope_deltas)`, and `decode_forward` gets no `rope_deltas_all_users`. A text-only model qualifies trivially, since its deltas are always 0. | The plugin tracks the deltas per request, which lane DP cannot do yet, so an M-RoPE model fails in lane DP. |
+| `has_row_local_kv_cache` | Keeps each lane row's KV in a cache of its own instead of vLLM's paged pool, so a prefix-cache hit is real only on the row whose KV holds those tokens. Under lane DP the coordinator then records the prompt each row's KV holds, sends a request to the free row of its lane with the longest matching prefix, and caps the hit there; `prefill_forward` gets a nonzero `start_pos` only for KV that row really has. Needs `supports_prefix_caching`. | A hit counts any block the lane cached, which for such a model may be on another row. Declared without lane DP, prefix caching is turned off. |
 
 Chunked prefill, lane DP and top-K logprobs were keyed on model names before
 these capabilities existed. A class that does not declare one of the three

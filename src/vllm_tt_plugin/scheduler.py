@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+from collections.abc import Callable
 from enum import Enum
 from typing import cast
 
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import RequestQueue, create_request_queue
+from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.request import Request
 
 from vllm_tt_plugin.logger import init_tt_logger
@@ -78,9 +81,56 @@ class TTScheduler(AsyncScheduler):
     running: list[Request]
     max_num_running_reqs: int
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, report_stats: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
         self._forced_mode = TTSchedulingMode.DEFAULT
+        # A lane of ``TTLaneCoordinator`` records stats as usual (request
+        # events, prefix-cache hits in its KV cache manager) but does not report
+        # them: the coordinator adds up every lane's stats in its own
+        # ``make_stats``. A lane reporting too would drain its prefix-cache
+        # counters into an output the coordinator overwrites.
+        self._report_stats = report_stats
+
+    def make_stats(self, *args, **kwargs) -> SchedulerStats | None:
+        if not self._report_stats:
+            return None
+        return super().make_stats(*args, **kwargs)
+
+    def set_prefix_hit_limit(self, limit: Callable[[Request], int]) -> None:
+        """Cap each request's prefix-cache hit at ``limit(request)`` tokens.
+
+        vLLM's KV cache manager finds a hit in any block the lane has cached,
+        but a lane-DP model keeps its KV per device row: a block another row
+        computed is not on the row the request lands on. ``limit`` returns how
+        many leading tokens of the request the KV of the row it will get
+        actually holds (``TTLaneCoordinator`` claims that row), so a hit is
+        reported, and ``num_computed_tokens`` skipped, only where the model
+        can really reuse the KV.
+        """
+        manager = self.kv_cache_manager
+
+        def get_computed_blocks(request: Request) -> tuple[KVCacheBlocks, int]:
+            # KVCacheManager.get_computed_blocks with a tighter
+            # ``max_cache_hit_length``; ``find_longest_cache_hit`` keeps the
+            # hit a whole number of blocks.
+            if not manager.enable_caching or request.skip_reading_prefix_cache:
+                return manager.empty_kv_cache_blocks, 0
+            max_cache_hit_length = min(request.num_tokens - 1, limit(request))
+            computed_blocks, num_computed_tokens = (
+                manager.coordinator.find_longest_cache_hit(
+                    request.block_hashes, max_cache_hit_length
+                )
+            )
+            if manager.log_stats:
+                assert manager.prefix_cache_stats is not None
+                manager.prefix_cache_stats.record(
+                    num_tokens=request.num_tokens,
+                    num_hits=num_computed_tokens,
+                    preempted=request.num_preemptions > 0,
+                )
+            return manager.create_kv_cache_blocks(computed_blocks), num_computed_tokens
+
+        manager.get_computed_blocks = get_computed_blocks
 
     def set_forced_mode(self, mode: TTSchedulingMode) -> None:
         self._forced_mode = mode

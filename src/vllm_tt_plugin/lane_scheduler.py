@@ -41,11 +41,12 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.engine import EngineCoreOutputs
-from vllm.v1.metrics.stats import SchedulerStats
+from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 
 from vllm_tt_plugin.config import (
     get_tt_data_parallel_size,
     get_tt_per_lane_max_num_seqs,
+    uses_tt_row_local_kv_cache,
 )
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.scheduler import TTScheduler, TTSchedulingMode
@@ -227,6 +228,49 @@ def merge_lane_scheduler_outputs(
     )
 
 
+def sum_prefix_cache_stats(
+    lane_stats: Iterable[PrefixCacheStats | None],
+) -> PrefixCacheStats:
+    """Add up the lanes' prefix-cache stats since the last report.
+
+    vLLM counts a prefix-cache query and its hits in the KV cache manager that
+    looks the request up, which is the lane's own; the engine-wide counters
+    (``vllm:prefix_cache_queries`` / ``vllm:prefix_cache_hits``) are their sum.
+    A lane without stats (``None``: stats are off) adds nothing.
+    """
+    total = PrefixCacheStats()
+    for stats in lane_stats:
+        if stats is None:
+            continue
+        total.reset |= stats.reset
+        total.requests += stats.requests
+        total.queries += stats.queries
+        total.hits += stats.hits
+        total.preempted_requests += stats.preempted_requests
+        total.preempted_queries += stats.preempted_queries
+        total.preempted_hits += stats.preempted_hits
+    return total
+
+
+def common_prefix_length(tokens, other, limit: int) -> int:
+    """Length of the common prefix of two token sequences, at most ``limit``.
+
+    Compares in slices, which Python does in C, and finds the first difference
+    within the slice that has it; a 55K-token prompt costs microseconds.
+    """
+    limit = min(limit, len(tokens), len(other))
+    step = 1024
+    start = 0
+    while start < limit:
+        end = min(start + step, limit)
+        if tokens[start:end] != other[start:end]:
+            for i in range(start, end):
+                if tokens[i] != other[i]:
+                    return i
+        start = end
+    return limit
+
+
 class TTLaneCoordinator(SchedulerInterface):
     """Single-process multi-lane scheduler for TT gathered-batch execution.
 
@@ -289,8 +333,10 @@ class TTLaneCoordinator(SchedulerInterface):
 
         # One independent scheduler per lane. Each gets the same kv_cache_config
         # (every submesh cache is the same size) and its own KV cache manager,
-        # so lane block-ID spaces are independent. Per-lane stats are disabled;
-        # the coordinator aggregates stats itself.
+        # so lane block-ID spaces are independent. Lanes record stats when the
+        # engine does (request events, and prefix-cache hits in each lane's KV
+        # cache manager, where vLLM counts them) but never report them; the
+        # coordinator adds them up in ``make_stats``.
         self.lanes: list[TTScheduler] = [
             TTScheduler(
                 per_lane_vllm_config,
@@ -300,10 +346,24 @@ class TTLaneCoordinator(SchedulerInterface):
                 hash_block_size,
                 mm_registry,
                 include_finished_set,
-                log_stats=False,
+                log_stats=log_stats,
+                report_stats=False,
             )
             for _ in range(self.num_lanes)
         ]
+
+        # Prefix caching for a model that keeps its KV per row (see
+        # ``_prefix_hit_limit``): the prompt tokens each row's KV holds, as
+        # (tokens, number of leading tokens computed), and the row each request
+        # looked up this step claimed, which ``_assign_slot`` then gives it.
+        self._row_local_kv_cache = uses_tt_row_local_kv_cache(vllm_config)
+        self._row_kv: dict[int, tuple[list[int], int]] = {}
+        self._claimed_rows: dict[str, tuple[int, int]] = {}
+        if self._row_local_kv_cache:
+            for lane, sched in enumerate(self.lanes):
+                sched.set_prefix_hit_limit(
+                    lambda request, lane=lane: self._prefix_hit_limit(lane, request)
+                )
 
     def _build_per_lane_vllm_config(self, vllm_config: VllmConfig) -> VllmConfig:
         """Return a ``vllm_config`` view whose ``max_num_seqs`` is per-lane.
@@ -420,6 +480,67 @@ class TTLaneCoordinator(SchedulerInterface):
     def _lane_for_req(self, req_id: str) -> int:
         return self._req_to_lane[req_id]
 
+    def _prefix_hit_limit(self, lane: int, request: Request) -> int:
+        """How many leading tokens of ``request`` its row's KV already holds.
+
+        Called by the lane's KV cache manager when it looks the request up in
+        the prefix cache (``TTScheduler.set_prefix_hit_limit``). vLLM's cache is
+        per lane, but this model's KV is per row: a block another row computed
+        does not help. So the request claims the free row of its lane whose KV
+        shares the longest prefix with it, and the hit is capped there; vLLM
+        then rounds the hit down to whole blocks.
+
+        A row is free when no running request of the lane holds it: a request
+        that finished or was preempted since the last step has already left
+        ``running`` but gives its row back only in ``_build_step_plan``. A row
+        claimed by an earlier lookup this step is taken.
+        """
+        sched = self.lanes[lane]
+        held = {
+            self._req_to_row[r.request_id]
+            for r in sched.running
+            if r.request_id in self._req_to_row
+        }
+        held.update(row for row, _ in self._claimed_rows.values())
+        first = lane * self._per_lane_max
+        free_rows = [
+            row for row in range(first, first + self._per_lane_max) if row not in held
+        ]
+        if not free_rows:
+            return 0
+        tokens = request.all_token_ids
+
+        def held_prefix(row: int) -> int:
+            row_tokens, num_computed = self._row_kv.get(row, ((), 0))
+            return common_prefix_length(tokens, row_tokens, num_computed)
+
+        row = max(free_rows, key=held_prefix)  # ties: the lowest row
+        hit = held_prefix(row)
+        self._claimed_rows[request.request_id] = (row, hit)
+        return hit
+
+    def _record_row_kv(self, lane_outputs: list[SchedulerOutput]) -> None:
+        """Note what each prefilled row's KV holds after this step.
+
+        Only the prompt is recorded: a hit never covers output tokens, so
+        their KV is not tracked. A row's KV keeps a finished or preempted
+        request's tokens until another request prefills over them, which is
+        what makes a later hit on that row real.
+        """
+        for sched, lane_output in zip(self.lanes, lane_outputs, strict=True):
+            for req_id in lane_output.num_scheduled_tokens:
+                request = sched.requests.get(req_id)
+                row = self._req_to_row.get(req_id)
+                if request is None or row is None or request.prompt_token_ids is None:
+                    continue
+                # The base scheduler already advanced num_computed_tokens past
+                # this step's tokens, which the device writes before any later
+                # step reads them.
+                self._row_kv[row] = (
+                    request.prompt_token_ids,
+                    min(request.num_computed_tokens, request.num_prompt_tokens),
+                )
+
     def _assign_slot(self, req_id: str, lane: int) -> int:
         existing = self._req_to_row.get(req_id)
         if existing is not None:
@@ -429,7 +550,30 @@ class TTLaneCoordinator(SchedulerInterface):
             raise ValueError(
                 f"lane {lane} has no free slot (capacity {self._per_lane_max})"
             )
-        local_slot = free_slots.pop(0)
+        # The row the request's prefix-cache lookup claimed: its hit was
+        # checked against that row's KV, so with a hit it must land there.
+        claim = self._claimed_rows.get(req_id)
+        if claim is not None:
+            row, hit = claim
+            if row % self._per_lane_max in free_slots:
+                free_slots.remove(row % self._per_lane_max)
+                self._req_to_row[req_id] = row
+                return row
+            if hit > 0:
+                raise RuntimeError(
+                    f"request {req_id!r} has a {hit}-token prefix-cache hit on "
+                    f"row {row}, which is not free"
+                )
+        # Any other request takes the lowest free row no other request of this
+        # step claimed (one that skipped the prefix cache has no claim), so it
+        # cannot take the row another request's hit depends on.
+        claimed = {
+            row % self._per_lane_max
+            for other, (row, _) in self._claimed_rows.items()
+            if other != req_id and row // self._per_lane_max == lane
+        }
+        local_slot = next((s for s in free_slots if s not in claimed), free_slots[0])
+        free_slots.remove(local_slot)
         row = lane * self._per_lane_max + local_slot
         self._req_to_row[req_id] = row
         return row
@@ -529,6 +673,9 @@ class TTLaneCoordinator(SchedulerInterface):
         )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        # Claims last one step: a request looked up but not scheduled looks
+        # itself up again, against the rows as they are then.
+        self._claimed_rows = {}
         forced_mode = self._negotiate_forced_mode()
         lane_outputs = self._schedule_all_lanes(forced_mode)
         merged = merge_lane_scheduler_outputs(lane_outputs)
@@ -571,6 +718,8 @@ class TTLaneCoordinator(SchedulerInterface):
 
         is_decode = forced_mode == TTSchedulingMode.DECODE_ONLY
         plan = self._build_step_plan(lane_outputs, merged, is_decode)
+        if self._row_local_kv_cache and not is_decode:
+            self._record_row_kv(lane_outputs)
         _set_tt_step_state(merged, _LaneStepState(lane_outputs=lane_outputs, plan=plan))
         return merged
 
@@ -622,8 +771,8 @@ class TTLaneCoordinator(SchedulerInterface):
         ]
         merged = self._merge_engine_core_outputs(per_lane_outputs)
 
-        # Lanes run with stats disabled; attach the coordinator's aggregate
-        # stats here, mirroring the base scheduler's placement.
+        # Lanes never report stats; attach the coordinator's aggregate stats
+        # here, mirroring the base scheduler's placement.
         stats = self.make_stats()
         if stats is not None:
             eco = next(iter(merged.values()), None)
@@ -722,6 +871,10 @@ class TTLaneCoordinator(SchedulerInterface):
             sched.reset_prefix_cache(reset_running_requests, reset_connector)
             for sched in self.lanes
         ]
+        if all(results):
+            # vLLM no longer holds those blocks; nothing may hit the rows' KV
+            # until a prefill records it again.
+            self._row_kv.clear()
         return all(results)
 
     def reset_encoder_cache(self) -> None:
@@ -749,6 +902,9 @@ class TTLaneCoordinator(SchedulerInterface):
             num_running_reqs=num_running,
             num_waiting_reqs=num_waiting,
             kv_cache_usage=kv_cache_usage,
+            prefix_cache_stats=sum_prefix_cache_stats(
+                sched.kv_cache_manager.make_prefix_cache_stats() for sched in self.lanes
+            ),
         )
 
     def shutdown(self) -> None:
