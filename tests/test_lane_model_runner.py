@@ -323,7 +323,8 @@ def test_finish_lane_sync_suppresses_intermediate_prefill_output():
 # --------------------------------------------------------------------------
 
 
-def test_submit_prefill_forwards_plan_empty_slots_to_model():
+@pytest.mark.parametrize("accepts_occupied", [False, True])
+def test_submit_prefill_forwards_plan_empty_slots_to_model(accepts_occupied):
     captured: dict = {}
 
     class FakeModel:
@@ -336,6 +337,7 @@ def test_submit_prefill_forwards_plan_empty_slots_to_model():
         trace_mode="none",
         request_specific_rope=False,
         model=FakeModel(),
+        accepts_prefill_occupied_slots=accepts_occupied,
     )
     model_input = SimpleNamespace(
         input_tokens=torch.zeros((1, 1), dtype=torch.int32),
@@ -346,6 +348,7 @@ def test_submit_prefill_forwards_plan_empty_slots_to_model():
         multi_modal_kwargs={},
         perform_device_sampling=False,
         prefill_empty_slots=[4],
+        prefill_occupied_slots=[0],
     )
 
     # Multi-lane batch (len > 1) so the empty-slots path is exercised; the
@@ -353,6 +356,11 @@ def test_submit_prefill_forwards_plan_empty_slots_to_model():
     TTModelRunner.submit_prefill(runner, model_input, [2, 2])
 
     assert captured["empty_slots"] == [4]
+    # The occupied slots only reach a model that declares it takes them.
+    if accepts_occupied:
+        assert captured["occupied_slots"] == [0]
+    else:
+        assert "occupied_slots" not in captured
 
 
 def test_async_lane_decode_uses_batch_extraction():

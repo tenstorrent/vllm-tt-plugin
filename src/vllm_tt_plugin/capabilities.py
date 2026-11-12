@@ -23,6 +23,7 @@ SUPPORTS_CHUNKED_PREFILL = "supports_chunked_prefill"
 SUPPORTS_TT_LANE_DP = "supports_tt_lane_dp"
 SUPPORTS_TOPK_LOGPROBS = "supports_topk_logprobs"
 SUPPORTS_MODEL_OWNED_ROPE_DELTAS = "supports_model_owned_rope_deltas"
+ACCEPTS_PREFILL_OCCUPIED_SLOTS = "accepts_prefill_occupied_slots"
 
 # HF ``model_type`` values whose tt-metal generator accepts a ``chunk_start_idx``
 # prefill, i.e. the ones token-chunked prefill has been validated against.
@@ -140,3 +141,11 @@ def needs_request_rope_deltas(model_class, uses_mrope: bool) -> bool:
     return bool(uses_mrope) and not declared_capability(
         model_class, SUPPORTS_MODEL_OWNED_ROPE_DELTAS
     )
+
+
+def accepts_prefill_occupied_slots(model_class) -> bool:
+    """Whether ``prefill_forward`` takes ``occupied_slots``: the state slots that
+    other live requests hold during a lane-DP prefill. A model can then use the
+    whole device for a prefill while nothing else is in flight. Declared only:
+    no legacy rule."""
+    return bool(declared_capability(model_class, ACCEPTS_PREFILL_OCCUPIED_SLOTS))

@@ -126,6 +126,11 @@ class TTModelInput:
     # scheduler-owned step plan. ``None`` for non-DP and for decode.
     prefill_empty_slots: list[int] | None = None
 
+    # Single-process DP prefill only: global slots that other live requests
+    # hold (the step plan's rows minus the ones being prefilled). ``None`` for
+    # non-DP and for decode.
+    prefill_occupied_slots: list[int] | None = None
+
     # Prefill only: rows whose forward writes KV state but must not emit a
     # sampled token, because more prompt tokens remain after this chunk.
     # ``None`` for decode.

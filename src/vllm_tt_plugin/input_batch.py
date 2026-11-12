@@ -1304,6 +1304,11 @@ class TTLaneInputBatch(InputBatch):
                 if plan.prefill_empty_slots is not None
                 else None
             ),
+            prefill_occupied_slots=(
+                list(plan.prefill_occupied_slots)
+                if plan.prefill_occupied_slots is not None
+                else None
+            ),
             intermediate_prefill_mask=intermediate_prefill_mask,
         )
 
