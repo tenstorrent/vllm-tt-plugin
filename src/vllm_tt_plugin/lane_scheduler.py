@@ -228,6 +228,13 @@ def merge_lane_scheduler_outputs(
     )
 
 
+# Prefix affinity in ``_pick_lane``: a request goes to the lane whose rows hold
+# the longest prefix of its prompt while that lane's load score is at most this
+# much above the least-loaded lane's (4 = one more queued request: waiting
+# behind one prefill costs less than recomputing a long prefix elsewhere).
+LANE_AFFINITY_SLACK = 4
+
+
 def sum_prefix_cache_stats(
     lane_stats: Iterable[PrefixCacheStats | None],
 ) -> PrefixCacheStats:
@@ -304,6 +311,7 @@ class TTLaneCoordinator(SchedulerInterface):
         self.vllm_config = vllm_config
         self.structured_output_manager = structured_output_manager
         self.log_stats = log_stats
+        self._block_size = block_size
         # Number of DP replicas (lanes) sharing this process.
         self.num_lanes = get_tt_data_parallel_size(vllm_config)
         # Max concurrent running requests a single lane may hold.
@@ -385,8 +393,61 @@ class TTLaneCoordinator(SchedulerInterface):
     # Lane selection / mode negotiation
     # ------------------------------------------------------------------
 
-    def _pick_lane(self) -> int:
-        """Choose the least-loaded lane for a newly arriving request.
+    def _pick_lane(self, request: Request | None = None) -> int:
+        """Choose the lane for a newly arriving request.
+
+        With a row-local KV cache, a request whose prompt starts with what a
+        row of some lane holds goes there (``_affine_lane``): only that row can
+        give it a prefix-cache hit. Otherwise, the least-loaded lane.
+        """
+        if self._row_local_kv_cache and request is not None:
+            lane = self._affine_lane(request)
+            if lane is not None:
+                return lane
+        return self._least_loaded_lane()
+
+    def _lane_load(self, lane: int) -> int:
+        sched = self.lanes[lane]
+        return len(sched.waiting) * 4 + len(sched.running)
+
+    def _affine_lane(self, request: Request) -> int | None:
+        """The lane whose rows hold the longest prefix of ``request``'s prompt.
+
+        A row's KV keeps the last prompt prefilled there (``_row_kv``), whether
+        its request still runs or not: a running row frees up when its request
+        finishes, and the request waits for it in the lane. Only a match of at
+        least one KV block counts (vLLM's hits are whole blocks), and only in a
+        lane whose load score is at most ``LANE_AFFINITY_SLACK`` above the
+        least-loaded lane's, so one popular prefix cannot pile every request
+        onto one lane. Ties: the less loaded lane, then the lower index.
+        None: no lane qualifies.
+        """
+        tokens = request.prompt_token_ids
+        if not tokens or not self._row_kv:
+            return None
+        best_by_lane = [0] * self.num_lanes
+        for row, (row_tokens, num_computed) in self._row_kv.items():
+            lane = row // self._per_lane_max
+            if lane < self.num_lanes:
+                best_by_lane[lane] = max(
+                    best_by_lane[lane],
+                    common_prefix_length(tokens, row_tokens, num_computed),
+                )
+        loads = [self._lane_load(lane) for lane in range(self.num_lanes)]
+        limit = min(loads) + LANE_AFFINITY_SLACK
+        candidates = [
+            lane
+            for lane in range(self.num_lanes)
+            if best_by_lane[lane] >= self._block_size and loads[lane] <= limit
+        ]
+        if not candidates:
+            return None
+        return max(
+            candidates, key=lambda lane: (best_by_lane[lane], -loads[lane], -lane)
+        )
+
+    def _least_loaded_lane(self) -> int:
+        """The least-loaded lane.
 
         Scores each lane ``waiting * 4 + running`` and picks the lowest
         (ties resolve to the lowest lane index). This is intentionally the same
@@ -406,8 +467,8 @@ class TTLaneCoordinator(SchedulerInterface):
         """
         best_lane = 0
         best_score: int | None = None
-        for lane, sched in enumerate(self.lanes):
-            score = len(sched.waiting) * 4 + len(sched.running)
+        for lane in range(self.num_lanes):
+            score = self._lane_load(lane)
             if best_score is None or score < best_score:
                 best_score = score
                 best_lane = lane
@@ -831,7 +892,7 @@ class TTLaneCoordinator(SchedulerInterface):
         # coordinator-owned state; the shared vLLM Request object stays generic.
         lane = self._req_to_lane.get(request.request_id)
         if lane is None:
-            lane = self._pick_lane()
+            lane = self._pick_lane(request)
             self._req_to_lane[request.request_id] = lane
         self.lanes[lane].add_request(request)
 

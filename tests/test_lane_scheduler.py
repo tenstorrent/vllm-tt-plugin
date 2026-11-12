@@ -83,6 +83,7 @@ def _make_coordinator(lanes, *, per_lane_max=32, log_stats=False):
     coordinator.lanes = lanes
     coordinator.num_lanes = len(lanes)
     coordinator._per_lane_max = per_lane_max
+    coordinator._block_size = 128
     coordinator.log_stats = log_stats
     coordinator.structured_output_manager = None
     coordinator.connector = None
@@ -707,3 +708,63 @@ def test_a_request_without_a_claim_leaves_claimed_rows_alone():
 
     assert coordinator._assign_slot("logprobs", 0) == 1
     assert coordinator._assign_slot("hit", 0) == 0
+
+
+# Prefix affinity of the lane choice
+
+
+def test_without_row_local_kv_the_lane_is_the_least_loaded():
+    coordinator = _make_coordinator([FakeLane(running=2), FakeLane(running=1)])
+    coordinator._row_kv = {0: (PREFIX, 512)}  # ignored: prefix caching per row is off
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [1])) == 1
+
+
+def test_a_request_goes_to_the_lane_whose_row_holds_its_prefix():
+    lanes = [FakeLane(), FakeLane(running=1), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._row_kv = {
+        1: (PREFIX[:256] + [7] * 300, 556),  # lane 0: 256 tokens
+        5: (PREFIX + [3], 513),  # lane 1 (running, row 5 busy): all 512
+    }
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [9])) == 1
+
+
+def test_a_match_shorter_than_a_block_does_not_count():
+    lanes = [FakeLane(running=1), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX[:127] + [7], 128)}
+
+    assert coordinator._pick_lane(_request("r", PREFIX)) == 1
+
+
+def test_affinity_gives_way_to_a_much_less_loaded_lane():
+    busy = FakeLane(waiting=1, running=1)  # load 5
+    coordinator = _row_local_coordinator([busy, FakeLane(running=1)], per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX, 512)}
+
+    # Lane 1 has load 1: lane 0 (5) is within LANE_AFFINITY_SLACK of it.
+    assert coordinator._pick_lane(_request("r", PREFIX + [1])) == 0
+    busy.waiting.append(object())  # load 9: too far above
+    assert coordinator._pick_lane(_request("r", PREFIX + [1])) == 1
+
+
+def test_affinity_prefers_the_longer_match_then_the_less_loaded_lane():
+    lanes = [FakeLane(running=1), FakeLane(), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX, 512), 4: (PREFIX, 512), 8: (PREFIX[:384], 384)}
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [1])) == 1
+
+
+def test_add_request_binds_the_affine_lane():
+    lanes = [FakeLane(), FakeLane()]
+    for lane in lanes:
+        lane.add_request = lambda request, lane=lane: lane.waiting.append(request)
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._row_kv = {6: (PREFIX, 512)}
+
+    coordinator.add_request(_request("r", PREFIX + [1]))
+
+    assert coordinator._req_to_lane["r"] == 1
