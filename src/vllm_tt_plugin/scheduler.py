@@ -84,6 +84,10 @@ class TTScheduler(AsyncScheduler):
     def __init__(self, *args, report_stats: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
         self._forced_mode = TTSchedulingMode.DEFAULT
+        # The running decode requests a prefill-only pass hides from
+        # ``running`` while it runs (see ``rows_held_by``): they still hold
+        # their device rows.
+        self.hidden_decodes: list[Request] = []
         # A lane of ``TTLaneCoordinator`` records stats as usual (request
         # events, prefix-cache hits in its KV cache manager) but does not report
         # them: the coordinator adds up every lane's stats in its own
@@ -207,18 +211,23 @@ class TTScheduler(AsyncScheduler):
         Temporarily hides the running *decode* requests so the base scheduler's
         running loop only advances partial prefills, and its waiting loop
         admits new ones.  Adjusts max_num_running_reqs so the waiting loop
-        respects the true capacity with the decodes hidden.
+        respects the true capacity with the decodes hidden.  The hidden
+        decodes stay visible as ``hidden_decodes`` meanwhile: a prefix-cache
+        lookup in the waiting loop must not take the row of a request that is
+        still decoding.
         """
         pure_decodes = [r for r in self.running if not r.is_prefill_chunk]
         partial_prefills = [r for r in self.running if r.is_prefill_chunk]
 
         saved_max = self.max_num_running_reqs
         self.running = cast(list[Request], partial_prefills)
+        self.hidden_decodes = pure_decodes
         self.max_num_running_reqs = max(0, saved_max - len(pure_decodes))
         try:
             result = super().schedule()
         finally:
             self.running.extend(pure_decodes)
+            self.hidden_decodes = []
             self.max_num_running_reqs = saved_max
         return result
 

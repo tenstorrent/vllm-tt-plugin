@@ -628,6 +628,23 @@ def test_rows_held_or_claimed_are_not_offered_again():
     assert coordinator._prefix_hit_limit(0, _request("r3", PREFIX)) == 0
 
 
+def test_a_decode_hidden_by_the_prefill_pass_keeps_its_row():
+    # The lookup runs inside a prefill-only pass, which hides the lane's
+    # running decodes from ``running``. The decode on row 0 holds the prefix,
+    # but its row is not free: the new request must not claim it (the claim
+    # would hit, and assigning the taken row then kills the engine core).
+    lane = FakeLane()
+    decoding = _request("decoding", PREFIX + [1])
+    lane.running = []
+    lane.hidden_decodes = [decoding]
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    coordinator._req_to_row = {"decoding": 0}
+    coordinator._row_kv = {0: (decoding.prompt_token_ids, 513)}
+
+    assert coordinator._prefix_hit_limit(0, _request("new", PREFIX + [2])) == 0
+    assert coordinator._claimed_rows["new"][0] != 0
+
+
 def test_a_new_row_gives_no_hit_even_if_the_lane_cached_the_blocks():
     # Wave 1: the lane's first request is prefilling the prefix on row 0. A
     # second request in the same lane finds those blocks in vLLM's lane cache,

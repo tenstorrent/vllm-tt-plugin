@@ -553,13 +553,16 @@ class TTLaneCoordinator(SchedulerInterface):
 
         A row is free when no running request of the lane holds it: a request
         that finished or was preempted since the last step has already left
-        ``running`` but gives its row back only in ``_build_step_plan``. A row
-        claimed by an earlier lookup this step is taken.
+        ``running`` but gives its row back only in ``_build_step_plan``. The
+        decodes a prefill-only pass hides from ``running`` while this lookup
+        runs (``TTScheduler.hidden_decodes``) still hold theirs. A row claimed
+        by an earlier lookup this step is taken.
         """
         sched = self.lanes[lane]
+        holders = [*sched.running, *getattr(sched, "hidden_decodes", ())]
         held = {
             self._req_to_row[r.request_id]
-            for r in sched.running
+            for r in holders
             if r.request_id in self._req_to_row
         }
         held.update(row for row, _ in self._claimed_rows.values())

@@ -26,6 +26,7 @@ def _scheduler(*, running=(), waiting=0, skipped_waiting=0, mode):
     for _ in range(skipped_waiting):
         scheduler.skipped_waiting.add_request(object())
     scheduler.running = list(running)
+    scheduler.hidden_decodes = []
     scheduler.max_num_running_reqs = 8
     scheduler._forced_mode = mode
     return scheduler
@@ -106,6 +107,7 @@ def test_prefill_only_hides_decodes_but_keeps_continuations(monkeypatch):
 
     def fake_base_schedule(self, throttle_prefills=False):
         seen["running"] = list(self.running)
+        seen["hidden_decodes"] = list(self.hidden_decodes)
         seen["max_num_running_reqs"] = self.max_num_running_reqs
         return SchedulerOutput.make_empty()
 
@@ -114,6 +116,9 @@ def test_prefill_only_hides_decodes_but_keeps_continuations(monkeypatch):
     scheduler.schedule()
 
     assert seen["running"] == [continuation]
+    # Visible to the prefix-cache lookup while hidden: they still hold rows.
+    assert seen["hidden_decodes"] == [decode]
+    assert scheduler.hidden_decodes == []
     # One slot is held by the hidden decode, so the waiting loop sees 8 - 1.
     assert seen["max_num_running_reqs"] == 7
     # Restored: the hidden decodes are appended back after the base pass.
