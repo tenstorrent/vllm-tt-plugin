@@ -249,7 +249,10 @@ class TTWorker(WorkerBase):
             os.environ.get("MESH_DEVICE"),
         )
         self.mesh_device = open_mesh_device(
-            get_tt_config(self.vllm_config), self.trace_mode, local_dp_rank
+            get_tt_config(self.vllm_config),
+            self.trace_mode,
+            local_dp_rank,
+            router_config=self._model_fabric_router_config(),
         )
         self.device = self.mesh_device
         self.device_config.device = self.mesh_device
@@ -307,12 +310,8 @@ class TTWorker(WorkerBase):
 
         return self._build_default_kv_cache_spec()
 
-    def _try_get_spec_from_model_hook(self) -> dict[str, KVCacheSpec] | None:
-        """If the resolved TT model class implements ``get_kv_cache_spec``,
-        invoke it and return the result. Returns ``None`` when the hook is
-        absent or explicitly returns ``None`` (signalling fallback to the
-        single-spec default).
-        """
+    def _resolve_tt_model_cls(self):
+        """The TT model class this worker serves (for the model hooks)."""
         from vllm.model_executor.models.registry import ModelRegistry
 
         # ``ModelConfig.architecture`` (singular) is computed in
@@ -335,6 +334,24 @@ class TTWorker(WorkerBase):
         model_cls, _ = ModelRegistry.resolve_model_cls(
             arch, model_config=self.model_config
         )
+        return model_cls
+
+    def _model_fabric_router_config(self):
+        """The fabric router config the TT model class asks for through its
+        optional ``fabric_router_config(vllm_config)`` hook (for example a
+        larger fabric packet payload), or ``None`` for the default. Called
+        before the mesh opens: the fabric is set up with it.
+        """
+        hook = getattr(self._resolve_tt_model_cls(), "fabric_router_config", None)
+        return hook(self.vllm_config) if hook is not None else None
+
+    def _try_get_spec_from_model_hook(self) -> dict[str, KVCacheSpec] | None:
+        """If the resolved TT model class implements ``get_kv_cache_spec``,
+        invoke it and return the result. Returns ``None`` when the hook is
+        absent or explicitly returns ``None`` (signalling fallback to the
+        single-spec default).
+        """
+        model_cls = self._resolve_tt_model_cls()
         hook = getattr(model_cls, "get_kv_cache_spec", None)
         if hook is None:
             return None
@@ -668,16 +685,31 @@ def get_reliability_mode(tt_config):
 # Set fabric config to passed in value
 # Do nothing if not set
 # Must be called before creating the mesh device
-def set_fabric(tt_config, num_devices):
+# router_config: the model's fabric router config (fabric_router_config hook),
+# None for ttnn's default
+def set_fabric(tt_config, num_devices, router_config=None):
     fabric_config = get_fabric_config(tt_config, num_devices)
-    if fabric_config:
-        reliability_mode = get_reliability_mode(tt_config)
-        logger.info(
-            "Setting fabric config: %s, reliability mode: %s",
-            fabric_config,
-            reliability_mode,
-        )
+    if not fabric_config:
+        if router_config is not None:
+            logger.warning(
+                "The model asks for a fabric router config, but this mesh has no "
+                "fabric (%d device(s)); ignoring it.",
+                num_devices,
+            )
+        return
+    reliability_mode = get_reliability_mode(tt_config)
+    logger.info(
+        "Setting fabric config: %s, reliability mode: %s, router config: %s",
+        fabric_config,
+        reliability_mode,
+        "model's" if router_config is not None else "default",
+    )
+    if router_config is None:
         ttnn.set_fabric_config(fabric_config, reliability_mode)
+    else:
+        ttnn.set_fabric_config(
+            fabric_config, reliability_mode, router_config=router_config
+        )
 
 
 # From tt-metal/conftest.py:
@@ -736,7 +768,7 @@ def get_mesh_grid(*args: Any, **kwargs: Any):
     return mesh_grid
 
 
-def open_mesh_device(tt_config, trace_mode, local_dp_rank=0):
+def open_mesh_device(tt_config, trace_mode, local_dp_rank=0, router_config=None):
     mesh_grid = get_mesh_grid()
     logger.info("Attempting to open mesh device with grid shape %s", mesh_grid)
 
@@ -744,7 +776,7 @@ def open_mesh_device(tt_config, trace_mode, local_dp_rank=0):
 
     # Set fabric before opening the device
     num_devices_requested = mesh_grid[0] * mesh_grid[1]
-    set_fabric(tt_config, num_devices_requested)
+    set_fabric(tt_config, num_devices_requested, router_config)
 
     mesh_device = ttnn.open_mesh_device(
         ttnn.MeshShape(*mesh_grid),
