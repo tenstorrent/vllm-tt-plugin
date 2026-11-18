@@ -110,6 +110,15 @@ class TTScheduler(AsyncScheduler):
         actually holds (``TTLaneCoordinator`` claims that row), so a hit is
         reported, and ``num_computed_tokens`` skipped, only where the model
         can really reuse the KV.
+
+        vLLM's method takes no limit, so the hook repeats its body (vLLM 0.24)
+        with a tighter ``max_cache_hit_length``. ``Scheduler.__init__`` builds
+        the manager itself, with no factory to override, so the instance is
+        patched rather than subclassed. tests/test_scheduler.py checks the hook
+        against vLLM's real ``KVCacheManager`` (the same blocks, hit and stats
+        without a tighter limit) and that the scheduler still looks requests up
+        through ``get_computed_blocks``, so an upgrade that changes either
+        fails there.
         """
         manager = self.kv_cache_manager
 

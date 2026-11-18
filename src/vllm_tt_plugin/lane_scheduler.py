@@ -362,11 +362,14 @@ class TTLaneCoordinator(SchedulerInterface):
 
         # Prefix caching for a model that keeps its KV per row (see
         # ``_prefix_hit_limit``): the prompt tokens each row's KV holds, as
-        # (tokens, number of leading tokens computed), and the row each request
-        # looked up this step claimed, which ``_assign_slot`` then gives it.
+        # (tokens, number of leading tokens computed), the row each request
+        # looked up this step claimed, which ``_assign_slot`` then gives it, and
+        # the row a request was routed to by prefix affinity (``_pick_lane``),
+        # kept for it until it gets a row.
         self._row_local_kv_cache = uses_tt_row_local_kv_cache(vllm_config)
         self._row_kv: dict[int, tuple[list[int], int]] = {}
         self._claimed_rows: dict[str, tuple[int, int]] = {}
+        self._affine_rows: dict[str, int] = {}
         if self._row_local_kv_cache:
             for lane, sched in enumerate(self.lanes):
                 sched.set_prefix_hit_limit(
@@ -398,11 +401,16 @@ class TTLaneCoordinator(SchedulerInterface):
 
         With a row-local KV cache, a request whose prompt starts with what a
         row of some lane holds goes there (``_affine_lane``): only that row can
-        give it a prefix-cache hit. Otherwise, the least-loaded lane.
+        give it a prefix-cache hit. The row is reserved for it
+        (``_affine_rows``) until it gets a row, so neither a later arrival nor
+        another request's lookup takes it first. Otherwise, the least-loaded
+        lane.
         """
         if self._row_local_kv_cache and request is not None:
-            lane = self._affine_lane(request)
-            if lane is not None:
+            affine = self._affine_lane(request)
+            if affine is not None:
+                lane, row = affine
+                self._affine_rows[request.request_id] = row
                 return lane
         return self._least_loaded_lane()
 
@@ -410,41 +418,46 @@ class TTLaneCoordinator(SchedulerInterface):
         sched = self.lanes[lane]
         return len(sched.waiting) * 4 + len(sched.running)
 
-    def _affine_lane(self, request: Request) -> int | None:
-        """The lane whose rows hold the longest prefix of ``request``'s prompt.
+    def _affine_lane(self, request: Request) -> tuple[int, int] | None:
+        """The (lane, row) whose KV holds the longest prefix of ``request``'s
+        prompt.
 
         A row's KV keeps the last prompt prefilled there (``_row_kv``), whether
         its request still runs or not: a running row frees up when its request
-        finishes, and the request waits for it in the lane. Only a match of at
-        least one KV block counts (vLLM's hits are whole blocks), and only in a
-        lane whose load score is at most ``LANE_AFFINITY_SLACK`` above the
-        least-loaded lane's, so one popular prefix cannot pile every request
-        onto one lane. Ties: the less loaded lane, then the lower index.
-        None: no lane qualifies.
+        finishes, and the request waits for it in the lane. A row reserved for
+        another pending request (``_affine_rows``) is skipped: one row serves
+        one hit at a time, so a second request with the same prefix is better
+        off on the least-loaded lane. Only a match of at least one KV block
+        counts (vLLM's hits are whole blocks), and only in a lane whose load
+        score is at most ``LANE_AFFINITY_SLACK`` above the least-loaded lane's,
+        so one popular prefix cannot pile every request onto one lane. Ties:
+        the less loaded lane, then the lower lane, then the lower row. None: no
+        row qualifies.
         """
         tokens = request.prompt_token_ids
         if not tokens or not self._row_kv:
             return None
-        best_by_lane = [0] * self.num_lanes
-        for row, (row_tokens, num_computed) in self._row_kv.items():
-            lane = row // self._per_lane_max
-            if lane < self.num_lanes:
-                best_by_lane[lane] = max(
-                    best_by_lane[lane],
-                    common_prefix_length(tokens, row_tokens, num_computed),
-                )
         loads = [self._lane_load(lane) for lane in range(self.num_lanes)]
         limit = min(loads) + LANE_AFFINITY_SLACK
-        candidates = [
-            lane
-            for lane in range(self.num_lanes)
-            if best_by_lane[lane] >= self._block_size and loads[lane] <= limit
-        ]
-        if not candidates:
+        reserved = {
+            row
+            for req_id, row in self._affine_rows.items()
+            if req_id != request.request_id
+        }
+        best: tuple[int, int, int, int] | None = None  # (hit, -load, -lane, -row)
+        for row, (row_tokens, num_computed) in self._row_kv.items():
+            lane = row // self._per_lane_max
+            if row in reserved or lane >= self.num_lanes or loads[lane] > limit:
+                continue
+            hit = common_prefix_length(tokens, row_tokens, num_computed)
+            if hit < self._block_size:
+                continue
+            candidate = (hit, -loads[lane], -lane, -row)
+            if best is None or candidate > best:
+                best = candidate
+        if best is None:
             return None
-        return max(
-            candidates, key=lambda lane: (best_by_lane[lane], -loads[lane], -lane)
-        )
+        return -best[2], -best[3]
 
     def _least_loaded_lane(self) -> int:
         """The least-loaded lane.
@@ -556,7 +569,10 @@ class TTLaneCoordinator(SchedulerInterface):
         ``running`` but gives its row back only in ``_build_step_plan``. The
         decodes a prefill-only pass hides from ``running`` while this lookup
         runs (``TTScheduler.hidden_decodes``) still hold theirs. A row claimed
-        by an earlier lookup this step is taken.
+        by an earlier lookup this step is taken. A row reserved for another
+        pending request (``_affine_rows``) is taken only when no other row is
+        free, so a request without a hit there does not prefill over the KV
+        that request was routed for.
         """
         sched = self.lanes[lane]
         holders = [*sched.running, *getattr(sched, "hidden_decodes", ())]
@@ -578,7 +594,13 @@ class TTLaneCoordinator(SchedulerInterface):
             row_tokens, num_computed = self._row_kv.get(row, ((), 0))
             return common_prefix_length(tokens, row_tokens, num_computed)
 
-        row = max(free_rows, key=held_prefix)  # ties: the lowest row
+        reserved = {
+            row
+            for req_id, row in self._affine_rows.items()
+            if req_id != request.request_id
+        }
+        candidates = [row for row in free_rows if row not in reserved] or free_rows
+        row = max(candidates, key=held_prefix)  # ties: the lowest row
         hit = held_prefix(row)
         self._claimed_rows[request.request_id] = (row, hit)
         return hit
@@ -599,9 +621,11 @@ class TTLaneCoordinator(SchedulerInterface):
                     continue
                 # The base scheduler already advanced num_computed_tokens past
                 # this step's tokens, which the device writes before any later
-                # step reads them.
+                # step reads them. A copy: vLLM extends a streaming session's
+                # prompt in place (``Scheduler._update_request_as_session``), and
+                # the record must stay what the row's KV holds.
                 self._row_kv[row] = (
-                    request.prompt_token_ids,
+                    list(request.prompt_token_ids),
                     min(request.num_computed_tokens, request.num_prompt_tokens),
                 )
 
@@ -609,6 +633,8 @@ class TTLaneCoordinator(SchedulerInterface):
         existing = self._req_to_row.get(req_id)
         if existing is not None:
             return existing
+        # The request gets its row now: whatever its affinity reserved is done.
+        self._affine_rows.pop(req_id, None)
         free_slots = self._free_slots_by_lane[lane]
         if not free_slots:
             raise ValueError(
@@ -630,13 +656,23 @@ class TTLaneCoordinator(SchedulerInterface):
                 )
         # Any other request takes the lowest free row no other request of this
         # step claimed (one that skipped the prefix cache has no claim), so it
-        # cannot take the row another request's hit depends on.
+        # cannot take the row another request's hit depends on. There is always
+        # one: the lane admits no more new requests than it has free rows (its
+        # running cap is checked before each lookup), and ``_build_step_plan``
+        # drops the claims of requests it did not schedule. Running out means
+        # the rows and the lane's running set disagree: fail here rather than
+        # give this request a row another request's hit depends on.
         claimed = {
             row % self._per_lane_max
             for other, (row, _) in self._claimed_rows.items()
             if other != req_id and row // self._per_lane_max == lane
         }
-        local_slot = next((s for s in free_slots if s not in claimed), free_slots[0])
+        local_slot = next((s for s in free_slots if s not in claimed), None)
+        if local_slot is None:
+            raise RuntimeError(
+                f"lane {lane} has no unclaimed free row for request {req_id!r}: "
+                f"free {free_slots}, claimed by other requests {sorted(claimed)}"
+            )
         free_slots.remove(local_slot)
         row = lane * self._per_lane_max + local_slot
         self._req_to_row[req_id] = row
@@ -672,6 +708,8 @@ class TTLaneCoordinator(SchedulerInterface):
         for req_id in merged.finished_req_ids:
             self._release_slot(req_id)
             self._req_to_lane.pop(req_id, None)
+            # Finished (or aborted) before it got a row.
+            self._affine_rows.pop(req_id, None)
 
         # A preempted request gives its row back at once, because its running
         # slot is already back: ``Scheduler._preempt_request`` pops it from
@@ -690,6 +728,15 @@ class TTLaneCoordinator(SchedulerInterface):
         resumed_req_ids = set(merged.scheduled_cached_reqs.resumed_req_ids)
         for req_id in resumed_req_ids:
             self._release_slot(req_id)
+
+        # A request looked up but not scheduled (its KV blocks did not fit, which
+        # ends the lane's waiting loop) holds no row: its claim must not keep a
+        # row from the requests that were scheduled.
+        self._claimed_rows = {
+            req_id: claim
+            for req_id, claim in self._claimed_rows.items()
+            if req_id in merged.num_scheduled_tokens
+        }
 
         for req_id in merged.num_scheduled_tokens:
             lane = lane_of_req.get(req_id, self._req_to_lane.get(req_id))
@@ -939,6 +986,7 @@ class TTLaneCoordinator(SchedulerInterface):
             # vLLM no longer holds those blocks; nothing may hit the rows' KV
             # until a prefill records it again.
             self._row_kv.clear()
+            self._affine_rows.clear()
         return all(results)
 
     def reset_encoder_cache(self) -> None:

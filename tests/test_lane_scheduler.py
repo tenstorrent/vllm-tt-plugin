@@ -96,6 +96,7 @@ def _make_coordinator(lanes, *, per_lane_max=32, log_stats=False):
     coordinator._row_local_kv_cache = False
     coordinator._row_kv = {}
     coordinator._claimed_rows = {}
+    coordinator._affine_rows = {}
     return coordinator
 
 
@@ -785,3 +786,111 @@ def test_add_request_binds_the_affine_lane():
     coordinator.add_request(_request("r", PREFIX + [1]))
 
     assert coordinator._req_to_lane["r"] == 1
+    assert coordinator._affine_rows == {"r": 6}
+
+
+def test_a_second_request_for_the_same_row_goes_to_the_least_loaded_lane():
+    """One row serves one hit at a time: the row the first request was routed for
+    is reserved, so a second request with the same prefix is not routed to it."""
+    coordinator = _row_local_coordinator([FakeLane(), FakeLane()], per_lane_max=4)
+    coordinator._row_kv = {5: (PREFIX, 512)}  # lane 1
+
+    assert coordinator._pick_lane(_request("first", PREFIX + [1])) == 1
+    assert coordinator._pick_lane(_request("second", PREFIX + [2])) == 0
+    assert coordinator._affine_rows == {"first": 5}
+
+
+def test_a_second_row_with_the_prefix_serves_the_second_request():
+    coordinator = _row_local_coordinator([FakeLane(), FakeLane()], per_lane_max=4)
+    coordinator._row_kv = {5: (PREFIX, 512), 6: (PREFIX, 512)}
+
+    coordinator._pick_lane(_request("first", PREFIX + [1]))
+    coordinator._pick_lane(_request("second", PREFIX + [2]))
+
+    assert coordinator._affine_rows == {"first": 5, "second": 6}
+
+
+def test_a_lookup_without_a_hit_leaves_a_reserved_row_alone():
+    """A request ahead in the lane's queue with no hit would take the lowest free
+    row, which may be the one another request was routed for; it takes another."""
+    coordinator = _row_local_coordinator([FakeLane()], per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX, 512)}
+    coordinator._affine_rows = {"affine": 0}
+
+    assert coordinator._prefix_hit_limit(0, _request("other", [7] * 600)) == 0
+    assert coordinator._claimed_rows["other"][0] == 1
+    assert coordinator._prefix_hit_limit(0, _request("affine", PREFIX + [1])) == 512
+    assert coordinator._claimed_rows["affine"] == (0, 512)
+
+
+def test_a_reserved_row_is_taken_when_no_other_row_is_free():
+    coordinator = _row_local_coordinator([FakeLane()], per_lane_max=1)
+    coordinator._row_kv = {0: (PREFIX, 512)}
+    coordinator._affine_rows = {"affine": 0}
+
+    assert coordinator._prefix_hit_limit(0, _request("other", PREFIX + [2])) == 512
+    assert coordinator._claimed_rows["other"] == (0, 512)
+
+
+def test_the_reservation_ends_when_the_request_gets_a_row_or_finishes():
+    coordinator = _row_local_coordinator([FakeLane()], per_lane_max=4)
+    coordinator._affine_rows = {"placed": 0, "aborted": 1}
+
+    coordinator._assign_slot("placed", 0)
+    assert coordinator._affine_rows == {"aborted": 1}
+
+    finished = SchedulerOutput.make_empty()
+    finished.finished_req_ids = {"aborted"}
+    coordinator._build_step_plan([finished], finished, is_decode=False)
+    assert coordinator._affine_rows == {}
+
+
+def test_reset_prefix_cache_drops_the_reservations():
+    lanes = [FakeLane()]
+    lanes[0].reset_prefix_cache = lambda *args: True
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX, 512)}
+    coordinator._affine_rows = {"r": 0}
+
+    assert coordinator.reset_prefix_cache()
+    assert coordinator._affine_rows == {}
+
+
+def test_assign_slot_refuses_a_row_another_requests_hit_depends_on():
+    """Every free row claimed by another request this step: the rows and the
+    lane's running set disagree, so it fails rather than take a hit's row."""
+    coordinator = _make_coordinator([FakeLane()], per_lane_max=2)
+    coordinator._claimed_rows = {"a": (0, 512), "b": (1, 0)}
+
+    with pytest.raises(RuntimeError, match="no unclaimed free row"):
+        coordinator._assign_slot("c", 0)
+    assert coordinator._free_slots_by_lane[0] == [0, 1]
+
+
+def test_a_claim_of_a_request_not_scheduled_frees_its_row():
+    """A request whose KV blocks did not fit after its lookup is not scheduled:
+    its claim does not keep its row from a request that was."""
+    coordinator = _make_coordinator([FakeLane()], per_lane_max=2)
+    coordinator._req_to_lane = {"hit": 0, "unfit": 0, "plain": 0}
+    coordinator._claimed_rows = {"hit": (0, 512), "unfit": (1, 0)}
+
+    out = _scheduled_output(["hit", "plain"])
+    coordinator._build_step_plan([out], out, is_decode=False)
+
+    assert coordinator._req_to_row == {"hit": 0, "plain": 1}
+    assert "unfit" not in coordinator._claimed_rows
+
+
+def test_the_recorded_prompt_is_a_copy():
+    """vLLM extends a streaming session's prompt in place; the row's record must
+    keep the tokens its KV holds."""
+    lane = FakeLane()
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    request = _request("r", PREFIX, num_computed=512)
+    lane.requests = {"r": request}
+    coordinator._req_to_row = {"r": 0}
+
+    coordinator._record_row_kv([_scheduled_output(["r"])])
+    request.prompt_token_ids.extend([7, 8, 9])
+
+    assert coordinator._row_kv[0] == (PREFIX, 512)

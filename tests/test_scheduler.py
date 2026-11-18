@@ -1,12 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import inspect
 from types import SimpleNamespace
 
+import torch
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+)
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
+from vllm.v1.request import Request
 
 from vllm_tt_plugin.scheduler import TTScheduler, TTSchedulingMode
 
@@ -230,3 +243,91 @@ def test_prefix_hit_limit_does_nothing_with_prefix_caching_off():
 
     assert manager.get_computed_blocks(_lookup_request(1000)) == ("empty", 0)
     assert asked == [] and manager.searched_up_to == []
+
+
+# The hook against vLLM's real KVCacheManager: set_prefix_hit_limit repeats
+# KVCacheManager.get_computed_blocks with a tighter limit, so these fail when a
+# vLLM upgrade changes that method, the internals it uses, or stops calling it.
+
+_BLOCK = 16
+
+
+def _real_kv_cache_manager():
+    init_none_hash(sha256)
+    spec = FullAttentionSpec(
+        block_size=_BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
+    )
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)],
+    )
+    return KVCacheManager(
+        config,
+        max_model_len=1024,
+        scheduler_block_size=_BLOCK,
+        hash_block_size=_BLOCK,
+        enable_caching=True,
+        log_stats=True,
+    )
+
+
+def _real_request(req_id, tokens):
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=list(tokens),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(_BLOCK, sha256),
+    )
+
+
+def _cached_manager():
+    """A real manager holding the KV blocks of a 100-token prompt (6 full
+    blocks), and a request sharing those 100 tokens."""
+    manager = _real_kv_cache_manager()
+    first = _real_request("first", range(100))
+    blocks, hit = manager.get_computed_blocks(first)
+    manager.allocate_slots(first, 100, hit, blocks)
+    return manager, _real_request("second", [*range(100), *[7] * 20])
+
+
+def _stats(manager):
+    stats = manager.prefix_cache_stats
+    return stats.requests, stats.queries, stats.hits
+
+
+def test_without_a_tighter_limit_the_hook_is_vllms_lookup():
+    manager, request = _cached_manager()
+    before = _stats(manager)
+    vllm_blocks, vllm_hit = KVCacheManager.get_computed_blocks(manager, request)
+    vllm_recorded = [b - a for a, b in zip(before, _stats(manager))]
+    scheduler = _scheduler(mode=TTSchedulingMode.DEFAULT)
+    scheduler.kv_cache_manager = manager
+    scheduler.set_prefix_hit_limit(lambda request: 10_000)
+
+    before = _stats(manager)
+    blocks, hit = manager.get_computed_blocks(request)
+    recorded = [b - a for a, b in zip(before, _stats(manager))]
+
+    assert vllm_hit == 96 and vllm_recorded == [1, 120, 96]
+    assert (hit, blocks.get_block_ids()) == (vllm_hit, vllm_blocks.get_block_ids())
+    assert recorded == vllm_recorded
+
+
+def test_the_hook_caps_a_real_hit_at_whole_blocks():
+    manager, request = _cached_manager()
+    scheduler = _scheduler(mode=TTSchedulingMode.DEFAULT)
+    scheduler.kv_cache_manager = manager
+    scheduler.set_prefix_hit_limit(lambda request: 50)
+
+    blocks, hit = manager.get_computed_blocks(request)
+
+    assert hit == 48 and len(blocks.get_block_ids()[0]) == 3
+
+
+def test_vllms_scheduler_looks_requests_up_through_get_computed_blocks():
+    """The hook only works while the scheduler calls this method by name."""
+    assert "self.kv_cache_manager.get_computed_blocks(" in inspect.getsource(
+        Scheduler.schedule
+    )
