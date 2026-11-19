@@ -10,14 +10,20 @@ length, forced-mode scheduling, and ``update_from_output``).
 
 from types import SimpleNamespace
 
+import pytest
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.metrics.stats import PrefixCacheStats
 
 from vllm_tt_plugin.lane_scheduler import (
     TTLaneCoordinator,
     TTStepPlan,
+    _LaneStepState,
+    _set_tt_step_state,
+    common_prefix_length,
     get_tt_step_plan,
     merge_lane_scheduler_outputs,
+    sum_prefix_cache_stats,
 )
 from vllm_tt_plugin.scheduler import TTSchedulingMode
 
@@ -70,12 +76,16 @@ class FakeLane:
         self.update_calls.append(scheduler_output)
         return self._eco
 
+    def get_request_counts(self):
+        return len(self.running), len(self.waiting) + len(self.skipped_waiting)
+
 
 def _make_coordinator(lanes, *, per_lane_max=32, log_stats=False):
     coordinator = TTLaneCoordinator.__new__(TTLaneCoordinator)
     coordinator.lanes = lanes
     coordinator.num_lanes = len(lanes)
     coordinator._per_lane_max = per_lane_max
+    coordinator._block_size = 128
     coordinator.log_stats = log_stats
     coordinator.structured_output_manager = None
     coordinator.connector = None
@@ -84,6 +94,11 @@ def _make_coordinator(lanes, *, per_lane_max=32, log_stats=False):
     coordinator._free_slots_by_lane = [
         list(range(per_lane_max)) for _ in range(len(lanes))
     ]
+    # Prefix caching per row is off unless a test turns it on.
+    coordinator._row_local_kv_cache = False
+    coordinator._row_kv = {}
+    coordinator._claimed_rows = {}
+    coordinator._affine_rows = {}
     return coordinator
 
 
@@ -242,6 +257,65 @@ def test_update_from_output_routes_and_merges_per_lane():
     assert merged[0].finished_requests == {"x"}
     # Stats disabled -> none attached.
     assert merged[0].scheduler_stats is None
+
+
+class FakeKVCacheManager:
+    """A lane's KV cache manager as ``make_stats`` reads it: usage, and the
+    prefix-cache stats since the last report (drained on each read, as vLLM's)."""
+
+    def __init__(self, usage=0.0, prefix_cache_stats=None):
+        self.usage = usage
+        self._pending = prefix_cache_stats
+
+    def make_prefix_cache_stats(self):
+        stats, self._pending = self._pending, PrefixCacheStats()
+        return stats
+
+
+def _prefix_stats(requests, queries, hits, **kwargs):
+    stats = PrefixCacheStats(**kwargs)
+    stats.requests, stats.queries, stats.hits = requests, queries, hits
+    return stats
+
+
+def test_make_stats_adds_up_the_lanes_prefix_cache_stats():
+    lanes = [FakeLane(running=1), FakeLane(waiting=2), FakeLane()]
+    lanes[0].kv_cache_manager = FakeKVCacheManager(0.5, _prefix_stats(1, 1000, 896))
+    lanes[1].kv_cache_manager = FakeKVCacheManager(
+        0.25, _prefix_stats(2, 3000, 0, preempted_requests=1, preempted_queries=500)
+    )
+    lanes[2].kv_cache_manager = FakeKVCacheManager(0.0, None)  # stats off
+    coordinator = _make_coordinator(lanes, log_stats=True)
+
+    stats = coordinator.make_stats()
+
+    prefix = stats.prefix_cache_stats
+    assert (prefix.requests, prefix.queries, prefix.hits) == (3, 4000, 896)
+    assert (prefix.preempted_requests, prefix.preempted_queries) == (1, 500)
+    assert prefix.reset is False
+    assert stats.kv_cache_usage == 0.25
+    # Each report covers only what the lanes counted since the previous one.
+    again = coordinator.make_stats().prefix_cache_stats
+    assert (again.requests, again.queries, again.hits) == (0, 0, 0)
+
+
+def test_prefix_cache_reset_in_any_lane_is_reported():
+    stats = sum_prefix_cache_stats(
+        [PrefixCacheStats(), PrefixCacheStats(reset=True), None]
+    )
+    assert stats.reset is True
+
+
+def test_update_from_output_attaches_the_summed_prefix_cache_stats():
+    lanes = [FakeLane(), FakeLane()]
+    lanes[0].kv_cache_manager = FakeKVCacheManager(0.0, _prefix_stats(1, 640, 512))
+    lanes[1].kv_cache_manager = FakeKVCacheManager(0.0, _prefix_stats(1, 640, 0))
+    coordinator = _make_coordinator(lanes, log_stats=True)
+
+    merged = coordinator.update_from_output(coordinator.schedule(), None)
+
+    prefix = merged[0].scheduler_stats.prefix_cache_stats
+    assert (prefix.requests, prefix.queries, prefix.hits) == (2, 1280, 512)
 
 
 def test_update_from_output_no_metadata_returns_empty():
@@ -486,3 +560,601 @@ def test_per_lane_vllm_config_uses_per_lane_max_num_seqs():
     # model sizing is left untouched (copied, not aliased/mutated).
     assert global_config.scheduler_config.max_num_seqs == 32
     assert per_lane_config.scheduler_config is not global_config.scheduler_config
+
+
+# --------------------------------------------------------------------------
+# Prefix caching for a model whose KV is per row (has_row_local_kv_cache)
+# --------------------------------------------------------------------------
+
+
+def _request(req_id, tokens, num_computed=0, prompt=None):
+    prompt = list(tokens) if prompt is None else prompt
+    return SimpleNamespace(
+        request_id=req_id,
+        all_token_ids=list(tokens),
+        prompt_token_ids=prompt,
+        num_prompt_tokens=len(prompt),
+        num_computed_tokens=num_computed,
+    )
+
+
+def _row_local_coordinator(lanes, per_lane_max):
+    coordinator = _make_coordinator(lanes, per_lane_max=per_lane_max)
+    coordinator._row_local_kv_cache = True
+    return coordinator
+
+
+PREFIX = list(range(1000, 1512))
+
+
+def test_common_prefix_length():
+    long = list(range(5000))
+    assert common_prefix_length(long, long, 5000) == 5000
+    assert common_prefix_length(long, long, 3000) == 3000  # the limit
+    assert common_prefix_length(long, long[:2500], 5000) == 2500  # the shorter
+    differs = long[:4100] + [-1] + long[4101:]  # past the first 1024-slice
+    assert common_prefix_length(long, differs, 5000) == 4100
+    assert common_prefix_length([1, 2], [3, 2], 2) == 0
+
+
+def test_hit_is_capped_at_what_the_best_free_row_holds():
+    lane = FakeLane()
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    coordinator._row_kv = {
+        0: (PREFIX + [1, 2, 3], 515),  # all of the prefix
+        1: (PREFIX[:256] + [7] * 100, 356),  # half of it
+        2: (PREFIX + [9] * 64, 300),  # the prefix, but only 300 computed
+    }
+    request = _request("r", PREFIX + [5, 6])
+
+    assert coordinator._prefix_hit_limit(0, request) == 512
+    assert coordinator._claimed_rows == {"r": (0, 512)}
+
+
+def test_rows_held_or_claimed_are_not_offered_again():
+    lane = FakeLane()
+    holder = _request("running", [0])
+    lane.running = [holder]
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    coordinator._req_to_row = {"running": 0}
+    coordinator._row_kv = {r: (PREFIX, 512) for r in range(4)}
+
+    # Row 0 is held by a running request; rows 1 and 2 go to the first two
+    # lookups of the step; row 3 is left.
+    hits = [
+        coordinator._prefix_hit_limit(0, _request(f"r{i}", PREFIX + [i]))
+        for i in range(3)
+    ]
+    assert hits == [512, 512, 512]
+    assert [coordinator._claimed_rows[f"r{i}"][0] for i in range(3)] == [1, 2, 3]
+    # The lane is full: nothing to hit.
+    assert coordinator._prefix_hit_limit(0, _request("r3", PREFIX)) == 0
+
+
+def test_a_decode_hidden_by_the_prefill_pass_keeps_its_row():
+    # The lookup runs inside a prefill-only pass, which hides the lane's
+    # running decodes from ``running``. The decode on row 0 holds the prefix,
+    # but its row is not free: the new request must not claim it (the claim
+    # would hit, and assigning the taken row then kills the engine core).
+    lane = FakeLane()
+    decoding = _request("decoding", PREFIX + [1])
+    lane.running = []
+    lane.hidden_decodes = [decoding]
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    coordinator._req_to_row = {"decoding": 0}
+    coordinator._row_kv = {0: (decoding.prompt_token_ids, 513)}
+
+    assert coordinator._prefix_hit_limit(0, _request("new", PREFIX + [2])) == 0
+    assert coordinator._claimed_rows["new"][0] != 0
+
+
+def test_a_new_row_gives_no_hit_even_if_the_lane_cached_the_blocks():
+    # Wave 1: the lane's first request is prefilling the prefix on row 0. A
+    # second request in the same lane finds those blocks in vLLM's lane cache,
+    # but its own row has no KV yet, so it must miss.
+    lane = FakeLane()
+    first = _request("first", PREFIX + [1])
+    lane.running = [first]
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    coordinator._req_to_row = {"first": 0}
+    coordinator._row_kv = {0: (first.prompt_token_ids, 513)}
+
+    assert coordinator._prefix_hit_limit(0, _request("second", PREFIX + [2])) == 0
+    assert coordinator._claimed_rows["second"] == (1, 0)
+
+
+def test_assign_slot_gives_the_request_its_claimed_row():
+    coordinator = _row_local_coordinator([FakeLane()], per_lane_max=4)
+    coordinator._claimed_rows = {"r": (2, 512)}
+
+    assert coordinator._assign_slot("r", 0) == 2
+    assert coordinator._free_slots_by_lane[0] == [0, 1, 3]
+    # A request without a claim takes the lowest free row, as before.
+    assert coordinator._assign_slot("other", 0) == 0
+
+
+def test_assign_slot_refuses_a_hit_on_a_row_that_is_not_free():
+    coordinator = _row_local_coordinator([FakeLane()], per_lane_max=4)
+    coordinator._free_slots_by_lane[0] = [0, 1]
+    coordinator._claimed_rows = {"hit": (3, 512), "miss": (2, 0)}
+
+    with pytest.raises(RuntimeError, match="not free"):
+        coordinator._assign_slot("hit", 0)
+    # Without a hit any row will do.
+    assert coordinator._assign_slot("miss", 0) == 0
+
+
+def test_prefill_steps_record_the_prompt_each_row_holds():
+    """While the step runs a row holds the tokens before it; what the step
+    writes is returned, for update_from_output to commit."""
+    lane = FakeLane()
+    partial = _request("partial", PREFIX + [1], num_computed=256)
+    done = _request("done", PREFIX + [2, 3, 4], num_computed=515)
+    resumed = _request("resumed", PREFIX + [5], num_computed=600, prompt=PREFIX)
+    lane.requests = {r.request_id: r for r in (partial, done, resumed)}
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    coordinator._req_to_row = {"partial": 0, "done": 1, "resumed": 2}
+    out = _scheduled_output(["partial", "done", "resumed"])
+    out.num_scheduled_tokens = {"partial": 128, "done": 3, "resumed": 88}
+
+    after = coordinator._record_row_kv([out])
+
+    assert coordinator._row_kv[0] == (partial.prompt_token_ids, 128)
+    assert coordinator._row_kv[1] == (done.prompt_token_ids, 512)
+    assert after[0] == (partial.prompt_token_ids, 256)
+    assert after[1] == (done.prompt_token_ids, 515)
+    # Output tokens are not recorded: at most the prompt.
+    assert coordinator._row_kv[2] == (PREFIX, 512) and after[2] == (PREFIX, 512)
+
+
+def test_schedule_drops_last_steps_claims():
+    coordinator = _row_local_coordinator([FakeLane()], per_lane_max=4)
+    coordinator._claimed_rows = {"stale": (1, 512)}
+
+    coordinator.schedule()
+
+    assert coordinator._claimed_rows == {}
+
+
+def test_reset_prefix_cache_forgets_the_rows_kv():
+    lane = FakeLane()
+    lane.reset_prefix_cache = lambda *args: True
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX, 512)}
+
+    assert coordinator.reset_prefix_cache() is True
+    assert coordinator._row_kv == {}
+
+
+def test_a_request_without_a_claim_leaves_claimed_rows_alone():
+    # "logprobs" asked for prompt logprobs, so vLLM skipped its prefix lookup
+    # and it holds no claim; it must not take row 0, which "hit" needs.
+    coordinator = _row_local_coordinator([FakeLane()], per_lane_max=4)
+    coordinator._claimed_rows = {"hit": (0, 512)}
+
+    assert coordinator._assign_slot("logprobs", 0) == 1
+    assert coordinator._assign_slot("hit", 0) == 0
+
+
+# Prefix affinity of the lane choice
+
+
+def test_without_row_local_kv_the_lane_is_the_least_loaded():
+    coordinator = _make_coordinator([FakeLane(running=2), FakeLane(running=1)])
+    coordinator._row_kv = {0: (PREFIX, 512)}  # ignored: prefix caching per row is off
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [1])) == 1
+
+
+def test_a_request_goes_to_the_lane_whose_row_holds_its_prefix():
+    lanes = [FakeLane(), FakeLane(running=1), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._row_kv = {
+        1: (PREFIX[:256] + [7] * 300, 556),  # lane 0: 256 tokens
+        5: (PREFIX + [3], 513),  # lane 1 (a request runs on another row): all 512
+    }
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [9])) == 1
+
+
+def test_a_match_shorter_than_a_block_does_not_count():
+    lanes = [FakeLane(running=1), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX[:127] + [7], 128)}
+
+    assert coordinator._pick_lane(_request("r", PREFIX)) == 1
+
+
+def test_affinity_gives_way_to_a_much_less_loaded_lane():
+    busy = FakeLane(waiting=1, running=1)  # load 5
+    coordinator = _row_local_coordinator([busy, FakeLane(running=1)], per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX, 512)}
+
+    # Lane 1 has load 1: lane 0 (5) is within LANE_AFFINITY_SLACK of it.
+    assert coordinator._pick_lane(_request("r", PREFIX + [1])) == 0
+    busy.waiting.append(object())  # load 9: too far above
+    assert coordinator._pick_lane(_request("r", PREFIX + [1])) == 1
+
+
+def test_affinity_prefers_the_longer_match_then_the_less_loaded_lane():
+    lanes = [FakeLane(running=1), FakeLane(), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX, 512), 4: (PREFIX, 512), 8: (PREFIX[:384], 384)}
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [1])) == 1
+
+
+def test_add_request_binds_the_affine_lane():
+    lanes = [FakeLane(), FakeLane()]
+    for lane in lanes:
+        lane.add_request = lambda request, lane=lane: lane.waiting.append(request)
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._row_kv = {6: (PREFIX, 512)}
+
+    coordinator.add_request(_request("r", PREFIX + [1]))
+
+    assert coordinator._req_to_lane["r"] == 1
+    assert coordinator._affine_rows == {"r": 6}
+
+
+def test_a_second_request_for_the_same_row_goes_to_the_least_loaded_lane():
+    """One row serves one hit at a time: the row the first request was routed for
+    is reserved, so a second request with the same prefix is not routed to it."""
+    coordinator = _row_local_coordinator([FakeLane(), FakeLane()], per_lane_max=4)
+    coordinator._row_kv = {5: (PREFIX, 512)}  # lane 1
+
+    assert coordinator._pick_lane(_request("first", PREFIX + [1])) == 1
+    assert coordinator._pick_lane(_request("second", PREFIX + [2])) == 0
+    assert coordinator._affine_rows == {"first": 5}
+
+
+def test_a_second_row_with_the_prefix_serves_the_second_request():
+    coordinator = _row_local_coordinator([FakeLane(), FakeLane()], per_lane_max=4)
+    coordinator._row_kv = {5: (PREFIX, 512), 6: (PREFIX, 512)}
+
+    coordinator._pick_lane(_request("first", PREFIX + [1]))
+    coordinator._pick_lane(_request("second", PREFIX + [2]))
+
+    assert coordinator._affine_rows == {"first": 5, "second": 6}
+
+
+def test_a_lookup_without_a_hit_leaves_a_reserved_row_alone():
+    """A request ahead in the lane's queue with no hit would take the lowest free
+    row, which may be the one another request was routed for; it takes another."""
+    coordinator = _row_local_coordinator([FakeLane()], per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX, 512)}
+    coordinator._affine_rows = {"affine": 0}
+
+    assert coordinator._prefix_hit_limit(0, _request("other", [7] * 600)) == 0
+    assert coordinator._claimed_rows["other"][0] == 1
+    assert coordinator._prefix_hit_limit(0, _request("affine", PREFIX + [1])) == 512
+    assert coordinator._claimed_rows["affine"] == (0, 512)
+
+
+def test_a_reserved_row_is_taken_when_no_other_row_is_free():
+    coordinator = _row_local_coordinator([FakeLane()], per_lane_max=1)
+    coordinator._row_kv = {0: (PREFIX, 512)}
+    coordinator._affine_rows = {"affine": 0}
+
+    assert coordinator._prefix_hit_limit(0, _request("other", PREFIX + [2])) == 512
+    assert coordinator._claimed_rows["other"] == (0, 512)
+
+
+def test_the_reservation_ends_when_the_request_gets_a_row_or_finishes():
+    coordinator = _row_local_coordinator([FakeLane()], per_lane_max=4)
+    coordinator._affine_rows = {"placed": 0, "aborted": 1}
+
+    coordinator._assign_slot("placed", 0)
+    assert coordinator._affine_rows == {"aborted": 1}
+
+    finished = SchedulerOutput.make_empty()
+    finished.finished_req_ids = {"aborted"}
+    coordinator._build_step_plan([finished], finished, is_decode=False)
+    assert coordinator._affine_rows == {}
+
+
+def test_reset_prefix_cache_drops_the_reservations():
+    lanes = [FakeLane()]
+    lanes[0].reset_prefix_cache = lambda *args: True
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX, 512)}
+    coordinator._affine_rows = {"r": 0}
+
+    assert coordinator.reset_prefix_cache()
+    assert coordinator._affine_rows == {}
+
+
+def test_assign_slot_refuses_a_row_another_requests_hit_depends_on():
+    """Every free row claimed by another request this step: the rows and the
+    lane's running set disagree, so it fails rather than take a hit's row."""
+    coordinator = _make_coordinator([FakeLane()], per_lane_max=2)
+    coordinator._claimed_rows = {"a": (0, 512), "b": (1, 0)}
+
+    with pytest.raises(RuntimeError, match="no unclaimed free row"):
+        coordinator._assign_slot("c", 0)
+    assert coordinator._free_slots_by_lane[0] == [0, 1]
+
+
+def test_a_claim_of_a_request_not_scheduled_frees_its_row():
+    """A request whose KV blocks did not fit after its lookup is not scheduled:
+    its claim does not keep its row from a request that was."""
+    coordinator = _make_coordinator([FakeLane()], per_lane_max=2)
+    coordinator._req_to_lane = {"hit": 0, "unfit": 0, "plain": 0}
+    coordinator._claimed_rows = {"hit": (0, 512), "unfit": (1, 0)}
+
+    out = _scheduled_output(["hit", "plain"])
+    coordinator._build_step_plan([out], out, is_decode=False)
+
+    assert coordinator._req_to_row == {"hit": 0, "plain": 1}
+    assert "unfit" not in coordinator._claimed_rows
+
+
+def test_the_recorded_prompt_is_a_copy():
+    """vLLM extends a streaming session's prompt in place; the row's record must
+    keep the tokens its KV holds."""
+    lane = FakeLane()
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    request = _request("r", PREFIX, num_computed=512)
+    lane.requests = {"r": request}
+    coordinator._req_to_row = {"r": 0}
+
+    coordinator._commit_row_kv(coordinator._record_row_kv([_scheduled_output(["r"])]))
+    request.prompt_token_ids.extend([7, 8, 9])
+
+    assert coordinator._row_kv[0] == (PREFIX, 512)
+
+
+# A row's KV is advertised only once the step that wrote it came back.
+
+
+def _prefill_over_a_cached_row():
+    """Row 0 holds PREFIX; a step prefills a different prompt there, from 0."""
+    lane = FakeLane()
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX, 512)}
+    other = [7] * 512
+    lane.requests = {"new": _request("new", other, num_computed=512)}
+    coordinator._req_to_row = {"new": 0}
+    out = _scheduled_output(["new"])
+    out.num_scheduled_tokens = {"new": 512}
+    return coordinator, other, out
+
+
+def test_a_prefill_that_never_comes_back_advertises_nothing():
+    """The step is being written over row 0: neither the old prefix nor the new
+    prompt may be hit there until its output is back, and a failed step's never."""
+    coordinator, other, out = _prefill_over_a_cached_row()
+
+    after = coordinator._record_row_kv([out])
+
+    assert coordinator._prefix_hit_limit(0, _request("old", PREFIX + [1])) == 0
+    assert coordinator._prefix_hit_limit(0, _request("same", other + [1])) == 0
+    assert after == {0: (other, 512)}
+
+
+def test_a_prefill_that_ran_is_advertised():
+    coordinator, other, out = _prefill_over_a_cached_row()
+
+    coordinator._commit_row_kv(coordinator._record_row_kv([out]))
+
+    assert coordinator._row_kv[0] == (other, 512)
+    assert coordinator._prefix_hit_limit(0, _request("same", other + [1])) == 512
+
+
+def test_update_from_output_commits_the_steps_rows():
+    coordinator, other, out = _prefill_over_a_cached_row()
+    merged = SchedulerOutput.make_empty()
+    _set_tt_step_state(
+        merged,
+        _LaneStepState(
+            lane_outputs=[out],
+            plan=None,
+            row_kv_after=coordinator._record_row_kv([out]),
+        ),
+    )
+    coordinator.make_stats = lambda: None
+
+    coordinator.update_from_output(merged, model_runner_output=None)
+
+    assert coordinator._row_kv[0] == (other, 512)
+
+
+def test_a_late_commit_leaves_a_row_a_later_step_prefilled():
+    """Async scheduling: the next step put another prefill on the row before
+    this step's output came back; that row keeps the later step's record."""
+    coordinator, other, out = _prefill_over_a_cached_row()
+    after = coordinator._record_row_kv([out])
+    later = [9] * 300
+    coordinator._row_kv[0] = (later, 0)
+
+    coordinator._commit_row_kv(after)
+
+    assert coordinator._row_kv[0] == (later, 0)
+
+
+def test_a_commit_after_reset_prefix_cache_advertises_nothing():
+    coordinator, other, out = _prefill_over_a_cached_row()
+    after = coordinator._record_row_kv([out])
+    coordinator._row_kv.clear()
+
+    coordinator._commit_row_kv(after)
+
+    assert coordinator._row_kv == {}
+
+
+def _running_on(lane, req_id):
+    lane.running.append(SimpleNamespace(request_id=req_id, is_prefill_chunk=False))
+
+
+def test_affinity_skips_a_row_a_running_request_holds():
+    """The longest match is on a row a running request holds, which the lookup
+    would refuse: the request goes to the shorter match it can reuse."""
+    lanes = [FakeLane(), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    _running_on(lanes[0], "busy")
+    coordinator._req_to_row = {"busy": 1}
+    coordinator._row_kv = {
+        1: (PREFIX, 512),  # lane 0, held by "busy": all 512
+        5: (PREFIX[:256], 256),  # lane 1, free: 256
+    }
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [9])) == 1
+    assert coordinator._affine_rows == {"r": 5}
+
+
+def test_without_a_free_matching_row_the_lane_is_the_least_loaded():
+    lanes = [FakeLane(), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    _running_on(lanes[1], "busy")
+    coordinator._req_to_row = {"busy": 4}
+    coordinator._row_kv = {4: (PREFIX, 512)}  # lane 1, held
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [9])) == 0
+    assert coordinator._affine_rows == {}
+
+
+def test_a_finished_requests_row_counts_as_free():
+    """A request that finished has left running; its row is given back in
+    _build_step_plan, before the routed request is placed."""
+    lanes = [FakeLane(), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._req_to_row = {"finished": 5}  # not running any more
+    coordinator._row_kv = {5: (PREFIX, 512)}
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [9])) == 1
+
+
+# --------------------------------------------------------------------------
+# The real schedulers: vLLM's admission against the rows prefix hits claim
+# --------------------------------------------------------------------------
+
+_REAL_BLOCK = 16
+
+
+def _real_row_local_coordinator(tmp_path, per_lane_max):
+    """A TTLaneCoordinator built as the engine builds it (one lane of real
+    TTSchedulers, vLLM 0.24's KV cache manager, prefix caching on, KV per row),
+    for a tiny model config on disk."""
+    import json
+
+    import torch
+    from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+    )
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    from vllm_tt_plugin import config as tt_config
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "num_hidden_layers": 1,
+                "vocab_size": 4096,
+                "max_position_embeddings": 4096,
+                "torch_dtype": "float16",
+            }
+        )
+    )
+    init_none_hash(sha256)
+    cache_config = CacheConfig(block_size=_REAL_BLOCK, enable_prefix_caching=True)
+    cache_config.num_gpu_blocks = 512
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            dtype="float16",
+            max_model_len=2048,
+        ),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=per_lane_max,
+            max_num_batched_tokens=2048 * per_lane_max,
+            max_model_len=2048,
+            is_encoder_decoder=False,
+        ),
+        cache_config=cache_config,
+        additional_config={tt_config._ROW_LOCAL_KV_CACHE_KEY: True},
+    )
+    spec = FullAttentionSpec(
+        block_size=_REAL_BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=512,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)],
+    )
+    return TTLaneCoordinator(
+        vllm_config,
+        kv_cache_config,
+        StructuredOutputManager(vllm_config),
+        _REAL_BLOCK,
+        log_stats=True,
+    )
+
+
+def _real_request(req_id, tokens, max_tokens=4):
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+    from vllm.v1.request import Request
+
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=list(tokens),
+        sampling_params=SamplingParams(max_tokens=max_tokens),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(_REAL_BLOCK, sha256),
+    )
+
+
+def _run(coordinator, scheduler_output):
+    """The runner's reply to a step: one sampled token per scheduled request."""
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    req_ids = list(scheduler_output.num_scheduled_tokens)
+    coordinator.update_from_output(
+        scheduler_output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
+            sampled_token_ids=[[7] for _ in req_ids],
+            prompt_logprobs_dict={},
+        ),
+    )
+
+
+def test_more_prefix_hits_than_free_rows_admits_one_per_row(tmp_path):
+    """Reproducer for _assign_slot's "no unclaimed free row": a lane of 2 rows,
+    both holding the prefix, and 4 requests that all hit it, in one prefill
+    step. vLLM checks its running cap before each request's lookup, so the lane
+    admits 2 requests, each on the row its hit is on; the other 2 are never
+    looked up, claim no row and stay waiting. No request needs a row that a hit
+    depends on, so the step raises nothing."""
+    coordinator = _real_row_local_coordinator(tmp_path, per_lane_max=2)
+    for i in range(2):  # fill both rows with the prefix, then finish
+        coordinator.add_request(_real_request(f"seed{i}", PREFIX + [i], max_tokens=1))
+    _run(coordinator, coordinator.schedule())
+    _run(coordinator, coordinator.schedule())
+    assert {row: kv[1] for row, kv in coordinator._row_kv.items()} == {0: 513, 1: 513}
+    assert not coordinator.lanes[0].running
+
+    hits = [_real_request(f"hit{i}", PREFIX + [100 + i] * 20) for i in range(4)]
+    for request in hits:
+        coordinator.add_request(request)
+    out = coordinator.schedule()
+
+    assert out.num_scheduled_tokens == {"hit0": 20, "hit1": 20}
+    assert coordinator._req_to_row == {"hit0": 0, "hit1": 1}
+    assert coordinator._claimed_rows == {"hit0": (0, 512), "hit1": (1, 512)}
+    assert [r.num_computed_tokens for r in hits[2:]] == [0, 0]
+    assert len(coordinator.lanes[0].waiting) == 2

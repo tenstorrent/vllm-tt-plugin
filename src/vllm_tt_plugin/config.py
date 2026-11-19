@@ -72,6 +72,32 @@ def store_tt_lane_count(vllm_config: "VllmConfig", lanes: int) -> None:
     additional[_RESOLVED_LANE_COUNT_KEY] = lanes
 
 
+# Internal key, next to the lane count: prefix caching is on for a model that
+# keeps its KV per lane row, so the lane coordinator must cap each prefix-cache
+# hit at what the request's row holds. Written by store_tt_row_local_kv_cache,
+# read by uses_tt_row_local_kv_cache.
+_ROW_LOCAL_KV_CACHE_KEY = "_tt_row_local_kv_cache"
+
+
+def store_tt_row_local_kv_cache(vllm_config: "VllmConfig") -> None:
+    """Record that prefix-cache hits must stay on the row that holds the KV.
+
+    Set by ``platform.check_and_update_config`` for a lane-DP model declaring
+    ``has_row_local_kv_cache`` with prefix caching on; stored like the lane
+    count so the engine-core process sees it.
+    """
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_ROW_LOCAL_KV_CACHE_KEY] = True
+
+
+def uses_tt_row_local_kv_cache(vllm_config: "VllmConfig") -> bool:
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_ROW_LOCAL_KV_CACHE_KEY, False))
+
+
 def get_tt_max_batch_size(vllm_config: "VllmConfig") -> int:
     """Return the global TT batch capacity for model/KV sizing.
 

@@ -24,6 +24,10 @@ SUPPORTS_TT_LANE_DP = "supports_tt_lane_dp"
 SUPPORTS_TOPK_LOGPROBS = "supports_topk_logprobs"
 SUPPORTS_MODEL_OWNED_ROPE_DELTAS = "supports_model_owned_rope_deltas"
 ACCEPTS_PREFILL_OCCUPIED_SLOTS = "accepts_prefill_occupied_slots"
+# The model keeps each lane row's KV in a cache of its own rather than in the
+# lane's paged pool, so a prefix-cache hit is real only on the row that holds
+# those tokens (see ``TTLaneCoordinator._prefix_hit_limit``).
+HAS_ROW_LOCAL_KV_CACHE = "has_row_local_kv_cache"
 
 # HF ``model_type`` values whose tt-metal generator accepts a ``chunk_start_idx``
 # prefill, i.e. the ones token-chunked prefill has been validated against.
