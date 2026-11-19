@@ -285,8 +285,13 @@ class TestDPModes:
         monkeypatch.setattr(
             worker,
             "open_mesh_device",
-            lambda _tt_config, _trace_mode, _local_dp_rank: mesh_device,
+            lambda _tt_config,
+            _trace_mode,
+            _local_dp_rank,
+            router_config=None: mesh_device,
         )
+        # No model class behind this bare worker: the default fabric router config.
+        monkeypatch.setattr(TTWorker, "_model_fabric_router_config", lambda _self: None)
         monkeypatch.setattr(worker, "TTModelRunner", lambda **_kwargs: model_runner)
 
         try:

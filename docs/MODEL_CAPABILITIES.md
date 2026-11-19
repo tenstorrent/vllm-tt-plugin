@@ -47,6 +47,15 @@ A declared value always wins over these rules. They are removed once tt-metal
 declares the capabilities on Gemma4, GPT-OSS and the Galaxy generators (see
 `src/vllm_tt_plugin/capabilities.py`).
 
+## Fabric router config
+
+A model class that needs non-default fabric routers (for example a larger
+fabric packet payload for its collectives) defines a class method
+`fabric_router_config(vllm_config)` that returns a `ttnn.FabricRouterConfig`,
+or `None` for the default. The worker calls it before it opens the mesh and
+passes the result to `ttnn.set_fabric_config`. A class without the method, or
+a mesh without fabric, keeps the default routers.
+
 ## Model types `transformers` does not know yet
 
 vLLM reads a model's config through `transformers.AutoConfig`. If the pinned
