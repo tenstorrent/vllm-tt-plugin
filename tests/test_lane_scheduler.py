@@ -18,6 +18,8 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm_tt_plugin.lane_scheduler import (
     TTLaneCoordinator,
     TTStepPlan,
+    _LaneStepState,
+    _set_tt_step_state,
     common_prefix_length,
     get_tt_step_plan,
     merge_lane_scheduler_outputs,
@@ -683,6 +685,8 @@ def test_assign_slot_refuses_a_hit_on_a_row_that_is_not_free():
 
 
 def test_prefill_steps_record_the_prompt_each_row_holds():
+    """While the step runs a row holds the tokens before it; what the step
+    writes is returned, for update_from_output to commit."""
     lane = FakeLane()
     partial = _request("partial", PREFIX + [1], num_computed=256)
     done = _request("done", PREFIX + [2, 3, 4], num_computed=515)
@@ -690,13 +694,17 @@ def test_prefill_steps_record_the_prompt_each_row_holds():
     lane.requests = {r.request_id: r for r in (partial, done, resumed)}
     coordinator = _row_local_coordinator([lane], per_lane_max=4)
     coordinator._req_to_row = {"partial": 0, "done": 1, "resumed": 2}
+    out = _scheduled_output(["partial", "done", "resumed"])
+    out.num_scheduled_tokens = {"partial": 128, "done": 3, "resumed": 88}
 
-    coordinator._record_row_kv([_scheduled_output(["partial", "done", "resumed"])])
+    after = coordinator._record_row_kv([out])
 
-    assert coordinator._row_kv[0] == (partial.prompt_token_ids, 256)
-    assert coordinator._row_kv[1] == (done.prompt_token_ids, 515)
+    assert coordinator._row_kv[0] == (partial.prompt_token_ids, 128)
+    assert coordinator._row_kv[1] == (done.prompt_token_ids, 512)
+    assert after[0] == (partial.prompt_token_ids, 256)
+    assert after[1] == (done.prompt_token_ids, 515)
     # Output tokens are not recorded: at most the prompt.
-    assert coordinator._row_kv[2] == (PREFIX, 512)
+    assert coordinator._row_kv[2] == (PREFIX, 512) and after[2] == (PREFIX, 512)
 
 
 def test_schedule_drops_last_steps_claims():
@@ -743,7 +751,7 @@ def test_a_request_goes_to_the_lane_whose_row_holds_its_prefix():
     coordinator = _row_local_coordinator(lanes, per_lane_max=4)
     coordinator._row_kv = {
         1: (PREFIX[:256] + [7] * 300, 556),  # lane 0: 256 tokens
-        5: (PREFIX + [3], 513),  # lane 1 (running, row 5 busy): all 512
+        5: (PREFIX + [3], 513),  # lane 1 (a request runs on another row): all 512
     }
 
     assert coordinator._pick_lane(_request("r", PREFIX + [9])) == 1
@@ -890,7 +898,263 @@ def test_the_recorded_prompt_is_a_copy():
     lane.requests = {"r": request}
     coordinator._req_to_row = {"r": 0}
 
-    coordinator._record_row_kv([_scheduled_output(["r"])])
+    coordinator._commit_row_kv(coordinator._record_row_kv([_scheduled_output(["r"])]))
     request.prompt_token_ids.extend([7, 8, 9])
 
     assert coordinator._row_kv[0] == (PREFIX, 512)
+
+
+# A row's KV is advertised only once the step that wrote it came back.
+
+
+def _prefill_over_a_cached_row():
+    """Row 0 holds PREFIX; a step prefills a different prompt there, from 0."""
+    lane = FakeLane()
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    coordinator._row_kv = {0: (PREFIX, 512)}
+    other = [7] * 512
+    lane.requests = {"new": _request("new", other, num_computed=512)}
+    coordinator._req_to_row = {"new": 0}
+    out = _scheduled_output(["new"])
+    out.num_scheduled_tokens = {"new": 512}
+    return coordinator, other, out
+
+
+def test_a_prefill_that_never_comes_back_advertises_nothing():
+    """The step is being written over row 0: neither the old prefix nor the new
+    prompt may be hit there until its output is back, and a failed step's never."""
+    coordinator, other, out = _prefill_over_a_cached_row()
+
+    after = coordinator._record_row_kv([out])
+
+    assert coordinator._prefix_hit_limit(0, _request("old", PREFIX + [1])) == 0
+    assert coordinator._prefix_hit_limit(0, _request("same", other + [1])) == 0
+    assert after == {0: (other, 512)}
+
+
+def test_a_prefill_that_ran_is_advertised():
+    coordinator, other, out = _prefill_over_a_cached_row()
+
+    coordinator._commit_row_kv(coordinator._record_row_kv([out]))
+
+    assert coordinator._row_kv[0] == (other, 512)
+    assert coordinator._prefix_hit_limit(0, _request("same", other + [1])) == 512
+
+
+def test_update_from_output_commits_the_steps_rows():
+    coordinator, other, out = _prefill_over_a_cached_row()
+    merged = SchedulerOutput.make_empty()
+    _set_tt_step_state(
+        merged,
+        _LaneStepState(
+            lane_outputs=[out],
+            plan=None,
+            row_kv_after=coordinator._record_row_kv([out]),
+        ),
+    )
+    coordinator.make_stats = lambda: None
+
+    coordinator.update_from_output(merged, model_runner_output=None)
+
+    assert coordinator._row_kv[0] == (other, 512)
+
+
+def test_a_late_commit_leaves_a_row_a_later_step_prefilled():
+    """Async scheduling: the next step put another prefill on the row before
+    this step's output came back; that row keeps the later step's record."""
+    coordinator, other, out = _prefill_over_a_cached_row()
+    after = coordinator._record_row_kv([out])
+    later = [9] * 300
+    coordinator._row_kv[0] = (later, 0)
+
+    coordinator._commit_row_kv(after)
+
+    assert coordinator._row_kv[0] == (later, 0)
+
+
+def test_a_commit_after_reset_prefix_cache_advertises_nothing():
+    coordinator, other, out = _prefill_over_a_cached_row()
+    after = coordinator._record_row_kv([out])
+    coordinator._row_kv.clear()
+
+    coordinator._commit_row_kv(after)
+
+    assert coordinator._row_kv == {}
+
+
+def _running_on(lane, req_id):
+    lane.running.append(SimpleNamespace(request_id=req_id, is_prefill_chunk=False))
+
+
+def test_affinity_skips_a_row_a_running_request_holds():
+    """The longest match is on a row a running request holds, which the lookup
+    would refuse: the request goes to the shorter match it can reuse."""
+    lanes = [FakeLane(), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    _running_on(lanes[0], "busy")
+    coordinator._req_to_row = {"busy": 1}
+    coordinator._row_kv = {
+        1: (PREFIX, 512),  # lane 0, held by "busy": all 512
+        5: (PREFIX[:256], 256),  # lane 1, free: 256
+    }
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [9])) == 1
+    assert coordinator._affine_rows == {"r": 5}
+
+
+def test_without_a_free_matching_row_the_lane_is_the_least_loaded():
+    lanes = [FakeLane(), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    _running_on(lanes[1], "busy")
+    coordinator._req_to_row = {"busy": 4}
+    coordinator._row_kv = {4: (PREFIX, 512)}  # lane 1, held
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [9])) == 0
+    assert coordinator._affine_rows == {}
+
+
+def test_a_finished_requests_row_counts_as_free():
+    """A request that finished has left running; its row is given back in
+    _build_step_plan, before the routed request is placed."""
+    lanes = [FakeLane(), FakeLane()]
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._req_to_row = {"finished": 5}  # not running any more
+    coordinator._row_kv = {5: (PREFIX, 512)}
+
+    assert coordinator._pick_lane(_request("r", PREFIX + [9])) == 1
+
+
+# --------------------------------------------------------------------------
+# The real schedulers: vLLM's admission against the rows prefix hits claim
+# --------------------------------------------------------------------------
+
+_REAL_BLOCK = 16
+
+
+def _real_row_local_coordinator(tmp_path, per_lane_max):
+    """A TTLaneCoordinator built as the engine builds it (one lane of real
+    TTSchedulers, vLLM 0.24's KV cache manager, prefix caching on, KV per row),
+    for a tiny model config on disk."""
+    import json
+
+    import torch
+    from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+    )
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    from vllm_tt_plugin import config as tt_config
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "num_hidden_layers": 1,
+                "vocab_size": 4096,
+                "max_position_embeddings": 4096,
+                "torch_dtype": "float16",
+            }
+        )
+    )
+    init_none_hash(sha256)
+    cache_config = CacheConfig(block_size=_REAL_BLOCK, enable_prefix_caching=True)
+    cache_config.num_gpu_blocks = 512
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            dtype="float16",
+            max_model_len=2048,
+        ),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=per_lane_max,
+            max_num_batched_tokens=2048 * per_lane_max,
+            max_model_len=2048,
+            is_encoder_decoder=False,
+        ),
+        cache_config=cache_config,
+        additional_config={tt_config._ROW_LOCAL_KV_CACHE_KEY: True},
+    )
+    spec = FullAttentionSpec(
+        block_size=_REAL_BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=512,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)],
+    )
+    return TTLaneCoordinator(
+        vllm_config,
+        kv_cache_config,
+        StructuredOutputManager(vllm_config),
+        _REAL_BLOCK,
+        log_stats=True,
+    )
+
+
+def _real_request(req_id, tokens, max_tokens=4):
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+    from vllm.v1.request import Request
+
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=list(tokens),
+        sampling_params=SamplingParams(max_tokens=max_tokens),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(_REAL_BLOCK, sha256),
+    )
+
+
+def _run(coordinator, scheduler_output):
+    """The runner's reply to a step: one sampled token per scheduled request."""
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    req_ids = list(scheduler_output.num_scheduled_tokens)
+    coordinator.update_from_output(
+        scheduler_output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
+            sampled_token_ids=[[7] for _ in req_ids],
+            prompt_logprobs_dict={},
+        ),
+    )
+
+
+def test_more_prefix_hits_than_free_rows_admits_one_per_row(tmp_path):
+    """Reproducer for _assign_slot's "no unclaimed free row": a lane of 2 rows,
+    both holding the prefix, and 4 requests that all hit it, in one prefill
+    step. vLLM checks its running cap before each request's lookup, so the lane
+    admits 2 requests, each on the row its hit is on; the other 2 are never
+    looked up, claim no row and stay waiting. No request needs a row that a hit
+    depends on, so the step raises nothing."""
+    coordinator = _real_row_local_coordinator(tmp_path, per_lane_max=2)
+    for i in range(2):  # fill both rows with the prefix, then finish
+        coordinator.add_request(_real_request(f"seed{i}", PREFIX + [i], max_tokens=1))
+    _run(coordinator, coordinator.schedule())
+    _run(coordinator, coordinator.schedule())
+    assert {row: kv[1] for row, kv in coordinator._row_kv.items()} == {0: 513, 1: 513}
+    assert not coordinator.lanes[0].running
+
+    hits = [_real_request(f"hit{i}", PREFIX + [100 + i] * 20) for i in range(4)]
+    for request in hits:
+        coordinator.add_request(request)
+    out = coordinator.schedule()
+
+    assert out.num_scheduled_tokens == {"hit0": 20, "hit1": 20}
+    assert coordinator._req_to_row == {"hit0": 0, "hit1": 1}
+    assert coordinator._claimed_rows == {"hit0": (0, 512), "hit1": (1, 512)}
+    assert [r.num_computed_tokens for r in hits[2:]] == [0, 0]
+    assert len(coordinator.lanes[0].waiting) == 2

@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -87,6 +87,10 @@ class _LaneStepState:
     # back from it; the runner sees only ``plan``.
     lane_outputs: list[SchedulerOutput]
     plan: TTStepPlan
+    # What each row this step prefills will hold once the device has run it
+    # (``_row_kv`` entries), committed by ``update_from_output`` only: a step
+    # that never comes back advertises nothing it did not write.
+    row_kv_after: dict[int, tuple[list[int], int]] = field(default_factory=dict)
 
 
 # The coordinator stashes per-step lane state on the engine-facing
@@ -418,16 +422,31 @@ class TTLaneCoordinator(SchedulerInterface):
         sched = self.lanes[lane]
         return len(sched.waiting) * 4 + len(sched.running)
 
+    def _held_rows(self, lane: int) -> set[int]:
+        """The rows of ``lane`` its running requests hold, including the
+        decodes a prefill-only pass hides from ``running``
+        (``TTScheduler.hidden_decodes``). A request that finished or was
+        preempted has left ``running`` and gives its row back in
+        ``_build_step_plan``, before anything is placed there."""
+        sched = self.lanes[lane]
+        holders = [*sched.running, *getattr(sched, "hidden_decodes", ())]
+        return {
+            self._req_to_row[req_id]
+            for r in holders
+            if (req_id := getattr(r, "request_id", None)) in self._req_to_row
+        }
+
     def _affine_lane(self, request: Request) -> tuple[int, int] | None:
         """The (lane, row) whose KV holds the longest prefix of ``request``'s
         prompt.
 
-        A row's KV keeps the last prompt prefilled there (``_row_kv``), whether
-        its request still runs or not: a running row frees up when its request
-        finishes, and the request waits for it in the lane. A row reserved for
-        another pending request (``_affine_rows``) is skipped: one row serves
-        one hit at a time, so a second request with the same prefix is better
-        off on the least-loaded lane. Only a match of at least one KV block
+        A row's KV keeps the last prompt prefilled there (``_row_kv``), but
+        only a row no running request holds (``_held_rows``) can give a hit:
+        the lookup takes free rows only, so routing a request to a busy row's
+        lane would queue it there for a miss. A row reserved for another
+        pending request (``_affine_rows``) is skipped too: one row serves one
+        hit at a time, so a second request with the same prefix is better off
+        on the least-loaded lane. Only a match of at least one KV block
         counts (vLLM's hits are whole blocks), and only in a lane whose load
         score is at most ``LANE_AFFINITY_SLACK`` above the least-loaded lane's,
         so one popular prefix cannot pile every request onto one lane. Ties:
@@ -439,15 +458,17 @@ class TTLaneCoordinator(SchedulerInterface):
             return None
         loads = [self._lane_load(lane) for lane in range(self.num_lanes)]
         limit = min(loads) + LANE_AFFINITY_SLACK
-        reserved = {
+        unavailable = {
             row
             for req_id, row in self._affine_rows.items()
             if req_id != request.request_id
         }
+        for lane in range(self.num_lanes):
+            unavailable |= self._held_rows(lane)
         best: tuple[int, int, int, int] | None = None  # (hit, -load, -lane, -row)
         for row, (row_tokens, num_computed) in self._row_kv.items():
             lane = row // self._per_lane_max
-            if row in reserved or lane >= self.num_lanes or loads[lane] > limit:
+            if row in unavailable or lane >= self.num_lanes or loads[lane] > limit:
                 continue
             hit = common_prefix_length(tokens, row_tokens, num_computed)
             if hit < self._block_size:
@@ -574,13 +595,7 @@ class TTLaneCoordinator(SchedulerInterface):
         free, so a request without a hit there does not prefill over the KV
         that request was routed for.
         """
-        sched = self.lanes[lane]
-        holders = [*sched.running, *getattr(sched, "hidden_decodes", ())]
-        held = {
-            self._req_to_row[r.request_id]
-            for r in holders
-            if r.request_id in self._req_to_row
-        }
+        held = self._held_rows(lane)
         held.update(row for row, _ in self._claimed_rows.values())
         first = lane * self._per_lane_max
         free_rows = [
@@ -605,29 +620,50 @@ class TTLaneCoordinator(SchedulerInterface):
         self._claimed_rows[request.request_id] = (row, hit)
         return hit
 
-    def _record_row_kv(self, lane_outputs: list[SchedulerOutput]) -> None:
-        """Note what each prefilled row's KV holds after this step.
+    def _record_row_kv(
+        self, lane_outputs: list[SchedulerOutput]
+    ) -> dict[int, tuple[list[int], int]]:
+        """Note what each row this prefill step writes holds -> what it will
+        hold once the step has run.
 
         Only the prompt is recorded: a hit never covers output tokens, so
         their KV is not tracked. A row's KV keeps a finished or preempted
         request's tokens until another request prefills over them, which is
         what makes a later hit on that row real.
+
+        Until the device has run the step, the row holds only the tokens the
+        request had before it (its resumed prefix, or its own earlier chunks):
+        that is recorded now, as the device starts overwriting the rest. The
+        tokens this step writes are returned, for ``update_from_output`` to
+        commit when the step's output comes back. With async scheduling the
+        next step is scheduled before that, so it may not hit them yet.
         """
+        after: dict[int, tuple[list[int], int]] = {}
         for sched, lane_output in zip(self.lanes, lane_outputs, strict=True):
-            for req_id in lane_output.num_scheduled_tokens:
+            for req_id, num_tokens in lane_output.num_scheduled_tokens.items():
                 request = sched.requests.get(req_id)
                 row = self._req_to_row.get(req_id)
                 if request is None or row is None or request.prompt_token_ids is None:
                     continue
                 # The base scheduler already advanced num_computed_tokens past
-                # this step's tokens, which the device writes before any later
-                # step reads them. A copy: vLLM extends a streaming session's
+                # this step's tokens. A copy: vLLM extends a streaming session's
                 # prompt in place (``Scheduler._update_request_as_session``), and
                 # the record must stay what the row's KV holds.
-                self._row_kv[row] = (
-                    list(request.prompt_token_ids),
-                    min(request.num_computed_tokens, request.num_prompt_tokens),
-                )
+                tokens = list(request.prompt_token_ids)
+                end = request.num_computed_tokens
+                start = end - num_tokens
+                self._row_kv[row] = (tokens, min(start, request.num_prompt_tokens))
+                after[row] = (tokens, min(end, request.num_prompt_tokens))
+        return after
+
+    def _commit_row_kv(self, row_kv_after: dict[int, tuple[list[int], int]]) -> None:
+        """Advertise what a step that ran wrote. A row a later step has
+        prefilled since (or ``reset_prefix_cache`` cleared) keeps that state:
+        only a record this step made is extended."""
+        for row, (tokens, num_computed) in row_kv_after.items():
+            current = self._row_kv.get(row)
+            if current is not None and current[0] is tokens:
+                self._row_kv[row] = (tokens, num_computed)
 
     def _assign_slot(self, req_id: str, lane: int) -> int:
         existing = self._req_to_row.get(req_id)
@@ -829,9 +865,15 @@ class TTLaneCoordinator(SchedulerInterface):
 
         is_decode = forced_mode == TTSchedulingMode.DECODE_ONLY
         plan = self._build_step_plan(lane_outputs, merged, is_decode)
+        row_kv_after = {}
         if self._row_local_kv_cache and not is_decode:
-            self._record_row_kv(lane_outputs)
-        _set_tt_step_state(merged, _LaneStepState(lane_outputs=lane_outputs, plan=plan))
+            row_kv_after = self._record_row_kv(lane_outputs)
+        _set_tt_step_state(
+            merged,
+            _LaneStepState(
+                lane_outputs=lane_outputs, plan=plan, row_kv_after=row_kv_after
+            ),
+        )
         return merged
 
     def get_grammar_bitmask(
@@ -881,6 +923,8 @@ class TTLaneCoordinator(SchedulerInterface):
             for sched, lane_output in zip(self.lanes, state.lane_outputs, strict=True)
         ]
         merged = self._merge_engine_core_outputs(per_lane_outputs)
+        # The step ran: its prefills' KV is on the rows now.
+        self._commit_row_kv(state.row_kv_after)
 
         # Lanes never report stats; attach the coordinator's aggregate stats
         # here, mirroring the base scheduler's placement.
