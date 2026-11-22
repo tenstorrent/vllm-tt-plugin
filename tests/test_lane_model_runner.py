@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_tt_plugin.async_decode import (
     SubmittedStepContext,
@@ -22,7 +23,7 @@ from vllm_tt_plugin.async_decode import (
     TTFinalizedDecode,
 )
 from vllm_tt_plugin.input_batch import TTLaneInputBatch
-from vllm_tt_plugin.lane_scheduler import TTStepPlan
+from vllm_tt_plugin.lane_scheduler import TTStepPlan, is_row_split_prefill
 from vllm_tt_plugin.model_runner import TTModelRunner
 
 VOCAB = 8
@@ -316,6 +317,43 @@ def test_finish_lane_sync_suppresses_intermediate_prefill_output():
 
     assert output.req_ids == ["request"]
     assert output.sampled_token_ids == [[]]
+
+
+@pytest.mark.parametrize("row_split", [False, True])
+def test_finish_lane_sync_marks_a_row_split_prefill(row_split):
+    model_input = SimpleNamespace(prompt_lens=[3])
+    built = ModelRunnerOutput(req_ids=["request"], req_id_to_index={"request": 0})
+    runner = SimpleNamespace(
+        _apply_grammar_to_input=lambda model_input,
+        grammar_output,
+        *,
+        lane_total: model_input,
+        lane_batch=SimpleNamespace(
+            extract_output=lambda *args, **kwargs: (
+                torch.tensor([[42]], dtype=torch.int32),
+                None,
+            ),
+            req_ids={0: "request"},
+            num_tokens=[3],
+        ),
+        apply_and_build_runner_output=lambda sampled, logprobs, *, req_ids: built,
+    )
+
+    output = TTModelRunner._finish_lane_sync(
+        runner,
+        None,
+        tt_out=object(),
+        tt_log_probs=None,
+        model_input=model_input,
+        scheduled_rows=[0],
+        is_decode=False,
+        lane_total=1,
+        row_split=row_split,
+    )
+
+    assert is_row_split_prefill(output) is row_split
+    assert not is_row_split_prefill(built)
+    assert output.req_ids == ["request"]
 
 
 # --------------------------------------------------------------------------

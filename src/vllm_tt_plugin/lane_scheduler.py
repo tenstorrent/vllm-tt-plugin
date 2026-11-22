@@ -91,6 +91,9 @@ class _LaneStepState:
     # (``_row_kv`` entries), committed by ``update_from_output`` only: a step
     # that never comes back advertises nothing it did not write.
     row_kv_after: dict[int, tuple[list[int], int]] = field(default_factory=dict)
+    # The rows' records as this prefill step was scheduled, before it recorded
+    # its own: a row split forgets those still unchanged when it comes back.
+    row_kv_before: dict[int, tuple[list[int], int]] = field(default_factory=dict)
 
 
 # The coordinator stashes per-step lane state on the engine-facing
@@ -115,6 +118,25 @@ def _get_tt_step_state(scheduler_output: SchedulerOutput) -> _LaneStepState | No
 def get_tt_step_plan(scheduler_output: SchedulerOutput) -> TTStepPlan | None:
     state = _get_tt_step_state(scheduler_output)
     return None if state is None else state.plan
+
+
+# The runner marks the output of a prefill the model ran as a row split
+# (capability ``exposes_row_split_decision``), for ``update_from_output``. Like
+# the step state, an attribute the output's class does not define, so every
+# access goes through the two helpers below.
+_TT_ROW_SPLIT_ATTR = "_tt_row_split_prefill"
+
+
+def mark_row_split_prefill(output: ModelRunnerOutput) -> ModelRunnerOutput:
+    """A copy of ``output`` marked as a row-split prefill's (a copy: the
+    runner's outputs may be shared constants)."""
+    output = copy.copy(output)
+    setattr(output, _TT_ROW_SPLIT_ATTR, True)
+    return output
+
+
+def is_row_split_prefill(output: ModelRunnerOutput | None) -> bool:
+    return bool(getattr(output, _TT_ROW_SPLIT_ATTR, False))
 
 
 def merge_lane_scheduler_outputs(
@@ -665,6 +687,26 @@ class TTLaneCoordinator(SchedulerInterface):
             if current is not None and current[0] is tokens:
                 self._row_kv[row] = (tokens, num_computed)
 
+    def _forget_overwritten_rows(self, state: _LaneStepState) -> None:
+        """The step was a row-split prefill: the model ran its one request on
+        every lane row, overwriting every row's KV, so only that request's row
+        holds a prompt now. Forget every other row's record, unless a step
+        scheduled after this one has recorded the row since (its prefill ran
+        after the split), and the affinity reservations of the rows forgotten:
+        a request routed there would only find a miss."""
+        forgotten = {
+            row
+            for row, record in state.row_kv_before.items()
+            if row not in state.row_kv_after and self._row_kv.get(row) is record
+        }
+        for row in forgotten:
+            del self._row_kv[row]
+        self._affine_rows = {
+            req_id: row
+            for req_id, row in self._affine_rows.items()
+            if row not in forgotten
+        }
+
     def _assign_slot(self, req_id: str, lane: int) -> int:
         existing = self._req_to_row.get(req_id)
         if existing is not None:
@@ -865,13 +907,17 @@ class TTLaneCoordinator(SchedulerInterface):
 
         is_decode = forced_mode == TTSchedulingMode.DECODE_ONLY
         plan = self._build_step_plan(lane_outputs, merged, is_decode)
-        row_kv_after = {}
+        row_kv_after, row_kv_before = {}, {}
         if self._row_local_kv_cache and not is_decode:
+            row_kv_before = dict(self._row_kv)
             row_kv_after = self._record_row_kv(lane_outputs)
         _set_tt_step_state(
             merged,
             _LaneStepState(
-                lane_outputs=lane_outputs, plan=plan, row_kv_after=row_kv_after
+                lane_outputs=lane_outputs,
+                plan=plan,
+                row_kv_after=row_kv_after,
+                row_kv_before=row_kv_before,
             ),
         )
         return merged
@@ -924,6 +970,8 @@ class TTLaneCoordinator(SchedulerInterface):
         ]
         merged = self._merge_engine_core_outputs(per_lane_outputs)
         # The step ran: its prefills' KV is on the rows now.
+        if is_row_split_prefill(model_runner_output):
+            self._forget_overwritten_rows(state)
         self._commit_row_kv(state.row_kv_after)
 
         # Lanes never report stats; attach the coordinator's aggregate stats

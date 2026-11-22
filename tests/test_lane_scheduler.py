@@ -14,6 +14,7 @@ import pytest
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.metrics.stats import PrefixCacheStats
+from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_tt_plugin.lane_scheduler import (
     TTLaneCoordinator,
@@ -22,6 +23,8 @@ from vllm_tt_plugin.lane_scheduler import (
     _set_tt_step_state,
     common_prefix_length,
     get_tt_step_plan,
+    is_row_split_prefill,
+    mark_row_split_prefill,
     merge_lane_scheduler_outputs,
     sum_prefix_cache_stats,
 )
@@ -1158,3 +1161,81 @@ def test_more_prefix_hits_than_free_rows_admits_one_per_row(tmp_path):
     assert coordinator._claimed_rows == {"hit0": (0, 512), "hit1": (1, 512)}
     assert [r.num_computed_tokens for r in hits[2:]] == [0, 0]
     assert len(coordinator.lanes[0].waiting) == 2
+
+
+# A row-split prefill overwrites every row's KV.
+
+
+def _row_split_step(split_after_another_step=False):
+    """Rows 0 and 2 hold prompts; a step prefills ``lone`` on row 1 alone (a
+    request the model may run as a row split)."""
+    lane = FakeLane()
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    coordinator.make_stats = lambda: None
+    coordinator._row_kv = {0: (PREFIX, 512), 2: ([5] * 300, 256)}
+    lone = [7] * 4096
+    lane.requests = {"lone": _request("lone", lone, num_computed=4096)}
+    coordinator._req_to_row = {"lone": 1}
+    out = _scheduled_output(["lone"])
+    out.num_scheduled_tokens = {"lone": 4096}
+    merged = SchedulerOutput.make_empty()
+    before = dict(coordinator._row_kv)
+    _set_tt_step_state(
+        merged,
+        _LaneStepState(
+            lane_outputs=[out],
+            plan=None,
+            row_kv_after=coordinator._record_row_kv([out]),
+            row_kv_before=before,
+        ),
+    )
+    return coordinator, lone, merged
+
+
+def _runner_output(row_split):
+    output = ModelRunnerOutput(req_ids=["lone"], req_id_to_index={"lone": 0})
+    return mark_row_split_prefill(output) if row_split else output
+
+
+def test_a_row_split_leaves_only_the_split_requests_row():
+    coordinator, lone, merged = _row_split_step()
+    coordinator._affine_rows = {"waiting": 0}
+
+    coordinator.update_from_output(merged, _runner_output(row_split=True))
+
+    assert coordinator._row_kv == {1: (lone, 4096)}
+    assert coordinator._affine_rows == {}
+    assert coordinator._prefix_hit_limit(0, _request("old", PREFIX + [1])) == 0
+
+
+def test_a_slot_prefill_keeps_the_other_rows():
+    coordinator, lone, merged = _row_split_step()
+
+    coordinator.update_from_output(merged, _runner_output(row_split=False))
+
+    assert coordinator._row_kv == {
+        0: (PREFIX, 512),
+        1: (lone, 4096),
+        2: ([5] * 300, 256),
+    }
+
+
+def test_a_row_split_keeps_a_row_a_later_step_prefilled():
+    """Async scheduling: a later step recorded row 2 before the split's output
+    came back; that prefill runs after the split, so its record stays."""
+    coordinator, lone, merged = _row_split_step()
+    later = ([9] * 300, 0)
+    coordinator._row_kv[2] = later
+
+    coordinator.update_from_output(merged, _runner_output(row_split=True))
+
+    assert coordinator._row_kv == {1: (lone, 4096), 2: later}
+
+
+def test_the_row_split_mark_is_on_a_copy():
+    output = ModelRunnerOutput(req_ids=[], req_id_to_index={})
+
+    marked = mark_row_split_prefill(output)
+
+    assert is_row_split_prefill(marked) and not is_row_split_prefill(output)
+    assert not is_row_split_prefill(None)
