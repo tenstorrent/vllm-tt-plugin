@@ -89,6 +89,11 @@ class TTScheduler(AsyncScheduler):
         # ``running`` while it runs (see ``rows_held_by``): they still hold
         # their device rows.
         self.hidden_decodes: list[Request] = []
+        # Waiting requests the coordinator holds back from prefill steps for
+        # now (``TTLaneCoordinator._update_holds``: their prefix is on a row
+        # that frees soon). They stay in ``waiting``, in order, but a prefill
+        # step does not admit them and they do not make the lane want one.
+        self.held: set[str] = set()
         # A lane of ``TTLaneCoordinator`` records stats as usual (request
         # events, prefix-cache hits in its KV cache manager) but does not report
         # them: the coordinator adds up every lane's stats in its own
@@ -164,6 +169,17 @@ class TTScheduler(AsyncScheduler):
     def set_forced_mode(self, mode: TTSchedulingMode) -> None:
         self._forced_mode = mode
 
+    def set_held(self, request_ids: set[str]) -> None:
+        self.held = set(request_ids)
+
+    def has_admissible_waiting(self) -> bool:
+        """Whether a waiting request (not held) or a ``skipped_waiting`` one
+        could be admitted by a prefill step."""
+        skipped = bool(getattr(self, "skipped_waiting", False))
+        if not self.held:
+            return bool(self.waiting) or skipped
+        return any(r.request_id not in self.held for r in self.waiting) or skipped
+
     def _has_pending_prefill(self) -> bool:
         """Whether any request still needs prefill work.
 
@@ -175,16 +191,21 @@ class TTScheduler(AsyncScheduler):
         A running ``is_prefill_chunk`` request is a partial prefill whose next
         chunk can only be scheduled by a prefill step.
         """
-        return (
-            bool(self.waiting)
-            or bool(getattr(self, "skipped_waiting", False))
-            or any(request.is_prefill_chunk for request in self.running)
+        return self.has_admissible_waiting() or any(
+            request.is_prefill_chunk for request in self.running
         )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         # NOTE: `throttle_prefills` accepted for interface compatibility with the base
         #        scheduler but unused - TT separates prefill/decode explicitly.
         has_pending_prefill = self._has_pending_prefill()
+        # Held requests are waiting but not pending: the base scheduler, run
+        # with a non-empty ``waiting``, would admit them into a decode step.
+        # Any waiting request at all means decode goes through
+        # ``_schedule_decode_only``, which hides the queues.
+        has_waiting = bool(self.waiting) or bool(
+            getattr(self, "skipped_waiting", False)
+        )
         # A partial prefill occupies ``running`` but cannot produce a decode
         # token, so it must not make the decode fallback below look viable.
         has_running_decode = any(
@@ -199,7 +220,7 @@ class TTScheduler(AsyncScheduler):
             result = self._schedule_prefill_only()
             return self._finalize_scheduler_output(result)
         if mode == TTSchedulingMode.DECODE_ONLY:
-            if has_pending_prefill:
+            if has_pending_prefill or has_waiting:
                 # Hide the waiting queues and partial prefills so the base
                 # scheduler cannot admit prefill work.
                 result = self._schedule_decode_only()
@@ -221,8 +242,9 @@ class TTScheduler(AsyncScheduler):
                 return self._finalize_scheduler_output(result)
             return self._finalize_scheduler_output(prefill_result)
 
-        # No pending prefill work in default mode: run decode-only naturally.
-        result = super().schedule()
+        # No pending prefill work in default mode: run decode-only, hiding the
+        # held requests if any wait.
+        result = self._schedule_decode_only() if has_waiting else super().schedule()
         return self._finalize_scheduler_output(result)
 
     def _finalize_scheduler_output(
@@ -243,6 +265,13 @@ class TTScheduler(AsyncScheduler):
         """
         pure_decodes = [r for r in self.running if not r.is_prefill_chunk]
         partial_prefills = [r for r in self.running if r.is_prefill_chunk]
+        # Held requests sit this step out: out of ``waiting`` while the base
+        # scheduler admits, then back at its front in their order.
+        held = (
+            [r for r in self.waiting if r.request_id in self.held] if self.held else []
+        )
+        if held:
+            self.waiting.remove_requests(held)
 
         saved_max = self.max_num_running_reqs
         self.running = cast(list[Request], partial_prefills)
@@ -254,6 +283,9 @@ class TTScheduler(AsyncScheduler):
             self.running.extend(pure_decodes)
             self.hidden_decodes = []
             self.max_num_running_reqs = saved_max
+            # One by one from the back: an FCFS queue's prepend_requests reverses.
+            for request in reversed(held):
+                self.waiting.prepend_request(request)
         return result
 
     def _schedule_decode_only(self) -> SchedulerOutput:

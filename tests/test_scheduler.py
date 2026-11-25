@@ -4,6 +4,7 @@
 import inspect
 from types import SimpleNamespace
 
+import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
@@ -40,6 +41,7 @@ def _scheduler(*, running=(), waiting=0, skipped_waiting=0, mode):
         scheduler.skipped_waiting.add_request(object())
     scheduler.running = list(running)
     scheduler.hidden_decodes = []
+    scheduler.held = set()
     scheduler.max_num_running_reqs = 8
     scheduler._forced_mode = mode
     return scheduler
@@ -137,6 +139,66 @@ def test_prefill_only_hides_decodes_but_keeps_continuations(monkeypatch):
     # Restored: the hidden decodes are appended back after the base pass.
     assert scheduler.running == [continuation, decode]
     assert scheduler.max_num_running_reqs == 8
+
+
+def test_held_requests_sit_the_prefill_step_out_in_their_order(monkeypatch):
+    scheduler = _scheduler(mode=TTSchedulingMode.PREFILL_ONLY)
+
+    class _Waiting:  # hashable, as vLLM's Request (the queue removes by set)
+        def __init__(self, request_id):
+            self.request_id = request_id
+
+    a, b, c = (_Waiting(x) for x in "abc")
+    for request in (a, b, c):
+        scheduler.waiting.add_request(request)
+    scheduler.set_held({"a", "c"})
+    seen = {}
+
+    def fake_base_schedule(self, throttle_prefills=False):
+        seen["waiting"] = list(self.waiting)
+        self.waiting.pop_request()  # b is admitted
+        return SchedulerOutput.make_empty()
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", fake_base_schedule)
+
+    scheduler.schedule()
+
+    assert seen["waiting"] == [b]
+    assert list(scheduler.waiting) == [a, c]
+
+
+def test_a_lane_with_only_held_requests_has_no_prefill_to_do():
+    scheduler = _scheduler(mode=TTSchedulingMode.DEFAULT)
+    scheduler.waiting.add_request(SimpleNamespace(request_id="a"))
+    assert scheduler.has_admissible_waiting()
+    scheduler.set_held({"a"})
+    assert not scheduler.has_admissible_waiting()
+    assert not scheduler._has_pending_prefill()
+
+
+@pytest.mark.parametrize(
+    "mode", [TTSchedulingMode.DECODE_ONLY, TTSchedulingMode.DEFAULT]
+)
+def test_a_decode_step_hides_held_requests(monkeypatch, mode):
+    """Held requests are waiting but not pending: a decode step with them in
+    ``waiting`` must still hide the queue, or the base scheduler admits them
+    next to the decodes (a mixed prefill + decode batch the device cannot run;
+    the engine died of it on the Galaxy, 2026-11-24)."""
+    scheduler = _scheduler(running=[_running()], mode=mode)
+    scheduler.waiting.add_request(SimpleNamespace(request_id="held"))
+    scheduler.set_held({"held"})
+    seen = {}
+
+    def fake_base_schedule(self, throttle_prefills=False):
+        seen["waiting"] = list(self.waiting)
+        return SchedulerOutput.make_empty()
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", fake_base_schedule)
+
+    scheduler.schedule()
+
+    assert seen["waiting"] == []
+    assert [r.request_id for r in scheduler.waiting] == ["held"]
 
 
 def test_decode_only_hides_continuations_and_restores_them(monkeypatch):
