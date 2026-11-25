@@ -52,6 +52,23 @@ _TT_FORCED_RESET_DISCARD_COUNTS_ATTR = "_tt_forced_reset_discard_counts"
 _TT_OUTPUT_FRAME_REQ_IDS_ATTR = "_tt_output_frame_req_ids"
 
 
+def _mm_hook_args(request) -> dict:
+    """TT_MM_PREFIX_KEYS=1: what the model's prefix hook needs to key its chain like vLLM's block hashes: the image spans ``mm = [(offset, length, identifier)]`` (vLLM ``mm_position`` /
+    ``identifier`` of every ``mm_features`` item, sorted by offset) and the request's ``cache_salt``. Empty (the old hook call) with the switch off."""
+    if os.environ.get("TT_MM_PREFIX_KEYS", "0") != "1":
+        return {}
+    out = {}
+    feats = getattr(request, "mm_features", None)
+    if feats:
+        out["mm"] = sorted(
+            (int(f.mm_position.offset), int(f.mm_position.length), getattr(f, "identifier", None)) for f in feats
+        )
+    salt = getattr(request, "cache_salt", None)
+    if salt:
+        out["salt"] = salt
+    return out
+
+
 def set_tt_forced_reset_discard_counts(
     scheduler_output: SchedulerOutput, counts: dict[str, int]
 ) -> None:
@@ -1030,6 +1047,7 @@ class TTScheduler(AsyncScheduler):
                             request.num_tokens,
                             finished_ids=getattr(self, "finished_req_ids", None),
                             touch=True,
+                            **_mm_hook_args(request),
                         )
                         st[3], st[4] = now, info
                     if info is not None:
@@ -1128,6 +1146,7 @@ class TTScheduler(AsyncScheduler):
                     r.num_tokens,
                     finished_ids=getattr(self, "finished_req_ids", None),
                     touch=True,
+                    **_mm_hook_args(r),
                 )
                 st[1], st[2] = now, info
                 infos[r.request_id] = info
@@ -1138,6 +1157,14 @@ class TTScheduler(AsyncScheduler):
                     free = list(i[2])
                     break
             if free is None:
+                return
+            if not free:  # [] (peek_home returns (0, -1, []) for a request it cannot key): nothing to match against
+                logger.warning(
+                    "DSV41-PATCH row-match skipped: empty free-users list. running=%d waiting=%d window=%s",
+                    len(self.running), len(waiting),
+                    [(r.request_id[-12:], r.num_tokens, r.num_computed_tokens, (infos.get(r.request_id) or ('-', '-', '-'))[:2],
+                      len(getattr(r, 'prompt_token_ids', None) or []), bool(getattr(r, 'mm_features', None))) for r in window],
+                )
                 return
             taken = [0] * len(free)
 
@@ -1158,6 +1185,9 @@ class TTScheduler(AsyncScheduler):
                 rem = [free[x] - taken[x] - (1 if (c > 0 and x == home) else 0) for x in range(len(free))]
                 if c > 0 and 0 <= home < len(rem):
                     rem[home] = -1  # a copy goes to another row
+                if not rem:
+                    logger.warning("DSV41-PATCH book() skipped: empty rem. free=%s taken=%s home=%s c=%s req=%s", free, taken, home, c, r.request_id[-12:])
+                    return
                 j = max(range(len(rem)), key=lambda x: rem[x])
                 taken[j] += 1
 
@@ -1217,6 +1247,7 @@ class TTScheduler(AsyncScheduler):
                     request.num_tokens,
                     max_hit=num_local,
                     finished_ids=getattr(self, "finished_req_ids", None),
+                    **_mm_hook_args(request),
                 )
                 hit = hit // align * align
             else:

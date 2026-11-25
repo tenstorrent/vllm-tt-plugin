@@ -1120,7 +1120,7 @@ class TTModelRunner:
     # emit them, so adapters that read them positionally keep their keys.
     _MM_BASE_FIELDS = ("pixel_values", "image_grid_thw")
     # Per-item placeholder ranges (vLLM ``mm_position``), after the processor fields.
-    _MM_PLACEHOLDER_FIELDS = ("mm_placeholder_offsets", "mm_placeholder_lengths", "mm_cache_salt")
+    _MM_PLACEHOLDER_FIELDS = ("mm_placeholder_offsets", "mm_placeholder_lengths", "mm_cache_salt", "mm_identifiers")
 
     def _gather_multi_modal_inputs(
         self, req_indices: list[int] | None = None
@@ -1193,6 +1193,10 @@ class TTModelRunner:
             if not req_state.mm_features:
                 for key in fields:
                     multi_modal_kwargs[key].append(None)
+                if os.environ.get("TT_MM_PREFIX_KEYS", "0") == "1":  # (a text request keeps its cache_salt for the model's own chain keys)
+                    ea = getattr(getattr(req_state, "sampling_params", None), "extra_args", None) or {}
+                    if ea.get("tt_cache_salt"):
+                        multi_modal_kwargs["mm_cache_salt"][-1] = [ea["tt_cache_salt"]]
                 continue
 
             per_field: dict[str, list[torch.Tensor | None]] = {
@@ -1212,6 +1216,8 @@ class TTModelRunner:
                         per_field[key].append(None if offset is None else int(offset))
                     elif key == "mm_placeholder_lengths":
                         per_field[key].append(None if length is None else int(length))
+                    elif key == "mm_identifiers":
+                        per_field[key].append(getattr(mm_feature, "identifier", None))
                     elif key == "mm_cache_salt":
                         # the request's cache_salt (set by the frontend patch into extra_args["tt_cache_salt"]): vLLM does not forward it to the worker, a model that keys its own prefix
                         # snapshots by image content needs it to keep salts apart. One entry per item (the same value).
@@ -3338,13 +3344,14 @@ class TTModelRunner:
         # ran on: its per-row state is indexed by row, and a device graph has
         # one shape. A padding row carries no draft, so the walk commits its
         # column 0 and counts 1, and only the live rows reach a request.
-        return SpecWalk(
-            *accept_greedy_drafts(
-                argmax_ids,
-                model_input.draft_token_ids[:, :verified_drafts],
-                model_input.num_valid_drafts,
-            )
-        )
+        # Lazy drafts (model-owned drafter that proposes before its drafts are read back, DSV41_LAZY_DRAFT): the ids the scheduler holds are placeholders, the model answers with the drafts it
+        # really verified (``verified_drafts`` attribute of the returned tensor, [rows, verified]) and the count is trimmed to the width it verified at.
+        lazy = getattr(argmax_ids, "verified_drafts", None)
+        drafts = lazy if lazy is not None else model_input.draft_token_ids[:, :verified_drafts]
+        num_valid = model_input.num_valid_drafts
+        if lazy is not None:
+            num_valid = num_valid.clamp(max=verified_drafts)
+        return SpecWalk(*accept_greedy_drafts(argmax_ids, drafts, num_valid))
 
     def _walk_sampled_acceptance(
         self, model_input: TTModelInput, logits: Any

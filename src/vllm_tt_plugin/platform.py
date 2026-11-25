@@ -1164,6 +1164,7 @@ def _install_tt_input_processor_patch() -> None:
             cloned_params is not None
             and getattr(request, "mm_features", None)
             and os.environ.get("TT_MM_PREFIX_CACHE", "0") != "1"
+            and os.environ.get("TT_MM_PREFIX_KEYS", "0") != "1"
         ):
             # A request with images must not read vLLM's prefix cache: on a hit
             # the scheduler only hands the model the encoder inputs of the
@@ -1177,6 +1178,13 @@ def _install_tt_input_processor_patch() -> None:
                 # the model keys its own prefix snapshots of image prompts by image content (DSV41_APC_IMAGES) and never sees cache_salt: hand it over in extra_args (set AFTER
                 # request validation, on the clone); the worker forwards it as the multimodal kwarg ``mm_cache_salt``
                 cloned_params.extra_args = {**(cloned_params.extra_args or {}), "tt_cache_salt": str(salt)}
+        if (
+            cloned_params is not None
+            and os.environ.get("TT_MM_PREFIX_KEYS", "0") == "1"
+            and getattr(request, "cache_salt", None)
+        ):
+            # TT_MM_PREFIX_KEYS=1: the model keys its own prefix chains like vLLM does (image identifiers, cache_salt in the first block): it needs the salt of every request at the worker too
+            cloned_params.extra_args = {**(cloned_params.extra_args or {}), "tt_cache_salt": str(request.cache_salt)}
         if not is_block_output_model or cloned_params is None:
             return request
 

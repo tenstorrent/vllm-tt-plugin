@@ -39,7 +39,7 @@ def get_prefix_hook():
         return _hook
 
 
-def plan_model_hit(request_id, prompt_token_ids, num_tokens: int, max_hit: int | None = None, finished_ids=None) -> int:
+def plan_model_hit(request_id, prompt_token_ids, num_tokens: int, max_hit: int | None = None, finished_ids=None, mm=None, salt=None) -> int:
     """The model's prefix hit for a new request, in tokens (0 = none, no hook, or a failing hook: a broken model hook must not stop the scheduler)."""
     global _errors
     hook = get_prefix_hook()
@@ -47,6 +47,10 @@ def plan_model_hit(request_id, prompt_token_ids, num_tokens: int, max_hit: int |
         return 0
     try:
         extra = {"finished_ids": list(finished_ids)} if finished_ids else {}  # (requests the scheduler finished that the model has not been told about yet: their users are free for the reservation)
+        if mm:  # [(offset, length, identifier)] of the request's images and its cache_salt (TT_MM_PREFIX_KEYS=1): the model keys its chain like vLLM's block hashes
+            extra["mm"] = mm
+        if salt:
+            extra["salt"] = salt
         hit, _row = hook.plan_hit(request_id, prompt_token_ids, int(num_tokens), max_hit=max_hit, **extra)
     except Exception:  # noqa: BLE001
         _errors += 1
@@ -72,7 +76,7 @@ def cancel_model_hit(request_ids) -> None:
             logger.exception("model prefix hook cancel failed for %s", rid)
 
 
-def peek_model_home(request_id, prompt_token_ids, num_tokens: int, finished_ids=None, touch: bool = False):
+def peek_model_home(request_id, prompt_token_ids, num_tokens: int, finished_ids=None, touch: bool = False, mm=None, salt=None):
     """Read-only look at where the model holds this request's prefix: ``(resident_hit_tokens, home_row, free_users_per_row)`` or None (no hook, a hook without ``peek_home``, a failure).
 
     Nothing is pinned, reserved or counted (``plan_hit`` does that); ``touch`` refreshes the LRU position of the resume point so a held request does not lose it to eviction. Used by the bounded home-row hold of the scheduler (``DSV41_HOME_ROW_HOLD_S``)."""
@@ -84,6 +88,10 @@ def peek_model_home(request_id, prompt_token_ids, num_tokens: int, finished_ids=
         extra = {"finished_ids": list(finished_ids)} if finished_ids else {}
         if touch:
             extra["touch"] = True
+        if mm:
+            extra["mm"] = mm
+        if salt:
+            extra["salt"] = salt
         return peek(request_id, prompt_token_ids, int(num_tokens), **extra)
     except Exception:  # noqa: BLE001
         logger.exception("model prefix hook peek_home failed for %s", request_id)
