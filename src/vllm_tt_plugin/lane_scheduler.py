@@ -29,6 +29,7 @@ negotiates that mode before scheduling any lane.
 from __future__ import annotations
 
 import copy
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -262,6 +263,17 @@ def merge_lane_scheduler_outputs(
 # behind one prefill costs less than recomputing a long prefix elsewhere).
 LANE_AFFINITY_SLACK = 4
 
+# Prefix holds (``_update_holds``): a request whose prefix is on a row of its
+# lane that is busy (or reserved for another request) waits for that row
+# instead of recomputing the prefix, but at most this long.
+PREFIX_HOLD_MAX_S = 60.0
+# A request waits for a busy row only while the request on that row has fewer
+# decode steps left than the row's prefix of its prompt has tokens / this: a
+# decode step (~0.3 s at concurrency 32) costs about what recomputing a block
+# of prefix tokens does (a 16K slot prefill: ~50 s). A row whose request has a long
+# answer to finish frees too late: the prefix is recomputed elsewhere at once.
+PREFIX_HOLD_TOKENS_PER_STEP = 128
+
 
 def sum_prefix_cache_stats(
     lane_stats: Iterable[PrefixCacheStats | None],
@@ -411,6 +423,23 @@ class TTLaneCoordinator(SchedulerInterface):
         self._refill: RefillPolicy | None = RefillPolicy.from_config(
             vllm_config, self.num_lanes * self._per_lane_max
         )
+        # Prefix holds: when each held request was first held, the requests
+        # whose hold timed out (never held again), and the clock (tests replace).
+        self._hold_since: dict[str, float] = {}
+        self._hold_expired: set[str] = set()
+        self._now = time.monotonic
+        # When each row's KV was last prefilled or reused (a counter): a
+        # request without a hit is placed on an empty row first, then on the
+        # least recently used one (``_overwrite_rank``), so it does not
+        # overwrite a prefix other requests are about to reuse.
+        self._row_used: dict[int, int] = {}
+        self._row_tick = 0
+        # Rows whose KV a row-split prefill wrote: the model saved no prefix
+        # snapshot there (a split saves none on the way), so a request with the
+        # same prefix resumes from a row filled by a slot prefill (with its
+        # stride snapshots) and recomputes on a split row. Among rows holding
+        # an equally long prefix, the others come first (``_reuse_rank``).
+        self._split_rows: set[int] = set()
         if self._row_local_kv_cache:
             for lane, sched in enumerate(self.lanes):
                 sched.set_prefix_hit_limit(
@@ -441,18 +470,53 @@ class TTLaneCoordinator(SchedulerInterface):
         """Choose the lane for a newly arriving request.
 
         With a row-local KV cache, a request whose prompt starts with what a
-        row of some lane holds goes there (``_affine_lane``): only that row can
+        row of some lane holds goes there (``_affinity``): only that row can
         give it a prefix-cache hit. The row is reserved for it
         (``_affine_rows``) until it gets a row, so neither a later arrival nor
         another request's lookup takes it first. Otherwise, the least-loaded
         lane.
         """
         if self._row_local_kv_cache and request is not None:
-            affine = self._affine_lane(request)
+            affine, wait, why = self._affinity(request)
+            prompt = len(request.prompt_token_ids or ())
             if affine is not None:
                 lane, row = affine
                 self._affine_rows[request.request_id] = row
+                logger.debug(
+                    "Prefix route %s (%d prompt tokens): lane %d, row %d (%s)",
+                    request.request_id,
+                    prompt,
+                    lane,
+                    row,
+                    why,
+                )
                 return lane
+            if wait is not None:
+                # Its prefix is on a busy row no other request is routed to:
+                # only there can it hit, once the row is free (``_update_holds``
+                # decides whether it waits for it). The row is reserved for it.
+                lane, row, hit = wait
+                self._affine_rows[request.request_id] = row
+                logger.debug(
+                    "Prefix route %s (%d prompt tokens): lane %d, waits for row %d"
+                    " (holds %d tokens of its prompt; %s)",
+                    request.request_id,
+                    prompt,
+                    lane,
+                    row,
+                    hit,
+                    why,
+                )
+                return lane
+            lane = self._least_loaded_lane()
+            logger.debug(
+                "Prefix route %s (%d prompt tokens): least-loaded lane %d (%s)",
+                request.request_id,
+                prompt,
+                lane,
+                why,
+            )
+            return lane
         return self._least_loaded_lane()
 
     def _lane_load(self, lane: int) -> int:
@@ -473,49 +537,222 @@ class TTLaneCoordinator(SchedulerInterface):
             if (req_id := getattr(r, "request_id", None)) in self._req_to_row
         }
 
-    def _affine_lane(self, request: Request) -> tuple[int, int] | None:
-        """The (lane, row) whose KV holds the longest prefix of ``request``'s
-        prompt.
+    def _affinity(
+        self, request: Request
+    ) -> tuple[tuple[int, int] | None, tuple[int, int, int] | None, str]:
+        """Where ``request``'s prefix is: (affine, wait, why).
 
-        A row's KV keeps the last prompt prefilled there (``_row_kv``), but
-        only a row no running request holds (``_held_rows``) can give a hit:
-        the lookup takes free rows only, so routing a request to a busy row's
-        lane would queue it there for a miss. A row reserved for another
+        affine: the (lane, row) whose KV holds the longest prefix of its
+        prompt. A row's KV keeps the last prompt prefilled there (``_row_kv``),
+        but only a row no running request holds (``_held_rows``) can give a
+        hit: the lookup takes free rows only. A row reserved for another
         pending request (``_affine_rows``) is skipped too: one row serves one
-        hit at a time, so a second request with the same prefix is better off
-        on the least-loaded lane. Only a match of at least one KV block
-        counts (vLLM's hits are whole blocks), and only in a lane whose load
-        score is at most ``LANE_AFFINITY_SLACK`` above the least-loaded lane's,
-        so one popular prefix cannot pile every request onto one lane. Ties:
-        the less loaded lane, then the lower lane, then the lower row. None: no
-        row qualifies.
+        hit at a time. Only a match of at least one KV block counts (vLLM's
+        hits are whole blocks), and only in a lane whose load score is at most
+        ``LANE_AFFINITY_SLACK`` above the least-loaded lane's, so one popular
+        prefix cannot pile every request onto one lane.
+
+        wait: when no row is affine, the (lane, row, hit) of the busy row that
+        holds the longest prefix and that no other request is routed to yet.
+        One request waits per row (a second would wait a whole turn of the row
+        more, see ``_update_holds``): one with the prefix arriving after it
+        goes to the least-loaded lane and prefills a copy there. Its lane's
+        load does not count: waiting there for the row beats recomputing the
+        prefix elsewhere (~50 s at 16K against a ~5 s resume).
+
+        why: for the routing log, what the affine row holds, or why the row
+        with the longest prefix was passed over (busy, reserved for another
+        request, or its lane too loaded).
+
+        Ties: a row a slot prefill filled (``_reuse_rank``), then the less
+        loaded lane, then the lower lane and row.
         """
         tokens = request.prompt_token_ids
         if not tokens or not self._row_kv:
-            return None
+            return None, None, "no row holds a prompt"
         loads = [self._lane_load(lane) for lane in range(self.num_lanes)]
         limit = min(loads) + LANE_AFFINITY_SLACK
-        unavailable = {
+        reserved = {
             row
             for req_id, row in self._affine_rows.items()
             if req_id != request.request_id
         }
+        busy: set[int] = set()
         for lane in range(self.num_lanes):
-            unavailable |= self._held_rows(lane)
-        best: tuple[int, int, int, int] | None = None  # (hit, -load, -lane, -row)
+            busy |= self._held_rows(lane)
+        # (hit, reuse, -load, -lane, -row)
+        best: tuple[int, int, int, int, int] | None = None
+        wait: tuple[int, int, int, int, int] | None = None
+        passed: tuple[int, int, str] | None = None  # (hit, -row, why)
         for row, (row_tokens, num_computed) in self._row_kv.items():
             lane = row // self._per_lane_max
-            if row in unavailable or lane >= self.num_lanes or loads[lane] > limit:
+            if lane >= self.num_lanes:
                 continue
             hit = common_prefix_length(tokens, row_tokens, num_computed)
             if hit < self._block_size:
                 continue
-            candidate = (hit, -loads[lane], -lane, -row)
-            if best is None or candidate > best:
-                best = candidate
-        if best is None:
-            return None
-        return -best[2], -best[3]
+            candidate = (hit, self._reuse_rank(row), -loads[lane], -lane, -row)
+            if row in busy:
+                why = "busy"
+                if row not in reserved and (wait is None or candidate > wait):
+                    wait = candidate
+            elif row in reserved:
+                why = "reserved for another request"
+            elif loads[lane] > limit:
+                why = f"lane {lane} load {loads[lane]} > limit {limit}"
+            else:
+                if best is None or candidate > best:
+                    best = candidate
+                continue
+            if passed is None or (hit, -row) > passed[:2]:
+                passed = (hit, -row, why)
+        if best is not None:
+            return (-best[3], -best[4]), None, f"holds {best[0]} tokens of its prompt"
+        waits = None if wait is None else (-wait[3], -wait[4], wait[0])
+        if passed is not None:
+            hit, row, why = passed
+            why = f"row {-row} holds {hit} tokens of its prompt but is {why}"
+            return None, waits, why
+        return None, None, "no row holds a block of its prompt"
+
+    def _update_holds(self) -> None:
+        """Decide which waiting requests sit the next prefill step out.
+
+        A prefill step lasts as long as its longest prefill, and a prefix-cache
+        miss recomputes its whole prompt (a 16K miss: ~50 s, a resume: ~5 s).
+        Each waiting request is predicted, against the rows as they are now:
+        - a hit: a free row of its lane holds a block or more of its prompt
+          (one request per row: the next one with that prefix is not a hit);
+        - an avoidable miss: only a busy row of its lane, or one reserved for
+          another request, holds it: the row frees once that request is done;
+        - a miss: no row of its lane holds it.
+        An avoidable miss longer than every miss of the step would make the
+        step longer: it waits for its row instead (held), at most
+        ``PREFIX_HOLD_MAX_S``. One no longer than the step's longest miss
+        prefills now, at no extra step time, and its row holds a second copy
+        of the prefix. A lane whose waiting requests are all held does not
+        ask for a prefill step, so decodes go on and the rows free up.
+        """
+        if not self._row_local_kv_cache:
+            return
+        now = self._now()
+        reserved = {row: req_id for req_id, row in self._affine_rows.items()}
+        # lane, request, kind, row, the row's prefix of the request's prompt
+        predicted: list[tuple[int, Request, str, int, int]] = []
+        for lane, sched in enumerate(self.lanes):
+            busy = self._held_rows(lane)
+            first = lane * self._per_lane_max
+            rows = range(first, first + self._per_lane_max)
+            taken: set[int] = set()
+            for request in sched.waiting:
+                tokens = request.prompt_token_ids or ()
+                prefix = {
+                    row: common_prefix_length(tokens, *self._row_kv.get(row, ((), 0)))
+                    for row in rows
+                }
+
+                def rank(row: int, prefix=prefix) -> tuple[int, int]:
+                    return prefix[row], self._reuse_rank(row)
+
+                free = [
+                    row
+                    for row in rows
+                    if row not in busy
+                    and row not in taken
+                    and reserved.get(row, request.request_id) == request.request_id
+                ]
+                hit_row = max(free, key=rank, default=None)
+                if hit_row is not None and prefix[hit_row] >= self._block_size:
+                    taken.add(hit_row)
+                    predicted.append((lane, request, "hit", hit_row, 0))
+                    continue
+                others = [row for row in rows if row not in free]
+                wait_row = max(others, key=rank, default=None)
+                if wait_row is not None and prefix[wait_row] >= self._block_size:
+                    predicted.append(
+                        (lane, request, "avoidable", wait_row, prefix[wait_row])
+                    )
+                else:
+                    predicted.append((lane, request, "miss", -1, 0))
+        longest_miss = max(
+            (r.num_prompt_tokens for _, r, kind, _, _ in predicted if kind == "miss"),
+            default=0,
+        )
+        left = self._decode_left_by_row(predicted)
+        held: list[set[str]] = [set() for _ in self.lanes]
+        waited: set[int] = set()  # rows a held request waits for
+        for lane, request, kind, row, prefix in predicted:
+            req_id = request.request_id
+            hold = kind == "avoidable" and request.num_prompt_tokens > longest_miss
+            # The row frees only once its request has decoded its answer.
+            too_long = hold and left.get(row, 0) * PREFIX_HOLD_TOKENS_PER_STEP >= prefix
+            hold = hold and not too_long
+            # One request waits per row (the first in the lane's queue): a
+            # second one would wait a whole turn of the row more (a mesh step
+            # each, ~50 s with a miss anywhere). It prefills now instead, on
+            # an empty row (``_overwrite_rank``): a second copy of the prefix.
+            queued = hold and row in waited
+            hold = hold and not queued
+            if hold and req_id not in self._hold_expired:
+                since = self._hold_since.setdefault(req_id, now)
+                if since == now:
+                    logger.debug(
+                        "Prefix hold %s: waits for row %d (%d prompt tokens,"
+                        " the step's longest miss %d)",
+                        req_id,
+                        row,
+                        request.num_prompt_tokens,
+                        longest_miss,
+                    )
+                if now - since < PREFIX_HOLD_MAX_S:
+                    held[lane].add(req_id)
+                    waited.add(row)
+                    continue
+                self._hold_expired.add(req_id)
+                logger.debug("Prefix hold %s: released, timed out", req_id)
+            elif req_id in self._hold_since:
+                reason = (
+                    "its row is free"
+                    if kind == "hit"
+                    else f"another request already waits for row {row}"
+                    if queued
+                    else f"row {row}'s request has {left.get(row, 0)} tokens left"
+                    if too_long
+                    else "rides along with a longer miss"
+                    if kind == "avoidable"
+                    else "no row holds its prefix any more"
+                )
+                logger.debug("Prefix hold %s: released, %s", req_id, reason)
+            self._hold_since.pop(req_id, None)
+        waiting = {r.request_id for _, r, _, _, _ in predicted}
+        self._hold_since = {k: v for k, v in self._hold_since.items() if k in waiting}
+        self._hold_expired &= waiting
+        for sched, ids in zip(self.lanes, held, strict=True):
+            sched.set_held(ids)
+
+    def _decode_left_by_row(self, predicted) -> dict[int, int]:
+        """{row: tokens its request has left to decode before the row frees}:
+        the running request on a busy row (``max_tokens`` minus its output so
+        far), or for a row reserved for a waiting request, all of that one's
+        ``max_tokens``. A request without ``max_tokens`` counts 0."""
+
+        def left(request) -> int:
+            max_tokens = getattr(request, "max_tokens", None)
+            if max_tokens is None:
+                return 0
+            return max(0, max_tokens - (getattr(request, "num_output_tokens", 0) or 0))
+
+        out: dict[int, int] = {}
+        for sched in self.lanes:
+            for request in [*sched.running, *getattr(sched, "hidden_decodes", ())]:
+                row = self._req_to_row.get(getattr(request, "request_id", None))
+                if row is not None:
+                    out[row] = left(request)
+        waiting = {r.request_id: r for _, r, _, _, _ in predicted}
+        for req_id, row in self._affine_rows.items():
+            if row not in out and req_id in waiting:
+                out[row] = left(waiting[req_id])
+        return out
 
     def _least_loaded_lane(self) -> int:
         """The least-loaded lane.
@@ -561,7 +798,7 @@ class TTLaneCoordinator(SchedulerInterface):
         base scheduler won't revisit and promote them - decode intent hides
         that queue.
         """
-        has_waiting = bool(sched.waiting) or bool(sched.skipped_waiting)
+        has_waiting = sched.has_admissible_waiting()
         has_running = bool(sched.running)
         has_partial_prefill = any(r.is_prefill_chunk for r in sched.running)
         has_capacity = len(sched.running) < self._per_lane_max
@@ -661,13 +898,17 @@ class TTLaneCoordinator(SchedulerInterface):
         free, so a request without a hit there does not prefill over the KV
         that request was routed for.
         """
-        held = self._held_rows(lane)
-        held.update(row for row, _ in self._claimed_rows.values())
+        running = self._held_rows(lane)
+        claimed = {row for row, _ in self._claimed_rows.values()}
+        held = running | claimed
         first = lane * self._per_lane_max
         free_rows = [
             row for row in range(first, first + self._per_lane_max) if row not in held
         ]
         if not free_rows:
+            logger.debug(
+                "Prefix lookup %s: lane %d has no free row", request.request_id, lane
+            )
             return 0
         tokens = request.all_token_ids
 
@@ -681,10 +922,49 @@ class TTLaneCoordinator(SchedulerInterface):
             if req_id != request.request_id
         }
         candidates = [row for row in free_rows if row not in reserved] or free_rows
-        row = max(candidates, key=held_prefix)  # ties: the lowest row
+        if any(held_prefix(row) >= self._block_size for row in candidates):
+            # Ties: a row with the prefix's snapshots, then the lowest row.
+            row = max(candidates, key=lambda r: (held_prefix(r), self._reuse_rank(r)))
+        else:
+            # No hit (vLLM's are whole blocks): the row cheapest to overwrite,
+            # not one holding a prefix another request may still reuse.
+            row = min(candidates, key=self._overwrite_rank)
         hit = held_prefix(row)
         self._claimed_rows[request.request_id] = (row, hit)
+        affine = self._affine_rows.get(request.request_id)
+        note = ""
+        if affine is not None and affine != row:
+            why = (
+                "busy"
+                if affine in running
+                else "claimed by another request"
+                if affine in claimed
+                else "passed over"
+            )
+            note = f", routed for row {affine} ({held_prefix(affine)} tokens): {why}"
+        logger.debug(
+            "Prefix lookup %s: lane %d, row %d, hit %d%s",
+            request.request_id,
+            lane,
+            row,
+            hit,
+            note,
+        )
         return hit
+
+    def _touch_row(self, row: int) -> None:
+        self._row_tick += 1
+        self._row_used[row] = self._row_tick
+
+    def _reuse_rank(self, row: int) -> int:
+        """1 for a row a slot prefill filled (it holds the prefix's snapshots),
+        0 for one a row split filled: preferred among equally long prefixes."""
+        return int(row not in self._split_rows)
+
+    def _overwrite_rank(self, row: int) -> tuple[int, int]:
+        """How cheap the row's KV is to overwrite (lower: cheaper): an empty
+        row (no prompt recorded) first, then the least recently used."""
+        return (int(row in self._row_kv), self._row_used.get(row, 0))
 
     def _record_row_kv(
         self, lane_outputs: list[SchedulerOutput]
@@ -721,6 +1001,8 @@ class TTLaneCoordinator(SchedulerInterface):
                 start = end - num_tokens
                 self._row_kv[row] = (tokens, min(start, request.num_prompt_tokens))
                 self._row_step[row] = self._prefill_step
+                self._split_rows.discard(row)  # a row split marks it again
+                self._touch_row(row)
                 after[row] = (tokens, min(end, request.num_prompt_tokens))
         return after
 
@@ -750,6 +1032,7 @@ class TTLaneCoordinator(SchedulerInterface):
         for row in forgotten:
             del self._row_kv[row]
             self._row_step.pop(row, None)
+        self._split_rows |= set(state.row_kv_after)  # the split request's row
         self._affine_rows = {
             req_id: row
             for req_id, row in self._affine_rows.items()
@@ -794,7 +1077,12 @@ class TTLaneCoordinator(SchedulerInterface):
             for other, (row, _) in self._claimed_rows.items()
             if other != req_id and row // self._per_lane_max == lane
         }
-        local_slot = next((s for s in free_slots if s not in claimed), None)
+        unclaimed = [s for s in free_slots if s not in claimed]
+        local_slot = min(
+            unclaimed,
+            key=lambda s: self._overwrite_rank(lane * self._per_lane_max + s),
+            default=None,
+        )
         if local_slot is None:
             raise RuntimeError(
                 f"lane {lane} has no unclaimed free row for request {req_id!r}: "
@@ -914,6 +1202,7 @@ class TTLaneCoordinator(SchedulerInterface):
         # Claims last one step: a request looked up but not scheduled looks
         # itself up again, against the rows as they are then.
         self._claimed_rows = {}
+        self._update_holds()
         forced_mode = self._negotiate_forced_mode()
         lane_outputs = self._schedule_all_lanes(forced_mode)
         merged = merge_lane_scheduler_outputs(lane_outputs)
@@ -1128,6 +1417,7 @@ class TTLaneCoordinator(SchedulerInterface):
             # until a prefill records it again.
             self._row_kv.clear()
             self._row_step.clear()
+            self._split_rows.clear()
             self._affine_rows.clear()
         return all(results)
 
