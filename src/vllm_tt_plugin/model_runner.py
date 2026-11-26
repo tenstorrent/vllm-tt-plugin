@@ -1867,6 +1867,11 @@ class TTModelRunner:
         ):
             kwargs["occupied_slots"] = list(model_input.prefill_occupied_slots)
 
+        if getattr(self, "exposes_row_split_decision", False):
+            # ``row_split_prefilled`` must describe this prefill only: cleared
+            # here, so a stale decision can never outlive its call, even for a
+            # model that sets it only on a row split or a prefill that raises.
+            self.model.row_split_prefilled = False
         if self.request_specific_rope:
             tt_out, rope_deltas = self.model.prefill_forward(**kwargs)
             # Store rope_deltas for each prefilled request

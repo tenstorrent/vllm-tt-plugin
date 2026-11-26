@@ -91,9 +91,9 @@ class _LaneStepState:
     # (``_row_kv`` entries), committed by ``update_from_output`` only: a step
     # that never comes back advertises nothing it did not write.
     row_kv_after: dict[int, tuple[list[int], int]] = field(default_factory=dict)
-    # The rows' records as this prefill step was scheduled, before it recorded
-    # its own: a row split forgets those still unchanged when it comes back.
-    row_kv_before: dict[int, tuple[list[int], int]] = field(default_factory=dict)
+    # This prefill step's number (``TTLaneCoordinator._prefill_step``): a row
+    # split forgets every other row a step numbered before it wrote.
+    prefill_step: int = 0
 
 
 # The coordinator stashes per-step lane state on the engine-facing
@@ -394,6 +394,14 @@ class TTLaneCoordinator(SchedulerInterface):
         # kept for it until it gets a row.
         self._row_local_kv_cache = uses_tt_row_local_kv_cache(vllm_config)
         self._row_kv: dict[int, tuple[list[int], int]] = {}
+        # Prefill steps are numbered as they are scheduled; each row records the
+        # number of the step whose prefill wrote its KV (a commit, which only
+        # extends that prefill's record, keeps it). Under async scheduling a
+        # row split's output can come back after later steps were scheduled:
+        # the number tells their prefills (they ran after the split) from the
+        # earlier ones the split overwrote, whatever was committed since.
+        self._prefill_step = 0
+        self._row_step: dict[int, int] = {}
         self._claimed_rows: dict[str, tuple[int, int]] = {}
         self._affine_rows: dict[str, int] = {}
         if self._row_local_kv_cache:
@@ -661,6 +669,7 @@ class TTLaneCoordinator(SchedulerInterface):
         next step is scheduled before that, so it may not hit them yet.
         """
         after: dict[int, tuple[list[int], int]] = {}
+        self._prefill_step += 1
         for sched, lane_output in zip(self.lanes, lane_outputs, strict=True):
             for req_id, num_tokens in lane_output.num_scheduled_tokens.items():
                 request = sched.requests.get(req_id)
@@ -675,6 +684,7 @@ class TTLaneCoordinator(SchedulerInterface):
                 end = request.num_computed_tokens
                 start = end - num_tokens
                 self._row_kv[row] = (tokens, min(start, request.num_prompt_tokens))
+                self._row_step[row] = self._prefill_step
                 after[row] = (tokens, min(end, request.num_prompt_tokens))
         return after
 
@@ -690,17 +700,20 @@ class TTLaneCoordinator(SchedulerInterface):
     def _forget_overwritten_rows(self, state: _LaneStepState) -> None:
         """The step was a row-split prefill: the model ran its one request on
         every lane row, overwriting every row's KV, so only that request's row
-        holds a prompt now. Forget every other row's record, unless a step
-        scheduled after this one has recorded the row since (its prefill ran
-        after the split), and the affinity reservations of the rows forgotten:
-        a request routed there would only find a miss."""
+        holds a prompt now. Forget every other row a step scheduled before this
+        one wrote (committed since or not: its prefill ran before the split),
+        keeping those a later step has prefilled since (they ran after it), and
+        the affinity reservations of the rows forgotten: a request routed there
+        would only find a miss."""
         forgotten = {
             row
-            for row, record in state.row_kv_before.items()
-            if row not in state.row_kv_after and self._row_kv.get(row) is record
+            for row in self._row_kv
+            if row not in state.row_kv_after
+            and self._row_step.get(row, 0) < state.prefill_step
         }
         for row in forgotten:
             del self._row_kv[row]
+            self._row_step.pop(row, None)
         self._affine_rows = {
             req_id: row
             for req_id, row in self._affine_rows.items()
@@ -907,17 +920,17 @@ class TTLaneCoordinator(SchedulerInterface):
 
         is_decode = forced_mode == TTSchedulingMode.DECODE_ONLY
         plan = self._build_step_plan(lane_outputs, merged, is_decode)
-        row_kv_after, row_kv_before = {}, {}
+        row_kv_after, prefill_step = {}, 0
         if self._row_local_kv_cache and not is_decode:
-            row_kv_before = dict(self._row_kv)
             row_kv_after = self._record_row_kv(lane_outputs)
+            prefill_step = self._prefill_step
         _set_tt_step_state(
             merged,
             _LaneStepState(
                 lane_outputs=lane_outputs,
                 plan=plan,
                 row_kv_after=row_kv_after,
-                row_kv_before=row_kv_before,
+                prefill_step=prefill_step,
             ),
         )
         return merged
@@ -1078,6 +1091,7 @@ class TTLaneCoordinator(SchedulerInterface):
             # vLLM no longer holds those blocks; nothing may hit the rows' KV
             # until a prefill records it again.
             self._row_kv.clear()
+            self._row_step.clear()
             self._affine_rows.clear()
         return all(results)
 

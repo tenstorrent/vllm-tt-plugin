@@ -100,6 +100,8 @@ def _make_coordinator(lanes, *, per_lane_max=32, log_stats=False):
     # Prefix caching per row is off unless a test turns it on.
     coordinator._row_local_kv_cache = False
     coordinator._row_kv = {}
+    coordinator._prefill_step = 0
+    coordinator._row_step = {}
     coordinator._claimed_rows = {}
     coordinator._affine_rows = {}
     return coordinator
@@ -1179,14 +1181,13 @@ def _row_split_step(split_after_another_step=False):
     out = _scheduled_output(["lone"])
     out.num_scheduled_tokens = {"lone": 4096}
     merged = SchedulerOutput.make_empty()
-    before = dict(coordinator._row_kv)
     _set_tt_step_state(
         merged,
         _LaneStepState(
             lane_outputs=[out],
             plan=None,
             row_kv_after=coordinator._record_row_kv([out]),
-            row_kv_before=before,
+            prefill_step=coordinator._prefill_step,
         ),
     )
     return coordinator, lone, merged
@@ -1208,6 +1209,24 @@ def test_a_row_split_leaves_only_the_split_requests_row():
     assert coordinator._prefix_hit_limit(0, _request("old", PREFIX + [1])) == 0
 
 
+def test_a_claim_made_while_a_row_split_runs_does_not_outlive_it():
+    """Async scheduling: a request looked up while the split is still on the
+    device claims row 0's pre-split hit (the record is only forgotten when the
+    split's output comes back). Claims last one step, so once the split is
+    back the next step drops it, and a new lookup finds no hit on row 0. (The
+    model checks a hit against its own record of the chip's KV, which it
+    clears before the split runs, so a prefill scheduled in that window
+    recomputes rather than trusting the claim.)"""
+    coordinator, lone, merged = _row_split_step()
+    assert coordinator._prefix_hit_limit(0, _request("early", PREFIX + [1])) == 512
+
+    coordinator.update_from_output(merged, _runner_output(row_split=True))
+    coordinator.schedule()
+
+    assert coordinator._claimed_rows == {}
+    assert coordinator._prefix_hit_limit(0, _request("late", PREFIX + [1])) == 0
+
+
 def test_a_slot_prefill_keeps_the_other_rows():
     coordinator, lone, merged = _row_split_step()
 
@@ -1226,10 +1245,55 @@ def test_a_row_split_keeps_a_row_a_later_step_prefilled():
     coordinator, lone, merged = _row_split_step()
     later = ([9] * 300, 0)
     coordinator._row_kv[2] = later
+    coordinator._row_step[2] = coordinator._prefill_step + 1  # scheduled after
 
     coordinator.update_from_output(merged, _runner_output(row_split=True))
 
     assert coordinator._row_kv == {1: (lone, 4096), 2: later}
+
+
+def test_a_row_split_forgets_a_row_an_earlier_step_committed_since():
+    """Async scheduling: a step scheduled before the split prefilled row 0 and
+    its output came back (committing a new record for row 0) before the
+    split's did. That prefill ran before the split, which overwrote it: the
+    row is forgotten although its record changed since the split was
+    scheduled."""
+    coordinator, lone, merged = _row_split_step()
+    coordinator._row_step[0] = coordinator._prefill_step - 1  # scheduled before
+    coordinator._row_kv[0] = (PREFIX, 1024)  # its commit, after the split's
+
+    coordinator.update_from_output(merged, _runner_output(row_split=True))
+
+    assert coordinator._row_kv == {1: (lone, 4096)}
+
+
+def test_a_row_split_of_an_intermediate_chunk_keeps_its_row():
+    """A row split that prefilled only a chunk of ``lone`` (1024 of its 4096
+    tokens): every other row is still forgotten, and ``lone``'s row keeps the
+    chunk it wrote, for the next chunk to continue from."""
+    lane = FakeLane()
+    coordinator = _row_local_coordinator([lane], per_lane_max=4)
+    coordinator.make_stats = lambda: None
+    coordinator._row_kv = {0: (PREFIX, 512), 2: ([5] * 300, 256)}
+    lone = [7] * 4096
+    lane.requests = {"lone": _request("lone", lone, num_computed=1024)}
+    coordinator._req_to_row = {"lone": 1}
+    out = _scheduled_output(["lone"])
+    out.num_scheduled_tokens = {"lone": 1024}
+    merged = SchedulerOutput.make_empty()
+    _set_tt_step_state(
+        merged,
+        _LaneStepState(
+            lane_outputs=[out],
+            plan=None,
+            row_kv_after=coordinator._record_row_kv([out]),
+            prefill_step=coordinator._prefill_step,
+        ),
+    )
+
+    coordinator.update_from_output(merged, _runner_output(row_split=True))
+
+    assert coordinator._row_kv == {1: (lone, 1024)}
 
 
 def test_the_row_split_mark_is_on_a_copy():
