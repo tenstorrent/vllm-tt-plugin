@@ -64,7 +64,13 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
   (blocks of up to 4) and add `--speculative-config '{"method": "custom_class",
   "model": "vllm_tt_plugin.model_owned_drafter", "num_speculative_tokens": K}'`.
   A block takes rows of the 8-row pass, so drafts are verified only while fewer
-  than 8 requests decode.
+  than 8 requests decode. The adapter deals the free rows itself, to the
+  requests with the fewest tokens so far (`HY4_VLLM_BLOCK_RULE=young`, the
+  default) or equally (`equal`); it does not use `SpecPlan.k_by_rows`.
+- `TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm_topup:HYV4EngineTopUp"`
+  selects the adapter that also reuses the lower half of a stored
+  conversation's last frame (a pool copy instead of a prefill pass); vLLM's
+  `cached_tokens` does not count those tokens.
 - Stop with one SIGTERM and wait: the engine process releases the model's traces
   and closes the mesh.
 
@@ -74,4 +80,9 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
 - Two running requests that share a full frame decode in separate passes of a
   step (the decode step takes a frame in one row's table only).
 - A prompt that continues a stored conversation is prefilled again from the last
-  full frame (8,192 positions), not from where the stored conversation ended.
+  full frame (8,192 positions), or from its middle with the top-up adapter, not
+  from where the stored conversation ended.
+- A request needs one of the 8 running slots before its first prefill chunk:
+  nothing is prefilled ahead for a queued request.
+- The adapter is not told a request's output limit, so the free rows cannot go
+  to the shortest requests.
