@@ -60,6 +60,31 @@ SEED_NONE_SENTINEL = -1
 LOGPROBS_NONE_SENTINEL = -2
 
 
+def decode_output_budgets(
+    runner: "TTModelRunner", req_ids_by_row: Sequence[str | None], rows: int
+) -> torch.Tensor | None:
+    """Per decode row, the output tokens its request may still produce.
+
+    For a model declaring ``model_capabilities["decode_output_budgets"]``: an
+    int32 ``[rows]`` tensor, row i's ``max_tokens`` minus its request's output
+    so far, read from the host state the step's tokens and positions are built
+    from. -1 on a row past ``req_ids_by_row``, on a row whose entry is
+    ``None``, and for a request without a limit. ``None`` without the
+    declaration, so a model that does not ask never sees the keyword.
+    """
+    if not getattr(runner, "decode_output_budgets", False):
+        return None
+    budgets = torch.full((rows,), -1, dtype=torch.int32)
+    for row, req_id in enumerate(req_ids_by_row):
+        req_state = runner.requests.get(req_id) if req_id is not None else None
+        params = getattr(req_state, "sampling_params", None)
+        max_tokens = getattr(params, "max_tokens", None)
+        if max_tokens is None:
+            continue
+        budgets[row] = max(int(max_tokens) - len(req_state.output_token_ids), 0)
+    return budgets
+
+
 def prefill_next_token_ids(
     token_ids: torch.Tensor,
     rows: Sequence[int] | np.ndarray,
@@ -1596,6 +1621,18 @@ class TTLaneInputBatch(InputBatch):
             # what the speculative tail reads rows through.
             row_req_ids=row_req_ids,
             live_rows=tuple(scheduled_rows),
+            # By slot, for the rows the step sends live (``input_positions``
+            # marks every other slot inactive, and its budget says so too).
+            output_budgets=decode_output_budgets(
+                runner,
+                [
+                    lane_batch.req_ids[row] if live else None
+                    for row, live in enumerate(
+                        (input_positions.reshape(total, -1)[:, 0] >= 0).tolist()
+                    )
+                ],
+                total,
+            ),
             num_valid_drafts=spec.num_valid_drafts,
             accepted_counts=spec.accepted_counts,
             draft_token_ids=spec.draft_token_ids,

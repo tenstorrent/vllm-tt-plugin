@@ -115,6 +115,7 @@ request-specific RoPE.
 | `slot_remap` | When present, destination slot `i` reads previous slot `slot_remap[i]`. Supplied for both host and device sampling. See [state ownership](MODEL_LIFECYCLE.md#request-state). |
 | `sampling_params` | Supplied for immediate device sampling; absent for host sampling and deferred grammar sampling. |
 | `prompt_tokens`, `output_tokens` | Supplied together when device sampling needs token history for penalties. Histories use `-1` padding. |
+| `output_budgets` | Only for a model declaring `decode_output_budgets` ([MODEL_CAPABILITIES.md](MODEL_CAPABILITIES.md)): int32 tensor `[B]`, the output tokens each row's request may still produce, -1 on an inactive row and for a request without a limit. |
 
 The [decode reload contract](DECODE_RELOAD_CONTRACT.md) specifies
 `decode_input_update_contract`, `reload_inputs`, `reload_page_table`,

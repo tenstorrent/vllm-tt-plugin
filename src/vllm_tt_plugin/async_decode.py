@@ -1499,6 +1499,11 @@ class TTAsyncDecodeController:
         # kwarg.
         if model_input.block_tables_per_layer is not None:
             kwargs["page_tables_per_layer"] = model_input.block_tables_per_layer
+        # Only for a model declaring ``decode_output_budgets``; an ordinary
+        # decode and a verify carry it alike.
+        output_budgets = getattr(model_input, "output_budgets", None)
+        if output_budgets is not None:
+            kwargs["output_budgets"] = output_budgets
         device_sampling_params = None
         # Speculative side tensors, sent only on a speculating decode step so a
         # model that never speculates keeps its present call shape. A verify

@@ -39,6 +39,7 @@ from vllm_tt_plugin.config import (
     store_tt_supports_device_grammar,
     tt_requests_cannot_resume,
     uses_tt_lane_coordinator,
+    validate_and_store_tt_decode_output_budgets,
     validate_and_store_tt_supports_prefill_next_token_ids,
     validate_and_store_tt_supports_stage_inputs,
     validate_tt_kv_transfer_config,
@@ -2323,6 +2324,9 @@ class TTPlatform(Platform):
             supports_device_grammar,
         )
         validate_and_store_tt_supports_prefill_next_token_ids(
+            vllm_config, model_capabilities, model_class
+        )
+        validate_and_store_tt_decode_output_budgets(
             vllm_config, model_capabilities, model_class
         )
         if is_diffusion_gemma and not is_block_output_model:

@@ -842,6 +842,53 @@ def test_the_side_tensors_reach_the_model_s_decode_forward():
     assert torch.equal(calls[0]["accepted_counts"], model_input.accepted_counts)
 
 
+def test_a_declaring_model_gets_each_row_s_remaining_output_tokens():
+    """``decode_output_budgets``: ``max_tokens`` minus the output so far, per row.
+
+    A verify and an ordinary decode carry ``output_budgets`` alike: int32
+    ``[B]``, -1 on a padding row and for a request without a limit. A model
+    that does not declare it keeps its call shape.
+    """
+    calls = []
+
+    class Model:
+        decode_input_update_contract = 1
+        model_capabilities = {"supports_async_decode": False}
+
+        def decode_forward(self, **kwargs):
+            calls.append(kwargs)
+            if "spec_mode" not in kwargs:
+                return torch.zeros((MAX_NUM_REQS, 1))
+            return VerifyOutput(
+                spec_mode=kwargs["spec_mode"],
+                argmax_ids=torch.zeros(kwargs["tokens"].shape, dtype=torch.int32),
+            )
+
+    batch = _batch()
+    requests = {r: _add_decoding_request(batch, r) for r in ("a", "b", "c")}
+    requests["a"].sampling_params.max_tokens = OUTPUT_LEN + 40
+    requests["b"].sampling_params.max_tokens = OUTPUT_LEN  # spent: nothing left
+    requests["c"].sampling_params.max_tokens = None
+    expected = [40, 0, -1] + [-1] * (MAX_NUM_REQS - 3)
+
+    runner = _fake_runner(batch, requests)
+    _submit(runner, Model(), _decode(runner, "a", "b", "c"))
+    assert "output_budgets" not in calls[-1]
+
+    runner.decode_output_budgets = True
+    verify = _decode(runner, "a", "b", "c", drafts=_drafts(a=[11, 12, 13]))
+    _submit(runner, Model(), verify)
+    assert calls[-1]["spec_mode"] is not None
+    assert calls[-1]["output_budgets"].dtype == torch.int32
+    assert calls[-1]["output_budgets"].tolist() == expected
+
+    plain = _fake_runner(batch, requests, num_speculative_tokens=0)
+    plain.decode_output_budgets = True
+    _submit(plain, Model(), _decode(plain, "a", "b", "c"))
+    assert "spec_mode" not in calls[-1]
+    assert calls[-1]["output_budgets"].tolist() == expected
+
+
 def test_a_non_speculating_decode_sends_no_side_tensors():
     """A model that never speculates keeps the call shape it has today."""
     calls = []
