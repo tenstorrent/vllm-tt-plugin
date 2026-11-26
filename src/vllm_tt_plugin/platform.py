@@ -1719,6 +1719,20 @@ def register_tt_models(register_test_models=False) -> None:
     for arch in ("TTGlm5NextForConditionalGeneration", "TTGlm5NextForCausalLM"):
         _register_model_if_missing(ModelRegistry, arch, _glm53_target)
 
+    # Hy4-preview (tt-metal models/experimental/hy4_preview): the prefill
+    # stack, the paged pool and the fused decode model on the 32 chips of a
+    # Blackhole Galaxy. The adapter takes vLLM's KV blocks as its pool frames,
+    # so it is launched with --block-size 8192 and
+    # tt.prefill_chunk_alignment 4096. vLLM registers the checkpoint's bare
+    # HYV4ForCausalLM itself (its own hy_v4 config and model), so the
+    # TT-prefixed name is the one that selects the tt-metal adapter.
+    _register_model_if_missing(
+        ModelRegistry,
+        "TTHYV4ForCausalLM",
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine:"
+        "HYV4EngineForCausalLM",
+    )
+
     # DiffusionGemma registers above the builtin-map switch: one complete
     # 256-token canvas per model step. Upstream owns the bare
     # DiffusionGemmaForBlockDiffusion registration; the plugin registers the
