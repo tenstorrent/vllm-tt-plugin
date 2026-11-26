@@ -24,7 +24,8 @@ tool-call parser; the plugin registers the adapter under `TTHYV4ForCausalLM`.
 The adapter declares `supports_chunked_prefill`, `supports_prefix_caching`,
 `prefill_next_token_ids`, `supports_sample_on_device` with `max_device_top_k=1`
 (the device's choice is argmax), `supports_spec_decode` with `device_propose`,
-and no `supports_async_decode`: scheduling is synchronous.
+`decode_output_budgets`, and no `supports_async_decode`: scheduling is
+synchronous.
 
 The block pool is sized before the model exists, so the pool's frame count is a
 launch setting: `HY4_VLLM_POOL_FRAMES`. `get_max_tokens_all_users` returns
@@ -64,9 +65,13 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
   (blocks of up to 4) and add `--speculative-config '{"method": "custom_class",
   "model": "vllm_tt_plugin.model_owned_drafter", "num_speculative_tokens": K}'`.
   A block takes rows of the 8-row pass, so drafts are verified only while fewer
-  than 8 requests decode. The adapter deals the free rows itself, to the
-  requests with the fewest tokens so far (`HY4_VLLM_BLOCK_RULE=young`, the
-  default) or equally (`equal`); it does not use `SpecPlan.k_by_rows`.
+  than 8 requests decode. The adapter deals the free rows itself and does
+  not use `SpecPlan.k_by_rows`: it declares `decode_output_budgets` and gives
+  the rows to the requests with the smallest output limit
+  (`HY4_VLLM_BLOCK_RULE=short`, what `auto`, the default, selects when the
+  budgets arrive), to those with the fewest tokens so far (`young`), or
+  equally (`equal`). No block is wider than the tokens its request may still
+  take.
 - `TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm_topup:HYV4EngineTopUp"`
   selects the adapter that also reuses the lower half of a stored
   conversation's last frame (a pool copy instead of a prefill pass); vLLM's
@@ -84,5 +89,3 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
   from where the stored conversation ended.
 - A request needs one of the 8 running slots before its first prefill chunk:
   nothing is prefilled ahead for a queued request.
-- The adapter is not told a request's output limit, so the free rows cannot go
-  to the shortest requests.
