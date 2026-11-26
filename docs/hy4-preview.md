@@ -1,0 +1,77 @@
+# Hy4-preview on a Blackhole Galaxy
+
+`tencent/Hy4-preview` (architecture `HYV4ForCausalLM`) is served by the tt-metal adapter
+`models.experimental.hy4_preview.fused.serve.generator_vllm_engine:HYV4EngineForCausalLM`
+on the 32 chips of one Blackhole Galaxy: a prefill stack that writes up to 4,096
+prompt tokens of one request per pass, a pool of KV frames of 8,192 positions, and
+a fused decode step of 8 rows that reads and appends pool frames through per-row
+frame tables. The adapter runs without prefill-decode disaggregation: both paths
+are resident on the one mesh, and a step is either prefill or decode.
+
+vLLM 0.33 carries the checkpoint's `hy_v4` config, its reasoning parser and its
+tool-call parser; the plugin registers the adapter under `TTHYV4ForCausalLM`.
+
+## What the adapter takes from vLLM
+
+| vLLM | adapter |
+|---|---|
+| a KV block | a pool frame: `--block-size 8192`; block id = frame id, the request's page-table row is its frame list |
+| prefix caching | full frames are shared read-only between requests; a prefill starts at a multiple of 8,192 |
+| chunked prefill | one pass of the prefill stack per step: `--max-num-batched-tokens 4096`, `tt.prefill_chunk_alignment 4096` |
+| decode interleave | `tt.decode_interleave_prefill_steps` / `tt.decode_interleave_decode_steps`: decode steps between prefill passes |
+| speculative decoding | verify blocks: `custom_class` with the model-owned drafter, the `fused_sample` accept mode |
+
+The adapter declares `supports_chunked_prefill`, `supports_prefix_caching`,
+`prefill_next_token_ids`, `supports_sample_on_device` with `max_device_top_k=1`
+(the device's choice is argmax), `supports_spec_decode` with `device_propose`,
+and no `supports_async_decode`: scheduling is synchronous.
+
+The block pool is sized before the model exists, so the pool's frame count is a
+launch setting: `HY4_VLLM_POOL_FRAMES`. `get_max_tokens_all_users` returns
+`(frames - max_num_seqs) * 8192`, which with the plugin's one-block headroom per
+sequence makes the block ids exactly the pool's frames.
+
+## Launch
+
+Run from the paired tt-metal checkout (the adapter's kernels resolve against the
+working directory). tt-metal's `fused/serve/serve_vllm.sh` is this command with
+the Galaxy lock and a clean stop around it:
+
+```bash
+export VLLM_PLUGINS=tt,tt_model_registry MESH_DEVICE="(8,4)"
+export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 VLLM_ENGINE_READY_TIMEOUT_S=3600
+export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=900   # the engine releases the model and closes the mesh
+export HY4_ROPE_PAIRING=interleaved HY4_VLLM_POOL_FRAMES=325
+export HY4_VLLM_MODEL_ARGS='{"layers": 78, "check_every": 512, "shared_layers": [1, 2, ..., 56]}'
+vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
+  --max-num-seqs 8 --max-model-len 786432 --block-size 8192 \
+  --enable-chunked-prefill --max-num-batched-tokens 4096 --enable-prefix-caching \
+  --reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice \
+  --override-generation-config '{"temperature": 0.0, "max_new_tokens": null}' \
+  --additional-config '{"tt": {"trace_mode": "decode_only", "trace_region_size": 268435456,
+      "l1_small_size": 32768, "dispatch_core_axis": "col", "sample_on_device_mode": "all",
+      "prefill_chunk_alignment": 4096,
+      "decode_interleave_prefill_steps": 1, "decode_interleave_decode_steps": 4}}'
+```
+
+- The checkpoint's `generation_config.json` samples at temperature 0.9. The
+  device returns argmax ids; a request that is not greedy is host-sampled from the
+  pass's logits when the model is built with `"keep_logits": true` (one logits
+  read per step), and answered greedily otherwise.
+- The template's reasoning switch is `chat_template_kwargs: {"reasoning_effort":
+  "no_think"}`; vLLM's own `reasoning_effort` field does not accept that value.
+- Verify blocks: build the model with `"draft_steps": 0` (blocks of 2) to `2`
+  (blocks of up to 4) and add `--speculative-config '{"method": "custom_class",
+  "model": "vllm_tt_plugin.model_owned_drafter", "num_speculative_tokens": K}'`.
+  A block takes rows of the 8-row pass, so drafts are verified only while fewer
+  than 8 requests decode.
+- Stop with one SIGTERM and wait: the engine process releases the model's traces
+  and closes the mesh.
+
+## Limits
+
+- `--data-parallel-size 1` only; at most 8 running requests (`--max-num-seqs`).
+- Two running requests that share a full frame decode in separate passes of a
+  step (the decode step takes a frame in one row's table only).
+- A prompt that continues a stored conversation is prefilled again from the last
+  full frame (8,192 positions), not from where the stored conversation ended.

@@ -624,6 +624,9 @@ implementations. Current families:
   `TTDiffusionGemmaForCausalLM`)
 - DeepSeek V3 (`TTDeepseekV3ForCausalLM`)
 - GPT-OSS 20B / 120B (`TTGptOssForCausalLM`)
+- Hy4-preview on a Blackhole Galaxy (`TTHYV4ForCausalLM`); see
+  [Hy4-preview serving](docs/hy4-preview.md) for the launch settings its
+  adapter needs (`--block-size 8192`, `tt.prefill_chunk_alignment 4096`)
 
 Model availability, supported device shapes, max sequence limits, and required
 environment variables are documented in the corresponding tt-metal model demos.
