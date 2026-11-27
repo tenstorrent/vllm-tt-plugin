@@ -25,6 +25,7 @@ from vllm_tt_plugin.config import (
     validate_tt_lane_config,
 )
 from vllm_tt_plugin.logger import init_tt_logger
+from vllm_tt_plugin.spec_decode import check_speculative_config, model_owned_spec_tokens
 from vllm_tt_plugin.utils.dp_discovery import (
     StandardDPAssignmentT,
     run_standard_dp_visible_device_group_discovery,
@@ -834,9 +835,10 @@ class TTPlatform(Platform):
         cls._standard_dp_visible_device_groups = None
         cls._standard_dp_mesh_grids = {}
 
-        assert not vllm_config.speculative_config, (
-            "Speculative decoding is not yet supported for TT backend"
-        )
+        # Speculative decoding only with drafts the model makes itself (raises
+        # for any other method); the model and sampling checks follow below,
+        # once the model class and sample_on_device_mode are known.
+        model_owned_spec_tokens(vllm_config)
         assert (
             vllm_config.parallel_config.tensor_parallel_size == 1
             and vllm_config.parallel_config.pipeline_parallel_size == 1
@@ -972,6 +974,10 @@ class TTPlatform(Platform):
                 f"({model_class.__module__}) does not support on-device sampling. "
                 "Unset sample_on_device_mode or use a model that supports it."
             )
+
+        # Model-owned speculative decoding: the model must declare it, the device
+        # must sample, and async scheduling goes off (spec_decode.py).
+        check_speculative_config(vllm_config, model_class, sample_on_device_mode)
 
         # Model-gated async scheduling. Async overlap requires generators that
         # support split decode submission via `decode_forward(...,

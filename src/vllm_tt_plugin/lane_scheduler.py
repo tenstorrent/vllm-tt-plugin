@@ -50,6 +50,7 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.scheduler import TTScheduler, TTSchedulingMode
+from vllm_tt_plugin.spec_decode import merge_spec_decoding_stats
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -1116,6 +1117,16 @@ class TTLaneCoordinator(SchedulerInterface):
         kv_cache_usage = sum(
             sched.kv_cache_manager.usage for sched in self.lanes
         ) / len(self.lanes)
+        # Speculative decoding (model-owned drafts): each lane recorded its
+        # requests' drafts and accepted tokens per position; report the sum.
+        spec_decoding_stats = None
+        for sched in self.lanes:
+            take = getattr(sched, "take_spec_decoding_stats", None)
+            lane_spec = take() if take is not None else None
+            if lane_spec is not None:
+                spec_decoding_stats = merge_spec_decoding_stats(
+                    spec_decoding_stats, lane_spec
+                )
         return SchedulerStats(
             num_running_reqs=num_running,
             num_waiting_reqs=num_waiting,
@@ -1123,6 +1134,7 @@ class TTLaneCoordinator(SchedulerInterface):
             prefix_cache_stats=sum_prefix_cache_stats(
                 sched.kv_cache_manager.make_prefix_cache_stats() for sched in self.lanes
             ),
+            spec_decoding_stats=spec_decoding_stats,
         )
 
     def shutdown(self) -> None:

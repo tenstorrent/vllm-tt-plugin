@@ -12,6 +12,7 @@ from vllm_tt_plugin.config import (
     get_tt_max_batch_size,
 )
 from vllm_tt_plugin.logger import init_tt_logger
+from vllm_tt_plugin.spec_decode import model_owned_spec_tokens
 
 logger = init_tt_logger(__name__)
 
@@ -35,6 +36,13 @@ class TTModelLoader(BaseModelLoader):
         tt_data_parallel = get_tt_data_parallel_size(vllm_config)
         max_batch_size = get_tt_max_batch_size(vllm_config)
 
+        # Model-owned speculative decoding (spec_decode.py): the model loads its
+        # drafter and captures its verify steps for up to k drafts. Passed only
+        # when on, so models without the argument are unaffected.
+        spec_kwargs = {}
+        spec_tokens = model_owned_spec_tokens(vllm_config)
+        if spec_tokens:
+            spec_kwargs["spec_tokens"] = spec_tokens
         model = model_class.initialize_vllm_model(
             model_config.hf_config,
             device_config.device,
@@ -42,6 +50,7 @@ class TTModelLoader(BaseModelLoader):
             max_seq_len=model_config.max_model_len,
             tt_data_parallel=tt_data_parallel,
             optimizations=optimizations,
+            **spec_kwargs,
         )
         return model
 

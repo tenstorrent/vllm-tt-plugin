@@ -24,6 +24,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
+    DraftTokenIds,
     LogprobsLists,
     LogprobsTensors,
     ModelRunnerOutput,
@@ -68,6 +69,12 @@ from vllm_tt_plugin.model_input import (
     slice_tt_sampling_params,
 )
 from vllm_tt_plugin.platform import TTPlatform
+from vllm_tt_plugin.spec_decode import (
+    apply_emitted_tokens,
+    build_spec_runner_output,
+    draft_token_ids,
+    model_owned_spec_tokens,
+)
 from vllm_tt_plugin.structured_output import (
     has_structured_outputs,
     reorder_grammar_bitmask_for_tt_batch,
@@ -177,6 +184,11 @@ class TTModelRunner:
         )
         # Whether the model reports a prefill that overwrote every row's KV.
         self.exposes_row_split_decision = exposes_row_split_decision(model_class)
+        # Model-owned speculative decoding (spec_decode.py): up to this many
+        # drafts per request and step (0: off), and the last step's drafts
+        # for take_draft_token_ids.
+        self.model_owned_spec_tokens = model_owned_spec_tokens(vllm_config)
+        self._draft_token_ids: DraftTokenIds | None = None
 
         logger.info(
             "TTModelRunner: trace_mode=%s, "
@@ -1422,6 +1434,19 @@ class TTModelRunner:
 
         # Grammar is applied at sample time, so the forward builds without it.
         model_input = lane_batch.build_model_input(self, scheduler_output, None, plan)
+        if (
+            plan.is_decode
+            and self.model_owned_spec_tokens
+            and model_input.perform_device_sampling
+        ):
+            # Model-owned speculative step: the model verifies the drafts vLLM
+            # scheduled and returns each request's emitted tokens and next
+            # drafts. A step the device cannot sample (structured output,
+            # host-only parameters) takes the plain path below: one token per
+            # request, its scheduled drafts all rejected.
+            return self._execute_spec_lane_decode(
+                scheduler_output, model_input, scheduled_rows
+            )
         if plan.is_decode:
             # ``slot_grammar_bitmask`` reorders against the full decode capacity.
             lane_total = plan.capacity
@@ -1486,6 +1511,63 @@ class TTModelRunner:
             )
         )
         return None
+
+    def _execute_spec_lane_decode(
+        self,
+        scheduler_output: SchedulerOutput,
+        model_input: TTModelInput,
+        scheduled_rows: list[int],
+    ) -> None:
+        """One model-owned speculative decode step (spec_decode.py): every
+        slot's last token plus the drafts vLLM scheduled for its request, in
+        one ``spec_decode_forward``. The output (each request's emitted tokens)
+        is built at ``sample_tokens`` like every lane step's, and the drafts
+        wait there for ``take_draft_token_ids``."""
+        lane_batch = self.lane_batch
+        scheduled_spec = scheduler_output.scheduled_spec_decode_tokens or {}
+        capacity = len(model_input.input_positions)
+        spec_tokens: list[list[int]] = [[] for _ in range(capacity)]
+        for row in scheduled_rows:
+            spec_tokens[row] = list(scheduled_spec.get(lane_batch.req_ids[row], ()))
+        kwargs = self.async_decode.decode_kwargs(model_input)
+        enable_trace = self.trace_mode in ["all", "decode_only"]
+        emitted, drafts = self.model.spec_decode_forward(
+            **kwargs, spec_tokens=spec_tokens, enable_trace=enable_trace
+        )
+        req_ids = [lane_batch.req_ids[row] for row in scheduled_rows]
+        step_emitted = [list(emitted[row]) for row in scheduled_rows]
+        step_drafts = [list(drafts[row]) for row in scheduled_rows]
+        self._pending_samples.append(
+            partial(
+                self._finish_spec_lane,
+                req_ids=req_ids,
+                emitted=step_emitted,
+                drafts=step_drafts,
+            )
+        )
+        return None
+
+    def _finish_spec_lane(
+        self,
+        grammar_output: GrammarOutput | None,
+        *,
+        req_ids: list[str],
+        emitted: list[list[int]],
+        drafts: list[list[int]],
+    ) -> ModelRunnerOutput:
+        """The runner output of a speculative step: the emitted tokens applied
+        to the persistent batch and reported as sampled tokens (variable count
+        per request); the drafts kept for ``take_draft_token_ids``. No grammar
+        here: a structured-output step never takes the speculative path."""
+        apply_emitted_tokens(self, req_ids, emitted)
+        self._draft_token_ids = draft_token_ids(req_ids, drafts)
+        return build_spec_runner_output(req_ids, emitted)
+
+    def take_draft_token_ids(self) -> DraftTokenIds | None:
+        """The drafts of the last speculative step (vLLM schedules them as the
+        requests' speculative tokens next), once; None when there are none."""
+        drafts, self._draft_token_ids = self._draft_token_ids, None
+        return drafts
 
     def _finish_lane_sync(
         self,
