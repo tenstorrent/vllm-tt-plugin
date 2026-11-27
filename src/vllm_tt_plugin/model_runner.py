@@ -40,6 +40,7 @@ from vllm_tt_plugin.async_decode import (
 )
 from vllm_tt_plugin.capabilities import (
     accepts_prefill_occupied_slots,
+    exposes_row_split_decision,
     needs_request_rope_deltas,
     supports_topk_logprobs,
 )
@@ -57,7 +58,7 @@ from vllm_tt_plugin.input_batch import (
     build_cached_request_state,
     clone_torch_generator,
 )
-from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
+from vllm_tt_plugin.lane_scheduler import get_tt_step_plan, mark_row_split_prefill
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
@@ -174,6 +175,8 @@ class TTModelRunner:
         self.accepts_prefill_occupied_slots = accepts_prefill_occupied_slots(
             model_class
         )
+        # Whether the model reports a prefill that overwrote every row's KV.
+        self.exposes_row_split_decision = exposes_row_split_decision(model_class)
 
         logger.info(
             "TTModelRunner: trace_mode=%s, "
@@ -1445,10 +1448,14 @@ class TTModelRunner:
             tt_out = finalized.tt_out
             tt_log_probs = finalized.tt_log_probs
             is_decode = True
+            row_split = False
         else:
             # Prefill reorders against the per-lane request capacity.
             lane_total = lane_batch.max_num_reqs
             tt_out = self.submit_prefill(model_input, model_input.unpadded_batch_size)
+            row_split = self.exposes_row_split_decision and bool(
+                getattr(self.model, "row_split_prefilled", False)
+            )
             tt_log_probs = None
             assert isinstance(
                 model_input.tt_sampling_params.enable_log_probs, torch.Tensor
@@ -1475,6 +1482,7 @@ class TTModelRunner:
                 scheduled_rows=scheduled_rows,
                 is_decode=is_decode,
                 lane_total=lane_total,
+                row_split=row_split,
             )
         )
         return None
@@ -1489,8 +1497,11 @@ class TTModelRunner:
         scheduled_rows: list[int],
         is_decode: bool,
         lane_total: int,
+        row_split: bool = False,
     ) -> ModelRunnerOutput:
-        """Sample and build the runner output for a deferred lane forward."""
+        """Sample and build the runner output for a deferred lane forward,
+        marked for the scheduler when the prefill was a row split
+        (``mark_row_split_prefill``)."""
         model_input = self._apply_grammar_to_input(
             model_input, grammar_output, lane_total=lane_total
         )
@@ -1501,6 +1512,7 @@ class TTModelRunner:
         # the canonical merged output order.
         req_ids = [self.lane_batch.req_ids[row] for row in scheduled_rows]
 
+        output = None
         if not is_decode and model_input.prompt_lens is not None:
             lane_batch = self.lane_batch
             prompt_lens = np.asarray(model_input.prompt_lens)
@@ -1510,14 +1522,17 @@ class TTModelRunner:
             )
             intermediate_mask = prompt_lens < num_tokens
             if intermediate_mask.any():
-                return self._build_chunked_prefill_output(
+                output = self._build_chunked_prefill_output(
                     req_ids=req_ids,
                     sampled_token_ids=sampled,
                     logprobs=logprobs,
                     intermediate_mask=intermediate_mask,
                 )
-
-        return self.apply_and_build_runner_output(sampled, logprobs, req_ids=req_ids)
+        if output is None:
+            output = self.apply_and_build_runner_output(
+                sampled, logprobs, req_ids=req_ids
+            )
+        return mark_row_split_prefill(output) if row_split else output
 
     @torch.no_grad()
     def execute_model(
@@ -1852,6 +1867,11 @@ class TTModelRunner:
         ):
             kwargs["occupied_slots"] = list(model_input.prefill_occupied_slots)
 
+        if getattr(self, "exposes_row_split_decision", False):
+            # ``row_split_prefilled`` must describe this prefill only: cleared
+            # here, so a stale decision can never outlive its call, even for a
+            # model that sets it only on a row split or a prefill that raises.
+            self.model.row_split_prefilled = False
         if self.request_specific_rope:
             tt_out, rope_deltas = self.model.prefill_forward(**kwargs)
             # Store rope_deltas for each prefilled request

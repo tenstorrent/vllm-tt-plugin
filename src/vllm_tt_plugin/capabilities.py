@@ -24,6 +24,10 @@ SUPPORTS_TT_LANE_DP = "supports_tt_lane_dp"
 SUPPORTS_TOPK_LOGPROBS = "supports_topk_logprobs"
 SUPPORTS_MODEL_OWNED_ROPE_DELTAS = "supports_model_owned_rope_deltas"
 ACCEPTS_PREFILL_OCCUPIED_SLOTS = "accepts_prefill_occupied_slots"
+# After each ``prefill_forward`` the model's ``row_split_prefilled`` says
+# whether that prefill ran one request on every lane row, overwriting every
+# row's KV (see ``TTLaneCoordinator._forget_overwritten_rows``).
+EXPOSES_ROW_SPLIT_DECISION = "exposes_row_split_decision"
 # The model keeps each lane row's KV in a cache of its own rather than in the
 # lane's paged pool, so a prefix-cache hit is real only on the row that holds
 # those tokens (see ``TTLaneCoordinator._prefix_hit_limit``).
@@ -153,3 +157,10 @@ def accepts_prefill_occupied_slots(model_class) -> bool:
     whole device for a prefill while nothing else is in flight. Declared only:
     no legacy rule."""
     return bool(declared_capability(model_class, ACCEPTS_PREFILL_OCCUPIED_SLOTS))
+
+
+def exposes_row_split_decision(model_class) -> bool:
+    """Whether the model reports, after each ``prefill_forward``, if it took
+    the row split (``row_split_prefilled``): one request prefilled on every
+    lane row, which overwrites every row's KV. Declared only: no legacy rule."""
+    return bool(declared_capability(model_class, EXPOSES_ROW_SPLIT_DECISION))

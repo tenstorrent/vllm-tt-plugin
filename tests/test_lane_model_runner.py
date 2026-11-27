@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_tt_plugin.async_decode import (
     SubmittedStepContext,
@@ -22,7 +23,7 @@ from vllm_tt_plugin.async_decode import (
     TTFinalizedDecode,
 )
 from vllm_tt_plugin.input_batch import TTLaneInputBatch
-from vllm_tt_plugin.lane_scheduler import TTStepPlan
+from vllm_tt_plugin.lane_scheduler import TTStepPlan, is_row_split_prefill
 from vllm_tt_plugin.model_runner import TTModelRunner
 
 VOCAB = 8
@@ -318,6 +319,85 @@ def test_finish_lane_sync_suppresses_intermediate_prefill_output():
     assert output.sampled_token_ids == [[]]
 
 
+@pytest.mark.parametrize("row_split", [False, True])
+def test_finish_lane_sync_marks_a_row_split_prefill(row_split):
+    model_input = SimpleNamespace(prompt_lens=[3])
+    built = ModelRunnerOutput(req_ids=["request"], req_id_to_index={"request": 0})
+    runner = SimpleNamespace(
+        _apply_grammar_to_input=lambda model_input,
+        grammar_output,
+        *,
+        lane_total: model_input,
+        lane_batch=SimpleNamespace(
+            extract_output=lambda *args, **kwargs: (
+                torch.tensor([[42]], dtype=torch.int32),
+                None,
+            ),
+            req_ids={0: "request"},
+            num_tokens=[3],
+        ),
+        apply_and_build_runner_output=lambda sampled, logprobs, *, req_ids: built,
+    )
+
+    output = TTModelRunner._finish_lane_sync(
+        runner,
+        None,
+        tt_out=object(),
+        tt_log_probs=None,
+        model_input=model_input,
+        scheduled_rows=[0],
+        is_decode=False,
+        lane_total=1,
+        row_split=row_split,
+    )
+
+    assert is_row_split_prefill(output) is row_split
+    assert not is_row_split_prefill(built)
+    assert output.req_ids == ["request"]
+
+
+def test_finish_lane_sync_marks_an_intermediate_row_split_prefill():
+    """An intermediate chunk (prompt_lens < num_tokens) the model ran as a row
+    split is marked too: the split overwrote every row's KV whatever the chunk,
+    so the scheduler must forget the other rows (it keeps the split request's
+    partial record, ``test_a_row_split_of_an_intermediate_chunk_keeps_its_row``).
+    Not marking it would leave them advertising KV that is gone. (Flash-Next
+    declares no chunked prefill; this pins the behaviour for a model that
+    does.)"""
+    model_input = SimpleNamespace(prompt_lens=[3])
+    built = ModelRunnerOutput(req_ids=["request"], req_id_to_index={"request": 0})
+    runner = SimpleNamespace(
+        _apply_grammar_to_input=lambda model_input,
+        grammar_output,
+        *,
+        lane_total: model_input,
+        lane_batch=SimpleNamespace(
+            extract_output=lambda *args, **kwargs: (
+                torch.tensor([[42]], dtype=torch.int32),
+                None,
+            ),
+            req_ids={0: "request"},
+            num_tokens=[8],
+        ),
+        _build_chunked_prefill_output=lambda **kwargs: built,
+    )
+
+    output = TTModelRunner._finish_lane_sync(
+        runner,
+        None,
+        tt_out=object(),
+        tt_log_probs=None,
+        model_input=model_input,
+        scheduled_rows=[0],
+        is_decode=False,
+        lane_total=1,
+        row_split=True,
+    )
+
+    assert is_row_split_prefill(output)
+    assert not is_row_split_prefill(built)
+
+
 # --------------------------------------------------------------------------
 # Shared device submission / async lane decode
 # --------------------------------------------------------------------------
@@ -361,6 +441,51 @@ def test_submit_prefill_forwards_plan_empty_slots_to_model(accepts_occupied):
         assert captured["occupied_slots"] == [0]
     else:
         assert "occupied_slots" not in captured
+
+
+@pytest.mark.parametrize("exposes", [False, True])
+@pytest.mark.parametrize("raises", [False, True])
+def test_submit_prefill_clears_a_stale_row_split_decision(exposes, raises):
+    """A row-split decision describes one prefill: the runner clears the flag
+    before every prefill, so a model that only ever sets it (or a prefill that
+    raises) cannot leave a previous call's True for the next step to read. A
+    model without the capability is left alone."""
+
+    class FakeModel:
+        row_split_prefilled = True  # a previous prefill's row split
+
+        def prefill_forward(self, **kwargs):
+            if raises:
+                raise RuntimeError("prefill failed")
+            return object()  # a slot prefill: does not touch the flag
+
+    runner = SimpleNamespace(
+        kv_caches=object(),
+        trace_mode="none",
+        request_specific_rope=False,
+        model=FakeModel(),
+        accepts_prefill_occupied_slots=False,
+        exposes_row_split_decision=exposes,
+    )
+    model_input = SimpleNamespace(
+        input_tokens=torch.zeros((1, 1), dtype=torch.int32),
+        block_tables=torch.zeros((1, 1), dtype=torch.int32),
+        prompt_lens=[1],
+        input_positions=torch.zeros((1,), dtype=torch.int32),
+        block_tables_per_layer=None,
+        multi_modal_kwargs={},
+        perform_device_sampling=False,
+        prefill_empty_slots=[0],
+        prefill_occupied_slots=None,
+    )
+
+    if raises:
+        with pytest.raises(RuntimeError):
+            TTModelRunner.submit_prefill(runner, model_input, [1])
+    else:
+        TTModelRunner.submit_prefill(runner, model_input, [1])
+
+    assert runner.model.row_split_prefilled is (not exposes)
 
 
 def test_async_lane_decode_uses_batch_extraction():

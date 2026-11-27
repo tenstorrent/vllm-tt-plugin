@@ -113,3 +113,10 @@ def test_prefill_occupied_slots_only_when_declared():
     assert accepts(_model_class(accepts_prefill_occupied_slots=True)) is True
     assert accepts(_model_class(accepts_prefill_occupied_slots=False)) is False
     assert accepts(_model_class()) is False
+
+
+def test_row_split_decision_only_when_declared():
+    exposes = capabilities.exposes_row_split_decision
+    assert exposes(_model_class(exposes_row_split_decision=True)) is True
+    assert exposes(_model_class(exposes_row_split_decision=False)) is False
+    assert exposes(_model_class()) is False
