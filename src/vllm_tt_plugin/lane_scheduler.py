@@ -274,6 +274,22 @@ PREFIX_HOLD_MAX_S = 60.0
 # answer to finish frees too late: the prefix is recomputed elsewhere at once.
 PREFIX_HOLD_TOKENS_PER_STEP = 128
 
+# Gather (``_gather``): a prefill step runs only once no new request has
+# arrived for GATHER_QUIET_S, so requests that come a few milliseconds apart
+# share one prefill pass instead of the first arrivals' pass (a row split or a
+# slot prefill, ~44 s at 17K prompts) leaving the rest for another. A waiting
+# request is never held more than GATHER_MAX_S. Measured 2026-11-28 (unique 17K
+# prompts at concurrency 8): stray pairs cost an extra ~44 s pass in 1 of 4
+# waves; tools/prefill_sim.py simulates the policies (gather: the minimum pass
+# count at concurrency 4-32, +1-2% at concurrency 1, worse than none when
+# arrivals spread over more than the window: keep it above the measured spread,
+# logged per arrival at debug level). Measured on the Galaxy 2026-11-28: gaps
+# inside a burst up to 13 ms (load.py) and up to 100 ms (aiperf, p95 86 ms),
+# so 200 ms; at 100 ms unique 17K prompts at concurrency 8 took 162.5 s (was
+# 210 s), the minimum 4 passes on every seed.
+GATHER_QUIET_S = 0.2
+GATHER_MAX_S = 0.5
+
 
 def sum_prefix_cache_stats(
     lane_stats: Iterable[PrefixCacheStats | None],
@@ -428,6 +444,10 @@ class TTLaneCoordinator(SchedulerInterface):
         self._hold_since: dict[str, float] = {}
         self._hold_expired: set[str] = set()
         self._now = time.monotonic
+        # When each request reached the coordinator (``_gather``), while it
+        # waits; and whether the current gather was logged.
+        self._arrived: dict[str, float] = {}
+        self._gathering = False
         # When each row's KV was last prefilled or reused (a counter): a
         # request without a hit is placed on an empty row first, then on the
         # least recently used one (``_overwrite_rank``), so it does not
@@ -846,6 +866,63 @@ class TTLaneCoordinator(SchedulerInterface):
             )
         return self._refill.hold(free_slots, admissible, decoding, continuation)
 
+    def _gather(self, forced_mode: TTSchedulingMode) -> TTSchedulingMode:
+        """Turn a wanted prefill step into a decode step (empty when nothing
+        decodes) while the newest waiting request arrived less than
+        ``GATHER_QUIET_S`` ago, unless the oldest has waited ``GATHER_MAX_S``.
+
+        A prefill step lasts as long as a whole pass whatever its size (every
+        chip runs the same program), so requests that arrive a few milliseconds
+        apart (a closed-loop client's successors, a burst) should share one;
+        scheduled as they come, the first arrivals take a pass (or a row split)
+        of their own and the rest pay another. A partial prefill never waits (a
+        decode step cannot advance it), and neither does a held request's lane:
+        only admissible waiting requests count.
+        """
+        if forced_mode != TTSchedulingMode.PREFILL_ONLY:
+            return forced_mode
+
+        def partial(request) -> bool:
+            # Under async scheduling a request whose whole prompt is in the
+            # step in flight is still ``is_prefill_chunk`` (vLLM counts a
+            # placeholder for its pending output token), yet it decodes next:
+            # only a prompt not yet fully scheduled is a partial prefill.
+            if not request.is_prefill_chunk:
+                return False
+            computed = getattr(request, "num_computed_tokens", None)
+            prompt = getattr(request, "num_prompt_tokens", None)
+            return computed is None or prompt is None or computed < prompt
+
+        if any(partial(r) for sched in self.lanes for r in sched.running):
+            self._gathering = False
+            return forced_mode
+        now = self._now()
+        waiting = {
+            req_id
+            for sched in self.lanes
+            for req_id in (getattr(r, "request_id", None) for r in sched.waiting)
+            if req_id is not None and req_id not in getattr(sched, "held", ())
+        }
+        self._arrived = {k: v for k, v in self._arrived.items() if k in waiting}
+        times = [self._arrived[k] for k in waiting if k in self._arrived]
+        if (
+            times
+            and now - max(times) < GATHER_QUIET_S
+            and now - min(times) < GATHER_MAX_S
+        ):
+            if not self._gathering:
+                logger.debug(
+                    "Gather: %d waiting request(s), the newest %.0f ms ago:"
+                    " waiting %.0f ms for more before the prefill",
+                    len(times),
+                    1e3 * (now - max(times)),
+                    1e3 * GATHER_QUIET_S,
+                )
+                self._gathering = True
+            return TTSchedulingMode.DECODE_ONLY
+        self._gathering = False
+        return forced_mode
+
     def _schedule_all_lanes(
         self, forced_mode: TTSchedulingMode
     ) -> list[SchedulerOutput]:
@@ -1203,7 +1280,7 @@ class TTLaneCoordinator(SchedulerInterface):
         # itself up again, against the rows as they are then.
         self._claimed_rows = {}
         self._update_holds()
-        forced_mode = self._negotiate_forced_mode()
+        forced_mode = self._gather(self._negotiate_forced_mode())
         lane_outputs = self._schedule_all_lanes(forced_mode)
         merged = merge_lane_scheduler_outputs(lane_outputs)
 
@@ -1368,6 +1445,9 @@ class TTLaneCoordinator(SchedulerInterface):
     # ------------------------------------------------------------------
 
     def add_request(self, request: Request) -> None:
+        now = self._now()
+        self._arrived[request.request_id] = now
+        logger.debug("Arrival %s at %.3f s", request.request_id, now)
         # Bind the request before handing it to a lane scheduler. The binding is
         # coordinator-owned state; the shared vLLM Request object stays generic.
         lane = self._req_to_lane.get(request.request_id)

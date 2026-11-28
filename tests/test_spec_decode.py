@@ -132,8 +132,13 @@ def _coordinator(tmp_path, monkeypatch, k=3, per_lane_max=2):
     from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
     from vllm.v1.structured_output import StructuredOutputManager
 
+    from vllm_tt_plugin import lane_scheduler
     from vllm_tt_plugin import platform as tt_platform
     from vllm_tt_plugin.lane_scheduler import TTLaneCoordinator
+
+    # These tests add a request and schedule it at once: with the arrival gather on, that first step would wait
+    # GATHER_QUIET_S for more arrivals (TTLaneCoordinator._gather). They are about vLLM's accounting, not arrivals.
+    monkeypatch.setattr(lane_scheduler, "GATHER_QUIET_S", 0.0)
 
     monkeypatch.setattr(tt_platform, "check_speculative_config", lambda *args: 0)
 

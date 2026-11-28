@@ -18,6 +18,8 @@ from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_tt_plugin import lane_scheduler
 from vllm_tt_plugin.lane_scheduler import (
+    GATHER_MAX_S,
+    GATHER_QUIET_S,
     TTLaneCoordinator,
     TTStepPlan,
     _LaneStepState,
@@ -30,6 +32,22 @@ from vllm_tt_plugin.lane_scheduler import (
     sum_prefix_cache_stats,
 )
 from vllm_tt_plugin.scheduler import TTSchedulingMode
+
+
+@pytest.fixture(autouse=True)
+def _no_gather(monkeypatch):
+    """Gather (``TTLaneCoordinator._gather``) off: the tests below add requests
+    and schedule them at once, which would gather. The gather tests turn it
+    back on with ``uses_gather``."""
+    monkeypatch.setattr(lane_scheduler, "GATHER_QUIET_S", 0.0)
+
+
+@pytest.fixture
+def real_gather(monkeypatch):
+    monkeypatch.setattr(lane_scheduler, "GATHER_QUIET_S", GATHER_QUIET_S)
+
+
+uses_gather = pytest.mark.usefixtures("real_gather")
 
 
 class FakeLane:
@@ -123,6 +141,8 @@ def _make_coordinator(lanes, *, per_lane_max=32, log_stats=False):
     coordinator._row_used = {}
     coordinator._row_tick = 0
     coordinator._split_rows = set()
+    coordinator._arrived = {}
+    coordinator._gathering = False
     return coordinator
 
 
@@ -1549,6 +1569,39 @@ def test_a_held_request_sits_out_a_prefill_step_another_lane_forces(tmp_path):
     assert [r.request_id for r in coordinator.lanes[lane].waiting] == ["wait"]
 
 
+@uses_gather
+def test_gathering_lets_a_held_request_resume_on_its_freed_row(tmp_path):
+    """As above with gather on: cold's prefill waits GATHER_QUIET_S, hit finishes
+    meanwhile and frees row 0, so wait resumes its prefix there (1 token to
+    compute instead of 513) in the same prefill step as cold."""
+    coordinator = _real_row_local_coordinator(tmp_path, per_lane_max=4)
+    clock = [0.0]
+    coordinator._now = lambda: clock[0]
+    coordinator.add_request(_real_request("seed", PREFIX + [1], max_tokens=1))
+    clock[0] += GATHER_QUIET_S
+    _run(coordinator, coordinator.schedule())
+    _run(coordinator, coordinator.schedule())
+    coordinator.add_request(_real_request("hit", PREFIX + [2], max_tokens=3))
+    coordinator.add_request(_real_request("wait", PREFIX + [3], max_tokens=3))
+    clock[0] += GATHER_QUIET_S
+
+    first = coordinator.schedule()  # hit resumes on row 0, wait is held
+    assert first.num_scheduled_tokens == {"hit": 1}
+    _run(coordinator, first)
+    coordinator.add_request(_real_request("cold", list(range(3000, 3512)) + [4], max_tokens=3))
+
+    step = coordinator.schedule()  # cold just arrived: gather, hit decodes
+    for _ in range(8):
+        if "wait" in step.num_scheduled_tokens:
+            break
+        assert not step.num_scheduled_tokens.keys() & {"wait", "cold"}
+        _run(coordinator, step)
+        clock[0] += GATHER_QUIET_S / 2
+        step = coordinator.schedule()
+
+    assert step.num_scheduled_tokens == {"wait": 1, "cold": 513}
+
+
 # Placement: a request without a hit does not overwrite a cached prefix
 
 
@@ -1729,3 +1782,114 @@ def test_a_slot_prefill_marks_no_row():
     coordinator, _, merged = _row_split_step()
     coordinator.update_from_output(merged, _runner_output(row_split=False))
     assert coordinator._split_rows == set()
+
+
+# ---------------------------------------------------------------------------
+# Gather: a prefill waits until arrivals have been quiet for GATHER_QUIET_S
+# ---------------------------------------------------------------------------
+
+
+def _gather_coordinator(arrivals, running=0, clock=None):
+    """Lane 0 waits for requests that arrived at ``arrivals`` (seconds)."""
+    lane = FakeLane(running=running)
+    lane.waiting = [SimpleNamespace(request_id=f"r{i}") for i in range(len(arrivals))]
+    coordinator = _make_coordinator([lane, FakeLane()])
+    coordinator._arrived = {f"r{i}": t for i, t in enumerate(arrivals)}
+    clock = clock if clock is not None else [0.0]
+    coordinator._now = lambda: clock[0]
+    return coordinator, lane, clock
+
+
+@uses_gather
+def test_a_prefill_waits_while_requests_keep_arriving():
+    """A burst whose last request came 10 ms ago: more are likely on the way,
+    so the prefill waits for them instead of taking the first few alone."""
+    coordinator, _, _ = _gather_coordinator([0.0, 0.03], clock=[0.04])
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+
+
+@uses_gather
+def test_the_prefill_runs_once_arrivals_have_been_quiet():
+    coordinator, _, clock = _gather_coordinator([0.0, 0.03], clock=[0.04])
+    coordinator._gather(TTSchedulingMode.PREFILL_ONLY)
+    clock[0] = 0.03 + GATHER_QUIET_S
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_waiting_request_is_held_at_most_gather_max():
+    """Arrivals that never pause (a steady stream) do not hold the oldest back
+    longer than GATHER_MAX_S."""
+    t = GATHER_MAX_S
+    coordinator, _, _ = _gather_coordinator([0.0, t - 0.01], clock=[t])
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_lone_request_waits_only_the_quiet_window():
+    """Concurrency 1: the only cost is GATHER_QUIET_S of extra TTFT."""
+    coordinator, _, clock = _gather_coordinator([0.0], clock=[0.0])
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    clock[0] = GATHER_QUIET_S
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_held_request_does_not_count():
+    """A request held for its row (``_update_holds``) is not admissible: it
+    neither starts nor extends a gather."""
+    coordinator, lane, _ = _gather_coordinator([0.0], clock=[0.01])
+    lane.held = {"r0"}
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_partial_prefill_never_waits():
+    coordinator, lane, _ = _gather_coordinator([0.0], clock=[0.01])
+    lane.running.append(SimpleNamespace(is_prefill_chunk=True))
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_prefill_in_flight_is_not_a_partial_prefill():
+    """Async scheduling: a request whose whole prompt is in the step in flight
+    is still is_prefill_chunk (a placeholder for its pending output token); it
+    decodes next, so it does not cut the gather short."""
+    coordinator, lane, _ = _gather_coordinator([0.0], clock=[0.01])
+    lane.running.append(
+        SimpleNamespace(is_prefill_chunk=True, num_computed_tokens=17408, num_prompt_tokens=17408)
+    )
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+
+
+@uses_gather
+def test_a_prompt_not_fully_scheduled_is_still_a_partial_prefill():
+    coordinator, lane, _ = _gather_coordinator([0.0], clock=[0.01])
+    lane.running.append(
+        SimpleNamespace(is_prefill_chunk=True, num_computed_tokens=4096, num_prompt_tokens=17408)
+    )
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_decode_step_is_left_alone():
+    coordinator, _, _ = _gather_coordinator([0.0], running=2, clock=[0.01])
+    assert coordinator._gather(TTSchedulingMode.DECODE_ONLY) == TTSchedulingMode.DECODE_ONLY
+
+
+@uses_gather
+def test_add_request_records_the_arrival():
+    coordinator = _make_coordinator([FakeLane()])
+    coordinator._now = lambda: 12.5
+    coordinator.lanes[0].add_request = lambda request: None
+    coordinator._pick_lane = lambda request=None: 0
+    coordinator.add_request(SimpleNamespace(request_id="a"))
+    assert coordinator._arrived == {"a": 12.5}
+
+
+@uses_gather
+def test_schedule_runs_a_decode_step_while_gathering():
+    """End to end through schedule(): the lanes are scheduled in decode mode."""
+    coordinator, lane, _ = _gather_coordinator([0.0], running=2, clock=[0.01])
+    coordinator.schedule()
+    assert lane.scheduled_modes[-1] == TTSchedulingMode.DECODE_ONLY
