@@ -1142,10 +1142,10 @@ def test_a_finished_requests_row_counts_as_free():
 _REAL_BLOCK = 16
 
 
-def _real_row_local_coordinator(tmp_path, per_lane_max):
-    """A TTLaneCoordinator built as the engine builds it (one lane of real
-    TTSchedulers, vLLM 0.24's KV cache manager, prefix caching on, KV per row),
-    for a tiny model config on disk."""
+def _real_row_local_coordinator(tmp_path, per_lane_max, lanes=1):
+    """A TTLaneCoordinator built as the engine builds it (``lanes`` lanes of
+    real TTSchedulers, vLLM 0.24's KV cache manager, prefix caching on, KV per
+    row), for a tiny model config on disk."""
     import json
 
     import torch
@@ -1194,7 +1194,10 @@ def _real_row_local_coordinator(tmp_path, per_lane_max):
             is_encoder_decoder=False,
         ),
         cache_config=cache_config,
-        additional_config={tt_config._ROW_LOCAL_KV_CACHE_KEY: True},
+        additional_config={
+            tt_config._ROW_LOCAL_KV_CACHE_KEY: True,
+            tt_config._RESOLVED_LANE_COUNT_KEY: lanes,
+        },
     )
     spec = FullAttentionSpec(
         block_size=_REAL_BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
@@ -1515,6 +1518,35 @@ def test_a_held_request_stays_out_of_the_decode_step_scheduled_ahead(tmp_path):
     step = coordinator.schedule()
 
     assert step.num_scheduled_tokens == {"wait": 513, "cold": 513}
+
+
+
+def test_a_held_request_sits_out_a_prefill_step_another_lane_forces(tmp_path):
+    """The prefill step is global: a lane with an admissible request forces it
+    on every lane, including one whose only waiting request is held for its
+    row. The held request must not be admitted into that step (it would do the
+    full prefix miss the hold exists to avoid); it stays waiting, at its place
+    in the queue, for its row."""
+    coordinator = _real_row_local_coordinator(tmp_path, per_lane_max=4, lanes=2)
+    coordinator.add_request(_real_request("seed", PREFIX + [1], max_tokens=1))
+    _run(coordinator, coordinator.schedule())
+    _run(coordinator, coordinator.schedule())
+    coordinator.add_request(_real_request("hit", PREFIX + [2], max_tokens=3))
+    _run(coordinator, coordinator.schedule())  # hit resumes on seed's row
+    lane = coordinator._lane_for_req("hit")
+    # wait shares the prefix, on hit's lane (bound there, as routing does when
+    # the lane is not much busier): its row is busy, so it is held.
+    coordinator._req_to_lane["wait"] = lane
+    coordinator.add_request(_real_request("wait", PREFIX + [3], max_tokens=3))
+    # A short miss (shorter than wait's prompt, so wait does not ride along
+    # with it) on the other lane forces a prefill step on both.
+    coordinator._req_to_lane["cold"] = 1 - lane
+    coordinator.add_request(_real_request("cold", list(range(3000, 3200)), max_tokens=3))
+    step = coordinator.schedule()
+
+    assert coordinator.lanes[lane].held == {"wait"}
+    assert step.num_scheduled_tokens == {"cold": 200}
+    assert [r.request_id for r in coordinator.lanes[lane].waiting] == ["wait"]
 
 
 # Placement: a request without a hit does not overwrite a cached prefix
