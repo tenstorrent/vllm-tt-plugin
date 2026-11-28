@@ -49,6 +49,7 @@ from vllm_tt_plugin.config import (
     uses_tt_row_local_kv_cache,
 )
 from vllm_tt_plugin.logger import init_tt_logger
+from vllm_tt_plugin.refill_policy import RefillPolicy
 from vllm_tt_plugin.scheduler import TTScheduler, TTSchedulingMode
 from vllm_tt_plugin.spec_decode import merge_spec_decoding_stats
 
@@ -405,6 +406,11 @@ class TTLaneCoordinator(SchedulerInterface):
         self._row_step: dict[int, int] = {}
         self._claimed_rows: dict[str, tuple[int, int]] = {}
         self._affine_rows: dict[str, int] = {}
+        # Batched slot refills (refill_policy.py; on with model-owned speculative
+        # decoding): None refills each freed slot at once.
+        self._refill: RefillPolicy | None = RefillPolicy.from_config(
+            vllm_config, self.num_lanes * self._per_lane_max
+        )
         if self._row_local_kv_cache:
             for lane, sched in enumerate(self.lanes):
                 sched.set_prefix_hit_limit(
@@ -570,9 +576,38 @@ class TTLaneCoordinator(SchedulerInterface):
         decode, so the lanes must agree. If *any* lane wants to prefill, the
         whole step is prefill-only; otherwise it is decode-only. Lanes without
         work for the chosen mode simply contribute an empty batch.
+
+        With a ``RefillPolicy`` (speculative decoding) a prefill the lanes ask
+        for may be held, and the step decodes instead, until enough waiting
+        requests can refill together (``_refill_holds``).
         """
         intent = max(self._local_prefill_intent(sched) for sched in self.lanes)
+        if intent and self._refill_holds():
+            intent = 0
         return TTSchedulingMode.from_prefill_intent(intent)
+
+    def _refill_holds(self) -> bool:
+        """Whether the refill policy holds this step's prefill (False without a
+        policy). Counts, over the lanes, the free slots, the waiting requests
+        (``waiting`` and grammar-blocked ``skipped_waiting``) a free slot of
+        their own lane can take now (requests never move between lanes), the
+        running decodes and the partial prefills."""
+        if self._refill is None:
+            return False
+        free_slots = admissible = decoding = 0
+        continuation = False
+        for sched in self.lanes:
+            queued = len(sched.waiting) + len(
+                getattr(sched, "skipped_waiting", ()) or ()
+            )
+            free = max(0, self._per_lane_max - len(sched.running))
+            free_slots += free
+            admissible += min(queued, free)
+            decoding += sum(not r.is_prefill_chunk for r in sched.running)
+            continuation = continuation or any(
+                r.is_prefill_chunk for r in sched.running
+            )
+        return self._refill.hold(free_slots, admissible, decoding, continuation)
 
     def _schedule_all_lanes(
         self, forced_mode: TTSchedulingMode
