@@ -845,6 +845,56 @@ def _install_tt_nixl_single_rank_patch() -> None:
     base_worker.get_tensor_model_parallel_world_size = lambda: 1
 
 
+def _install_tt_nixl_dmabuf_backend_patch() -> None:
+    """Create the NIXL connector worker's UCX backend for dma-buf memory.
+
+    The worker registers TT KV through dma-bufs of the card's DRAM banks (see
+    ``_install_tt_nixl_dram_registration_patch``). Only a network card can read
+    and write that memory, not the CPU, and NIXL's UCX backend lets UCX copy
+    with the CPU unless it is created with ``dmabuf_memory=true``.
+
+    The worker leaves the backend to its NIXL agent, whose config carries a
+    thread count and no other backend parameter. The patched ``NixlWrapper``
+    takes UCX out of that config and creates the backend on the new agent, as
+    the worker itself does for vLLM's sleep mode.
+
+    Raises
+    ------
+    RuntimeError
+        When vLLM's NIXL ``base_worker`` no longer has ``NixlWrapper``.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+
+    if not hasattr(base_worker, "NixlWrapper"):
+        raise RuntimeError(
+            "vLLM's NIXL base_worker no longer has NixlWrapper; update "
+            "_install_tt_nixl_dmabuf_backend_patch for this vLLM version."
+        )
+    upstream = base_worker.NixlWrapper
+    # None without NIXL installed, which the worker reports.
+    if upstream is None or hasattr(upstream, "upstream"):
+        return
+
+    def nixl_wrapper(name: str, config):
+        """A NIXL agent whose UCX backend takes dma-buf memory.
+
+        ``config`` is the worker's ``nixl_agent_config``. Without UCX in its
+        backends, as in sleep mode, the agent is upstream's.
+        """
+        if "UCX" not in config.backends:
+            return upstream(name, config)
+        config.backends = [b for b in config.backends if b != "UCX"]
+        agent = upstream(name, config)
+        agent.create_backend(
+            "UCX",
+            {"num_threads": str(config.num_threads), "dmabuf_memory": "true"},
+        )
+        return agent
+
+    nixl_wrapper.upstream = upstream
+    base_worker.NixlWrapper = nixl_wrapper
+
+
 # A card DRAM address is a bank number above 32 address bits. Bits from here up
 # are free to carry the card.
 _NIXL_CARD_SHIFT = 40
@@ -2831,6 +2881,7 @@ class TTPlatform(Platform):
             _install_tt_kv_engine_id_sync_patch()
             if vllm_config.kv_transfer_config.kv_connector == "NixlConnector":
                 _install_tt_nixl_single_rank_patch()
+                _install_tt_nixl_dmabuf_backend_patch()
                 _install_tt_nixl_dram_registration_patch()
         if is_block_output_model:
             _install_block_output_streaming_input_patch()

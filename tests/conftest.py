@@ -124,6 +124,9 @@ def reset_tt_platform_class_state():
             "get_tensor_model_parallel_world_size",
         ):
             setattr(nixl_worker, name, getattr(parallel_state, name))
+        nixl_worker.NixlWrapper = getattr(
+            nixl_worker.NixlWrapper, "upstream", nixl_worker.NixlWrapper
+        )
         worker_cls = nixl_worker.NixlBaseConnectorWorker
         for name in (
             "register_kv_caches",

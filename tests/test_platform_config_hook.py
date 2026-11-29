@@ -81,11 +81,14 @@ def _kv_transfer_launch(kv_transfer_config: KVTransferConfig) -> VllmConfig:
     ("connector", "patched"),
     [("NixlConnector", True), ("ExampleConnector", False)],
 )
-def test_only_a_nixl_launch_patches_the_nixl_worker(connector, patched):
-    """The worker is rank 0 of 1 and registers a ``KVDramLayout``."""
+def test_only_a_nixl_launch_patches_the_nixl_worker(connector, patched, monkeypatch):
+    """The worker is rank 0 of 1, creates its UCX backend for dma-buf memory
+    and registers a ``KVDramLayout``."""
     from vllm.distributed import parallel_state
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
 
+    # Without NIXL installed there is no agent class to patch.
+    monkeypatch.setattr(base_worker, "NixlWrapper", object)
     _kv_transfer_launch(
         KVTransferConfig(
             kv_connector=connector, kv_role="kv_producer", kv_buffer_device="tt"
@@ -98,6 +101,7 @@ def test_only_a_nixl_launch_patches_the_nixl_worker(connector, patched):
     ):
         unchanged = getattr(base_worker, name) is getattr(parallel_state, name)
         assert unchanged is not patched
+    assert hasattr(base_worker.NixlWrapper, "upstream") is patched
     worker_cls = base_worker.NixlBaseConnectorWorker
     for name in ("register_kv_caches", "_build_fa_local", "_build_fa_remote"):
         assert hasattr(getattr(worker_cls, name), "upstream") is patched

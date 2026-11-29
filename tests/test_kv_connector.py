@@ -50,6 +50,7 @@ from vllm_tt_plugin.kv_layout import KVLayout, KVPart
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.platform import (
     TTPlatform,
+    _install_tt_nixl_dmabuf_backend_patch,
     _install_tt_nixl_dram_registration_patch,
     _install_tt_nixl_single_rank_patch,
 )
@@ -412,14 +413,33 @@ class TestKVDramRegistration:
         _initialize_kv_cache([["not", "a", "kv", "cache"]])
 
 
-class FakeNixlAgent:
-    """Stands in for NIXL's agent, ``nixl._api.nixl_agent``.
-
-    It records the memory a connector worker registers and the descriptor lists
-    it prepares, and moves no bytes.
+class FakeNixlConfig:
+    """Stands in for NIXL's agent config, ``nixl._api.nixl_agent_config``.
 
     Attributes
     ----------
+    backends
+        The backends the agent creates by itself.
+    num_threads
+        The thread count the agent gives those backends.
+    """
+
+    def __init__(self, backends=("UCX",), num_threads=0, capture_telemetry=False):
+        self.backends = list(backends)
+        self.num_threads = num_threads
+
+
+class FakeNixlAgent:
+    """Stands in for NIXL's agent, ``nixl._api.nixl_agent``.
+
+    It records its backends, the memory a connector worker registers and the
+    descriptor lists it prepares, and moves no bytes.
+
+    Attributes
+    ----------
+    backends
+        Per backend, the parameters ``create_backend`` got; none for a backend
+        the agent created by itself, from its config.
     registered
         Per ``register_memory`` call still registered, the ``(ranges,
         mem_type)`` given to ``get_reg_descs``.
@@ -429,10 +449,16 @@ class FakeNixlAgent:
         ``"NIXL_INIT_AGENT"``; a remote one is named by its metadata.
     """
 
-    def __init__(self, name: str, config=None):
+    def __init__(self, name: str, config: FakeNixlConfig):
         self.name = name
+        self.backends: dict[str, dict[str, str]] = {
+            backend: {} for backend in config.backends
+        }
         self.registered: list[tuple[list, str]] = []
         self.prepared: dict[str, tuple[list[list[int]], str]] = {}
+
+    def create_backend(self, backend: str, params: dict[str, str]) -> None:
+        self.backends[backend] = params
 
     def get_agent_metadata(self) -> bytes:
         return self.name.encode()
@@ -469,7 +495,7 @@ def fake_nixl(monkeypatch) -> None:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
 
     monkeypatch.setattr(base_worker, "NixlWrapper", FakeNixlAgent)
-    monkeypatch.setattr(base_worker, "nixl_agent_config", None)
+    monkeypatch.setattr(base_worker, "nixl_agent_config", FakeNixlConfig)
 
 
 def _nixl_connector(kv_role: str = "kv_producer", block_size: int = BLOCK_SIZE):
@@ -500,6 +526,7 @@ def _nixl_connector(kv_role: str = "kv_producer", block_size: int = BLOCK_SIZE):
     )
     # The platform config hook installs these in a server.
     _install_tt_nixl_single_rank_patch()
+    _install_tt_nixl_dmabuf_backend_patch()
     _install_tt_nixl_dram_registration_patch()
     return NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
 
@@ -579,6 +606,18 @@ class TestNixlConnectorOnTT:
 
         assert base_worker.get_tensor_model_parallel_rank() == 0
         assert base_worker.get_tensor_model_parallel_world_size() == 1
+
+    def test_the_nixl_backend_is_created_for_dmabuf_memory(self, fake_nixl):
+        connector = _nixl_connector()
+        try:
+            # The CPU cannot read or write the KV's dma-bufs, and NIXL's UCX
+            # backend only keeps it off them when created with this parameter.
+            # The threads are the worker's default.
+            assert connector.connector_worker.nixl_wrapper.backends == {
+                "UCX": {"num_threads": "4", "dmabuf_memory": "true"}
+            }
+        finally:
+            connector.shutdown()
 
     def test_the_nixl_worker_transfers_card_memory(self, fake_nixl):
         connector = _nixl_connector()
