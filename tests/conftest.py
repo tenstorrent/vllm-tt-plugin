@@ -130,9 +130,8 @@ def reset_tt_platform_class_state():
         worker_cls = nixl_worker.NixlBaseConnectorWorker
         for name in (
             "register_kv_caches",
-            "_build_fa_local",
-            "_build_fa_remote",
             "add_remote_agent",
+            "shutdown",
         ):
             method = getattr(worker_cls, name)
             setattr(worker_cls, name, getattr(method, "upstream", method))

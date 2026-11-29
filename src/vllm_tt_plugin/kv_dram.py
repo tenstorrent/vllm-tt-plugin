@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 """Where each vLLM KV layer's blocks are in TT card DRAM, for NIXL.
 
-With ``NixlConnector`` on TT, NIXL's Tenstorrent build moves KV between the
-DRAM of two servers' cards directly. It addresses card memory by card and DRAM
-bank: card N of ``/dev/tenstorrent/N``, address ``(bank_id << 32) | offset``
-within the bank. ``kv_dram_layout`` turns a model's ``KVLayout`` into such
-addresses: per layer name, one ``DramRegion`` per DRAM bank of each shard of
-each part, and the banks that hold them.
+With ``NixlConnector`` on TT, NIXL moves KV between the DRAM of two servers'
+cards directly, through a dma-buf of each DRAM bank. ``kv_dram_layout`` turns a
+model's ``KVLayout`` into the byte ranges to move: per layer name, one
+``DramRegion`` per DRAM bank of each shard of each part, and the banks that
+hold them. A range is named by its card, N of ``/dev/tenstorrent/N``, and by
+``(bank_id << 32) | offset`` within the bank.
 
 ttnn stores an interleaved DRAM tensor one page per slot and deals the pages
 round-robin over a chip's DRAM banks: page ``i`` is in bank ``i % 8``, at
@@ -16,10 +16,10 @@ address. When one block of a part is a multiple of 8 pages on a chip, every
 block starts in bank 0, so block ``b`` is one byte range in each bank, ``b``
 such ranges past the first block's.
 
-Principal entry points: ``kv_dram_layout``, ``DramRegion`` and
-``KVDramLayout``. This module only reads the layout (``kv_layout``) and ttnn's
-cluster facts: each chip's DRAM bank table and the cluster descriptor. It does
-not register memory with NIXL or move KV.
+Principal entry points: ``kv_dram_layout``, ``DramRegion``, ``KVDramLayout``
+and ``card_by_device``. This module only reads the layout (``kv_layout``) and
+ttnn's cluster facts: each chip's DRAM bank table and the cluster descriptor.
+It does not export dma-bufs, register memory with NIXL or move KV.
 """
 
 from typing import NamedTuple
@@ -72,7 +72,8 @@ class KVDramLayout(NamedTuple):
         ``kv_dram_layout``).
     banks
         ``(bank_id << 32, bank_size, card)`` of every bank that holds a region,
-        each once, in order of first use. NIXL registers whole banks.
+        each once, in order of first use. NIXL registers whole banks, each
+        through its dma-buf.
     """
 
     regions: dict[str, list[DramRegion]]
@@ -129,7 +130,7 @@ def kv_dram_layout(
     of ``KVPart.shards`` indices. A mesh tensor has the same buffer address on
     every chip.
     """
-    cards = _card_by_device()
+    cards = card_by_device()
     regions: dict[str, list[DramRegion]] = {}
     banks: dict[tuple[int, int], tuple[int, int, int]] = {}
     for name, layer_parts in layout.layers.items():
@@ -255,7 +256,7 @@ def _shard_chip(
     return device_id, cards[device_id], table
 
 
-def _card_by_device() -> dict[int, int]:
+def card_by_device() -> dict[int, int]:
     """N of ``/dev/tenstorrent/N`` for each ttnn device ID of this process.
 
     The two differ: ttnn numbers the cards it may open from 0, in PCI address

@@ -57,7 +57,10 @@ the KV's DRAM regions (see [KV in DRAM banks](#kv-in-dram-banks)).
 ### NixlConnector
 
 `NixlConnector` (pull mode) moves KV directly between the DRAM of two servers'
-cards. It needs NIXL's Tenstorrent build, and runs only with
+cards: an RDMA network card reads and writes the cards' memory, and no KV
+passes through host memory. It needs NIXL's Tenstorrent build, tt-kmd 2.10.0
+or newer, a tt-metal with `ttnn.experimental.export_dram_bank_dmabuf`, and an
+RDMA network card; there is no TCP fallback. It runs only with
 `"kv_buffer_device": "tt"` (the default on TT); any other buffer device is
 refused at launch:
 
@@ -72,9 +75,10 @@ A server with fewer chips than the other sets `"tt_kv_parts"` in
 `kv_connector_extra_config` to the other server's shard count per KV part,
 which is its chip count when heads are split one shard per chip (the default
 layout); the launch refuses a value that is not a positive integer. The config
-hook makes the NIXL worker tensor-parallel rank 0 of 1 and lets it register the
-DRAM regions: each DRAM bank once, and one strided descriptor per region, on
-that region's card.
+hook makes the NIXL worker tensor-parallel rank 0 of 1, creates its UCX backend
+with `dmabuf_memory=true`, and lets it register the DRAM regions: each DRAM
+bank once, through a dma-buf that ttnn exports, and one strided descriptor per
+region. While a server runs, the driver refuses to reset its cards.
 
 Restrictions: both servers must use the same KV block size, or the handshake
 refuses the peer (vLLM would cut a larger block into contiguous byte ranges,
@@ -126,10 +130,11 @@ attention layer, `model.layers.<idx>.self_attn`, all with the default spec.
 
 #### KV in DRAM banks
 
-NIXL's Tenstorrent build moves KV between the DRAM of two servers' cards. It
-addresses a card by N of `/dev/tenstorrent/N` and a byte by DRAM bank and
-offset in the bank. `kv_dram_layout` (`kv_dram.py`) turns the KV transfer
-layout into such addresses for `NixlConnector`. ttnn deals the pages of a DRAM
+NIXL's Tenstorrent build moves KV between the DRAM of two servers' cards,
+through a dma-buf of each DRAM bank. `kv_dram_layout` (`kv_dram.py`) turns the
+KV transfer layout into the byte ranges to move for `NixlConnector`, each named
+by its card (N of `/dev/tenstorrent/N`), DRAM bank and offset in the bank. ttnn
+deals the pages of a DRAM
 interleaved tensor round-robin over a chip's 8 DRAM banks, so when a part's
 block is a multiple of 8 pages on a chip, block `b` is one byte range in each
 bank. Per layer name, the result lists one

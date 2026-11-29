@@ -111,6 +111,18 @@ class _Cluster:
 
 cluster = _Cluster()
 
+
+class _Experimental:
+    export_dram_bank_dmabuf = staticmethod(
+        _no_device("experimental.export_dram_bank_dmabuf")
+    )
+    release_dram_bank_address_range = staticmethod(
+        _no_device("experimental.release_dram_bank_address_range")
+    )
+
+
+experimental = _Experimental()
+
 get_arch_name = _no_device("get_arch_name")
 get_num_devices = _no_device("get_num_devices")
 using_distributed_env = _no_device("using_distributed_env")

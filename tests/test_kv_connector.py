@@ -8,6 +8,7 @@ a fake NIXL agent that records the card memory it registers and the
 descriptors it prepares.
 """
 
+import os
 import threading
 from collections import deque
 from functools import partial
@@ -558,17 +559,27 @@ def _handshake_metadata(connector):
     return msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
 
 
-def _rows(layout: KVDramLayout, reader: KVDramLayout | None = None) -> list[list[int]]:
+def _rows(
+    cluster: Cluster, layout: KVDramLayout, reader: KVDramLayout | None = None
+) -> list[list[int]]:
     """The NIXL descriptor of each region of ``layout``'s one layer.
 
-    A row is ``(bank address, bytes, card, block stride, blocks)``. With
+    A row is ``(address, bytes, 0, block stride, blocks)``: the address is the
+    region's offset past the address ttnn gave its bank's dma-buf. With
     ``reader``, the bytes are those of the reader's region in the same place:
     a pull reads as many bytes as the local region holds.
     """
+    devices = {card: device for device, card in cluster.cards.items()}
     (regions,) = layout.regions.values()
     (sizes,) = (reader or layout).regions.values()
     return [
-        [r.addr, size.block_bytes, r.card, r.block_stride, NUM_BLOCKS]
+        [
+            cluster.dmabufs[devices[r.card], r.addr >> 32]["address"] + _offset(r),
+            size.block_bytes,
+            0,
+            r.block_stride,
+            NUM_BLOCKS,
+        ]
         for r, size in zip(regions, sizes, strict=True)
     ]
 
@@ -642,13 +653,25 @@ class TestNixlConnectorOnTT:
             connector.register_kv_caches(layout)
 
             agent = connector.connector_worker.nixl_wrapper
-            # Each bank once, whole, as card memory.
-            assert agent.registered == [
-                ([(*bank, "") for bank in layout.banks], "VRAM")
+            # Each bank once, whole, through the dma-buf ttnn exported for it.
+            assert sorted(cluster.dmabufs) == [
+                (device, bank) for device in (1, 2) for bank in range(BANKS)
             ]
-            # A strided descriptor per region, on that region's card: K's
+            assert agent.registered == [
+                (
+                    [
+                        (b["address"], b["size"], 0, f"dmabuf_fd={b['fd']},offset=0")
+                        for b in cluster.dmabufs.values()
+                    ],
+                    "VRAM",
+                )
+            ]
+            # A strided descriptor per region, in its bank's dma-buf: K's
             # banks on each chip, then V's.
-            assert agent.prepared["NIXL_INIT_AGENT"] == (_rows(layout), "VRAM")
+            assert agent.prepared["NIXL_INIT_AGENT"] == (
+                _rows(cluster, layout),
+                "VRAM",
+            )
             # What the other server learns in the handshake.
             metadata = _handshake_metadata(connector)
             (regions,) = layout.regions.values()
@@ -658,6 +681,22 @@ class TestNixlConnectorOnTT:
             assert metadata.region_names == [LAYER_NAMES[1]] * len(regions)
         finally:
             connector.shutdown()
+
+    def test_shutdown_closes_the_dmabufs_after_deregistering(self, fake_nixl, cluster):
+        connector = _nixl_connector()
+        connector.register_kv_caches(_dram_layout([0]))
+        agent = connector.connector_worker.nixl_wrapper
+        fds = [bank["fd"] for bank in cluster.dmabufs.values()]
+        # NIXL must let go of a dma-buf before its fd is closed.
+        agent.deregister_memory = lambda descs: [os.fstat(fd) for fd in fds]
+
+        connector.shutdown()
+
+        # ttnn got every address range back, and every fd is closed.
+        assert cluster.dmabufs == {}
+        for fd in fds:
+            with pytest.raises(OSError):
+                os.fstat(fd)
 
     def test_a_decode_worker_reads_each_region_from_the_prefill_cards(
         self, fake_nixl, cluster
@@ -678,13 +717,13 @@ class TestNixlConnectorOnTT:
             agent_name = worker.add_remote_agent(_handshake_metadata(prefill))
 
             # Each read takes the decode region's bytes, from the prefill
-            # region's address and card, block after block at its stride.
+            # region's address, block after block at its stride.
             assert worker.nixl_wrapper.prepared[agent_name] == (
-                _rows(sent, reader=received),
+                _rows(cluster, sent, reader=received),
                 "VRAM",
             )
             assert worker.nixl_wrapper.prepared["NIXL_INIT_AGENT"] == (
-                _rows(received),
+                _rows(cluster, received),
                 "VRAM",
             )
         finally:

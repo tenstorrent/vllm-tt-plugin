@@ -103,5 +103,5 @@ def test_only_a_nixl_launch_patches_the_nixl_worker(connector, patched, monkeypa
         assert unchanged is not patched
     assert hasattr(base_worker.NixlWrapper, "upstream") is patched
     worker_cls = base_worker.NixlBaseConnectorWorker
-    for name in ("register_kv_caches", "_build_fa_local", "_build_fa_remote"):
+    for name in ("register_kv_caches", "add_remote_agent", "shutdown"):
         assert hasattr(getattr(worker_cls, name), "upstream") is patched

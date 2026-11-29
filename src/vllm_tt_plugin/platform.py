@@ -895,11 +895,6 @@ def _install_tt_nixl_dmabuf_backend_patch() -> None:
     base_worker.NixlWrapper = nixl_wrapper
 
 
-# A card DRAM address is a bank number above 32 address bits. Bits from here up
-# are free to carry the card.
-_NIXL_CARD_SHIFT = 40
-
-
 def _install_tt_nixl_dram_registration_patch() -> None:
     """Let the NIXL connector worker register KV that is in card DRAM.
 
@@ -912,11 +907,15 @@ def _install_tt_nixl_dram_registration_patch() -> None:
     Everything after registration, the handshake and the transfers, is
     upstream's and works from those records.
 
-    The worker has one NIXL device ID for all its regions, but a mesh's
-    regions are on several cards. The patched method puts each region's card
-    in the bits of its base address from ``_NIXL_CARD_SHIFT`` up, which a card
-    address does not use, and the patched ``_build_fa_local`` and
-    ``_build_fa_remote`` move it into each descriptor's device ID.
+    NIXL names memory by an address in the process, and card DRAM has none. For
+    each bank, ``ttnn.experimental.export_dram_bank_dmabuf`` gives a dma-buf, a file
+    descriptor a network card can register, and an address that names byte 0
+    of the bank. The address range is reserved and cannot be accessed: it only
+    names the bank. The patched method registers each bank with NIXL at that
+    address, with a note that carries the dma-buf, and records each region at
+    its offset past its bank's address. The worker owns the dma-bufs in
+    ``tt_dram_banks``; the patched ``shutdown`` closes them and gives the
+    address ranges back after upstream has deregistered the memory.
 
     The patched ``add_remote_agent`` refuses a peer whose block size differs
     before upstream builds any descriptor for it. Upstream pairs a larger
@@ -933,7 +932,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
     import msgspec
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
 
-    from vllm_tt_plugin.kv_dram import KVDramLayout
+    from vllm_tt_plugin.kv_dram import KVDramLayout, card_by_device
 
     worker_cls = base_worker.NixlBaseConnectorWorker
     upstream = worker_cls.register_kv_caches
@@ -951,7 +950,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                 f"vLLM's NIXL base_worker no longer has {name}; update "
                 "_install_tt_nixl_dram_registration_patch for this vLLM version."
             )
-    for name in ("_build_fa_local", "_build_fa_remote", "add_remote_agent"):
+    for name in ("add_remote_agent", "shutdown"):
         if not hasattr(worker_cls, name):
             raise RuntimeError(
                 f"vLLM's NIXL connector worker no longer has {name}; update "
@@ -984,6 +983,16 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                 '"kv_buffer_device": "tt", for attention layers, without '
                 "pipeline parallelism."
             )
+        import ttnn
+
+        # By (card, bank ID): the fd, address and size of the bank's dma-buf.
+        devices = {card: device for device, card in card_by_device().items()}
+        self.tt_dram_banks = {
+            (card, addr >> 32): ttnn.experimental.export_dram_bank_dmabuf(
+                devices[card], addr >> 32
+            )
+            for addr, _, card in layout.banks
+        }
         num_blocks = self.kv_cache_config.num_blocks
         self.transfer_topo = base_worker.TransferTopology(
             tp_rank=self.transfer_tp_rank,
@@ -1010,16 +1019,16 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
         for name in sorted(layout.regions, key=base_worker._region_sort_key):
             for region in layout.regions[name]:
-                base_addresses.append(region.card << _NIXL_CARD_SHIFT | region.addr)
+                bank = self.tt_dram_banks[region.card, region.addr >> 32]
+                base_addresses.append(bank["address"] + (region.addr & 0xFFFFFFFF))
                 self.block_len_per_layer.append(region.block_bytes)
                 self.block_stride_per_layer.append(region.block_stride)
                 self.region_group_ids.append(group_by_layer[name])
                 self.region_names.append(name)
                 self.region_num_blocks.append(num_blocks)
                 self._region_is_mla.append(False)
-        # The card is in each base address instead; see ``card_from_address``.
+        # Each address names its card's bank, so one device ID serves all.
         self.device_id = 0
-        self.tt_card_in_address = True
         self._head_sharded_draft_regions = self._get_head_sharded_draft_regions()
         self.kv_caches_base_addr[self.engine_id][self.tp_rank] = base_addresses
         self.num_regions = len(base_addresses)
@@ -1031,10 +1040,17 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         self.num_descs = sum(self.region_num_blocks)
         self._skip_dram_xfer = False
 
-        # A bank is registered once, whole: each registration takes one of
-        # the card's few DRAM mappings.
+        # A bank is registered once, whole: a card has one dma-buf per bank.
         descs = self.nixl_wrapper.get_reg_descs(
-            [(addr, size, card, "") for addr, size, card in layout.banks],
+            [
+                (
+                    bank["address"],
+                    bank["size"],
+                    self.device_id,
+                    f"dmabuf_fd={bank['fd']},offset=0",
+                )
+                for bank in self.tt_dram_banks.values()
+            ],
             self.nixl_memory_type,
         )
         self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
@@ -1083,32 +1099,11 @@ def _install_tt_nixl_dram_registration_patch() -> None:
     register_kv_caches.upstream = upstream
     worker_cls.register_kv_caches = register_kv_caches
 
-    def card_from_address(build_descs):
-        """Give each descriptor its own NIXL device ID.
-
-        ``build_descs`` returns rows of ``(address, bytes, device ID, stride,
-        count)``. For a worker that registered card DRAM, the wrapper moves
-        the card from the address's high bits to the device ID.
-        """
-
-        def build(self, *args, **kwargs):
-            descs = build_descs(self, *args, **kwargs)
-            if getattr(self, "tt_card_in_address", False):
-                descs[:, 2] = descs[:, 0] >> _NIXL_CARD_SHIFT
-                descs[:, 0] &= (1 << _NIXL_CARD_SHIFT) - 1
-            return descs
-
-        build.upstream = build_descs
-        return build
-
-    for name in ("_build_fa_local", "_build_fa_remote"):
-        setattr(worker_cls, name, card_from_address(getattr(worker_cls, name)))
-
     upstream_add = worker_cls.add_remote_agent
 
     def add_remote_agent(self, nixl_agent_meta, *args, **kwargs):
         if (
-            getattr(self, "tt_card_in_address", False)
+            hasattr(self, "tt_dram_banks")
             and nixl_agent_meta.block_size != self.block_size
         ):
             raise NotImplementedError(
@@ -1120,6 +1115,25 @@ def _install_tt_nixl_dram_registration_patch() -> None:
 
     add_remote_agent.upstream = upstream_add
     worker_cls.add_remote_agent = add_remote_agent
+
+    upstream_shutdown = worker_cls.shutdown
+
+    def shutdown(self) -> None:
+        """Shut down as upstream does, then release the banks' dma-bufs."""
+        upstream_shutdown(self)
+        if not hasattr(self, "tt_dram_banks"):
+            return
+        import ttnn
+
+        for bank in self.tt_dram_banks.values():
+            os.close(bank["fd"])
+            ttnn.experimental.release_dram_bank_address_range(
+                bank["address"], bank["size"]
+            )
+        del self.tt_dram_banks
+
+    shutdown.upstream = upstream_shutdown
+    worker_cls.shutdown = shutdown
 
 
 def _install_diffusion_gemma_architecture_patch() -> None:
