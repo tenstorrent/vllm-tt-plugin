@@ -468,29 +468,13 @@ class TTAsyncDecodeController:
         self.register_pending_async_step(step, overlap_ok=overlap_ok)
         return step
 
-    def submit_decode(
-        self,
-        model_input: TTModelInput,
-        *,
-        read_from_device: bool,
-        async_read: bool = False,
-    ) -> TTDecodeSubmission:
+    def decode_kwargs(self, model_input: TTModelInput) -> dict[str, Any]:
+        """The decode call's arguments of a model input (tokens, page tables, positions and, when the device samples,
+        the sampling parameters): what ``submit_decode`` passes to ``decode_forward`` and the model-owned speculative
+        step (``vllm_tt_plugin.spec_decode``) to ``spec_decode_forward``."""
         runner = self.runner
-        batch_size_per_dp = model_input.unpadded_batch_size
-        if not isinstance(batch_size_per_dp, list):
-            batch_size_per_dp = [batch_size_per_dp]
-
         sampling_params = model_input.tt_sampling_params
         perform_device_sampling = model_input.perform_device_sampling
-        if not any(bs > 0 for bs in batch_size_per_dp):
-            return TTDecodeSubmission(
-                tt_out=None,
-                read_events=None,
-                batch_size_per_dp=batch_size_per_dp,
-                sampling_params=sampling_params,
-                perform_device_sampling=perform_device_sampling,
-            )
-
         kwargs: dict[str, Any] = {
             "tokens": model_input.input_tokens,
             "page_table": model_input.block_tables,
@@ -525,6 +509,33 @@ class TTAsyncDecodeController:
             kwargs["reset_batch"] = model_input.reset_batch
             if model_input.slot_remap is not None:
                 kwargs["slot_remap"] = model_input.slot_remap
+
+        return kwargs
+
+    def submit_decode(
+        self,
+        model_input: TTModelInput,
+        *,
+        read_from_device: bool,
+        async_read: bool = False,
+    ) -> TTDecodeSubmission:
+        runner = self.runner
+        batch_size_per_dp = model_input.unpadded_batch_size
+        if not isinstance(batch_size_per_dp, list):
+            batch_size_per_dp = [batch_size_per_dp]
+
+        sampling_params = model_input.tt_sampling_params
+        perform_device_sampling = model_input.perform_device_sampling
+        if not any(bs > 0 for bs in batch_size_per_dp):
+            return TTDecodeSubmission(
+                tt_out=None,
+                read_events=None,
+                batch_size_per_dp=batch_size_per_dp,
+                sampling_params=sampling_params,
+                perform_device_sampling=perform_device_sampling,
+            )
+
+        kwargs = self.decode_kwargs(model_input)
 
         enc_dec_kwargs: dict[str, Any] = {}
         if runner.request_specific_rope:

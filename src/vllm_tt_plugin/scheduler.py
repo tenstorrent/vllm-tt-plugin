@@ -13,6 +13,7 @@ from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.request import Request
 
 from vllm_tt_plugin.logger import init_tt_logger
+from vllm_tt_plugin.spec_decode import merge_spec_decoding_stats
 
 logger = init_tt_logger(__name__)
 
@@ -94,11 +95,26 @@ class TTScheduler(AsyncScheduler):
         # ``make_stats``. A lane reporting too would drain its prefix-cache
         # counters into an output the coordinator overwrites.
         self._report_stats = report_stats
+        # A lane's speculative-decoding stats of its last update (draft and
+        # accepted tokens per position), which the coordinator collects with
+        # ``take_spec_decoding_stats`` since the lane reports no stats itself.
+        self._spec_decoding_stats = None
 
     def make_stats(self, *args, **kwargs) -> SchedulerStats | None:
         if not self._report_stats:
+            spec = args[0] if args else kwargs.get("spec_decoding_stats")
+            if spec is not None:
+                self._spec_decoding_stats = merge_spec_decoding_stats(
+                    self._spec_decoding_stats, spec
+                )
             return None
         return super().make_stats(*args, **kwargs)
+
+    def take_spec_decoding_stats(self):
+        """The speculative-decoding stats this lane recorded since the last
+        call (None: no speculative step), for the coordinator's report."""
+        spec, self._spec_decoding_stats = self._spec_decoding_stats, None
+        return spec
 
     def set_prefix_hit_limit(self, limit: Callable[[Request], int]) -> None:
         """Cap each request's prefix-cache hit at ``limit(request)`` tokens.

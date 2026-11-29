@@ -62,6 +62,7 @@ from vllm_tt_plugin.utils.dp_discovery import (
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.outputs import DraftTokenIds
 
 logger = init_tt_logger(__name__)
 
@@ -493,6 +494,11 @@ class TTWorker(WorkerBase):
         """
         assert self.is_driver_worker, "There should only be one Worker for TT"
         return self.model_runner.sample_tokens(grammar_output)
+
+    def take_draft_token_ids(self) -> "DraftTokenIds | None":
+        """The drafts of the last model-owned speculative step
+        (vllm_tt_plugin.spec_decode), for the engine to schedule next."""
+        return self.model_runner.take_draft_token_ids()
 
     def check_health(self) -> None:
         # Worker will always be healthy as long as it's running.

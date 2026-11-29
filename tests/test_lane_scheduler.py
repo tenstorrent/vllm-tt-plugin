@@ -104,6 +104,8 @@ def _make_coordinator(lanes, *, per_lane_max=32, log_stats=False):
     coordinator._row_step = {}
     coordinator._claimed_rows = {}
     coordinator._affine_rows = {}
+    # Each freed slot refills at once unless a test sets a RefillPolicy.
+    coordinator._refill = None
     return coordinator
 
 
