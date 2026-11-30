@@ -157,9 +157,6 @@ def test_general_plugin_installation_boundary(
     monkeypatch.setattr(
         model_registry, "_install_diffusion_gemma_architecture_patch", lambda: None
     )
-    monkeypatch.setattr(
-        model_registry, "_install_tt_async_spec_method_patch", lambda: None
-    )
     if not ttnn_available:
         monkeypatch.setitem(sys.modules, "ttnn", None)
     model_registry.register_tt_models_from_plugin()

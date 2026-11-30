@@ -10,7 +10,7 @@ import weakref
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import torch
 from vllm.platforms.interface import Platform, PlatformEnum
@@ -89,12 +89,6 @@ _STANDARD_DP_VISIBLE_GROUPS_KEY = "_tt_standard_dp_visible_groups"
 # (_aligned_prefill_len and _round_down_to_tile), so admission and the adapter
 # must agree on this hardware-fixed value.
 _TT_TOKEN_TILE_SIZE = 32
-# The comparison ``_install_tt_async_spec_method_patch`` acts through, and how
-# many times ``VllmConfig.__post_init__`` makes it: once, in the V1 model
-# runner check whose result both an explicitly requested asynchronous
-# scheduling and the automatic selection read.
-_ASYNC_SPEC_GATE_COMPARISON = "not in get_args(EagleModelTypes)"
-_ASYNC_SPEC_GATE_COMPARISONS = 1
 _DIFFUSION_GEMMA_TT_ARCHITECTURES = {
     "DiffusionGemmaForBlockDiffusion": "TTDiffusionGemmaForBlockDiffusion",
     "DiffusionGemmaForCausalLM": "TTDiffusionGemmaForCausalLM",
@@ -953,118 +947,6 @@ def _install_tt_xgrammar_json_separators_patch() -> None:
             self.compiler = _TTSpacedJsonSeparatorsCompiler(self.compiler)
 
     backend_xgrammar.XgrammarBackend.__post_init__ = xgrammar_post_init_tt
-
-
-def _install_tt_async_spec_method_patch() -> None:
-    """Let the TT model-owned drafter through upstream's async-scheduling gate.
-
-    ``VllmConfig.__post_init__`` decides asynchronous scheduling against the
-    speculative method name, and it decides before ``check_and_update_config``
-    runs: under the V1 model runner, an explicit ``--async-scheduling`` raises
-    for any method outside EAGLE/MTP/draft_model/NGram GPU/DSpark/DFlash, and
-    the default path rewrites the setting to False for the same set. TT uses
-    the ``custom_class`` extension category for its model-owned drafter. The
-    ordinary platform validation hook runs too late to admit that category
-    through the upstream check.
-
-    That check reads one module-level name, ``EagleModelTypes``, which
-    ``vllm.config.vllm`` imports and uses nowhere else. Rebinding that name to
-    a widened ``Literal`` changes exactly that condition, in that module,
-    and leaves every other consumer of the type alone: each imports it into its
-    own namespace. Everything else upstream checks stays in force, including
-    the executor's support, ``disable_padded_drafter_batch``, and the
-    configuration that follows from the resolved setting, and
-    ``--no-async-scheduling`` still disables.
-
-    Installed only in a process that can serve TT models: from the TT platform
-    hooks, and from the general-plugin entry point once ttnn imports. Whether a
-    given model may serve the pairing is still the plugin's own admission
-    decision.
-
-    TODO: remove this once vLLM admits a proposer-owning platform through a
-    hook of its own.
-    """
-    import vllm.config.vllm as vllm_config_module
-
-    if hasattr(vllm_config_module, "_tt_original_eagle_model_types"):
-        return
-    if hasattr(vllm_config_module, "_tt_async_spec_gate_problem"):
-        return
-
-    problem = _async_spec_gate_shape_problem(vllm_config_module)
-    if problem is not None:
-        # This runs in every TT process, including launches that never
-        # speculate, so an unrecognized gate must not fail them. Unpatched,
-        # upstream refuses an explicit --async-scheduling for the model-owned
-        # drafter and otherwise serves it synchronously;
-        # _warn_unpatched_async_spec_gate tells that launch why.
-        vllm_config_module._tt_async_spec_gate_problem = problem
-        return
-    original = vllm_config_module.EagleModelTypes
-    vllm_config_module._tt_original_eagle_model_types = original
-    vllm_config_module.EagleModelTypes = Literal[
-        tuple(get_args(original)) + (MODEL_OWNED_DRAFT_METHOD,)
-    ]
-
-
-def _async_spec_gate_shape_problem(vllm_config_module: Any) -> str | None:
-    """Why the gate no longer looks like the one documented, or None.
-
-    The rebind has no effect when upstream inlines the method list, renames it,
-    or routes the decision through a helper: the name still exists and still
-    holds ``custom_class`` while asynchronous scheduling stays disabled for the
-    model-owned drafter. The source is checked for the comparison the patch
-    acts through, so that case is reported instead of passing as patched.
-    """
-    import inspect
-
-    try:
-        source = inspect.getsource(vllm_config_module.VllmConfig.__post_init__)
-    except (OSError, TypeError) as error:  # pragma: no cover - source ships
-        return (
-            "TT cannot verify vLLM's asynchronous-scheduling gate because "
-            f"VllmConfig.__post_init__ has no readable source: {error}. The TT "
-            "patch admitting the model-owned drafter is not applied, so it "
-            "serves without asynchronous scheduling"
-        )
-    comparisons = source.count(_ASYNC_SPEC_GATE_COMPARISON)
-    if comparisons != _ASYNC_SPEC_GATE_COMPARISONS:
-        return (
-            "TT expects vLLM's asynchronous-scheduling gate to test the "
-            "speculative method with "
-            f"{_ASYNC_SPEC_GATE_COMPARISON!r} exactly "
-            f"{_ASYNC_SPEC_GATE_COMPARISONS} times in "
-            f"VllmConfig.__post_init__, and found {comparisons}. This vLLM has "
-            "restructured that decision, so the TT patch admitting the "
-            "model-owned drafter is not applied and it serves without "
-            "asynchronous scheduling. Pin the supported vLLM version, or "
-            "update _install_tt_async_spec_method_patch to the new structure"
-        )
-    return None
-
-
-def _warn_unpatched_async_spec_gate(vllm_config: Any) -> None:
-    """Tell a model-owned drafter launch why it runs without async scheduling."""
-    import vllm.config.vllm as vllm_config_module
-
-    problem = getattr(vllm_config_module, "_tt_async_spec_gate_problem", None)
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    method = getattr(speculative_config, "method", None)
-    if problem is not None and method == MODEL_OWNED_DRAFT_METHOD:
-        logger.warning_once(problem)
-
-
-def _uninstall_tt_async_spec_method_patch() -> None:
-    """Restore the upstream gate, for tests that assert the unpatched one."""
-    import vllm.config.vllm as vllm_config_module
-
-    if hasattr(vllm_config_module, "_tt_async_spec_gate_problem"):
-        del vllm_config_module._tt_async_spec_gate_problem
-    original = getattr(vllm_config_module, "_tt_original_eagle_model_types", None)
-    if original is None:
-        return
-    vllm_config_module.EagleModelTypes = original
-    del vllm_config_module._tt_original_eagle_model_types
 
 
 def _pin_v2_model_runner() -> None:
@@ -1926,10 +1808,6 @@ class TTPlatform(Platform):
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
-        # Before ``EngineArgs.create_engine_config`` builds the VllmConfig,
-        # which is where upstream decides asynchronous scheduling against the
-        # speculative method name. This hook is that call's first statement.
-        _install_tt_async_spec_method_patch()
         register_tt_models(
             register_test_models=_should_pre_register_tt_test_models_from_cli()
         )
@@ -2010,12 +1888,6 @@ class TTPlatform(Platform):
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
-        # Too late to change this config's asynchronous setting, which upstream
-        # resolved before calling this hook. Installed anyway, for a process
-        # that reaches configuration without the CLI path: a second engine, or
-        # a direct VllmConfig construction, then finds the gate patched.
-        _install_tt_async_spec_method_patch()
-        _warn_unpatched_async_spec_gate(vllm_config)
         # A config without a model starts no engine (vLLM builds one as a default
         # and in tests), so there is nothing to resolve, and it must not take the
         # process's admission state from an engine that has a model.
