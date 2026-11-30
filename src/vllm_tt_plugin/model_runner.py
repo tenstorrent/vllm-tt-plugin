@@ -34,7 +34,6 @@ from vllm.v1.outputs import (
     LogprobsTensors,
     ModelRunnerOutput,
 )
-from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 
 from vllm_tt_plugin.async_decode import (
     AsyncTTModelRunnerOutput,
@@ -72,6 +71,7 @@ from vllm_tt_plugin.input_batch import (
     log_prefill_chunks,
     prefill_next_token_ids,
 )
+from vllm_tt_plugin.kv_connector import KVConnectorModelRunnerMixin
 from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
