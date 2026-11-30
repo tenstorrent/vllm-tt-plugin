@@ -11,21 +11,101 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import ttnn
-from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
+from vllm.v1.outputs import (
+    AsyncModelRunnerOutput,
+    KVConnectorOutput,
+    LogprobsLists,
+    ModelRunnerOutput,
+)
 
 from vllm_tt_plugin.input_batch import SEED_NONE_SENTINEL
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.model_input import TTCompactedHostLogits
-from vllm_tt_plugin.scheduler import get_tt_forced_reset_discard_counts
+from vllm_tt_plugin.scheduler import (
+    get_tt_forced_reset_discard_counts,
+    scheduler_output_has_prefill_work,
+)
 from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_ARGMAX_IDS,
+    ACCEPT_MODE_FUSED_SAMPLE,
     ACCEPT_MODE_LOGITS,
     MODE_REQUIRED_FIELDS,
     PLACEHOLDER_TOKEN_ID,
     VerifyOutput,
 )
 from vllm_tt_plugin.stage_outputs import TTStageFrame, pop_tt_stage_outputs
-from vllm_tt_plugin.structured_output import has_structured_outputs
+from vllm_tt_plugin.structured_output import (
+    has_scheduled_structured_outputs,
+    has_structured_outputs,
+)
+
+
+def fused_sample_counts(ids: torch.Tensor) -> torch.Tensor:
+    """Each row's committed count in a ``fused_sample`` block: the columns before
+    its first ``PLACEHOLDER_TOKEN_ID``, or the whole width. 0 for a row whose
+    column 0 is the placeholder, which ``refuse_empty_fused_rows`` refuses."""
+    pad = ids == PLACEHOLDER_TOKEN_ID
+    width = int(ids.shape[1])
+    return torch.where(
+        pad.any(dim=1),
+        pad.to(torch.int64).argmax(dim=1),
+        torch.full((int(ids.shape[0]),), width, dtype=torch.int64),
+    )
+
+
+def refuse_empty_fused_rows(counts: torch.Tensor) -> None:
+    """Refuse a ``fused_sample`` block in which a row commits nothing.
+
+    Every row commits its column 0, a padding row included (count 1, as an
+    ``argmax_ids`` padding row). A row whose column 0 is
+    ``PLACEHOLDER_TOKEN_ID`` would publish the placeholder as a live request's
+    output token, or hand the drafter a count of 0 for a padding row.
+    """
+    empty = (counts < 1).nonzero().reshape(-1).tolist()
+    if empty:
+        raise ValueError(
+            f"a fused_sample verify commits nothing on rows {empty}: their "
+            "column 0 is PLACEHOLDER_TOKEN_ID, and every row, a padding row "
+            "included, commits its column 0"
+        )
+
+
+def fused_sample_ids(verify: VerifyOutput) -> torch.Tensor:
+    """A ``fused_sample`` verify's ``[B, 1+K]`` committed ids, checked against
+    its counts."""
+    ids = torch.as_tensor(verify.accepted_token_ids).to(torch.int64)
+    counts = torch.as_tensor(verify.accepted_counts).reshape(-1).to(torch.int64)
+    if (
+        ids.dim() != 2
+        or int(ids.shape[1]) < 1
+        or int(counts.numel()) != int(ids.shape[0])
+    ):
+        raise ValueError(
+            "a fused_sample verify returns [B, 1+K] accepted_token_ids (at least "
+            "one column) and [B] accepted_counts, got "
+            f"{tuple(ids.shape)} / {tuple(counts.shape)}"
+        )
+    # A count, in [1, 1+K] like the counts a verify takes (spec_decode's
+    # check_spec_side_tensors): 0 is never valid, not even on a padding row,
+    # which commits its column 0 with a count of 1.
+    width = int(ids.shape[1])
+    out_of_range = counts[(counts < 1) | (counts > width)]
+    if out_of_range.numel():
+        raise ValueError(
+            "a fused_sample verify's accepted_counts must lie in "
+            f"[1, {width}], its accepted_token_ids' columns, got "
+            f"{out_of_range.tolist()}"
+        )
+    derived = fused_sample_counts(ids)
+    refuse_empty_fused_rows(derived)
+    if not torch.equal(derived, counts):
+        raise ValueError(
+            "a fused_sample verify's accepted_counts disagree with its ids' "
+            f"committed prefixes: counts {counts.tolist()}, prefixes "
+            f"{derived.tolist()}; a row pads its tail with PLACEHOLDER_TOKEN_ID "
+            "right after its last committed token"
+        )
+    return ids
 
 
 def _verify_output_tensor(tt_out: Any, model_name: str, spec_mode: str) -> torch.Tensor:
@@ -66,6 +146,12 @@ def _verify_output_tensor(tt_out: Any, model_name: str, spec_mode: str) -> torch
         return tt_out.argmax_ids
     if spec_mode == ACCEPT_MODE_LOGITS:
         return tt_out.logits
+    if spec_mode == ACCEPT_MODE_FUSED_SAMPLE:
+        # The ids carry the counts: a row's committed prefix ends at its first
+        # PLACEHOLDER_TOKEN_ID (or fills the block), which is the one tensor
+        # every consumer above reads. The model's own counts must say the
+        # same, checked here where both are still in hand.
+        return fused_sample_ids(tt_out)
     raise NotImplementedError(
         f"the runner drives no accept walk for spec_mode {spec_mode!r}"
     )
@@ -246,6 +332,9 @@ class DeferredDecodeOutput(AsyncModelRunnerOutput):
         self._cached_exception = None
         self._finalize_lock = threading.Lock()
 
+        # With a KV connector, tells the scheduler which transfers finished or failed.
+        self.kv_connector_output: KVConnectorOutput | None = None
+
     def ensure_finalized(self) -> Any:
         if self._finalized:
             return self._replay()
@@ -274,6 +363,12 @@ class DeferredDecodeOutput(AsyncModelRunnerOutput):
 
     def get_output(self) -> Any:
         return self.ensure_finalized()
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        # The executor asks for this after ``get_output`` raised, to salvage KV
+        # connector state. The connector step ran at submission, so its output
+        # is valid even when the readback failed.
+        return self.kv_connector_output
 
     def _get_output_impl(self) -> Any:
         raise NotImplementedError
@@ -325,6 +420,7 @@ class AsyncTTModelRunnerOutput(DeferredDecodeOutput):
         )
         completed.runner_output = runner_output
         self._controller.enqueue_completed_decode_step(completed)
+        runner_output.kv_connector_output = self.kv_connector_output
         return runner_output
 
 
@@ -368,9 +464,10 @@ class AsyncTTSpecDecodeOutput(DeferredDecodeOutput):
         both off ``model_input``. Only an ``argmax_ids`` verify has no use for
         a grammar, and no structured row reaches one.
         """
-        if self._model_input.spec_mode == ACCEPT_MODE_ARGMAX_IDS:
+        if self._model_input.spec_mode != ACCEPT_MODE_LOGITS:
             raise RuntimeError(
-                "a grammar bitmask reached an argmax_ids verify, whose ids "
+                f"a grammar bitmask reached a {self._model_input.spec_mode} "
+                "verify, whose ids "
                 "cannot be masked; a structured-output row makes its verify "
                 "ask for logits"
             )
@@ -391,6 +488,7 @@ class AsyncTTSpecDecodeOutput(DeferredDecodeOutput):
         )
         completed.runner_output = runner_output
         self._controller.enqueue_completed_decode_step(completed)
+        runner_output.kv_connector_output = self.kv_connector_output
         return runner_output
 
 
@@ -538,24 +636,6 @@ class TTAsyncDecodeController:
         return current_req_ids == scheduled_req_ids
 
     @staticmethod
-    def scheduler_output_has_prefill_work(
-        scheduler_output: SchedulerOutput,
-    ) -> bool:
-        """Whether the scheduler output contains any context-phase work.
-
-        This decision is made before ``_update_states``, so the persistent
-        batch still describes the previous step. ``is_context_phase`` is the
-        exact signal for a cached chunked-prefill continuation; token counts
-        are ambiguous for a one-token final chunk and speculative decode.
-        """
-        cached_reqs = scheduler_output.scheduled_cached_reqs
-        if scheduler_output.scheduled_new_reqs:
-            return True
-        return any(
-            cached_reqs.is_context_phase(req_id) for req_id in cached_reqs.req_ids
-        )
-
-    @staticmethod
     def suppressed_output_req_ids(scheduler_output: SchedulerOutput) -> set[str]:
         """Requests whose late output must not reach scheduler accounting.
 
@@ -605,13 +685,29 @@ class TTAsyncDecodeController:
         *,
         decode_layout_changed: bool | None = None,
     ) -> bool:
+        """Check overlap prerequisites before batch mutation and input construction.
+
+        Reject new/resumed requests, sticky layout changes, penalties, token
+        filters, logits processors, and logprobs. Contract v1 additionally requires
+        decode-only work and a valid device-sampled chain; use the supplied
+        layout flag for lanes or infer changes from front-packed membership.
+        Legacy adapters retain their existing reload policy.
+
+        Admit structured decode through real device-sampling eligibility using
+        request metadata, since its grammar mask arrives at sample time. A
+        pending grammar flag without a scheduled structured request is rejected.
+        True permits an overlap attempt. Async/tracing gating, pending-step
+        safety, and prepared-input reload checks are separate.
+        """
         runner = self.runner
         input_batch = runner.input_batch
         legacy_prompt = bool(scheduler_output.scheduled_new_reqs)
         if legacy_prompt or runner._decode_layout_changed_since_last_decode:
             return False
         if self.decode_input_update_contract_version() >= 1:
-            if self.scheduler_output_has_prefill_work(scheduler_output):
+            # Read before ``_update_states``: the persistent batch still
+            # describes the previous step.
+            if scheduler_output_has_prefill_work(scheduler_output):
                 return False
             if (
                 not self._decode_chain_valid
@@ -624,14 +720,17 @@ class TTAsyncDecodeController:
                 )
             if decode_layout_changed:
                 return False
-        # Structured outputs are detected from the scheduler state, not from a
-        # prepared bitmask: grammar is applied at sample time, so no bitmask
-        # exists yet when this runs. Either signal disables steady decode so the
-        # grammar constraint is never skipped by an overlapped step.
-        if scheduler_output.pending_structured_output_tokens or has_structured_outputs(
-            runner.requests, scheduler_output, None
+
+        # Grammar is supplied at sample time. Check device-grammar admission
+        # from request/scheduler state before building a mask or a model input.
+        has_structured = has_structured_outputs(runner.requests, scheduler_output, None)
+        if has_structured and not has_scheduled_structured_outputs(
+            runner.requests, scheduler_output
         ):
+            # Pending flag without a submitted structured request does not enter
+            # deferred device sampling.
             return False
+
         if not input_batch.no_penalties:
             return False
         if not input_batch.no_allowed_token_ids:
@@ -649,7 +748,7 @@ class TTAsyncDecodeController:
             return False
         return runner.check_perform_device_sampling(
             is_decode=True,
-            has_structured_outputs=False,
+            has_structured_outputs=has_structured,
         )
 
     def can_attempt_steady_decode_from_scheduler(
@@ -685,7 +784,12 @@ class TTAsyncDecodeController:
             decode_layout_changed=decode_layout_changed,
         )
 
-    def can_use_steady_decode_fast_path(self, model_input: TTModelInput) -> bool:
+    def can_use_steady_decode_fast_path(
+        self,
+        model_input: TTModelInput,
+        *,
+        reload_plan: TTDecodeReloadPlan | None = None,
+    ) -> bool:
         if not self.steady_decode_base_enabled():
             return False
         if model_input.prompt_lens is not None:
@@ -693,8 +797,6 @@ class TTAsyncDecodeController:
         if not model_input.perform_device_sampling:
             return False
         if model_input.decode_layout_changed:
-            return False
-        if getattr(model_input, "defer_device_sampling", False):
             return False
         if (
             model_input.prompt_tokens is not None
@@ -710,7 +812,11 @@ class TTAsyncDecodeController:
             return False
         if self.decode_input_update_contract_version() < 1:
             return True
-        return self.plan_decode_reload(model_input).overlap_safe
+        return (
+            reload_plan
+            if reload_plan is not None
+            else self.plan_decode_reload(model_input)
+        ).overlap_safe
 
     def enqueue_completed_decode_step(self, completed: CompletedDecodeStep) -> None:
         with self.runner._steady_decode_lock:
@@ -1061,6 +1167,13 @@ class TTAsyncDecodeController:
         batch is read back via ``TTLaneInputBatch.extract_output``. Otherwise it
         is a plain single-process step read back via ``_get_output_tokens``.
         """
+        if getattr(model_input, "defer_device_sampling", False):
+            # The sample-time tail already applied grammar on device. Output
+            # extraction must see tokens with no remaining sampling work.
+            model_input = replace(
+                model_input, grammar_bitmask=[None], defer_device_sampling=False
+            )
+
         finalized = self.finalize_decode(submission, sampling_rows=scheduled_rows)
         if finalized is None:
             sampled_token_ids = torch.empty((0, 1), dtype=torch.int32)
@@ -1583,21 +1696,24 @@ class TTAsyncDecodeController:
             host_answered=host_answered,
         )
 
+    def fail_deferred_device_sampling(self) -> None:
+        """Mark deferred device sampling as failed and reset relevant state."""
+        self._decode_chain_valid = False
+        self._submitted_page_tables = None
+        self.runner._poison_device_grammar()
+
     def complete_deferred_device_sampling(
         self,
         submission: TTDecodeSubmission,
         model_input: TTModelInput,
-    ) -> TTFinalizedDecode:
-        """Sample on device with the step's bitmask, if any; finalize the tokens.
+        async_read: bool = False,
+        scheduled_rows: list[int] | None = None,
+    ) -> TTFinalizedDecode | AsyncTTModelRunnerOutput:
+        """Sample with the step's mask; finalize now or defer token readback.
 
         A step with no structured request left, such as when every one finished
         in flight, samples without a bitmask.
         """
-
-        def fail_deferred() -> None:
-            self._decode_chain_valid = False
-            self._submitted_page_tables = None
-            self.runner._poison_device_grammar()
 
         if not submission.deferred_device_sampling:
             raise ValueError(
@@ -1615,7 +1731,7 @@ class TTAsyncDecodeController:
             )
         grammar_bitmask = model_input.grammar_bitmask[0]
         if grammar_bitmask is None and model_input.structured_output_req_ids:
-            fail_deferred()
+            self.fail_deferred_device_sampling()
             raise RuntimeError(
                 "structured decode reached deferred device sampling without "
                 "a sample-time grammar bitmask: "
@@ -1624,11 +1740,12 @@ class TTAsyncDecodeController:
 
         sample_deferred = getattr(self.runner.model, "sample_deferred_decode", None)
         if not callable(sample_deferred):
-            fail_deferred()
+            self.fail_deferred_device_sampling()
             raise AttributeError(
                 "TT model declares device grammar support but does not implement "
                 "sample_deferred_decode()"
             )
+
         try:
             sampled = sample_deferred(
                 submission.tt_out,
@@ -1641,17 +1758,69 @@ class TTAsyncDecodeController:
                 read_events=None,
                 deferred_device_sampling=False,
             )
-            finalized = self.finalize_decode(completed_submission)
+
+            if async_read:
+                if hasattr(self.runner.model, "read_decode_output"):
+                    host_output, read_events = self.runner.model.read_decode_output(
+                        sampled, async_read=True
+                    )
+                elif _is_host_decode_output(sampled):
+                    host_output, read_events = sampled, None
+                else:
+                    raise AttributeError(
+                        "TT model must implement read_decode_output() "
+                        "unless sampling already returns host tensors"
+                    )
+
+                completed_submission = replace(
+                    completed_submission, tt_out=host_output, read_events=read_events
+                )
+                req_ids = (
+                    [model_input.grammar_row_req_ids[row] for row in scheduled_rows]
+                    if scheduled_rows is not None
+                    else list(model_input.row_req_ids)
+                )
+
+                if any(req_id is None for req_id in req_ids):
+                    raise RuntimeError(
+                        f"deferred device sampling has missing request IDs: {req_ids}"
+                    )
+
+                step = AsyncTTModelRunnerOutput(
+                    controller=self,
+                    submission=completed_submission,
+                    model_input=model_input,
+                    completion_event=threading.Event(),
+                    context=self.capture_submitted_step_context(req_ids),
+                    scheduled_rows=scheduled_rows,
+                )
+
+                steady = self.can_use_steady_decode_fast_path(
+                    model_input, reload_plan=submission.reload_plan
+                )
+                self.register_pending_async_step(
+                    step,
+                    steady=steady,
+                    overlap_ok=steady and not submission.host_answered,
+                )
+                finalized = step
+
+            else:
+                finalized = self.finalize_decode(completed_submission)
+
             if finalized is None:
                 raise RuntimeError("deferred device sampling produced no output")
+
         except Exception:
-            fail_deferred()
+            self.fail_deferred_device_sampling()
             raise
+
         self.device_grammar_sample_count += 1
         logger.debug(
             "TT device grammar sampling active count=%d",
             self.device_grammar_sample_count,
         )
+
         return finalized
 
     def finalize_decode(

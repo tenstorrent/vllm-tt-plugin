@@ -17,6 +17,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -99,6 +100,7 @@ def _scheduler(
     kv_extent: int = 0,
     stage_outputs: bool = False,
     num_blocks: int | None = None,
+    kv_transfer_config: KVTransferConfig | None = None,
 ) -> TTScheduler:
     model_config = ModelConfig(
         model=str(LOCAL_MODEL_CONFIG),
@@ -128,6 +130,7 @@ def _scheduler(
             cache_config=cache_config,
             parallel_config=ParallelConfig(),
             device_config=DeviceConfig(device="cpu"),
+            kv_transfer_config=kv_transfer_config,
         )
     config.scheduler_config.async_scheduling = async_scheduling
     # EngineCore resolves the KV cache layout before it builds the scheduler.
@@ -245,6 +248,7 @@ def test_prefill_fallback_releases_finished_runner_state(async_scheduling):
     runner = TTModelRunner.__new__(TTModelRunner)
     runner.tt_per_lane_max_num_seqs = 2
     runner._req_state_slot = {}
+    runner._proposed_draft_token_ids = {}
     runner._pending_state_slot_settle = None
     runner.requests = {}
     runner.encoder_cache = {}
@@ -1080,7 +1084,9 @@ def test_a_stage_output_model_counts_sliding_groups_by_their_window(max_num_seqs
         model_config=SimpleNamespace(max_model_len=max_model_len),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
         cache_config=SimpleNamespace(
-            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=None,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -1163,9 +1169,13 @@ def test_forced_reset_discards_stale_frame_before_following_valid_frame():
     scheduler, request, submitted = _scheduled(output_width=1, async_scheduling=True)
 
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    # The empty step that goes ahead of the resumed prefill while ``submitted``
+    # is uncommitted (TTScheduler._schedule_release_step) carries the counts.
+    first = scheduler.schedule()
     resumed = scheduler.schedule()
 
-    assert get_tt_forced_reset_discard_counts(resumed) == {request.request_id: 1}
+    assert first.total_num_scheduled_tokens == 0
+    assert get_tt_forced_reset_discard_counts(first) == {request.request_id: 1}
     stale = scheduler.update_from_output(submitted, _runner_output(submitted, [7]))
     assert stale[0].outputs == []
     assert request.num_stale_output_tokens == 0
@@ -1187,9 +1197,13 @@ def test_forced_reset_counts_one_speculative_forward_as_one_output_frame():
 
     assert request.num_output_placeholders == 4
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    # The empty step that goes ahead of the resumed prefill while ``submitted``
+    # is uncommitted (TTScheduler._schedule_release_step) carries the counts.
+    first = scheduler.schedule()
     resumed = scheduler.schedule()
 
-    assert get_tt_forced_reset_discard_counts(resumed) == {request.request_id: 1}
+    assert first.total_num_scheduled_tokens == 0
+    assert get_tt_forced_reset_discard_counts(first) == {request.request_id: 1}
     assert request.drop_stale_output is True
 
     stale = scheduler.update_from_output(
@@ -1279,14 +1293,14 @@ def test_diffusion_checkpoint_books_exactly_one_canvas():
     assert request.num_output_placeholders == CANVAS
     assert request.num_computed_tokens == 32
 
-    cache_calls = []
-    scheduler.kv_cache_manager.cache_blocks = lambda *args: cache_calls.append(args)
+    # vLLM calls cache_blocks for a request with output placeholders. Block
+    # output runs with prefix caching off, so that call caches nothing.
+    assert scheduler.kv_cache_manager.enable_caching is False
     outputs = scheduler.update_from_output(
         prefill, _runner_output(prefill, list(range(CANVAS)))
     )
     assert outputs[0].outputs[0].new_token_ids == list(range(CANVAS))
     assert request.num_output_placeholders == 0
-    assert cache_calls == []
 
     decode = scheduler.schedule()
     assert decode.num_scheduled_tokens == {"req-0": CANVAS}
@@ -1296,7 +1310,6 @@ def test_diffusion_checkpoint_books_exactly_one_canvas():
 
     scheduler.update_from_output(decode, _runner_output(decode, list(range(CANVAS))))
     assert request.num_output_placeholders == 0
-    assert cache_calls == []
     assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
 
 

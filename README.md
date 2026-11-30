@@ -22,13 +22,14 @@ and links to the capability, speculative-decode, and input-reload contracts.
 .
 +-- src/vllm_tt_plugin/
 |   +-- entrypoints.py       # vLLM plugin entry points
+|   +-- exceptions.py        # Shared plugin exception categories
 |   +-- platform.py          # TTPlatform and config validation
 |   +-- model_registry.py    # TT model architecture registration
 |   +-- worker.py            # TT worker implementation
 |   +-- model_runner.py      # TT model execution bridge
 |   +-- scheduler.py         # TT scheduling policy
 |   +-- lane_scheduler.py    # Single-process multi-lane (lane-DP) coordinator
-|   +-- launcher.py          # retained tt-run / MPI launcher (not hooked by vLLM 0.32.0)
+|   +-- launcher.py          # retained tt-run / MPI launcher (not hooked by vLLM 0.33.0)
 |   +-- loader.py            # TT model loader
 |   +-- input_batch.py       # TT input-batch representation
 |   +-- async_decode.py      # Decode overlap helpers
@@ -36,6 +37,7 @@ and links to the capability, speculative-decode, and input-reload contracts.
 |   +-- spec_admission.py    # Speculative configuration and model-plan validation
 |   +-- spec_decode.py       # Candidate/verification types and greedy acceptance
 |   +-- spec_accept.py       # Host sampled acceptance for the logits accept mode
+|   +-- parsers/             # Model-output adapters and lazy parser registration
 |   +-- utils/               # Common helpers such as device discovery tools for DP
 +-- docs/                    # TT runtime notes
 +-- examples/                # Offline and OpenAI-server examples
@@ -48,12 +50,12 @@ If testing a specific model, check the
 [TT-Metal LLMs table](https://github.com/tenstorrent/tt-metal?tab=readme-ov-file#llms)
 for the appropriate tt-metal and vLLM commits.
 
-The plugin requires Python `>=3.11,<3.14`; vLLM 0.32.0 requires 3.11 or newer.
+The plugin requires Python `>=3.11,<3.14`; vLLM 0.33.0 requires 3.11 or newer.
 tt-metal's Ubuntu 24.04 environment (Python 3.12) qualifies. The Ubuntu 22.04
 default `python3` (3.10) does not: on Python 3.10, use the `compat/vllm-0.31.0`
 tag (vLLM 0.31.0) as described below.
 
-The installation script builds vLLM `0.32.0` from source with
+The installation script builds vLLM `0.33.0` from source with
 `VLLM_TARGET_DEVICE=empty`.
 
 To install against older supported vLLM versions `X.Y.Z` instead (e.g., `0.25.1`),
@@ -76,10 +78,29 @@ inside assume:
 source docs/install-vllm-tt.sh
 ```
 
-The script installs vLLM with
-`VLLM_TARGET_DEVICE=empty` because `tt` platform is provided by this plugin
-at runtime. It then installs the plugin with a few dependencies.
-Most dependencies come from the active tt-metal env.
+The script installs vLLM with `VLLM_TARGET_DEVICE=empty` because this plugin
+provides the `tt` platform at runtime. It then installs the plugin and its
+declared dependencies.
+
+### Dependency ownership
+
+The plugin requires a prepared TT environment; its package metadata alone
+does not describe or install the full serving stack.
+
+| Dependencies | Installed by |
+|---|---|
+| `ttnn`, `torch`, and the compatible NumPy build | tt-metal environment; host-only setup substitutes the TTNN stub and installs CPU torch |
+| vLLM, Transformers, and vLLM's common requirements | [install script](docs/install-vllm-tt.sh), subject to [dependency overrides](docs/vllm-overrides.txt) |
+| `torchvision` and `numba` | Install script, at explicit pins |
+| `PyYAML` and `regex` | Plugin runtime requirements in [pyproject.toml](pyproject.toml), also supplied by vLLM's common requirements |
+| `cloudpickle` | vLLM's common requirements; used by the retained MPI launcher, which upstream vLLM 0.33.0 does not hook into |
+| `qwen-vl-utils` | Optional `examples` extra |
+| Test and lint tools | Optional `dev` extra; see the [testing guide](tests/README.md) |
+
+The plugin metadata declares lightweight direct dependencies used by supported
+execution paths: PyYAML reads TT cluster descriptors during standard-DP discovery,
+and `regex` parses layer names in the model runner. The remaining runtime versions
+are coordinated by the environment and installer.
 
 The script also installs vLLM's dependency list itself, fetched from
 `requirements/common.txt` at the pinned vLLM tag, and installs vLLM with
@@ -151,6 +172,23 @@ If `VLLM_PLUGINS` is set, it must allow both TT entry point names:
 export VLLM_PLUGINS=tt,tt_model_registry
 ```
 
+### Model-output parsers
+
+The general plugin entry point also calls
+[`parsers.registration.register_parsers`](src/vllm_tt_plugin/parsers/registration.py).
+It registers missing names lazily and preserves existing upstream or third-party
+registrations. Importing `parsers` itself loads no parser implementations.
+
+| Parser name | Reasoning | Tool calls |
+|---|---|---|
+| `kolibri1` | [Kolibri adapter](src/vllm_tt_plugin/parsers/kolibri1.py) over Qwen3, matching the model's thinking switches and assistant continuations | Upstream Hermes parser alias |
+
+Serve Kolibri with `--reasoning-parser kolibri1 --enable-auto-tool-choice
+--tool-call-parser kolibri1`. Gemma4 uses the parsers provided by upstream vLLM.
+Local adapters belong in `parsers/` while the pinned upstream version lacks
+their required behavior; their module docstrings describe that difference and
+when upstream can replace them.
+
 ## Hugging Face Access
 
 To run Meta Llama 3.1 or 3.2 models, request access on Hugging Face:
@@ -172,7 +210,7 @@ login()
 
 For the target model, follow any setup instructions in the corresponding
 tt-metal demo. For Llama 3.1, Llama 3.2, and Qwen 2.5 models, follow the
-[tt-transformers demo instructions](https://github.com/tenstorrent/tt-metal/tree/main/models/tt_transformers)
+[ttt_compat demo instructions](https://github.com/tenstorrent/tt-metal/tree/main/models/ttt_compat)
 for weights and environment variables.
 
 ## Running The Offline Inference Example
@@ -386,8 +424,9 @@ python examples/server_example_tt.py \
 ```
 
 Device grammar works with and without async scheduling. Under async scheduling
-a structured decode step does not overlap with the next forward: the runner
-drains pending async work before it and samples after the mask arrives.
+steady structured decode can overlap token readback and host grammar updates
+with the next forward. Sampling waits for that step's grammar mask; transitions
+that require current host state still drain pending work before the forward.
 
 | Step | Sampling path |
 | --- | --- |
@@ -505,14 +544,16 @@ The execution model matches TT hardware characteristics:
   not establish chunked-prefill support.
 - Async scheduling overlaps decode submission with host-side scheduling when
   the model declares support.
-- For models that declare `model_capabilities["folds_dp_into_lanes"]`
-  (see [MODEL_CAPABILITIES.md](docs/MODEL_CAPABILITIES.md)), and for the
-  legacy Galaxy-generator models (Llama3 70B, Qwen3-32B) and GPT-OSS, which
-  fold without declaring it, `--data_parallel_size N` runs as `N` in-process
+- For models whose resolved serving class declares
+  `model_capabilities["folds_dp_into_lanes"]` (see
+  [MODEL_CAPABILITIES.md](docs/MODEL_CAPABILITIES.md)), and for GPT-OSS, which
+  folds without declaring it, `--data_parallel_size N` runs as `N` in-process
   TT lanes scheduled by `TTLaneCoordinator`: one engine process owns the one
   device mesh and submits one merged batch; see
-  [Single-Process Galaxy Serving](#single-process-galaxy-serving). A model
-  whose declaration is absent or `False` keeps standard multi-process DP.
+  [Single-Process Galaxy Serving](#single-process-galaxy-serving). Galaxy
+  environment variables do not select lane-DP, so a class override (e.g.
+  `TT_MODEL_CLASS_OVERRIDES`) that lacks the declaration, or declares
+  `False`, keeps standard multi-process DP.
 - For other models, `--data_parallel_size N` uses standard multi-process DP:
   each DP rank runs an independent engine core with its own TT submesh,
   scheduler, and KV cache. Device groups are discovered at startup and assigned
@@ -645,9 +686,50 @@ Four things an operator needs to know:
 
 The registration environment variables, in the order they are consulted:
 `TT_MODEL_CLASS_OVERRIDES`, `EXTRA_MODELS_DIR`, then the built-in map
-(`TT_VLLM_BUILTIN_MODELS=0` disables it). `TT_LLAMA_TEXT_VER`,
-`TT_QWEN3_TEXT_VER` and `TT_QWEN35_TEXT_VER` select a version WITHIN a built-in
-family and are unrelated to the above.
+(`TT_VLLM_BUILTIN_MODELS=0` disables it). `TT_LLAMA_TEXT_VER` and
+`TT_QWEN3_TEXT_VER` select a version WITHIN a built-in family and are unrelated
+to the above. They default to `ttt_compat`. Their value `tt_transformers` is
+deprecated and will be removed in a future release: it still selects
+`ttt_compat` but logs a warning. Unset these variables instead.
+
+### Serving tt-transformers models (experimental)
+
+[tt-transformers](https://github.com/tenstorrent/tt-transformers) is a
+standalone package of TT model implementations. The built-in map does not
+register it. Select its class for an architecture with
+`TT_MODEL_CLASS_OVERRIDES`:
+
+```bash
+export TT_MODEL_CLASS_OVERRIDES="TTLlamaForCausalLM=tt_transformers.vllm_registry:LlamaForCausalLM"
+```
+
+Each entry has the form `TT<Arch>=tt_transformers.vllm_registry:<Arch>`, for an
+architecture that `tt_transformers.vllm_registry` exports. The class selects its
+generator by the `--model` Hugging Face id, given directly or as a Hugging Face
+cache snapshot of it; it ignores the snapshot's revision.
+
+Every tt-transformers model is experimental, and its
+[support matrix](https://github.com/tenstorrent/tt-transformers/blob/main/SUPPORT.md)
+does not qualify vLLM serving. Before launching:
+
+- Use a tt-transformers environment, not the tt-metal one: the package pins
+  exact `ttnn`, `torch`, and `transformers` versions. Create it with the
+  [tt-transformers install guide](https://github.com/tenstorrent/tt-transformers#install),
+  then run `source docs/install-vllm-tt.sh` from this repository. The script
+  replaces the `transformers` pin with the range vLLM requires; tt-transformers
+  does not qualify that combination.
+- Serve only the checkpoints, pinned revisions, and device geometries that the
+  support matrix lists, and pass the pinned revision with `--revision`. An
+  unlisted checkpoint fails with `UnsupportedModelError` after the device mesh
+  opens. Neither the plugin nor tt-transformers checks the revision or the
+  geometry.
+
+The plugin applies the selected class's `model_capabilities` as for any model;
+see [Model capabilities](docs/MODEL_CAPABILITIES.md). A launch option that the
+class does not declare is rejected or turned off at startup: for example,
+`--speculative-config` without `supports_spec_decode` fails. A request that
+needs an undeclared device-sampling feature, such as structured output without
+`supports_device_grammar`, is sampled on the host.
 
 ## Speculative Decoding
 
@@ -665,9 +747,14 @@ Two drafting methods execute today:
 | `ngram` | vLLM's host `NgramProposer` | `spec_plan` and multi-position verification; no model-side proposer |
 | `custom_class` | The selected adapter's `propose_draft_tokens` | `spec_plan`, multi-position verification and `device_propose` in `spec_requirements` |
 
-Two accept modes execute, chosen per step from the adapter's `SpecPlan`. With
+Three accept modes execute, chosen per step from the adapter's `SpecPlan`. With
 `argmax_ids` the runner accepts drafts that equal the target argmax, which
-certifies greedy requests only. With `logits` the adapter returns
+certifies greedy requests only. With `fused_sample` the adapter accepts on the
+device and returns each row's committed ids and count; it certifies the same
+rows as `argmax_ids` and is asked for in its place when offered, and a call may
+commit more tokens than the drafts it was sent, at most the block's
+`1 + effective_k`, so a plan offering it is served with synchronous scheduling
+only. With `logits` the adapter returns
 full-vocabulary verify logits and the runner rejection-samples each row on the
 host (`spec_accept.accept_sampled_drafts`), so sampled and penalized requests
 speculate losslessly under temperature, top-k, top-p, presence, frequency and
@@ -675,9 +762,9 @@ repetition penalties and seed, and under structured output, `allowed_token_ids`,
 `bad_words` and `min_tokens`, with logprobs returned for every committed token.
 No production tt-metal adapter declares `logits`
 yet; tt-metal's `DummySpecDecodeModel` validates the path.
-`docs/install-vllm-tt.sh` installs `numba` for `NgramProposer`. `fused_sample`
-execution, scheduler-owned paged drafter caches and `TTLaneCoordinator`
-execution are not implemented for this contract.
+`docs/install-vllm-tt.sh` installs `numba` for `NgramProposer`.
+Scheduler-owned paged drafter caches and `TTLaneCoordinator` execution are not
+implemented for this contract.
 
 ### Model selection and launch settings
 
@@ -887,11 +974,16 @@ You can also pass `--random-prefix-len <N>` to `vllm bench serve`.
 
 ## Testing
 
+Run commands from the repository root with the intended virtual environment
+active. The [testing guide](tests/README.md#run-tests) lists the unit, integration,
+stubbed-host, real-TTNN host, doctest, and device commands, including how to select
+individual tests. Test commands use the active environment's interpreter directly.
+
 The plugin ships server-facing tests under `tests/tt`. Start a vLLM server with
-a TT model, then run:
+a TT model, use the prepared tt-metal environment without host stubs, then run:
 
 ```bash
-pytest tests/tt -v \
+"$VIRTUAL_ENV/bin/python" -m pytest tests/tt -v \
   --tt-server-url=http://localhost:8000 \
   --tt-model-name=meta-llama/Llama-3.1-8B-Instruct
 ```
@@ -948,8 +1040,9 @@ replace earlier raw-input scores or qualify an untested runtime revision.
 Tests cover request isolation, sampling behavior, penalties, logprobs,
 host-only parameter handling, and TT utility helpers.
 
-Plugin-local unit tests that do not require a running server live directly
-under `tests/`, for example:
+Hardware-free tests include module unit tests under `tests/unit/`, integration
+tests under `tests/integration/`, and legacy tests directly under `tests/` and
+`tests/spec/`. For example, with real `ttnn` installed:
 
 ```bash
 "$VIRTUAL_ENV/bin/python" -m pytest tests/test_lane_scheduler.py

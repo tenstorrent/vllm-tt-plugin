@@ -35,6 +35,7 @@ from vllm_tt_plugin.model_input import (
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_LOGITS
 from vllm_tt_plugin.structured_output import (
     capture_structured_decode_request_ids,
+    grammar_mask_stride,
     has_structured_outputs,
     reorder_grammar_bitmask_for_tt_batch,
     scheduled_structured_output_request_ids,
@@ -57,6 +58,33 @@ SEED_NONE_SENTINEL = -1
 # Can't use -1 because SamplingParams.logprobs=-1 means "all vocab logprobs".
 # although -1 gets remapped before writing to SamplingInputBatch.num_logprobs
 LOGPROBS_NONE_SENTINEL = -2
+
+
+def prefill_next_token_ids(
+    token_ids: torch.Tensor,
+    rows: Sequence[int] | np.ndarray,
+    prompt_lens: np.ndarray,
+    intermediate_prefill_mask: torch.Tensor,
+) -> torch.Tensor:
+    """The ``next_token_ids`` of a prefill step, int64, one per row.
+
+    Row ``i`` holds the token at position ``prompt_lens[i]`` when its chunk is
+    intermediate, the first token of the request's next chunk, and -1 when the
+    chunk ends the scheduled sequence. A model that fills a drafter cache
+    during prefill needs that token for the chunk's last position: an MTP or
+    EAGLE position ``p`` takes the token at ``p + 1``, which is how vLLM's own
+    drafters treat a partial prefill. The ``tokens`` a prefill receives stop
+    at the step's largest chunk end, so a lone intermediate row's next token
+    is not among them. ``token_ids`` is the persistent batch's token buffer,
+    ``rows`` the step's rows in it.
+    """
+    rows_t = torch.as_tensor(np.asarray(rows, dtype=np.int64).reshape(-1))
+    ends = torch.as_tensor(np.asarray(prompt_lens, dtype=np.int64).reshape(-1))
+    inter = torch.as_tensor(intermediate_prefill_mask, dtype=torch.bool).reshape(-1)
+    out = torch.full((int(rows_t.numel()),), -1, dtype=torch.int64)
+    if bool(inter.any()):
+        out[inter] = token_ids[rows_t[inter], ends[inter]].to(torch.int64)
+    return out
 
 
 def log_prefill_chunks(
@@ -243,6 +271,22 @@ def clone_torch_generator(generator: torch.Generator) -> torch.Generator:
     return clone
 
 
+def drop_unbounded_top_k_top_p(
+    top_k: torch.Tensor, top_p: torch.Tensor, vocab_size: int
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Return ``None`` for a filter no row uses, as vLLM's GPU input batch does.
+
+    An all-``vocab_size`` top_k or an all-1.0 top_p truncates nothing, but a
+    tensor still makes vLLM's native sampler sort the whole vocabulary.
+    Each filter is decided on its own; a mixed batch keeps its tensor.
+    """
+    if bool((top_k == vocab_size).all()):
+        top_k = None
+    if bool((top_p == 1.0).all()):
+        top_p = None
+    return top_k, top_p
+
+
 class SamplingInputBatch:
     # Default values for padding sampling parameters in decode mode.
     DEFAULTS = {
@@ -297,6 +341,11 @@ class SamplingInputBatch:
 
         # req_index -> bad_words_token_ids
         self.bad_words_token_ids: dict[int, list[list[int]]] = {}
+
+        # req_index -> SamplingParams.logprob_token_ids. Kept apart from
+        # num_logprobs, as upstream does: a row that names its tokens asks for
+        # their full-vocabulary logprobs, not for a top-N.
+        self.logprob_token_ids: dict[int, list[int]] = {}
 
     def has_active_logitsprocs(self) -> bool:
         """True if any logits processors have active per-request state."""
@@ -569,6 +618,14 @@ class InputBatch:
         else:
             self.sampling.num_logprobs[req_index] = LOGPROBS_NONE_SENTINEL
 
+        # Pop on every add: a reused row must not keep the previous request's ids.
+        if not self.disable_logprobs and sampling_params.logprob_token_ids:
+            self.sampling.logprob_token_ids[req_index] = list(
+                sampling_params.logprob_token_ids
+            )
+        else:
+            self.sampling.logprob_token_ids.pop(req_index, None)
+
         # Allowed token IDs
         if sampling_params.allowed_token_ids:
             self.sampling.has_allowed_token_ids.add(req_id)
@@ -617,6 +674,7 @@ class InputBatch:
         self.sampling.generators.pop(req_index, None)
         self.sampling.has_allowed_token_ids.discard(req_id)
         self.sampling.bad_words_token_ids.pop(req_index, None)
+        self.sampling.logprob_token_ids.pop(req_index, None)
         # Clear the allowlist mask row so a stale "disallowed" set can never
         # survive into a request that later reuses this slot.
         if self.sampling.allowed_token_ids_mask is not None:
@@ -704,6 +762,11 @@ class InputBatch:
             if last_req_index in self.sampling.bad_words_token_ids:
                 self.sampling.bad_words_token_ids[empty_index] = (
                     self.sampling.bad_words_token_ids.pop(last_req_index)
+                )
+
+            if last_req_index in self.sampling.logprob_token_ids:
+                self.sampling.logprob_token_ids[empty_index] = (
+                    self.sampling.logprob_token_ids.pop(last_req_index)
                 )
 
             # Move allowed_token_ids_mask row
@@ -1245,6 +1308,11 @@ class TTLaneInputBatch(InputBatch):
             for i, row in enumerate(rows)
             if row in sampling.bad_words_token_ids
         }
+        logprob_token_ids = {
+            i: sampling.logprob_token_ids[row]
+            for i, row in enumerate(rows)
+            if row in sampling.logprob_token_ids
+        }
         if not no_penalties:
             prompt_token_ids = self.make_prompt_token_ids_tensor(rows).to(torch.int64)
             prompt_token_ids = prompt_token_ids.masked_fill(
@@ -1285,12 +1353,7 @@ class TTLaneInputBatch(InputBatch):
         top_p = sampling.top_p[rows]
         top_k = sampling.top_k[rows]
         if compact:
-            # A supplied all-ones top_p still sorts the entire vocabulary in
-            # vLLM's native sampler. None expresses that there is no filter.
-            if bool((top_p == 1.0).all()):
-                top_p = None
-            if bool((top_k == self.vocab_size).all()):
-                top_k = None
+            top_k, top_p = drop_unbounded_top_k_top_p(top_k, top_p, self.vocab_size)
         return SamplingMetadata(
             temperature=temperature if not all_greedy else None,
             all_greedy=all_greedy,
@@ -1301,6 +1364,7 @@ class TTLaneInputBatch(InputBatch):
                 i: generators[row] for i, row in enumerate(rows) if row in generators
             },
             max_num_logprobs=self.max_num_logprobs,
+            logprob_token_ids=logprob_token_ids or None,
             no_penalties=no_penalties,
             prompt_token_ids=prompt_token_ids,
             frequency_penalties=frequency,
@@ -1344,6 +1408,7 @@ class TTLaneInputBatch(InputBatch):
         grammar_output: "GrammarOutput | None",
         batch_length: int,
         expected_structured_output_request_ids: Collection[str] | None = None,
+        mask_stride: int = 1,
     ) -> torch.Tensor | None:
         """Reorder the scheduler grammar bitmask into a full slot-batch tensor.
 
@@ -1362,6 +1427,7 @@ class TTLaneInputBatch(InputBatch):
             expected_structured_output_request_ids=(
                 expected_structured_output_request_ids
             ),
+            mask_stride=mask_stride,
         )
 
     # ------------------------------------------------------------------
@@ -1451,7 +1517,11 @@ class TTLaneInputBatch(InputBatch):
         rows_all = list(range(total))
         tt_sampling_params = lane_batch.slot_sampling_params(rows_all)
 
-        bitmask = lane_batch.slot_grammar_bitmask(grammar_output, total)
+        bitmask = lane_batch.slot_grammar_bitmask(
+            grammar_output,
+            total,
+            mask_stride=grammar_mask_stride(runner._num_speculative_tokens),
+        )
         scheduled_structured_req_ids = scheduled_structured_output_request_ids(
             runner.requests,
             scheduler_output,
@@ -1596,6 +1666,16 @@ class TTLaneInputBatch(InputBatch):
         )
         max_prefill = int(prompt_lens.max())
         input_tokens = lane_batch.token_ids_cpu_tensor[rows_np, :max_prefill]
+        next_token_ids = (
+            prefill_next_token_ids(
+                lane_batch.token_ids_cpu_tensor,
+                rows_np,
+                prompt_lens,
+                intermediate_prefill_mask,
+            )
+            if runner.supports_prefill_next_token_ids
+            else None
+        )
 
         block_tables_per_group = lane_batch.slot_block_tables(
             rows, zero_gaps=False, total=0, width=runner.max_num_blocks_per_req
@@ -1604,7 +1684,9 @@ class TTLaneInputBatch(InputBatch):
         batch_size_per_dp = list(plan.batch_size_per_dp)
 
         bitmask = lane_batch.slot_grammar_bitmask(
-            grammar_output, lane_batch.max_num_reqs
+            grammar_output,
+            lane_batch.max_num_reqs,
+            mask_stride=grammar_mask_stride(runner._num_speculative_tokens),
         )
         scheduled_structured_req_ids = scheduled_structured_output_request_ids(
             runner.requests,
@@ -1674,6 +1756,7 @@ class TTLaneInputBatch(InputBatch):
                 else None
             ),
             intermediate_prefill_mask=intermediate_prefill_mask,
+            prefill_next_token_ids=next_token_ids,
             defer_device_sampling=False,
             structured_output_req_ids=structured_output_req_ids,
             grammar_row_req_ids=tuple(
@@ -1861,7 +1944,7 @@ class TTLaneInputBatch(InputBatch):
             return None
         assert tt_log_probs is not None, "model should return logprobs when requested"
         return build_device_logprobs(
-            tt_log_probs=tt_log_probs,
+            logprobs=tt_log_probs,
             sampled_token_ids=sampled.reshape(n),
             rows=sel,
             max_num_logprobs=model_input.max_num_logprobs[0] or 0,

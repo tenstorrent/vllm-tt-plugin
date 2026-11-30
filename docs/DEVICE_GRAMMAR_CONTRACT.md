@@ -16,7 +16,7 @@ higher. The gain is largest with random
 sampling (temperature, top-k, top-p), many concurrent requests and smaller
 models, where CPU sampling used to dominate each step. It is smaller with
 greedy decoding, few concurrent requests, or larger models and long contexts,
-where the model's own compute dominates. Models on the shared tt_transformers
+where the model's own compute dominates. Models on the shared ttt_compat
 code opt in with one flag; others implement a small "run the forward now,
 sample later" interface. It is opt-in and decode-only. Ineligible steps fall
 back to the CPU path before forward submission; unsupported launch combinations
@@ -27,7 +27,7 @@ may instead be rejected, and failures after deferred submission are terminal.
 | Side | State |
 | --- | --- |
 | Plugin | Merged in tenstorrent/vllm-tt-plugin#123. |
-| tt-metal reference implementation | Merged in tenstorrent/tt-metal#55892: tt_transformers `LlamaForCausalLM`, `QwenForCausalLM`, `MistralForCausalLM`. |
+| tt-metal reference implementation | Merged in tenstorrent/tt-metal#55892: ttt_compat `LlamaForCausalLM`, `QwenForCausalLM`, `MistralForCausalLM`. |
 | Scope | Decode only, one sampler per data-parallel replica, no logprobs. |
 | Follow-up work | tenstorrent/tt-metal#60370. |
 
@@ -111,6 +111,7 @@ The diagram above shows the call order. The requirements are:
 | `warmup_model_decode(..., can_sample_device_grammar=True)` | Compile, and capture when tracing, the grammar-on sampling variant of every warmed sampling configuration except logprobs. |
 | `decode_forward(..., defer_device_sampling=True)` | See section 2a. |
 | `sample_deferred_decode(payload, sampling_params=..., grammar_bitmask=...)` | See section 2b. |
+| `read_decode_output(tokens, async_read=True)` | When async decode is enabled, start token readback and return host output handles plus read events, as for ordinary async decode. Without this hook, sampling must already return host torch tensors. |
 | `process_decode_output_host(tokens, is_tokens=True)` | Accept the device output of `sample_deferred_decode`, as for ordinary device sampling. |
 
 ### 2a. `decode_forward(..., defer_device_sampling=True)`
@@ -212,9 +213,9 @@ device:
 - host-only options (`min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`,
   `min_tokens`, custom logits processors).
 
-## 6. Reusing the tt_transformers implementation
+## 6. Reusing the ttt_compat implementation
 
-An adapter built on `models/tt_transformers/tt/generator.py` `Generator` and the
+An adapter built on `models/ttt_compat/tt/generator.py` `Generator` and the
 shared `models/common/sampling` sampler already implements sections 2–4. To
 opt in, check that:
 
@@ -225,7 +226,7 @@ opt in, check that:
 
 | Piece | Location (tt-metal#55892) |
 | --- | --- |
-| Payload, `enable_device_grammar`, `decode_forward` deferred branch, `sample_deferred_decode`, failure latch | `models/tt_transformers/tt/generator.py` |
+| Payload, `enable_device_grammar`, `decode_forward` deferred branch, `sample_deferred_decode`, failure latch | `models/ttt_compat/tt/generator.py` |
 | Grammar trace key, mask validation, `grammar_bitmask` on `sample`/`capture_trace`/`precompile` | `models/common/sampling/generator.py` |
 | `format_grammar_bitmask`, persistent buffers, on-device unpack and `-inf` mask | `models/common/sampling/tt_sampling.py` |
 | Grammar-on warmup sweep | `models/common/warmup/warmup_utils.py` |
