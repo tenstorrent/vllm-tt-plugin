@@ -185,16 +185,10 @@ def _pad_columns(t: torch.Tensor, width: int, value) -> torch.Tensor:
 
 
 class TTHostSampler(Sampler):
-    def forward(
-        self,
-        logits,
-        sampling_metadata,
-        predict_bonus_token=False,
-        logprobs_mode_override=None,
-    ):
-        # Upstream V1 returns the named-token result for every row when any
-        # row names ids, so a top-N row gets its sampled token plus padding.
-        # Clearing max_num_logprobs makes upstream return the
+    def forward(self, logits, sampling_metadata):
+        # Sampler returns the named-token result for every row when any row
+        # names ids, so a top-N row gets its sampled token plus padding.
+        # Clearing max_num_logprobs makes Sampler return the
         # gather_specific_token_logprobs result as is, which here holds the
         # right columns for each row.
         num_logprobs = sampling_metadata.max_num_logprobs
@@ -206,9 +200,7 @@ class TTHostSampler(Sampler):
                     sampling_metadata.logprob_token_ids, num_logprobs
                 ),
             )
-        return super().forward(
-            logits, sampling_metadata, predict_bonus_token, logprobs_mode_override
-        )
+        return super().forward(logits, sampling_metadata)
 
     def gather_specific_token_logprobs(self, logprobs, logprob_token_ids, sampled):
         named = super().gather_specific_token_logprobs(

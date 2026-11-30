@@ -694,7 +694,6 @@ def test_structured_decode_submits_next_forward_before_readback(
             num_lanes=2,
             per_lane=2,
             max_model_len=MAX_MODEL_LEN,
-            max_num_batched_tokens=MAX_MODEL_LEN,
             vocab_size=VOCAB_SIZE,
             block_sizes=[BLOCK_SIZE],
         )

@@ -5,8 +5,7 @@
 """Per-step sampling inputs of the host sampler.
 
 Adapted from vLLM v0.32.0 ``vllm/v1/sample/metadata.py``, without the fields
-the TT runner never sets (logprob token ids, speculative token ids, thinking
-budget).
+the TT runner never sets (speculative token ids, thinking budget).
 """
 
 from dataclasses import dataclass
@@ -46,3 +45,7 @@ class SamplingMetadata:
     bad_words_token_ids: dict[int, list[list[int]]]
 
     logitsprocs: LogitsProcessors
+
+    # req_index -> the token ids whose logprobs the row returns, in place of
+    # the top max_num_logprobs tokens. None or empty when no row names ids.
+    logprob_token_ids: dict[int, list[int]] | None = None
