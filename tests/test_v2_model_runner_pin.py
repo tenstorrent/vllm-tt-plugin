@@ -18,16 +18,6 @@ import vllm  # noqa: F401
 from vllm_tt_plugin.platform import _V2_MODEL_RUNNER_ENV, _pin_v2_model_runner
 
 
-@pytest.fixture(autouse=True)
-def restore_v2_env():
-    saved = os.environ.get(_V2_MODEL_RUNNER_ENV)
-    yield
-    if saved is None:
-        os.environ.pop(_V2_MODEL_RUNNER_ENV, None)
-    else:
-        os.environ[_V2_MODEL_RUNNER_ENV] = saved
-
-
 def test_pin_sets_the_env_var_when_unset():
     os.environ.pop(_V2_MODEL_RUNNER_ENV, None)
 

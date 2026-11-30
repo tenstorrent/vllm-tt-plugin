@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import os
 import sys
 from types import SimpleNamespace
 
@@ -33,8 +34,14 @@ def reset_tt_platform_class_state():
     from vllm.v1.structured_output import backend_xgrammar
 
     import vllm_tt_plugin.scheduler as tt_scheduler
-    from vllm_tt_plugin.platform import TTPlatform
+    from vllm_tt_plugin.platform import _V2_MODEL_RUNNER_ENV, TTPlatform
 
+    # A launch pins the V2 model runner in TTPlatform.pre_register_and_update,
+    # before any VllmConfig exists. A test that builds a VllmConfig directly
+    # skips that hook, so the pin is applied here. _pin_v2_model_runner writes
+    # os.environ, so the value is restored after the test.
+    saved_v2_env = os.environ.get(_V2_MODEL_RUNNER_ENV)
+    os.environ[_V2_MODEL_RUNNER_ENV] = "1"
     saved_lifespan = server_utils.lifespan
     saved_lifespan_aliases = {
         name: module.lifespan
@@ -94,6 +101,11 @@ def reset_tt_platform_class_state():
     saved_published_confirmer = tt_scheduler._published_confirmer
 
     yield
+
+    if saved_v2_env is None:
+        os.environ.pop(_V2_MODEL_RUNNER_ENV, None)
+    else:
+        os.environ[_V2_MODEL_RUNNER_ENV] = saved_v2_env
 
     for name, value in saved_dp_client_methods.items():
         if value is unset:
