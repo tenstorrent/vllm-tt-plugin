@@ -23,12 +23,14 @@ from vllm_tt_plugin.config import (
     get_tt_decode_interleave_config,
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
+    get_tt_schedules_device_steps,
     get_tt_seeded_sampling_policy,
     get_tt_spec_plan,
     is_tt_adaptive_block_output_model,
     is_tt_block_output_model,
     require_tt_output_tokens_per_step,
     resolve_tt_scheduler_cls,
+    resolve_tt_schedules_device_steps,
     resolve_tt_supports_stage_outputs,
     store_tt_adaptive_block_max_prompt_tokens,
     store_tt_adaptive_block_output,
@@ -762,6 +764,39 @@ def _install_api_lifespan_gc_patch() -> None:
     app_module = sys.modules.get("vllm.entrypoints.launchers.app")
     if app_module is not None and getattr(app_module, "lifespan", None) is original:
         app_module.lifespan = lifespan
+
+
+def _install_tt_pending_input_probe_patch() -> None:
+    """Let a model that schedules its own device steps see waiting engine input.
+
+    ``EngineCoreProc`` reads its input queue only between steps. A model that
+    queues its next device pass before it returns from a step would otherwise
+    queue it past a request or an abort that arrived while the step ran. The
+    busy loop publishes a probe of the engine's two queues for the runner of
+    its process (``model_scheduled.publish_pending_input_probe``) and withdraws
+    it when the loop ends.
+    """
+    from vllm.v1.engine.core import EngineCoreProc
+
+    original = EngineCoreProc.run_busy_loop
+    if getattr(original, "_tt_pending_input_probe_patch", False):
+        return
+
+    @wraps(original)
+    def run_busy_loop(self):
+        from vllm_tt_plugin.model_scheduled import publish_pending_input_probe
+
+        input_queue, aborts_queue = self.input_queue, self.aborts_queue
+        publish_pending_input_probe(
+            lambda: not (input_queue.empty() and aborts_queue.empty())
+        )
+        try:
+            return original(self)
+        finally:
+            publish_pending_input_probe(None)
+
+    run_busy_loop._tt_pending_input_probe_patch = True
+    EngineCoreProc.run_busy_loop = run_busy_loop
 
 
 def _install_torch_accelerator_cleanup_patch() -> None:
@@ -2196,6 +2231,13 @@ class TTPlatform(Platform):
             model_class, "model_capabilities", None
         )
 
+        # Before the scheduler is paired below: a model that schedules its own
+        # device steps names the worker that serves it.
+        if resolve_tt_schedules_device_steps(
+            vllm_config, model_capabilities, model_class
+        ):
+            _install_tt_pending_input_probe_patch()
+
         # Rewrites scheduler_config; nothing between here and the closing
         # ``verify_max_model_len`` reads the fields it touches.
         _apply_chunked_prefill_policy(vllm_config, model_capabilities, model_class)
@@ -2871,6 +2913,41 @@ class TTPlatform(Platform):
         )
 
     @classmethod
+    def _reject_unsupported_model_scheduled_request(cls, params) -> None:
+        """Refuse what a model that schedules its own device steps cannot serve.
+
+        Such a model returns token ids and nothing else: no logits reach the
+        host, so the host cannot give logprobs or apply a grammar, a logit
+        bias or a token filter. The model's own sampling answers every request;
+        a request's temperature and penalties are the model's to honour.
+        """
+        from vllm.exceptions import VLLMValidationError
+
+        vllm_config = _tt_request_vllm_config.get()
+        if vllm_config is None:
+            vllm_config = cls._resolve_tt_admission_handle()
+        if vllm_config is None or not get_tt_schedules_device_steps(vllm_config):
+            return
+        unsupported = []
+        if params.logprobs is not None:
+            unsupported.append(f"logprobs={params.logprobs!r}")
+        if getattr(params, "structured_outputs", None) is not None:
+            unsupported.append("structured_outputs")
+        if params.logit_bias:
+            unsupported.append("logit_bias")
+        if params.bad_words:
+            unsupported.append("bad_words")
+        if params.allowed_token_ids:
+            unsupported.append("allowed_token_ids")
+        if params.n != 1:
+            unsupported.append(f"n={params.n!r}")
+        if unsupported:
+            raise VLLMValidationError(
+                f"Not supported on {cls.device_name} by a model that schedules "
+                f"its own device steps: {', '.join(unsupported)}"
+            )
+
+    @classmethod
     def _reject_unsupported_speculative_request(cls, params) -> None:
         """Refuse a request this launch cannot serve faithfully at all.
 
@@ -3002,6 +3079,7 @@ class TTPlatform(Platform):
 
         if isinstance(params, SamplingParams):
             cls._reject_unsupported_speculative_request(params)
+            cls._reject_unsupported_model_scheduled_request(params)
 
         block_contract = cls._get_block_output_contract()
         if not isinstance(params, SamplingParams) or block_contract is None:

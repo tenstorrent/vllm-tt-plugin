@@ -15,6 +15,12 @@ logger = init_tt_logger(__name__)
 TT_WORKER_CLS = "vllm_tt_plugin.worker.TTWorker"
 TT_SCHEDULER_CLS = "vllm_tt_plugin.scheduler.TTScheduler"
 TT_LANE_SCHEDULER_CLS = "vllm_tt_plugin.lane_scheduler.TTLaneCoordinator"
+# The worker and scheduler of a model that declares
+# ``model_capabilities["schedules_device_steps"]``; see model_scheduled.py.
+TT_MODEL_SCHEDULED_WORKER_CLS = "vllm_tt_plugin.model_scheduled.TTModelScheduledWorker"
+TT_MODEL_SCHEDULED_SCHEDULER_CLS = (
+    "vllm_tt_plugin.model_scheduled.TTModelScheduledScheduler"
+)
 
 
 def _extract_tt_config(
@@ -66,6 +72,7 @@ _SUPPORTS_STAGE_INPUTS_KEY = "_tt_supports_stage_inputs"
 _SUPPORTS_STAGE_OUTPUTS_KEY = "_tt_supports_stage_outputs"
 _SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY = "_tt_supports_prefill_next_token_ids"
 _DECODE_OUTPUT_BUDGETS_KEY = "_tt_decode_output_budgets"
+_SCHEDULES_DEVICE_STEPS_KEY = "_tt_schedules_device_steps"
 
 
 def get_tt_data_parallel_size(vllm_config: "VllmConfig") -> int:
@@ -413,6 +420,94 @@ def validate_and_store_tt_decode_output_budgets(
         additional = {}
         vllm_config.additional_config = additional
     additional[_DECODE_OUTPUT_BUDGETS_KEY] = declared
+
+
+def get_tt_schedules_device_steps(vllm_config: "VllmConfig") -> bool:
+    """Return whether the model schedules its own device steps."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_SCHEDULES_DEVICE_STEPS_KEY, False))
+
+
+def resolve_tt_schedules_device_steps(
+    vllm_config: "VllmConfig",
+    model_capabilities: dict | None,
+    model_class: type,
+) -> bool:
+    """Validate ``schedules_device_steps``, store it, and pair the worker.
+
+    A declaring model is served by ``TTModelScheduledWorker``: a launch that
+    names no worker, or the default TT worker, gets it; a launch that names
+    another worker keeps it only if that worker derives from it.
+
+    Raises
+    ------
+    ValueError
+        If the declaration is not a boolean, or it is combined with a launch
+        the model-scheduled path does not serve: speculative decoding (the
+        model owns its drafts), data parallelism, a KV connector, an executor
+        other than uniproc, or a worker that is not a model-scheduled one.
+    """
+    name = f"{model_class.__module__}.{model_class.__name__}"
+    declared = (model_capabilities or {}).get("schedules_device_steps", False)
+    if not isinstance(declared, bool):
+        raise ValueError(
+            f"Model {name} must declare "
+            "model_capabilities['schedules_device_steps'] as a boolean, got "
+            f"{declared!r}"
+        )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_SCHEDULES_DEVICE_STEPS_KEY] = declared
+    if not declared:
+        return False
+
+    what = f"Model {name} declares model_capabilities['schedules_device_steps']"
+    if not callable(getattr(model_class, "serve_step", None)):
+        raise ValueError(f"{what} and must define serve_step(arrivals, departures)")
+    if vllm_config.speculative_config is not None:
+        raise ValueError(
+            f"{what}: the model owns its drafts and their verification, so "
+            "--speculative-config is not accepted"
+        )
+    parallel_config = vllm_config.parallel_config
+    lanes = get_tt_data_parallel_size(vllm_config)
+    if parallel_config.data_parallel_size != 1 or lanes != 1:
+        raise ValueError(
+            f"{what} and is served by one engine on one mesh; got "
+            f"data_parallel_size={parallel_config.data_parallel_size}, "
+            f"TT lanes={lanes}"
+        )
+    if vllm_config.kv_transfer_config is not None:
+        raise ValueError(
+            f"{what} and owns its KV store; --kv-transfer-config is not accepted"
+        )
+    backend = parallel_config.distributed_executor_backend
+    if backend not in (None, "uni"):
+        raise ValueError(
+            f"{what} and returns each step's results to the scheduler of its "
+            f"own process; distributed_executor_backend={backend!r} is not "
+            "accepted"
+        )
+    worker_cls = parallel_config.worker_cls
+    if worker_cls in ("auto", TT_WORKER_CLS):
+        parallel_config.worker_cls = TT_MODEL_SCHEDULED_WORKER_CLS
+    elif worker_cls != TT_MODEL_SCHEDULED_WORKER_CLS:
+        from vllm.utils.import_utils import resolve_obj_by_qualname
+
+        scheduled_worker = resolve_obj_by_qualname(TT_MODEL_SCHEDULED_WORKER_CLS)
+        named = (
+            resolve_obj_by_qualname(worker_cls)
+            if isinstance(worker_cls, str)
+            else worker_cls
+        )
+        if not issubclass(named, scheduled_worker):
+            raise ValueError(
+                f"{what} and needs a worker derived from "
+                f"{TT_MODEL_SCHEDULED_WORKER_CLS!r}; got worker {worker_cls!r}"
+            )
+    return True
 
 
 def get_tt_supports_stage_outputs(vllm_config: "VllmConfig") -> bool:

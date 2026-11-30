@@ -43,6 +43,11 @@ Upstream vLLM is more general:
 - Chunked prefill is part of the normal scheduler model.
 - Async queueing is a generic executor pipeline mechanism, not a TT-specific decode overlap mechanism.
 
+A model that declares `schedules_device_steps` is outside everything below:
+`TTModelScheduledScheduler` admits each request when it arrives and hands it
+to the model, which decides every device pass itself. See
+[model-scheduled serving](MODEL_EXECUTION.md#model-scheduled-serving).
+
 ## Mental Model
 
 There are three important scheduler-side collections:

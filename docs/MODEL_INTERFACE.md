@@ -52,6 +52,10 @@ An ordinary text adapter needs `initialize_vllm_model`, `prefill_forward`,
 on the class and instance, even when the dictionary is empty: platform
 admission tolerates absence, but runtime sampling reads the dictionary directly.
 
+A model that declares `schedules_device_steps` implements `serve_step`
+instead of `prefill_forward`, `decode_forward` and KV allocation; see
+[model-scheduled serving](MODEL_EXECUTION.md#model-scheduled-serving).
+
 The execution page specifies when `read_decode_output` and
 `process_decode_output_host` are needed. Add extension hooks only with the
 matching declarations and behavior. In particular, a capability declaration

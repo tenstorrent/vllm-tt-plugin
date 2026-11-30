@@ -260,6 +260,62 @@ Sources: `submit_prefill`, `check_perform_device_sampling`, and
 `submit_decode`, `finalize_decode`, and `complete_deferred_device_sampling` in
 [async_decode.py](../src/vllm_tt_plugin/async_decode.py).
 
+## Model-scheduled serving
+
+A model that declares `schedules_device_steps`
+([MODEL_CAPABILITIES.md](MODEL_CAPABILITIES.md)) is not driven through
+`prefill_forward` and `decode_forward`. It owns everything the device does:
+its request queues, its KV store and prefix reuse, which request is prefilled
+next, which requests decode in a pass and on which rows, and its own drafts.
+vLLM keeps the HTTP side, the chat template and tokenizer, the parsers,
+streaming, a request's stop conditions and its life cycle.
+
+Each engine step is one call:
+
+```python
+outcome = model.serve_step(arrivals, departures)
+```
+
+| Argument | Meaning |
+|---|---|
+| `arrivals` | One `StepArrival` per request the model has not seen, in arrival order, each handed over exactly once: `request_id`, `prompt_token_ids` (the scheduler's list: read it, do not change it), `max_tokens` (the output limit vLLM enforces), `eos_token_id` (the token that ends the request for vLLM; `None` with `ignore_eos`), `sampling_params` and `arrival_time`. A request arrives at the first step after vLLM received it, while fewer than `max_num_seqs` requests are in the model's hands. |
+| `departures` | Ids of the requests vLLM ended since the previous step: at their limit, on a stop token or a stop string, by an abort, or because the model reported an error. A request the model already ended itself is among them too. The model frees whatever it still holds for each id. |
+
+The model runs at most what it decides to run in one step, typically one device
+pass, and returns an object with these attributes:
+
+| Attribute | Meaning |
+|---|---|
+| `tokens` | `request_id -> token ids` the step committed for that request, in order. Several tokens are allowed; a request without an entry got none this step (it is being prefilled, waits, or has no row). vLLM appends them one by one under its own stop checks and drops what follows a stop. |
+| `cached_tokens` | `request_id -> prompt tokens the model served from its own store`, reported once per request, no later than the step that returns its first token. It becomes the request's `prompt_tokens_details.cached_tokens`. |
+| `errors` | `request_id -> reason` for requests the model cannot serve. The scheduler ends each with finish reason `error`. |
+| `idle` | True when nothing ran on the device. The runner then waits half a millisecond before the engine asks again. |
+
+Rules the model must keep:
+
+- A request's end is vLLM's. The model may stop producing for a request at its
+  `max_tokens`, and should hand vLLM the `eos_token_id` it stops on so that vLLM
+  ends the request there too. A stop only vLLM knows reaches the model as a
+  departure at the next step, so the model may have run one pass more for it.
+- Tokens returned for a request vLLM has already ended are ignored.
+- `serve_step` is called from the thread that built the model. The engine reads
+  its input queue only between two steps. A model that queues its next device
+  pass before `serve_step` returns can define `set_pending_input_probe(probe)`:
+  the runner hands it a zero-argument callable that is true while a request or
+  an abort waits in the engine's queues.
+- The model builds and captures its own programs when it is constructed;
+  the optional `warmup_serve_steps()` is called where an ordinary adapter is
+  warmed up. `release_persistent_capture` is called at shutdown as for every
+  adapter.
+
+The model's own statistics do not pass through the plugin. vLLM's metrics
+count requests and tokens as usual; they report no KV usage and no prefix-cache
+hit rate for such a model.
+
+Sources: [model_scheduled.py](../src/vllm_tt_plugin/model_scheduled.py),
+[config.py](../src/vllm_tt_plugin/config.py), and
+[platform.py](../src/vllm_tt_plugin/platform.py).
+
 ## Adapter sketches: DP=1 and lane-DP
 
 The sketches below are pseudocode. They show how an adapter maps submitted
