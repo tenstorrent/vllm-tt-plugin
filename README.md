@@ -684,10 +684,9 @@ Four things an operator needs to know:
 
 The registration environment variables, in the order they are consulted:
 `TT_MODEL_CLASS_OVERRIDES`, `EXTRA_MODELS_DIR`, then the built-in map
-(`TT_VLLM_BUILTIN_MODELS=0` disables it). `TT_LLAMA_TEXT_VER`,
-`TT_QWEN3_TEXT_VER` and `TT_QWEN35_TEXT_VER` select a version WITHIN a built-in
-family and are unrelated to the above. `TT_LLAMA_TEXT_VER` and
-`TT_QWEN3_TEXT_VER` default to `ttt_compat`. Their value `tt_transformers` is
+(`TT_VLLM_BUILTIN_MODELS=0` disables it). `TT_LLAMA_TEXT_VER` and
+`TT_QWEN3_TEXT_VER` select a version WITHIN a built-in family and are unrelated
+to the above. They default to `ttt_compat`. Their value `tt_transformers` is
 deprecated and will be removed in a future release: it still selects
 `ttt_compat` but logs a warning. Unset these variables instead.
 
