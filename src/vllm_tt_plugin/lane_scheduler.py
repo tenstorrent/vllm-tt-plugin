@@ -876,35 +876,48 @@ class TTLaneCoordinator(SchedulerInterface):
         apart (a closed-loop client's successors, a burst) should share one;
         scheduled as they come, the first arrivals take a pass (or a row split)
         of their own and the rest pay another. A partial prefill never waits (a
-        decode step cannot advance it), and neither does a held request's lane:
-        only admissible waiting requests count.
+        decode step cannot advance it). Only requests this step could admit
+        count: not held for their row, on a lane with a free slot.
         """
         if forced_mode != TTSchedulingMode.PREFILL_ONLY:
             return forced_mode
 
         def partial(request) -> bool:
-            # Under async scheduling a request whose whole prompt is in the
+            # Under async scheduling a request whose whole prefill is in the
             # step in flight is still ``is_prefill_chunk`` (vLLM counts a
             # placeholder for its pending output token), yet it decodes next:
-            # only a prompt not yet fully scheduled is a partial prefill.
+            # only tokens not yet scheduled make a partial prefill. Compare
+            # with ``num_tokens`` (prompt plus real outputs, no placeholders):
+            # a preempted request that has recomputed its prompt still has its
+            # generated tokens to recompute.
             if not request.is_prefill_chunk:
                 return False
             computed = getattr(request, "num_computed_tokens", None)
-            prompt = getattr(request, "num_prompt_tokens", None)
-            return computed is None or prompt is None or computed < prompt
+            tokens = getattr(request, "num_tokens", None)
+            return computed is None or tokens is None or computed < tokens
 
         if any(partial(r) for sched in self.lanes for r in sched.running):
             self._gathering = False
             return forced_mode
         now = self._now()
-        waiting = {
-            req_id
-            for sched in self.lanes
-            for req_id in (getattr(r, "request_id", None) for r in sched.waiting)
-            if req_id is not None and req_id not in getattr(sched, "held", ())
-        }
+        # Every waiting request keeps its arrival time while it waits (a held
+        # request, or one on a full lane, is timed from when it arrived once it
+        # can go). Only the ones this step could admit count: not held, on a
+        # lane with a free slot. A request on a full lane cannot prefill with a
+        # fresh one on another lane, so it neither cuts that gather short (its
+        # old arrival against GATHER_MAX_S) nor extends it.
+        waiting, admissible = set(), set()
+        for sched in self.lanes:
+            has_room = len(sched.running) < self._per_lane_max
+            held = getattr(sched, "held", ())
+            for req_id in (getattr(r, "request_id", None) for r in sched.waiting):
+                if req_id is None:
+                    continue
+                waiting.add(req_id)
+                if has_room and req_id not in held:
+                    admissible.add(req_id)
         self._arrived = {k: v for k, v in self._arrived.items() if k in waiting}
-        times = [self._arrived[k] for k in waiting if k in self._arrived]
+        times = [self._arrived[k] for k in admissible if k in self._arrived]
         if (
             times
             and now - max(times) < GATHER_QUIET_S

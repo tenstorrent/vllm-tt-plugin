@@ -1857,7 +1857,7 @@ def test_a_prefill_in_flight_is_not_a_partial_prefill():
     decodes next, so it does not cut the gather short."""
     coordinator, lane, _ = _gather_coordinator([0.0], clock=[0.01])
     lane.running.append(
-        SimpleNamespace(is_prefill_chunk=True, num_computed_tokens=17408, num_prompt_tokens=17408)
+        SimpleNamespace(is_prefill_chunk=True, num_computed_tokens=17408, num_tokens=17408)
     )
     assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
 
@@ -1866,7 +1866,20 @@ def test_a_prefill_in_flight_is_not_a_partial_prefill():
 def test_a_prompt_not_fully_scheduled_is_still_a_partial_prefill():
     coordinator, lane, _ = _gather_coordinator([0.0], clock=[0.01])
     lane.running.append(
-        SimpleNamespace(is_prefill_chunk=True, num_computed_tokens=4096, num_prompt_tokens=17408)
+        SimpleNamespace(is_prefill_chunk=True, num_computed_tokens=4096, num_tokens=17408)
+    )
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_preempted_request_recomputing_its_outputs_is_still_a_partial_prefill():
+    """Its prompt is recomputed but the tokens it generated before preemption
+    are not: that continuation never waits for a gather."""
+    coordinator, lane, _ = _gather_coordinator([0.0], clock=[0.01])
+    lane.running.append(
+        SimpleNamespace(
+            is_prefill_chunk=True, num_computed_tokens=17408, num_prompt_tokens=17408, num_tokens=17408 + 300
+        )
     )
     assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
 
@@ -1893,3 +1906,48 @@ def test_schedule_runs_a_decode_step_while_gathering():
     coordinator, lane, _ = _gather_coordinator([0.0], running=2, clock=[0.01])
     coordinator.schedule()
     assert lane.scheduled_modes[-1] == TTSchedulingMode.DECODE_ONLY
+
+
+def _two_lane_gather(old_at, fresh_at, clock_at, full_lane=True, per_lane_max=4):
+    """Lane 0 holds an old waiter (arrived at old_at), full or not; lane 1 a fresh one (fresh_at)."""
+    lane0 = FakeLane(running=per_lane_max if full_lane else 0)
+    lane0.waiting = [SimpleNamespace(request_id="old")]
+    lane1 = FakeLane()
+    lane1.waiting = [SimpleNamespace(request_id="fresh")]
+    coordinator = _make_coordinator([lane0, lane1], per_lane_max=per_lane_max)
+    coordinator._arrived = {"old": old_at, "fresh": fresh_at}
+    clock = [clock_at]
+    coordinator._now = lambda: clock[0]
+    return coordinator, lane0, clock
+
+
+@uses_gather
+def test_an_old_waiter_on_a_full_lane_does_not_cut_a_fresh_gather_short():
+    """Djordje's review: a request waiting on a lane with no free slot cannot prefill with a fresh one on another
+    lane, so its old arrival (past GATHER_MAX_S) must not end the fresh request's gather; it still waits."""
+    coordinator, _, _ = _two_lane_gather(old_at=0.0, fresh_at=GATHER_MAX_S + 0.99, clock_at=GATHER_MAX_S + 1.0)
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+
+
+@uses_gather
+def test_the_blocked_waiter_keeps_its_arrival_time_until_its_lane_frees():
+    """Its arrival is kept while it is blocked: once its lane has a free slot it counts from when it arrived (long
+    past GATHER_MAX_S), so the prefill runs at once instead of gathering for it again."""
+    coordinator, lane0, _ = _two_lane_gather(old_at=0.0, fresh_at=GATHER_MAX_S + 0.99, clock_at=GATHER_MAX_S + 1.0)
+    coordinator._gather(TTSchedulingMode.PREFILL_ONLY)
+    assert coordinator._arrived["old"] == 0.0
+    lane0.running = lane0.running[:-1]  # a slot frees on its lane
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_held_request_keeps_its_arrival_time_until_released():
+    """A request held for its row (TEN-129) does not count while held, but keeps its arrival: released after
+    GATHER_MAX_S, it prefills at once."""
+    coordinator, lane, clock = _gather_coordinator([0.0], clock=[0.01])
+    lane.held = {"r0"}
+    coordinator._gather(TTSchedulingMode.PREFILL_ONLY)
+    assert coordinator._arrived == {"r0": 0.0}
+    lane.held = set()
+    clock[0] = GATHER_MAX_S + 0.1
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
