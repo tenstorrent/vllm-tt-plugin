@@ -10,7 +10,7 @@ import weakref
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import torch
 from vllm.platforms.interface import Platform, PlatformEnum
@@ -89,12 +89,6 @@ _STANDARD_DP_VISIBLE_GROUPS_KEY = "_tt_standard_dp_visible_groups"
 # (_aligned_prefill_len and _round_down_to_tile), so admission and the adapter
 # must agree on this hardware-fixed value.
 _TT_TOKEN_TILE_SIZE = 32
-# The comparison ``_install_tt_async_spec_method_patch`` acts through, and how
-# many times ``VllmConfig.__post_init__`` makes it: once, in the V1 model
-# runner check whose result both an explicitly requested asynchronous
-# scheduling and the automatic selection read.
-_ASYNC_SPEC_GATE_COMPARISON = "not in get_args(EagleModelTypes)"
-_ASYNC_SPEC_GATE_COMPARISONS = 1
 _DIFFUSION_GEMMA_TT_ARCHITECTURES = {
     "DiffusionGemmaForBlockDiffusion": "TTDiffusionGemmaForBlockDiffusion",
     "DiffusionGemmaForCausalLM": "TTDiffusionGemmaForCausalLM",
@@ -955,155 +949,118 @@ def _install_tt_xgrammar_json_separators_patch() -> None:
     backend_xgrammar.XgrammarBackend.__post_init__ = xgrammar_post_init_tt
 
 
-def _install_tt_async_spec_method_patch() -> None:
-    """Let the TT model-owned drafter through upstream's async-scheduling gate.
+def _pin_v2_model_runner() -> None:
+    """Keep the engine on vLLM's V2 model-runner contract.
 
-    ``VllmConfig.__post_init__`` decides asynchronous scheduling against the
-    speculative method name, and it decides before ``check_and_update_config``
-    runs: under the V1 model runner, an explicit ``--async-scheduling`` raises
-    for any method outside EAGLE/MTP/draft_model/NGram GPU/DSpark/DFlash, and
-    the default path rewrites the setting to False for the same set. TT uses
-    the ``custom_class`` extension category for its model-owned drafter. The
-    ordinary platform validation hook runs too late to admit that category
-    through the upstream check.
-
-    That check reads one module-level name, ``EagleModelTypes``, which
-    ``vllm.config.vllm`` imports and uses nowhere else. Rebinding that name to
-    a widened ``Literal`` changes exactly that condition, in that module,
-    and leaves every other consumer of the type alone: each imports it into its
-    own namespace. Everything else upstream checks stays in force, including
-    the executor's support, ``disable_padded_drafter_batch``, and the
-    configuration that follows from the resolved setting, and
-    ``--no-async-scheduling`` still disables.
-
-    Installed only in a process that can serve TT models: from the TT platform
-    hooks, and from the general-plugin entry point once ttnn imports. Whether a
-    given model may serve the pairing is still the plugin's own admission
-    decision.
-
-    TODO: remove this once vLLM admits a proposer-owning platform through a
-    hook of its own.
-    """
-    import vllm.config.vllm as vllm_config_module
-
-    if hasattr(vllm_config_module, "_tt_original_eagle_model_types"):
-        return
-    if hasattr(vllm_config_module, "_tt_async_spec_gate_problem"):
-        return
-
-    problem = _async_spec_gate_shape_problem(vllm_config_module)
-    if problem is not None:
-        # This runs in every TT process, including launches that never
-        # speculate, so an unrecognized gate must not fail them. Unpatched,
-        # upstream refuses an explicit --async-scheduling for the model-owned
-        # drafter and otherwise serves it synchronously;
-        # _warn_unpatched_async_spec_gate tells that launch why.
-        vllm_config_module._tt_async_spec_gate_problem = problem
-        return
-    original = vllm_config_module.EagleModelTypes
-    vllm_config_module._tt_original_eagle_model_types = original
-    vllm_config_module.EagleModelTypes = Literal[
-        tuple(get_args(original)) + (MODEL_OWNED_DRAFT_METHOD,)
-    ]
-
-
-def _async_spec_gate_shape_problem(vllm_config_module: Any) -> str | None:
-    """Why the gate no longer looks like the one documented, or None.
-
-    The rebind has no effect when upstream inlines the method list, renames it,
-    or routes the decision through a helper: the name still exists and still
-    holds ``custom_class`` while asynchronous scheduling stays disabled for the
-    model-owned drafter. The source is checked for the comparison the patch
-    acts through, so that case is reported instead of passing as patched.
-    """
-    import inspect
-
-    try:
-        source = inspect.getsource(vllm_config_module.VllmConfig.__post_init__)
-    except (OSError, TypeError) as error:  # pragma: no cover - source ships
-        return (
-            "TT cannot verify vLLM's asynchronous-scheduling gate because "
-            f"VllmConfig.__post_init__ has no readable source: {error}. The TT "
-            "patch admitting the model-owned drafter is not applied, so it "
-            "serves without asynchronous scheduling"
-        )
-    comparisons = source.count(_ASYNC_SPEC_GATE_COMPARISON)
-    if comparisons != _ASYNC_SPEC_GATE_COMPARISONS:
-        return (
-            "TT expects vLLM's asynchronous-scheduling gate to test the "
-            "speculative method with "
-            f"{_ASYNC_SPEC_GATE_COMPARISON!r} exactly "
-            f"{_ASYNC_SPEC_GATE_COMPARISONS} times in "
-            f"VllmConfig.__post_init__, and found {comparisons}. This vLLM has "
-            "restructured that decision, so the TT patch admitting the "
-            "model-owned drafter is not applied and it serves without "
-            "asynchronous scheduling. Pin the supported vLLM version, or "
-            "update _install_tt_async_spec_method_patch to the new structure"
-        )
-    return None
-
-
-def _warn_unpatched_async_spec_gate(vllm_config: Any) -> None:
-    """Tell a model-owned drafter launch why it runs without async scheduling."""
-    import vllm.config.vllm as vllm_config_module
-
-    problem = getattr(vllm_config_module, "_tt_async_spec_gate_problem", None)
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    method = getattr(speculative_config, "method", None)
-    if problem is not None and method == MODEL_OWNED_DRAFT_METHOD:
-        logger.warning_once(problem)
-
-
-def _uninstall_tt_async_spec_method_patch() -> None:
-    """Restore the upstream gate, for tests that assert the unpatched one."""
-    import vllm.config.vllm as vllm_config_module
-
-    if hasattr(vllm_config_module, "_tt_async_spec_gate_problem"):
-        del vllm_config_module._tt_async_spec_gate_problem
-    original = getattr(vllm_config_module, "_tt_original_eagle_model_types", None)
-    if original is None:
-        return
-    vllm_config_module.EagleModelTypes = original
-    del vllm_config_module._tt_original_eagle_model_types
-
-
-def _pin_v1_model_runner() -> None:
-    """Keep the engine on vLLM's V1 model runner.
-
-    ``VllmConfig.use_v2_model_runner`` defaults on for every architecture when
-    Triton is present and no requested feature is refused under V2.
-    The TT runner reads the V2 scheduler output, where a request resumed after
+    ``VllmConfig.use_v2_model_runner`` selects the shape of the scheduler
+    output, and the TT runner reads only the V2 shape: a request resumed after
     preemption arrives in ``scheduled_new_reqs`` with its history in
-    ``NewRequestData.prefill_token_ids``. Known V2 differences the TT backend
-    does not handle yet:
+    ``NewRequestData.prefill_token_ids``. The V1 shape reports the same resume
+    in ``scheduled_cached_reqs`` with ``resumed_req_ids``, which the TT runner
+    does not read, so ``apply_cached_req_state_update`` would append the new
+    block ids to the blocks the preemption freed.
 
-    - ``InputProcessor`` loads custom logits processors with the V2 loader
-      (``vllm.v1.worker.gpu.sample.logits_processor``), which rejects a class
-      without the V2 interface, while ``TTModelRunner`` builds its processors
-      with the V1 ``build_logitsprocs``.
-    - ``VllmConfig`` refuses the ``ngram`` speculative method under V2, and TT
-      n-gram drafting uses the V1 ``NgramProposer``.
+    Left unset, the variable gives V1 on a host without Triton, which a TT host
+    normally is. Pin it rather than rely on the default.
 
-    Upstream only spares TT today because ``HAS_TRITON`` is false on a TT host,
-    which flips when an NVIDIA driver is present or ``CUDA_VISIBLE_DEVICES`` is
-    set to the empty string. Pin the variable rather than rely on that. Two
-    options select V2 whatever the variable says: ``--watermark-config``, and
-    ``attention_config.hisparse_config``, which raises when the variable is 0.
-
-    Refuse an explicit opt-in instead of honoring it: the TT backend has not
-    been validated on the V2 path, so a clear failure is more useful than an
-    unvalidated run.
+    Refuse an explicit V1 request instead of honoring it: the wrong output is
+    silent, so a clear failure is more useful. A value counts as V2 when vLLM
+    reads it as true, which ``vllm.envs`` does with ``bool(int(value))``.
     """
+    from vllm.envs import maybe_convert_bool
+
     requested = os.environ.get(_V2_MODEL_RUNNER_ENV)
-    if requested is not None and requested != "0":
+    try:
+        selects_v2 = requested is None or maybe_convert_bool(requested)
+    except ValueError:
+        selects_v2 = False
+    if not selects_v2:
         raise ValueError(
-            f"{_V2_MODEL_RUNNER_ENV}={requested!r} selects vLLM's V2 model "
-            "runner. The TT backend does not implement all of the V2 "
-            "model-runner contract yet: custom logits processors are loaded "
-            "for V2 but run as V1, and n-gram drafting needs V1. Unset "
-            f"{_V2_MODEL_RUNNER_ENV} or set it to 0."
+            f"{_V2_MODEL_RUNNER_ENV}={requested!r} does not select vLLM's V2 "
+            "model runner. The TT backend reads only the V2 scheduler output: "
+            "under V1 a request resumed after preemption would write its KV "
+            f"into freed blocks. Unset {_V2_MODEL_RUNNER_ENV} or set it to 1."
         )
-    os.environ[_V2_MODEL_RUNNER_ENV] = "0"
+    os.environ[_V2_MODEL_RUNNER_ENV] = "1"
+
+
+# How vLLM 0.33's ``VllmConfig._get_v2_model_runner_unsupported_features`` names
+# the one speculative method that ``TTModelRunner`` drafts and vLLM refuses under
+# V2: ``MODEL_OWNED_DRAFT_METHOD``.
+_UPSTREAM_V2_SPEC_METHOD_REFUSALS = frozenset(
+    {f"speculative method '{MODEL_OWNED_DRAFT_METHOD}'"}
+)
+
+
+def _install_tt_v2_model_runner_validation_patch() -> None:
+    """Validate a V2 config against what the TT runner needs, not vLLM's GPU runner.
+
+    vLLM 0.33's ``VllmConfig._validate_v2_model_runner`` refuses the
+    ``custom_class`` speculative method. That check describes vLLM's GPU V2
+    model runner, which a TT engine does not run: ``TTWorker`` runs
+    ``TTModelRunner`` instead, which takes model-owned drafts from the TT model.
+    Every other refusal is kept.
+
+    TODO: re-check at each vLLM bump. Upstream main removes ``custom_class`` and
+    the V1 runner, and TT must then register its drafter as a custom speculator
+    (vllm-project/vllm#63205).
+    """
+    from vllm.config import vllm as vllm_config_module
+
+    if hasattr(vllm_config_module, "_tt_original_validate_v2_model_runner"):
+        return
+    config_cls = vllm_config_module.VllmConfig
+    vllm_config_module._tt_original_validate_v2_model_runner = (
+        config_cls._validate_v2_model_runner
+    )
+
+    def validate_v2_model_runner_tt(self) -> None:
+        unsupported = [
+            feature
+            for feature in self._get_v2_model_runner_unsupported_features()
+            if feature not in _UPSTREAM_V2_SPEC_METHOD_REFUSALS
+        ]
+        if unsupported:
+            raise ValueError(
+                f"Model Runner V2 does not yet support: {', '.join(unsupported)}"
+            )
+
+    config_cls._validate_v2_model_runner = validate_v2_model_runner_tt
+
+
+def _refuse_unimplemented_v2_features(vllm_config: "VllmConfig") -> None:
+    """Refuse the engine options vLLM accepts only under V2, which TT lacks.
+
+    vLLM refuses ``--enable-trace-replay`` and ``--return-sampling-mask`` under
+    V1 and accepts them under V2; ``TTModelRunner`` implements neither, so
+    ``_pin_v2_model_runner`` would let them through silently. Watermarking
+    (``--watermark-config``) and HiSparse attention
+    (``attention_config.hisparse_config``) select V2 whatever the pin says, and
+    ``TTModelRunner`` implements neither. Custom logits
+    processors are refused because vLLM's ``InputProcessor`` loads them with the
+    V2 interface under V2, while ``TTModelRunner`` builds them with the V1
+    ``build_logitsprocs``: neither interface would load in both places.
+    """
+    model_config = vllm_config.model_config
+    options = [
+        ("--watermark-config", vllm_config.watermark_config is not None),
+        (
+            "attention_config.hisparse_config",
+            vllm_config.attention_config.hisparse_config is not None,
+        ),
+    ]
+    if model_config is not None:
+        options += [
+            ("--logits-processors", bool(model_config.logits_processors)),
+            ("--enable-trace-replay", model_config.enable_trace_replay),
+            ("--return-sampling-mask", model_config.return_sampling_mask),
+        ]
+    refused = [option for option, enabled in options if enabled]
+    if refused:
+        raise ValueError(
+            f"{', '.join(refused)} not supported on TT: TTModelRunner does not "
+            "implement it under vLLM's V2 model runner"
+        )
 
 
 def _neutralize_model_owned_sampling(params) -> list[str]:
@@ -1846,14 +1803,11 @@ class TTPlatform(Platform):
         # this process, so TT models must be registered before that (including
         # test models when the CLI override requests them).
         super().pre_register_and_update(parser)
-        _pin_v1_model_runner()
+        _pin_v2_model_runner()
+        _install_tt_v2_model_runner_validation_patch()
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
-        # Before ``EngineArgs.create_engine_config`` builds the VllmConfig,
-        # which is where upstream decides asynchronous scheduling against the
-        # speculative method name. This hook is that call's first statement.
-        _install_tt_async_spec_method_patch()
         register_tt_models(
             register_test_models=_should_pre_register_tt_test_models_from_cli()
         )
@@ -1928,16 +1882,12 @@ class TTPlatform(Platform):
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
         # Before any read of ``vllm_config.use_v2_model_runner``, which
         # ``VllmConfig.__post_init__`` performs immediately after this hook.
-        _pin_v1_model_runner()
+        _pin_v2_model_runner()
+        _install_tt_v2_model_runner_validation_patch()
+        _refuse_unimplemented_v2_features(vllm_config)
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
-        # Too late to change this config's asynchronous setting, which upstream
-        # resolved before calling this hook. Installed anyway, for a process
-        # that reaches configuration without the CLI path: a second engine, or
-        # a direct VllmConfig construction, then finds the gate patched.
-        _install_tt_async_spec_method_patch()
-        _warn_unpatched_async_spec_gate(vllm_config)
         # A config without a model starts no engine (vLLM builds one as a default
         # and in tests), so there is nothing to resolve, and it must not take the
         # process's admission state from an engine that has a model.
@@ -2984,8 +2934,17 @@ class TTPlatform(Platform):
         if processed_inputs.get("prompt_embeds") is not None:
             raise VLLMValidationError(f"prompt_embeds are not supported on {dev}")
 
-        if isinstance(params, SamplingParams) and params.prompt_logprobs is not None:
-            raise VLLMValidationError(f"Not yet supporting prompt_logprobs on {dev}")
+        if isinstance(params, SamplingParams):
+            # TTModelRunner implements none of these. vLLM refuses
+            # prompt_logprob_token_ids only under V1, and accepts
+            # trace_decode_token_ids under either runner.
+            for name in (
+                "prompt_logprobs",
+                "prompt_logprob_token_ids",
+                "trace_decode_token_ids",
+            ):
+                if getattr(params, name) is not None:
+                    raise VLLMValidationError(f"Not yet supporting {name} on {dev}")
 
         if isinstance(params, SamplingParams):
             cls._reject_unsupported_speculative_request(params)
