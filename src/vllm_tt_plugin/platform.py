@@ -1460,33 +1460,93 @@ def _register_models_from_extra_dir(ModelRegistry) -> int:
     return count
 
 
-def _text_version(env_var: str) -> str:
-    """Reads a ``TT_*_TEXT_VER`` selector, defaulting to ``ttt_compat``.
+_TEXT_VERSION_TARGETS: dict[str, tuple[str, dict[str, str]]] = {
+    "TT_LLAMA_TEXT_VER": (
+        "TTLlamaForCausalLM",
+        {
+            "ttt_compat": "models.ttt_compat.tt.generator_vllm:LlamaForCausalLM",
+            "llama3_70b_galaxy": (
+                "models.demos.llama3_70b_galaxy.tt.generator_vllm:LlamaForCausalLM"
+            ),
+            "llama31_8b_qb2": (
+                "models.demos.llama31_8b_qb2.tt.generator_vllm:LlamaForCausalLM"
+            ),
+        },
+    ),
+    "TT_QWEN3_TEXT_VER": (
+        "TTQwen3ForCausalLM",
+        {
+            "ttt_compat": "models.ttt_compat.tt.generator_vllm:QwenForCausalLM",
+            "qwen3_32b_galaxy": (
+                "models.demos.llama3_70b_galaxy.tt.generator_vllm:QwenForCausalLM"
+            ),
+        },
+    ),
+}
+"""Deprecated ``TT_*_TEXT_VER`` selectors: the TT architecture each controls,
+and the ``module:Class`` target registered for each accepted value."""
 
-    The deprecated value ``tt_transformers`` maps to ``ttt_compat`` with a
-    warning, because tt-metal CI and tt-inference-server still set it. It will
-    be removed in a future release; callers should unset the selector.
+
+def _register_text_version(ModelRegistry, env_var: str) -> None:
+    """Registers the built-in class a deprecated ``TT_*_TEXT_VER`` selects.
+
+    Unset, the selector registers the ``ttt_compat`` class silently. Set to
+    ``ttt_compat`` or the older alias ``tt_transformers``, it registers the same
+    class and warns to unset it. Set to a demo value, it registers that demo's
+    class and warns with the equivalent ``TT_MODEL_CLASS_OVERRIDES`` entry. The
+    selector will be removed in a future release.
 
     Parameters
     ----------
+    ModelRegistry
+        vLLM's model registry; the architecture is registered if missing.
     env_var
-        Name of the selector, ``TT_LLAMA_TEXT_VER`` or ``TT_QWEN3_TEXT_VER``.
+        A key of ``_TEXT_VERSION_TARGETS``.
 
-    Returns
-    -------
-    str
-        The selected version; never ``tt_transformers``.
+    Raises
+    ------
+    ValueError
+        The selector names a value with no registered class.
     """
-    version = os.getenv(env_var, "ttt_compat")
-    if version == "tt_transformers":
+    arch, targets = _TEXT_VERSION_TARGETS[env_var]
+
+    version = os.getenv(env_var)
+
+    if version is None:
+        target = targets["ttt_compat"]
+
+    elif version in ("ttt_compat", "tt_transformers"):
+        target = targets["ttt_compat"]
+
         logger.warning_once(
-            "%s=tt_transformers is deprecated and will be removed in a future "
-            "release; it now selects ttt_compat. Unset %s instead.",
+            "%s is deprecated and will be removed in a future release; %s=%s "
+            "selects the default ttt_compat class. Unset %s instead.",
             env_var,
+            env_var,
+            version,
             env_var,
         )
-        return "ttt_compat"
-    return version
+
+    elif version in targets:
+        target = targets[version]
+
+        logger.warning_once(
+            "%s is deprecated and will be removed in a future release. Replace "
+            "%s=%s with TT_MODEL_CLASS_OVERRIDES=%s=%s.",
+            env_var,
+            env_var,
+            version,
+            arch,
+            target,
+        )
+
+    else:
+        raise ValueError(
+            f"Unsupported {env_var}={version!r}; pick one of {sorted(targets)}, "
+            "or unset it and select a class with TT_MODEL_CLASS_OVERRIDES"
+        )
+
+    _register_model_if_missing(ModelRegistry, arch, target)
 
 
 def _builtin_models_enabled() -> bool:
@@ -1547,30 +1607,8 @@ def register_tt_models(register_test_models=False) -> None:
             register_tt_test_models()
         return
 
-    llama_text_version = _text_version("TT_LLAMA_TEXT_VER")
-    if llama_text_version == "ttt_compat":
-        path_llama_text = "models.ttt_compat.tt.generator_vllm:LlamaForCausalLM"
-    elif llama_text_version == "llama3_70b_galaxy":
-        path_llama_text = (
-            "models.demos.llama3_70b_galaxy.tt.generator_vllm:LlamaForCausalLM"
-        )
-    elif llama_text_version == "llama2_70b":
-        path_llama_text = (
-            "models.demos.t3000.llama2_70b.tt.generator_vllm:TtLlamaForCausalLM"
-        )
-    elif llama_text_version == "llama31_8b_qb2":
-        path_llama_text = (
-            "models.demos.llama31_8b_qb2.tt.generator_vllm:LlamaForCausalLM"
-        )
-    else:
-        raise ValueError(
-            f"Unsupported TT Llama version: {llama_text_version}, "
-            "pick one of [ttt_compat, llama3_70b_galaxy, "
-            "llama2_70b, llama31_8b_qb2]"
-        )
-
     # Llama3.1/3.2 - Text
-    _register_model_if_missing(ModelRegistry, "TTLlamaForCausalLM", path_llama_text)
+    _register_text_version(ModelRegistry, "TT_LLAMA_TEXT_VER")
 
     # Llama3.2 - Vision
     _register_model_if_missing(
@@ -1584,20 +1622,7 @@ def register_tt_models(register_test_models=False) -> None:
     _register_model_if_missing(ModelRegistry, "TTQwen2ForCausalLM", path_qwen_text)
 
     # Qwen3 - Text
-    qwen3_text_version = _text_version("TT_QWEN3_TEXT_VER")
-    if qwen3_text_version == "ttt_compat":
-        path_qwen3_text = "models.ttt_compat.tt.generator_vllm:QwenForCausalLM"
-    elif qwen3_text_version == "qwen3_32b_galaxy":
-        path_qwen3_text = (
-            "models.demos.llama3_70b_galaxy.tt.generator_vllm:QwenForCausalLM"
-        )
-    else:
-        raise ValueError(
-            f"Unsupported TT Qwen3 version: {qwen3_text_version}, "
-            "pick one of [ttt_compat, qwen3_32b_galaxy]"
-        )
-
-    _register_model_if_missing(ModelRegistry, "TTQwen3ForCausalLM", path_qwen3_text)
+    _register_text_version(ModelRegistry, "TT_QWEN3_TEXT_VER")
 
     # Qwen3.5 - Text
     _register_model_if_missing(
