@@ -202,6 +202,12 @@ class TTModelInput:
     # ``None`` for decode.
     intermediate_prefill_mask: torch.Tensor | None = None
 
+    # Prefill only, for a model declaring
+    # ``model_capabilities["prefill_next_token_ids"]``: int64 ``[rows]``, row
+    # i's token at position ``prompt_lens[i]`` (its next chunk's first token)
+    # when the row is intermediate, -1 otherwise. ``None`` otherwise.
+    prefill_next_token_ids: torch.Tensor | None = None
+
     # Request id per live forward row. A prefill build can drop rows, so
     # forward row order is not recoverable from the persistent batch;
     # sample-time consumers must resolve rows through this. A lane decode
@@ -250,6 +256,11 @@ class TTModelInput:
     # time, because the walk may run on the readback thread after the
     # request's output has grown.
     spec_min_tokens: dict[int, tuple[int, tuple[int, ...]]] | None = None
+
+    # Host sampling only, one entry per rank like ``bad_words_token_ids_list``:
+    # req_index -> ``SamplingParams.logprob_token_ids``. ``None`` when the
+    # builder never fills it (lane mode reads the merged batch instead).
+    logprob_token_ids_list: list[dict[int, list[int]]] | None = None
 
 
 def live_row_index(

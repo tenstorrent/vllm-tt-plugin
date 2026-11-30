@@ -49,7 +49,9 @@ def accepts(disable_any_whitespace: bool, text: str) -> bool:
             model_config=None,
             speculative_config=None,
         ),
-        tokenizer=object(),
+        tokenizer=SimpleNamespace(
+            get_vocab=lambda: {token: index for index, token in enumerate(VOCAB)}
+        ),
         vocab_size=len(VOCAB),
     )
     grammar = backend.compile_grammar(StructuredOutputOptions.JSON, SCHEMA)
@@ -79,7 +81,7 @@ def test_config_hook_installs_the_separator_patch(
     assert not accepts(True, SPACED)
 
     dummy_model_class = type(
-        "DummyModel", (), {"__module__": "models.tt_transformers.tt.generator_vllm"}
+        "DummyModel", (), {"__module__": "models.ttt_compat.tt.generator_vllm"}
     )
     test_dp_modes.TestDPModes.register_dummy_model(
         monkeypatch, vllm_config, dummy_model_class

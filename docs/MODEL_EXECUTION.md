@@ -41,6 +41,7 @@ keyword arguments below, not a `TTModelInput` object. Source:
 | `tokens` | CPU integer tensor `[B, T]`, containing token history from position 0 through the largest scheduled chunk end. |
 | `start_pos` | One absolute chunk start per row. Front-packed prefill supplies a NumPy array; lane-DP supplies a torch tensor. |
 | `prompt_lens` | One exclusive chunk end per row, supplied as a NumPy array. `prompt_lens[i]` is not the chunk length. |
+| `next_token_ids` | Only for a model declaring `prefill_next_token_ids` ([MODEL_CAPABILITIES.md](MODEL_CAPABILITIES.md)): int64 tensor `[B]`, row i's token at `prompt_lens[i]` for an intermediate chunk, -1 for a chunk that ends the scheduled sequence. |
 | `page_table`, `kv_cache` | Block addresses and the object returned by the adapter's KV allocator. |
 | `enable_trace` | True when `tt.trace_mode="all"`. |
 | `empty_slots` | When supplied, one destination device-state slot per submitted row. Preserve state belonging to other slots. |
@@ -231,14 +232,24 @@ For an eligible structured decode:
    `sample_deferred_decode(output, sampling_params=..., grammar_bitmask=...)`.
    The adapter applies the packed int32 grammar mask and returns sampled
    output through the ordinary decode conversion path.
+4. With async decode enabled, the controller starts token readback using
+   `read_decode_output(sampled_output, async_read=True)` and returns a deferred
+   runner output. Finalization waits for its read events before host conversion.
+   Without that hook, sampling must already return host torch tensors, as for
+   ordinary async decode. Synchronous execution finalizes tokens immediately.
+   A steady async continuation can submit its next forward before readback
+   completes. The adapter must order the transfer before later operations that
+   overwrite its source buffer, as for ordinary device-sampled async decode.
 
 Each bit in `grammar_bitmask` names one vocabulary token; a one bit permits
 that token. The model adapter must apply the submitted row order.
 
 Structured prefill uses host sampling. Deferred grammar sampling requires
 effective runtime support. A missing mask or a
-failure after deferred submission invalidates the runner's grammar path;
+failure during sampling submission invalidates the runner's grammar path;
 the plugin raises instead of resampling an already advanced step on the host.
+Deferred readback and conversion errors propagate through the output future;
+the output object caches the failure instead of retrying completion.
 Under async scheduling, a request that finished while the step was in flight
 has no mask row and samples unrestricted; when no structured request is left,
 `grammar_bitmask` is `None`.
@@ -354,7 +365,7 @@ schedule included, a padding row with `start_pos=-1`; see the
 handling is in
 [Decode readback and output conversion](#decode-readback-and-output-conversion).
 
-The tt-metal `tt_transformers` adapters follow the lane-DP sketch: the shared
+The tt-metal `ttt_compat` adapters follow the lane-DP sketch: the shared
 `Generator` keeps one model and one KV cache list per sub-mesh, maps a prefill
 slot to `user_id // max_batch_size_per_model`, and splits decode inputs with
 `torch.chunk`. The Llama 3 70B Galaxy adapter divides `tt_data_parallel` by
@@ -365,6 +376,6 @@ lane-local block IDs address storage that no other lane uses.
 
 Sources: `TTLaneInputBatch` in [input_batch.py](../src/vllm_tt_plugin/input_batch.py);
 in [tt-metal](https://github.com/tenstorrent/tt-metal),
-`models/tt_transformers/tt/generator.py`,
-`models/tt_transformers/tt/generator_vllm.py`, and
+`models/ttt_compat/tt/generator.py`,
+`models/ttt_compat/tt/generator_vllm.py`, and
 `models/demos/llama3_70b_galaxy/tt/generator_vllm.py`.

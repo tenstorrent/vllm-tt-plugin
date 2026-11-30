@@ -18,16 +18,6 @@ import vllm  # noqa: F401
 from vllm_tt_plugin.platform import _V2_MODEL_RUNNER_ENV, _pin_v2_model_runner
 
 
-@pytest.fixture(autouse=True)
-def restore_v2_env():
-    saved = os.environ.get(_V2_MODEL_RUNNER_ENV)
-    yield
-    if saved is None:
-        os.environ.pop(_V2_MODEL_RUNNER_ENV, None)
-    else:
-        os.environ[_V2_MODEL_RUNNER_ENV] = saved
-
-
 def test_pin_sets_the_env_var_when_unset():
     os.environ.pop(_V2_MODEL_RUNNER_ENV, None)
 
@@ -95,7 +85,7 @@ def test_the_pin_defeats_the_upstream_default_for_any_config():
 
 
 def _config(*, method=None, executor_backend=None, pipeline_parallel_size=1):
-    """The fields vLLM 0.32's ``_get_v2_model_runner_unsupported_features``
+    """The fields vLLM 0.33's ``_get_v2_model_runner_unsupported_features``
     reads, set to what a TT config has, with its real method bound."""
     from vllm.config import VllmConfig
 
@@ -144,21 +134,17 @@ def test_upstream_accepts_the_ngram_drafter_under_v2():
     )
 
 
-@pytest.mark.parametrize("method", [None, "ngram", "custom_class"])
-def test_a_tt_v2_config_validates_without_triton(method, monkeypatch):
+def test_a_tt_v2_config_with_the_model_owned_drafter_validates():
     from vllm.config import VllmConfig
-    from vllm.config import vllm as vllm_config_module
 
     from vllm_tt_plugin.platform import _install_tt_v2_model_runner_validation_patch
 
-    # What a TT host reports: Triton absent, or present with no active driver.
-    monkeypatch.setattr(vllm_config_module, "HAS_TRITON", False)
-    with pytest.raises(ValueError, match="requires Triton"):
-        VllmConfig._validate_v2_model_runner(_config(method=method))
+    with pytest.raises(ValueError, match="custom_class"):
+        VllmConfig._validate_v2_model_runner(_config(method="custom_class"))
 
     _install_tt_v2_model_runner_validation_patch()
 
-    VllmConfig._validate_v2_model_runner(_config(method=method))
+    VllmConfig._validate_v2_model_runner(_config(method="custom_class"))
 
 
 def test_every_other_v2_refusal_still_raises():
