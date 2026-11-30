@@ -251,8 +251,8 @@ Sources: [spec_decode.py](../src/vllm_tt_plugin/spec_decode.py),
 `get_kv_cache_spec` opts a model into hybrid KV-cache layouts.
 `release_request`, `release_persistent_capture`, and
 `note_state_slots_moved` define model state ownership and cleanup.
-`serve_step` and the optional `set_pending_input_probe` belong to a model that
-declares `schedules_device_steps`.
+`serve_step` and the optional `set_pending_input_probe` and `set_step_request`
+belong to a model that declares `schedules_device_steps`.
 `spec_plan` declares speculative feasibility, and `propose_draft_tokens`
 implements model-owned proposal. `pop_stage_outputs` is consumed only with
 `supports_stage_outputs`. Adding a similarly named dictionary key

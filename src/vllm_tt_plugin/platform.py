@@ -766,36 +766,40 @@ def _install_api_lifespan_gc_patch() -> None:
         app_module.lifespan = lifespan
 
 
-def _install_tt_pending_input_probe_patch() -> None:
-    """Let a model that schedules its own device steps see waiting engine input.
+def _install_tt_model_scheduled_engine_patch() -> None:
+    """Give a model that schedules its own device steps its two engine hooks.
 
-    ``EngineCoreProc`` reads its input queue only between steps. A model that
-    queues its next device pass before it returns from a step would otherwise
-    queue it past a request or an abort that arrived while the step ran. The
-    busy loop publishes a probe of the engine's two queues for the runner of
-    its process (``model_scheduled.publish_pending_input_probe``) and withdraws
-    it when the loop ends.
+    ``EngineCoreProc`` reads its input queue only between steps, and steps only
+    while its scheduler reports requests. A model that queues its next device
+    pass before it returns from a step would queue it past a request or an
+    abort that arrived while the step ran; and a model with an order of its own
+    to carry out could not get a step while no request is live. The busy loop
+    publishes a probe of the engine's two queues and a wake of its input queue
+    for the runner of its process (``model_scheduled.publish_engine_hooks``)
+    and withdraws both when the loop ends.
     """
+    from vllm.v1.engine import EngineCoreRequestType
     from vllm.v1.engine.core import EngineCoreProc
 
     original = EngineCoreProc.run_busy_loop
-    if getattr(original, "_tt_pending_input_probe_patch", False):
+    if getattr(original, "_tt_model_scheduled_engine_patch", False):
         return
 
     @wraps(original)
     def run_busy_loop(self):
-        from vllm_tt_plugin.model_scheduled import publish_pending_input_probe
+        from vllm_tt_plugin.model_scheduled import publish_engine_hooks
 
         input_queue, aborts_queue = self.input_queue, self.aborts_queue
-        publish_pending_input_probe(
-            lambda: not (input_queue.empty() and aborts_queue.empty())
+        publish_engine_hooks(
+            lambda: not (input_queue.empty() and aborts_queue.empty()),
+            lambda: input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None)),
         )
         try:
             return original(self)
         finally:
-            publish_pending_input_probe(None)
+            publish_engine_hooks(None, None)
 
-    run_busy_loop._tt_pending_input_probe_patch = True
+    run_busy_loop._tt_model_scheduled_engine_patch = True
     EngineCoreProc.run_busy_loop = run_busy_loop
 
 
@@ -2236,7 +2240,7 @@ class TTPlatform(Platform):
         if resolve_tt_schedules_device_steps(
             vllm_config, model_capabilities, model_class
         ):
-            _install_tt_pending_input_probe_patch()
+            _install_tt_model_scheduled_engine_patch()
 
         # Rewrites scheduler_config; nothing between here and the closing
         # ``verify_max_model_len`` reads the fields it touches.

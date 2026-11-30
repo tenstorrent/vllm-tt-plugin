@@ -72,6 +72,9 @@ class _ScriptedModel:
     def set_pending_input_probe(self, probe):
         self.probe = probe
 
+    def set_step_request(self, request_step):
+        self.step_request = request_step
+
     def serve_step(self, arrivals, departures):
         self.calls.append(([a.request_id for a in arrivals], tuple(sorted(departures))))
         for request_id in departures:
@@ -464,6 +467,7 @@ class TestRunner:
         ):
             runner.load_model()
         assert model.probe is model_scheduled.pending_input
+        assert model.step_request is model_scheduled.request_step
 
         with (
             patch.object(
@@ -490,13 +494,14 @@ class TestRunner:
             runner.sample_tokens(None)
 
 
-class TestPendingInputProbe:
-    def test_the_busy_loop_publishes_the_probe_of_its_queues(self):
+class TestEngineHooks:
+    def test_the_busy_loop_publishes_the_probe_and_the_wake(self):
         import queue
 
+        from vllm.v1.engine import EngineCoreRequestType
         from vllm.v1.engine.core import EngineCoreProc
 
-        from vllm_tt_plugin.platform import _install_tt_pending_input_probe_patch
+        from vllm_tt_plugin.platform import _install_tt_model_scheduled_engine_patch
 
         seen = []
 
@@ -507,17 +512,57 @@ class TestPendingInputProbe:
             self.input_queue.get()
             self.aborts_queue.put(["an abort"])
             seen.append(model_scheduled.pending_input())
+            self.aborts_queue.get()
+            model_scheduled.request_step()
+            seen.append(self.input_queue.get_nowait())
 
         with patch.object(EngineCoreProc, "run_busy_loop", busy_loop):
-            _install_tt_pending_input_probe_patch()
+            _install_tt_model_scheduled_engine_patch()
             patched = EngineCoreProc.run_busy_loop
-            _install_tt_pending_input_probe_patch()
+            _install_tt_model_scheduled_engine_patch()
             assert EngineCoreProc.run_busy_loop is patched
             engine = SimpleNamespace(
                 input_queue=queue.Queue(), aborts_queue=queue.Queue()
             )
             EngineCoreProc.run_busy_loop(engine)
 
-        assert seen == [False, True, True]
-        # Withdrawn when the loop ends.
+        assert seen == [False, True, True, (EngineCoreRequestType.WAKEUP, None)]
+        # Withdrawn when the loop ends: nothing to probe, nobody to wake.
         assert model_scheduled.pending_input() is False
+        model_scheduled._step_requested.clear()
+        model_scheduled.request_step()
+        assert engine.input_queue.empty()
+        model_scheduled._step_requested.clear()
+
+    def test_a_requested_step_runs_without_a_live_request(self):
+        scheduler, model = _scheduler(_config()), _ScriptedModel(0)
+        runner = _runner(model)
+        assert not scheduler.has_requests()
+
+        # As a model's other thread does, when an order for its stepping
+        # thread arrives while the engine is idle.
+        model_scheduled.request_step()
+        assert scheduler.has_requests()
+        output, outputs = _step(scheduler, runner)
+
+        assert model.calls == [([], ())] and outputs == []
+        assert not output.num_scheduled_tokens
+        assert not scheduler.has_requests()
+
+    def test_a_step_requested_during_a_step_is_answered_by_another(self):
+        scheduler, model = _scheduler(_config()), _ScriptedModel(0)
+        runner = _runner(model)
+        original = model.serve_step
+
+        def serve_step(arrivals, departures):
+            if len(model.calls) == 0:
+                model_scheduled.request_step()
+            return original(arrivals, departures)
+
+        model.serve_step = serve_step
+        model_scheduled.request_step()
+        _step(scheduler, runner)
+        assert scheduler.has_requests()
+        _step(scheduler, runner)
+
+        assert len(model.calls) == 2 and not scheduler.has_requests()

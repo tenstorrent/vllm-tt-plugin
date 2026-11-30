@@ -303,6 +303,11 @@ Rules the model must keep:
   pass before `serve_step` returns can define `set_pending_input_probe(probe)`:
   the runner hands it a zero-argument callable that is true while a request or
   an abort waits in the engine's queues.
+- The engine steps only while a request is live. A model that must do work of
+  its own on its stepping thread, such as an order another thread gave it, can
+  define `set_step_request(request_step)`: the runner hands it a zero-argument
+  callable, safe from any thread, that asks for a `serve_step` with no
+  arrivals even when no request is live.
 - The model builds and captures its own programs when it is constructed;
   the optional `warmup_serve_steps()` is called where an ordinary adapter is
   warmed up. `release_persistent_capture` is called at shutdown as for every

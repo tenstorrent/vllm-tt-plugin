@@ -25,6 +25,7 @@ One engine step is one call of the model's ``serve_step``:
 declaring model. The contract is in docs/MODEL_EXECUTION.md.
 """
 
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -84,24 +85,56 @@ class StepArrival:
     arrival_time: float
 
 
-# A zero-argument callable that says whether input the engine has not handed to
-# the scheduler yet (a new request, an abort) is waiting. ``EngineCoreProc``
-# publishes it; the runner hands it to a model that defines
+# The two things a model that schedules itself needs from the engine around it.
+# ``EngineCoreProc``'s busy loop publishes them for the runner of its process
+# (``publish_engine_hooks``) and withdraws them when the loop ends.
+#
+# The pending-input probe: a zero-argument callable that says whether input
+# the engine has not handed to the scheduler yet (a new request, an abort) is
+# waiting. The runner hands ``pending_input`` to a model that defines
 # ``set_pending_input_probe``.
+#
+# The wake: a zero-argument callable that makes an engine waiting for input
+# look at its scheduler again. The runner hands ``request_step`` to a model
+# that defines ``set_step_request``.
 PendingInputProbe = Callable[[], bool]
+EngineWake = Callable[[], None]
 _published_pending_input_probe: PendingInputProbe | None = None
+_published_engine_wake: EngineWake | None = None
+
+# Set by ``request_step`` from any thread, cleared by the runner when it calls
+# ``serve_step``. While set, the scheduler reports work, so the engine steps
+# although no request is live.
+_step_requested = threading.Event()
 
 
-def publish_pending_input_probe(probe: PendingInputProbe | None) -> None:
-    """Publish the engine's pending-input probe for the runner of this process."""
-    global _published_pending_input_probe
-    _published_pending_input_probe = probe
+def publish_engine_hooks(
+    pending_input: PendingInputProbe | None, wake: EngineWake | None
+) -> None:
+    """Publish, or with ``None`` withdraw, the engine's hooks for this process."""
+    global _published_pending_input_probe, _published_engine_wake
+    _published_pending_input_probe = pending_input
+    _published_engine_wake = wake
 
 
 def pending_input() -> bool:
     """Whether the engine of this process holds input it has not processed."""
     probe = _published_pending_input_probe
     return bool(probe is not None and probe())
+
+
+def request_step() -> None:
+    """Ask the engine for a ``serve_step`` although no request may be live.
+
+    For a model with work of its own that only its stepping thread may do: an
+    order given to it from another thread, such as clearing its store. Callable
+    from any thread. One request is answered by at least one ``serve_step``
+    that starts after it; requests made before that step starts share it.
+    """
+    _step_requested.set()
+    wake = _published_engine_wake
+    if wake is not None:
+        wake()
 
 
 class TTModelScheduledScheduler(TTScheduler):
@@ -157,6 +190,10 @@ class TTModelScheduledScheduler(TTScheduler):
         self.finished_req_ids = set()
         self.reset_preempted_req_ids = set()
         return output
+
+    def has_requests(self) -> bool:
+        """Also true while the model asked for a step (``request_step``)."""
+        return super().has_requests() or _step_requested.is_set()
 
     def update_from_output(
         self,
@@ -220,6 +257,9 @@ class TTModelScheduledRunner(TTModelRunner):
         set_probe = getattr(self.model, "set_pending_input_probe", None)
         if callable(set_probe):
             set_probe(pending_input)
+        set_step_request = getattr(self.model, "set_step_request", None)
+        if callable(set_step_request):
+            set_step_request(request_step)
 
     def initialize_kv_cache(self, kv_cache_config: "KVCacheConfig") -> None:
         if kv_cache_config.kv_cache_groups:
@@ -250,6 +290,8 @@ class TTModelScheduledRunner(TTModelRunner):
             for new in scheduler_output.scheduled_new_reqs
         ]
         departures = tuple(scheduler_output.finished_req_ids)
+        # Before the call: a request made while it runs asks for another step.
+        _step_requested.clear()
         outcome = self.model.serve_step(arrivals, departures)
         tokens: Mapping[str, Sequence[int]] = getattr(outcome, "tokens", None) or {}
         cached = getattr(outcome, "cached_tokens", None)

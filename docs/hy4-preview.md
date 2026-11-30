@@ -79,6 +79,53 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
 - Stop with one SIGTERM and wait: the engine process releases the model's traces
   and closes the mesh.
 
+## The serving loop as the scheduler
+
+`models.experimental.hy4_preview.fused.serve.generator_vllm_sched:HYV4ScheduledForCausalLM`
+declares `schedules_device_steps`
+([model-scheduled serving](MODEL_EXECUTION.md#model-scheduled-serving)). It
+hands every request to the serving loop tt-metal runs behind its own OpenAI
+server (`fused/serve/scheduler.py`) and turns that loop one iteration per engine
+step. The loop then owns what the table above gives to vLLM: its KV store with
+prefix reuse on the prefill grid (512 positions) and copies for forked
+conversations, the choice between a prefill pass and a decode pass, the order
+of the prefill queue, the rows of verify blocks, the requests left without a
+row while short answers decode, and the decode pass it queues ahead of the
+host. None of those rules exists in the plugin.
+
+Select it with `TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm_sched:HYV4ScheduledForCausalLM"`
+(tt-metal's `serve_vllm.sh` with `HY4_VLLM_CLASS=sched`) and launch without
+the KV, prefix-cache, chunking, sampling and speculative settings:
+
+```bash
+export HY4_VLLM_MODEL_ARGS='{"layers": 78, "check_every": 512, "draft_steps": 2, "shard_tables": true,
+    "shared_layers": [1, 2, ..., 45], "spin_wait": true, "prefill_grid": 512}'
+export HY4_VLLM_SERVE='{"policy": "guard", "policy_k": 256, "max_wait_s": 7, "queue": "sjf", "prefill_cap": 8,
+    "block_max": 4, "block_rule": "short", "park_rows": 5, "park_short": 256, "park_max_s": 2.0}'
+export HY4_VLLM_ADMIN_PORT=8001 HY4_VLLM_OUT=/path/to/records
+vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
+  --max-num-seqs 64 --max-model-len 786432 --no-async-scheduling \
+  --tokenizer-mode hy4_incremental \
+  --override-generation-config '{"temperature": 0.0, "max_new_tokens": null}' \
+  --additional-config '{"tt": {"trace_mode": "decode_only", "trace_region_size": 268435456,
+      "l1_small_size": 32768, "dispatch_core_axis": "col", "enable_model_warmup": false}}'
+```
+
+- `--max-num-seqs` is the number of requests the loop holds at once, not the
+  rows of a pass: the loop queues, prefills and binds them itself.
+- Every request is answered with the model's own greedy tokens. A request's
+  temperature and penalties are not applied; logprobs, structured output,
+  `logit_bias`, `bad_words`, `allowed_token_ids` and `n > 1` are refused.
+- `--tokenizer-mode hy4_incremental` is registered by the adapter's module:
+  vLLM's renderer with the tokenising of a rendered chat taken from the stored
+  prompt of the same conversation, so that only the new turns are tokenised.
+  The ids are the tokenizer's own. Without it vLLM tokenises every prompt whole.
+- `HY4_VLLM_ADMIN_PORT` serves the loop's `/stats`, `/health` and `/admin/*`
+  (policy, block width, park rule, store) from the engine process;
+  `prompt_tokens_details.cached_tokens` is what the loop's store reused.
+- The limits below do not apply to this adapter, except
+  `--data-parallel-size 1`.
+
 ## Limits
 
 - `--data-parallel-size 1` only; at most 8 running requests (`--max-num-seqs`).
