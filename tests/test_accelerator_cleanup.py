@@ -146,6 +146,7 @@ def test_general_plugin_installation_boundary(
     monkeypatch, active_tt, ttnn_available, tt_active
 ):
     from vllm_tt_plugin import model_registry
+    from vllm_tt_plugin import platform as tt_platform
 
     calls = []
     if not tt_active:
@@ -155,7 +156,7 @@ def test_general_plugin_installation_boundary(
         model_registry, "register_tt_models", lambda **kwargs: calls.append("register")
     )
     monkeypatch.setattr(
-        model_registry, "_install_diffusion_gemma_architecture_patch", lambda: None
+        tt_platform, "_install_diffusion_gemma_architecture_patch", lambda: None
     )
     if not ttnn_available:
         monkeypatch.setitem(sys.modules, "ttnn", None)

@@ -84,7 +84,7 @@ def _capture_registry_calls(monkeypatch, module, *, test_models_cli=False):
         ),
     )
     monkeypatch.setattr(
-        module,
+        tt_platform,
         "_install_diffusion_gemma_architecture_patch",
         lambda: events.append("patch"),
     )

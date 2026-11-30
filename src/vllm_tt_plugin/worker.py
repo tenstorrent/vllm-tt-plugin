@@ -55,6 +55,10 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.mamba_state import check_mamba_launch
+from vllm_tt_plugin.model_registry import (
+    _should_pre_register_tt_test_models_from_cli,
+    register_tt_models,
+)
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.platform import (
     _STANDARD_DP_VISIBLE_GROUPS_KEY,
@@ -62,8 +66,6 @@ from vllm_tt_plugin.platform import (
     TTPlatform,
     _load_standard_dp_visible_groups,
     _min_block_output_max_model_len,
-    _should_pre_register_tt_test_models_from_cli,
-    register_tt_models,
 )
 from vllm_tt_plugin.scheduler import (
     PrefixHitConfirmer,

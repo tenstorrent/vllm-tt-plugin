@@ -634,7 +634,7 @@ environment variables are documented in the corresponding tt-metal model demos.
 
 ### Registering models dynamically (`EXTRA_MODELS_DIR`)
 
-Instead of adding a hard-coded line to `platform.py`, a model can be registered at
+Instead of adding a hard-coded line to `model_registry.py`, a model can be registered at
 startup by dropping a **bundle folder** under a directory named by the
 `EXTRA_MODELS_DIR` environment variable. Each subfolder holds a `vllm_metadata.json`
 and the adapter class (plus its dependencies):

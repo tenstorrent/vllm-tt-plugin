@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import pytest
 import vllm.config  # noqa: F401  # finish vLLM init before the plugin package
 
-import vllm_tt_plugin.platform as tt_platform
+from vllm_tt_plugin import model_registry
 
 
 def _target(arch: str) -> str:
@@ -71,7 +71,7 @@ def test_builtin_architectures_resolve_to_the_tt_adapter(
     monkeypatch.delenv("TT_MODEL_CLASS_OVERRIDES", raising=False)
     monkeypatch.delenv("TT_VLLM_BUILTIN_MODELS", raising=False)
 
-    tt_platform.register_tt_models()
+    model_registry.register_tt_models()
 
     for arch in case.tt_archs:
         assert _target(arch) == case.target, f"{arch} is not the TT adapter"
@@ -83,9 +83,9 @@ def test_kolibri1_config_type_is_loadable_by_autoconfig():
     """Transformers loads the ``kolibri1`` config type the plugin registers."""
     from transformers import AutoConfig, PretrainedConfig
 
-    tt_platform._register_kolibri1_hf_config()
+    model_registry._register_kolibri1_hf_config()
     # Registering again must not raise (general plugins run in every process).
-    tt_platform._register_kolibri1_hf_config()
+    model_registry._register_kolibri1_hf_config()
 
     config = AutoConfig.for_model(
         "kolibri1", num_hidden_layers=50, sliding_window=513, layer_types=["x"]
@@ -105,7 +105,7 @@ class TestModelClassOverrides:
     def test_unset_is_empty(self, monkeypatch: pytest.MonkeyPatch):
         """An unset variable yields no overrides."""
         monkeypatch.delenv("TT_MODEL_CLASS_OVERRIDES", raising=False)
-        assert tt_platform._tt_model_class_overrides() == {}
+        assert model_registry._tt_model_class_overrides() == {}
 
     def test_parse_multiple_entries(self, monkeypatch: pytest.MonkeyPatch):
         """Comma-separated entries parse; whitespace and empty entries are ignored."""
@@ -113,7 +113,7 @@ class TestModelClassOverrides:
             "TT_MODEL_CLASS_OVERRIDES",
             "ArchA=pkg.mod:ClassA , ArchB=other.mod:ClassB,",
         )
-        assert tt_platform._tt_model_class_overrides() == {
+        assert model_registry._tt_model_class_overrides() == {
             "ArchA": "pkg.mod:ClassA",
             "ArchB": "other.mod:ClassB",
         }
@@ -131,7 +131,7 @@ class TestModelClassOverrides:
         """An entry not of the form ``Arch=module:Class`` raises."""
         monkeypatch.setenv("TT_MODEL_CLASS_OVERRIDES", raw)
         with pytest.raises(ValueError, match="TT_MODEL_CLASS_OVERRIDES"):
-            tt_platform._tt_model_class_overrides()
+            model_registry._tt_model_class_overrides()
 
     def test_applied_before_builtins(self, monkeypatch: pytest.MonkeyPatch):
         """An override wins over the built-in target for the same architecture.
@@ -144,7 +144,7 @@ class TestModelClassOverrides:
             "Gemma4ForCausalLM=models.demos.gemma4.tt.generator_vllm:Gemma4MTPForCausalLM",
         )
 
-        tt_platform.register_tt_models()
+        model_registry.register_tt_models()
 
         assert (
             registered["Gemma4ForCausalLM"]
@@ -174,7 +174,7 @@ class TestModelClassOverrides:
         target = "models.demos.gemma4.tt.generator_vllm:Gemma4DFlashForCausalLM"
         monkeypatch.setenv("TT_MODEL_CLASS_OVERRIDES", f"TTGemma4ForCausalLM={target}")
 
-        tt_platform.register_tt_models()
+        model_registry.register_tt_models()
 
         assert registered["TTGemma4ForCausalLM"] == target, (
             "the override was dropped for an existing architecture"
@@ -190,7 +190,7 @@ class TestModelClassOverrides:
         target = "pkg.mod:MyClass"
         monkeypatch.setenv("TT_MODEL_CLASS_OVERRIDES", f"Gemma4ForCausalLM={target}")
 
-        tt_platform.register_tt_models()
+        model_registry.register_tt_models()
 
         assert registered["TTGemma4ForCausalLM"] == target, (
             "the TT-prefixed name, which vLLM resolves, was not overridden"
@@ -211,7 +211,7 @@ class TestModelClassOverrides:
             "TT_MODEL_CLASS_OVERRIDES", "Kolibri1ForCausalLM=pkg.mod:OperatorKolibri"
         )
 
-        tt_platform.register_tt_models()
+        model_registry.register_tt_models()
 
         for arch in ("Kolibri1ForCausalLM", "TTKolibri1ForCausalLM"):
             assert _target(arch) == "pkg.mod:OperatorKolibri", (
