@@ -6,8 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_lane_scheduler import FakeLane, _make_coordinator
-from vllm_tt_plugin.refill_policy import DEFAULT_MAX_WAIT_MS, RefillPolicy
+from tests.test_lane_scheduler import FAKE_MAX_TOKENS, FakeLane, _make_coordinator
+from vllm_tt_plugin.refill_policy import (
+    DEFAULT_DRAIN_TOKENS,
+    DEFAULT_MAX_WAIT_MS,
+    RefillPolicy,
+)
 from vllm_tt_plugin.scheduler import TTSchedulingMode
 from vllm_tt_plugin.spec_decode import MODEL_OWNED_PROPOSER
 
@@ -20,9 +24,20 @@ class Clock:
         return self.now
 
 
-def _policy(min_batch=8, max_wait_s=2.0):
+def _policy(min_batch=8, max_wait_s=2.0, drain_tokens=DEFAULT_DRAIN_TOKENS):
     clock = Clock()
-    return RefillPolicy(min_batch=min_batch, max_wait_s=max_wait_s, clock=clock), clock
+    policy = RefillPolicy(
+        min_batch=min_batch,
+        max_wait_s=max_wait_s,
+        drain_tokens=drain_tokens,
+        clock=clock,
+    )
+    return policy, clock
+
+
+def _live(*remaining, prefix="r"):
+    """Running decodes: request id -> tokens left to max_tokens."""
+    return {f"{prefix}{i}": left for i, left in enumerate(remaining)}
 
 
 def _vllm_config(spec=True, tt=None):
@@ -42,11 +57,12 @@ def _vllm_config(spec=True, tt=None):
 # --- configuration --------------------------------------------------------------------
 
 
-def test_on_by_default_with_speculative_decoding_for_every_slot():
+def test_on_by_default_with_speculative_decoding_drain_every_slot():
     policy = RefillPolicy.from_config(_vllm_config(spec=True), total_slots=32)
     assert policy is not None
     assert policy.min_batch == 32
     assert policy.max_wait_s == DEFAULT_MAX_WAIT_MS / 1000
+    assert policy.drain_tokens == DEFAULT_DRAIN_TOKENS == 128
 
 
 def test_off_by_default_without_speculative_decoding():
@@ -55,23 +71,44 @@ def test_off_by_default_without_speculative_decoding():
 
 def test_config_overrides_and_min_batch_one_turns_it_off():
     policy = RefillPolicy.from_config(
-        _vllm_config(tt={"spec_refill_min_batch": 8, "spec_refill_max_wait_ms": 500}),
+        _vllm_config(
+            tt={
+                "spec_refill_min_batch": 8,
+                "spec_refill_max_wait_ms": 500,
+                "spec_refill_drain_tokens": 0,
+            }
+        ),
         total_slots=32,
     )
-    assert (policy.min_batch, policy.max_wait_s) == (8, 0.5)
+    assert (policy.min_batch, policy.max_wait_s, policy.drain_tokens) == (8, 0.5, 0)
     assert (
         RefillPolicy.from_config(
             _vllm_config(tt={"spec_refill_min_batch": 1}), total_slots=32
         )
         is None
     )
-    # Plain decoding can opt in.
+    # min_batch 1 turns batching off whatever the drain says.
     assert (
         RefillPolicy.from_config(
-            _vllm_config(spec=False, tt={"spec_refill_min_batch": 4}), 32
-        ).min_batch
-        == 4
+            _vllm_config(
+                tt={"spec_refill_min_batch": 1, "spec_refill_drain_tokens": 512}
+            ),
+            total_slots=32,
+        )
+        is None
     )
+    # Plain decoding can opt in.
+    plain = RefillPolicy.from_config(
+        _vllm_config(spec=False, tt={"spec_refill_min_batch": 4}), 32
+    )
+    assert (plain.min_batch, plain.drain_tokens) == (4, DEFAULT_DRAIN_TOKENS)
+
+
+def test_drain_tokens_override():
+    policy = RefillPolicy.from_config(
+        _vllm_config(tt={"spec_refill_drain_tokens": 512}), total_slots=32
+    )
+    assert (policy.min_batch, policy.drain_tokens) == (32, 512)
 
 
 def test_min_batch_is_capped_at_the_slots():
@@ -91,6 +128,10 @@ def test_min_batch_is_capped_at_the_slots():
         {"spec_refill_min_batch": True},
         {"spec_refill_max_wait_ms": -1},
         {"spec_refill_max_wait_ms": "2000"},
+        {"spec_refill_drain_tokens": -1},
+        {"spec_refill_drain_tokens": 1.5},
+        {"spec_refill_drain_tokens": "128"},
+        {"spec_refill_drain_tokens": False},
     ],
 )
 def test_bad_config_raises(tt):
@@ -98,72 +139,261 @@ def test_bad_config_raises(tt):
         RefillPolicy.from_config(_vllm_config(tt=tt), total_slots=32)
 
 
-# --- the policy -----------------------------------------------------------------------
+# --- the drain ------------------------------------------------------------------------
 
 
-def test_holds_until_min_batch_slots_are_free():
+def test_drains_a_wave_past_the_wall_clock_cap():
+    # One wave's finishers spread over ~2.5 s, longer than the 2 s cap: the
+    # drain holds until the last near-done request finishes, however long.
+    policy, clock = _policy(min_batch=32, max_wait_s=2.0)
+    live = _live(*[40] * 31)  # 1 finished, 31 within 128 tokens of done
+    assert policy.hold(free=1, admissible=1, remaining=live, continuation=False)
+    for finished in range(1, 31):
+        clock.now += 0.5
+        live.pop(f"r{finished}")
+        assert policy.hold(1 + finished, 1 + finished, live, False)
+    assert clock.now - 100.0 > 2.0
+    # The last one finishes: nothing decodes, all 32 slots refill together.
+    live.clear()
+    assert not policy.hold(32, 32, live, False)
+
+
+def test_a_long_request_is_not_waited_for():
+    # A request with max_tokens 4096, 4000 tokens from done, and a wave of
+    # finishers: drain the finishers, then refill without the long one.
+    policy, clock = _policy(min_batch=32, max_wait_s=2.0)
+    live = {"long": 4000, **_live(*[30] * 30)}
+    assert policy.hold(1, 1, live, False)
+    clock.now += 1.0
+    assert policy.hold(16, 16, {"long": 3990, **_live(*[5] * 15)}, False)
+    clock.now += 1.5  # the wave drained, 2.5 s after the hold started
+    assert not policy.hold(31, 31, {"long": 3980}, False)
+
+
+def test_long_requests_alone_get_the_short_settle():
+    # Only long requests decode: no drain, the min_batch / max_wait settle.
+    policy, clock = _policy(min_batch=32, max_wait_s=2.0)
+    long = {"long0": 4000, "long1": 4000}
+    assert policy.hold(2, 2, long, False)
+    clock.now += 1.9
+    assert policy.hold(2, 2, long, False)
+    clock.now += 0.1
+    assert not policy.hold(2, 2, long, False)
+
+
+def test_a_burst_beside_one_decoding_request_is_not_held():
+    # 32 requests at once on an idle mesh: the first is prefilled alone and
+    # decodes; the other 31 (all near done with OSL 128) must not wait for its
+    # whole output (Galaxy 2026-11-30: mean TTFT 11.0 s against 5.4 s plain).
+    policy, _ = _policy(min_batch=32, max_wait_s=2.0, drain_tokens=128)
+    assert not policy.hold(31, 31, {"first": 127}, False)
+    # Beside a long request too (the settle).
+    assert not policy.hold(31, 31, {"long": 4000}, False)
+
+
+def test_a_hold_starts_when_it_waits_for_as_many_as_it_delays():
+    policy, _ = _policy(min_batch=32, max_wait_s=2.0, drain_tokens=128)
+    assert policy.hold(2, 2, _live(10, 10, 500), False)  # 2 near done, 2 waiting
+    policy, _ = _policy(min_batch=32, max_wait_s=2.0, drain_tokens=128)
+    assert not policy.hold(3, 3, _live(10, 10, 500), False)  # 3 waiting
+    policy, _ = _policy(min_batch=32, max_wait_s=2.0, drain_tokens=128)
+    assert not policy.hold(2, 2, _live(500), False)  # the settle: 1 decoding
+
+
+def test_requests_coming_near_done_during_a_hold_do_not_extend_it():
+    # Long requests that cross the drain bound after the hold started are not
+    # waited for: the hold is bounded by the requests near done at its start.
+    policy, clock = _policy(min_batch=32, max_wait_s=2.0, drain_tokens=128)
+    assert policy.hold(1, 1, {"near": 10, "far": 130}, False)
+    clock.now += 3.0
+    assert policy.hold(1, 1, {"near": 1, "far": 100}, False)
+    # "near" finished; "far" is now within 128 tokens, but joined late.
+    assert not policy.hold(2, 2, {"far": 99}, False)
+
+
+def test_drain_bound_is_inclusive():
+    policy, clock = _policy(min_batch=32, max_wait_s=0.0, drain_tokens=128)
+    assert policy.hold(1, 1, {"a": 128}, False)
+    policy, clock = _policy(min_batch=32, max_wait_s=0.0, drain_tokens=128)
+    assert not policy.hold(1, 1, {"a": 129}, False)
+
+
+def test_drain_tokens_zero_is_the_wall_clock_cap():
+    # drain_tokens 0: the PR #7 policy (min_batch, at most max_wait).
+    policy, clock = _policy(min_batch=32, max_wait_s=2.0, drain_tokens=0)
+    live = _live(*[1] * 31)
+    assert policy.hold(1, 1, live, False)
+    clock.now += 2.0
+    assert not policy.hold(1, 1, live, False)
+
+
+def test_min_batch_free_slots_end_a_drain():
     policy, _ = _policy(min_batch=8)
-    assert policy.hold(free=1, admissible=1, decoding=31, continuation=False)
-    assert policy.hold(free=7, admissible=7, decoding=25, continuation=False)
-    assert not policy.hold(free=8, admissible=8, decoding=24, continuation=False)
+    live = _live(*[10] * 31)
+    assert policy.hold(1, 1, live, False)
+    assert not policy.hold(8, 8, _live(*[5] * 24), False)
+
+
+def test_a_refill_starts_a_new_episode():
+    policy, clock = _policy(min_batch=32, max_wait_s=2.0)
+    assert policy.hold(1, 1, _live(10), False)
+    assert not policy.hold(32, 32, {}, False)  # drained: refill, episode ends
+    # A new episode records its own near-done set and timer.
+    clock.now += 10.0
+    assert policy.hold(1, 1, _live(20, prefix="w2-"), False)
+    clock.now += 5.0
+    assert policy.hold(1, 1, _live(1, prefix="w2-"), False)
+
+
+# --- the settle (no near-done request) ------------------------------------------------
 
 
 def test_counts_free_slots_not_waiting_requests():
     # A client with a fixed number of requests in flight sends one request per
     # finished one: one waiting request per free slot, never a batch. Still held
     # until min_batch slots are free.
-    policy, _ = _policy(min_batch=8)
-    assert policy.hold(free=3, admissible=3, decoding=29, continuation=False)
-    assert not policy.hold(free=8, admissible=8, decoding=24, continuation=False)
+    policy, _ = _policy(min_batch=8, drain_tokens=0)
+    assert policy.hold(
+        free=3, admissible=3, remaining=_live(*[99] * 29), continuation=False
+    )
+    assert not policy.hold(8, 8, _live(*[99] * 24), False)
 
 
-def test_the_wait_is_bounded_from_the_first_held_step():
-    policy, clock = _policy(min_batch=8, max_wait_s=2.0)
-    assert policy.hold(1, 1, 31, False)
+def test_the_settle_is_bounded_from_the_first_held_step():
+    policy, clock = _policy(min_batch=8, max_wait_s=2.0, drain_tokens=0)
+    live = _live(*[500] * 31)
+    assert policy.hold(1, 1, live, False)
     clock.now += 1.9
-    assert policy.hold(1, 1, 31, False)
+    assert policy.hold(1, 1, live, False)
     clock.now += 0.1
-    assert not policy.hold(1, 1, 31, False)  # 2 s held: refill what fits
+    assert not policy.hold(1, 1, live, False)  # 2 s held: refill what fits
     # The next hold starts its own timer.
     clock.now += 5.0
-    assert policy.hold(1, 1, 31, False)
+    assert policy.hold(1, 1, live, False)
 
 
-def test_a_refill_resets_the_timer():
-    policy, clock = _policy(min_batch=8, max_wait_s=2.0)
-    assert policy.hold(1, 1, 31, False)
-    clock.now += 1.5
-    assert not policy.hold(8, 8, 24, False)  # enough free slots: refill, reset
-    clock.now += 1.0
-    # A new hold, 1 s after the last one started: not timed out.
-    assert policy.hold(1, 1, 31, False)
+def test_the_settle_counts_the_drain_time():
+    # A drain longer than max_wait refills as soon as it ends: no extra settle.
+    policy, clock = _policy(min_batch=32, max_wait_s=2.0)
+    assert policy.hold(1, 1, {"near": 5, "long": 4000}, False)
+    clock.now += 3.0
+    assert not policy.hold(2, 2, {"long": 3990}, False)
 
 
 @pytest.mark.parametrize(
-    "free, admissible, decoding, continuation",
+    "free, admissible, remaining, continuation",
     [
-        (1, 1, 0, False),  # nothing decodes: holding makes no progress
-        (1, 1, 31, True),  # a partial prefill waits for its next chunk
-        (4, 0, 28, False),  # nothing waiting fits a free slot: nothing to hold
+        (1, 1, {}, False),  # nothing decodes: holding makes no progress
+        (1, 1, {"a": 10}, True),  # a partial prefill waits for its next chunk
+        (4, 0, {"a": 10}, False),  # nothing waiting fits a free slot
     ],
 )
 def test_never_holds_when_the_step_must_prefill(
-    free, admissible, decoding, continuation
+    free, admissible, remaining, continuation
 ):
     policy, _ = _policy(min_batch=8)
-    assert not policy.hold(free, admissible, decoding, continuation)
+    assert not policy.hold(free, admissible, remaining, continuation)
+
+
+def test_a_partial_prefill_mid_drain_is_not_held():
+    policy, _ = _policy(min_batch=32)
+    assert policy.hold(1, 1, _live(*[10] * 31), False)
+    assert not policy.hold(1, 1, _live(*[9] * 30), True)
 
 
 # --- the lane coordinator -------------------------------------------------------------
 
 
-def test_coordinator_decodes_while_a_refill_is_held():
+def test_coordinator_decodes_while_a_wave_drains():
     # 8 lanes x 4 slots; one lane has a free slot and its one replacement
-    # request waiting (a client with 32 requests in flight), the rest decode.
-    lanes = [FakeLane(running=3, waiting=1)] + [FakeLane(running=4) for _ in range(7)]
+    # request waiting (a client with 32 requests in flight), the rest decode,
+    # all near done.
+    lanes = [FakeLane(running=3, waiting=1, remaining=[20, 30, 40])] + [
+        FakeLane(running=4, remaining=[50] * 4) for _ in range(7)
+    ]
     coordinator = _make_coordinator(lanes, per_lane_max=4)
-    coordinator._refill, _ = _policy(min_batch=32)
+    coordinator._refill, clock = _policy(min_batch=32, max_wait_s=2.0)
     assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
+    clock.now += 10.0  # past any wall-clock cap: still draining
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
+
+
+def test_coordinator_reads_remaining_tokens_from_the_requests():
+    lanes = [FakeLane(running=1, waiting=1, remaining=[7])]
+    coordinator = _make_coordinator(lanes, per_lane_max=4)
+    seen = []
+
+    class Spy:
+        def hold(self, free, admissible, remaining, continuation):
+            seen.append((free, admissible, dict(remaining), continuation))
+            return False
+
+    coordinator._refill = Spy()
+    coordinator._negotiate_forced_mode()
+    request_id = lanes[0].running[0].request_id
+    assert seen == [(3, 1, {request_id: 7}, False)]
+
+
+def test_coordinator_an_inflight_prefill_is_no_partial_prefill():
+    # A wave drains (near-done decodes); lane 0 also runs a request whose whole
+    # prompt was scheduled and whose prefill is in flight, still flagged
+    # is_prefill_chunk (async scheduling), and one request waits. The in-flight
+    # prefill needs no prefill step: the hold stands, and it counts as a fresh
+    # decode (never near done).
+    lanes = [FakeLane(running=2, waiting=1, remaining=[20, 30], inflight_prefills=1)] + [
+        FakeLane(running=4, remaining=[50] * 4) for _ in range(7)
+    ]
+    coordinator = _make_coordinator(lanes, per_lane_max=4)
+    seen = []
+
+    class Spy:
+        def hold(self, free, admissible, remaining, continuation):
+            seen.append((free, admissible, dict(remaining), continuation))
+            return False
+
+    coordinator._refill = Spy()
+    coordinator._negotiate_forced_mode()
+    inflight = lanes[0].running[2]
+    (free, admissible, remaining, continuation), = seen
+    assert not continuation, "an in-flight prefill is not a partial prefill"
+    assert remaining[inflight.request_id] == FAKE_MAX_TOKENS, "it counts as a fresh decode"
+    coordinator._refill, _ = _policy(min_batch=32, max_wait_s=2.0)
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
+
+
+def test_coordinator_a_half_scheduled_prompt_is_a_partial_prefill():
+    lanes = [FakeLane(running=2, waiting=1, remaining=[20, 30], partial_prefills=1)] + [
+        FakeLane(running=4, remaining=[50] * 4) for _ in range(7)
+    ]
+    coordinator = _make_coordinator(lanes, per_lane_max=4)
+    coordinator._refill, _ = _policy(min_batch=32, max_wait_s=2.0)
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.PREFILL_ONLY, "its next chunk goes on"
+
+
+def test_coordinator_refills_beside_a_long_request():
+    # Lane 0 runs a request 4000 tokens from done; the other lanes' requests
+    # finished and 31 requests wait: refill now, do not wait for the long one.
+    lanes = [FakeLane(running=1, waiting=3, remaining=[4000])] + [
+        FakeLane(running=0, waiting=4) for _ in range(7)
+    ]
+    coordinator = _make_coordinator(lanes, per_lane_max=4)
+    coordinator._refill, clock = _policy(min_batch=32, max_wait_s=2.0)
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.PREFILL_ONLY
+
+
+def test_coordinator_refills_when_the_drain_ends():
+    # Lane 0: a long request and 3 waiting; lanes 1..7: 28 requests near done.
+    lanes = [FakeLane(running=1, waiting=3, remaining=[4000])] + [
+        FakeLane(running=4, remaining=[5] * 4) for _ in range(7)
+    ]
+    coordinator = _make_coordinator(lanes, per_lane_max=4)
+    coordinator._refill, clock = _policy(min_batch=32, max_wait_s=2.0)
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
+    clock.now += 2.5
+    # The near-done requests finished; the long one keeps decoding.
+    for i in range(1, 8):
+        coordinator.lanes[i] = FakeLane(running=0, waiting=4)
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.PREFILL_ONLY
 
 
 def test_coordinator_refills_when_min_batch_slots_are_free():
@@ -182,17 +412,16 @@ def test_coordinator_no_prefill_when_nothing_waiting_fits_a_free_slot():
     coordinator = _make_coordinator(lanes, per_lane_max=4)
     coordinator._refill, _ = _policy(min_batch=8)
     assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
-    # A slot frees in lane 1: 5 slots free, below min_batch: held.
+    # A slot frees in lane 1: 5 slots free, below min_batch, the rest near
+    # done: held.
     coordinator.lanes[1] = FakeLane(running=3, waiting=5)
     assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
 
 
-def test_coordinator_refills_after_the_wait():
-    lanes = [FakeLane(running=3, waiting=1)] + [FakeLane(running=4) for _ in range(7)]
+def test_coordinator_prefills_when_nothing_decodes():
+    lanes = [FakeLane(running=0, waiting=4) for _ in range(8)]
     coordinator = _make_coordinator(lanes, per_lane_max=4)
-    coordinator._refill, clock = _policy(min_batch=32, max_wait_s=2.0)
-    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
-    clock.now += 2.0
+    coordinator._refill, _ = _policy(min_batch=32)
     assert coordinator._negotiate_forced_mode() == TTSchedulingMode.PREFILL_ONLY
 
 

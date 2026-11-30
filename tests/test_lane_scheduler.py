@@ -8,6 +8,7 @@ on a small surface of each lane (``waiting`` / ``skipped_waiting`` / ``running``
 length, forced-mode scheduling, and ``update_from_output``).
 """
 
+import itertools
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +32,11 @@ from vllm_tt_plugin.lane_scheduler import (
 )
 from vllm_tt_plugin.scheduler import TTSchedulingMode
 
+# Fake running requests: unique ids across lanes, OSL 128 (the M0 harness).
+_fake_request_ids = itertools.count()
+FAKE_MAX_TOKENS = 128
+FAKE_PROMPT_TOKENS = 1024
+
 
 class FakeLane:
     """Minimal stand-in for a per-lane ``TTScheduler``.
@@ -49,12 +55,52 @@ class FakeLane:
         skipped_waiting=0,
         partial_prefills=0,
         pending_finished=(),
+        remaining=None,
+        inflight_prefills=0,
     ):
+        """remaining: tokens each running decode has left to its max_tokens
+        (one per running request; default: an OSL-128 request right after
+        its prefill). partial_prefills: prompts half scheduled. inflight_prefills:
+        prompts fully scheduled whose prefill is in flight, still flagged
+        is_prefill_chunk (async scheduling's placeholder)."""
         self.waiting = [object()] * waiting
         self.skipped_waiting = [object()] * skipped_waiting
+        if remaining is None:
+            remaining = [FAKE_MAX_TOKENS - 1] * running
+        assert len(remaining) == running
         self.running = [
-            SimpleNamespace(is_prefill_chunk=False) for _ in range(running)
-        ] + [SimpleNamespace(is_prefill_chunk=True) for _ in range(partial_prefills)]
+            SimpleNamespace(
+                request_id=f"fake-{next(_fake_request_ids)}",
+                is_prefill_chunk=False,
+                max_tokens=FAKE_MAX_TOKENS,
+                num_output_tokens=FAKE_MAX_TOKENS - left,
+                num_prompt_tokens=FAKE_PROMPT_TOKENS,
+                num_computed_tokens=FAKE_PROMPT_TOKENS + FAKE_MAX_TOKENS - left,
+            )
+            for left in remaining
+        ]
+        self.running += [
+            SimpleNamespace(
+                request_id=f"fake-{next(_fake_request_ids)}",
+                is_prefill_chunk=True,
+                max_tokens=FAKE_MAX_TOKENS,
+                num_output_tokens=0,
+                num_prompt_tokens=FAKE_PROMPT_TOKENS,
+                num_computed_tokens=FAKE_PROMPT_TOKENS // 2,
+            )
+            for _ in range(partial_prefills)
+        ]
+        self.running += [
+            SimpleNamespace(
+                request_id=f"fake-{next(_fake_request_ids)}",
+                is_prefill_chunk=True,
+                max_tokens=FAKE_MAX_TOKENS,
+                num_output_tokens=0,
+                num_prompt_tokens=FAKE_PROMPT_TOKENS,
+                num_computed_tokens=FAKE_PROMPT_TOKENS,
+            )
+            for _ in range(inflight_prefills)
+        ]
         self._pending_finished = set(pending_finished)
         self._mode = TTSchedulingMode.DEFAULT
         self.scheduled_modes: list[TTSchedulingMode] = []

@@ -318,6 +318,18 @@ def common_prefix_length(tokens, other, limit: int) -> int:
     return limit
 
 
+def _awaits_prompt_chunk(request: "Request") -> bool:
+    """Whether a running request still needs a prefill step: a partial prefill
+    with part of its prompt not scheduled yet. ``is_prefill_chunk`` alone is not
+    enough: under async scheduling a request whose last prompt chunk is in
+    flight can still carry it (vLLM counts a placeholder for its pending output
+    token), and treating that as a partial prefill would let the next prefill
+    past a refill hold."""
+    return bool(request.is_prefill_chunk) and (
+        request.num_computed_tokens < request.num_prompt_tokens
+    )
+
+
 class TTLaneCoordinator(SchedulerInterface):
     """Single-process multi-lane scheduler for TT gathered-batch execution.
 
@@ -815,8 +827,8 @@ class TTLaneCoordinator(SchedulerInterface):
         work for the chosen mode simply contribute an empty batch.
 
         With a ``RefillPolicy`` (speculative decoding) a prefill the lanes ask
-        for may be held, and the step decodes instead, until enough waiting
-        requests can refill together (``_refill_holds``).
+        for may be held, and the step decodes instead, while near-done requests
+        drain so their slots refill together (``_refill_holds``).
         """
         intent = max(self._local_prefill_intent(sched) for sched in self.lanes)
         if intent and self._refill_holds():
@@ -828,10 +840,13 @@ class TTLaneCoordinator(SchedulerInterface):
         policy). Counts, over the lanes, the free slots, the waiting requests
         (``waiting`` and grammar-blocked ``skipped_waiting``) a free slot of
         their own lane can take now (requests never move between lanes), the
-        running decodes and the partial prefills."""
+        tokens each running decode has left to its ``max_tokens`` and the
+        partial prefills (``_awaits_prompt_chunk``; a request whose last prompt
+        chunk is in flight counts as a decode: it is fresh, never near done)."""
         if self._refill is None:
             return False
-        free_slots = admissible = decoding = 0
+        free_slots = admissible = 0
+        remaining: dict[str, int] = {}
         continuation = False
         for sched in self.lanes:
             queued = len(sched.waiting) + len(
@@ -840,11 +855,14 @@ class TTLaneCoordinator(SchedulerInterface):
             free = max(0, self._per_lane_max - len(sched.running))
             free_slots += free
             admissible += min(queued, free)
-            decoding += sum(not r.is_prefill_chunk for r in sched.running)
-            continuation = continuation or any(
-                r.is_prefill_chunk for r in sched.running
-            )
-        return self._refill.hold(free_slots, admissible, decoding, continuation)
+            for request in sched.running:
+                if _awaits_prompt_chunk(request):
+                    continuation = True
+                else:
+                    remaining[request.request_id] = max(
+                        0, request.max_tokens - request.num_output_tokens
+                    )
+        return self._refill.hold(free_slots, admissible, remaining, continuation)
 
     def _schedule_all_lanes(
         self, forced_mode: TTSchedulingMode

@@ -14,17 +14,40 @@ throughput fell from 325 (plain) to 114 tok/s.
 
 ``RefillPolicy`` makes the lane coordinator
 (``TTLaneCoordinator._negotiate_forced_mode``) hold a prefill a lane asks for,
-and keep decoding, until ``min_batch`` slots are free to refill together, or
-until the hold has lasted ``max_wait_s``. It counts free slots, not waiting
+and keep decoding, so the freed slots refill together. A hold episode starts at
+the first held step. It lasts:
+
+- while any request that was within ``drain_tokens`` of its ``max_tokens``
+  when the episode started still decodes (the drain). Its bound is work, not
+  time: each of those requests emits at least one token per step, so the drain
+  ends within ``drain_tokens`` decode steps. Requests further from done (a
+  long-running request) are not waited for, and requests that come close to
+  done during the episode do not extend it, so a stream of long requests cannot
+  hold the free slots forever;
+- after the drain, while fewer than ``min_batch`` slots are free and the
+  episode is younger than ``max_wait_s`` (a short settle for finishers that are
+  not near-done ones, e.g. long requests finishing one at a time).
+
+An episode does not start when more requests wait for a free slot than it
+would wait for (the near-done requests, or every decoding one for the settle):
+a burst of arrivals next to one decoding request (e.g. the first of the burst,
+prefilled alone on an idle mesh) is not held for that request's whole output.
+On the Galaxy (1M, ISL 1024 / OSL 128, 32 requests at concurrency 32, k = 3)
+the 31 later arrivals waited ~5.7 s for the first request's 128 tokens: mean
+TTFT 11.0 s against 5.4 s plain.
+
+``min_batch`` free slots end any hold. It counts free slots, not waiting
 requests: a client that keeps a fixed number of requests in flight (vllm bench
 serve --max-concurrency, AIPerf) sends a new request only when one finishes, so
 the server's queue holds one request per finished slot, never a batch. It never
-holds a prefill when nothing is decoding (the step would make no progress) or
-when a partial prefill waits for its next chunk.
+holds a prefill when nothing is decoding (the step would make no progress),
+when nothing waiting fits a free slot, or when a partial prefill waits for its
+next chunk. Gathering a burst of arrivals on an idle mesh is not this policy's
+job (nothing decodes then).
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -40,24 +63,49 @@ logger = init_tt_logger(__name__)
 # additional_config {"tt": {...}} keys.
 MIN_BATCH_KEY = "spec_refill_min_batch"
 MAX_WAIT_MS_KEY = "spec_refill_max_wait_ms"
-# The longest a refill waits for more slots to free. Speculative requests
-# started together finish within ~1-2 s of one another at OSL 128 (accepted
-# tokens per step ~1.6-2.6 per request at k = 3, ~100 ms per step), so 2 s lets
-# a whole batch refill together while bounding the extra wait of the first
-# request in the queue. An estimate: tune it on the Galaxy with the vLLM spec
-# bench (q32).
+DRAIN_TOKENS_KEY = "spec_refill_drain_tokens"
+# The settle after the drain: how long a hold episode may wait for min_batch
+# free slots once no near-done request decodes. Speculative requests started
+# together finish within ~2.5 s of one another at OSL 128 (34-58 steps for 127
+# tokens at k = 3, ~106 ms per step, measured on the Galaxy); the drain, not
+# this cap, covers that spread. 2 s bounds the extra wait of a refill no
+# near-done request will join. An estimate.
 DEFAULT_MAX_WAIT_MS = 2000
+# A request within this many tokens of its max_tokens when a hold starts is
+# drained: its slot refills together with the slots already free. The M0
+# harness runs OSL 128 with ignore_eos, so 128 makes every live request a
+# near-done one and the policy drains each wave completely (simulated c=32 /
+# 128 requests, k = 3: TPOT 39-43 ms at ISL 1K-64K, the same as an unbounded
+# drain; 64 tokens leaves 6.4 prefills instead of 5 and 103 ms TPOT at 8K,
+# because a wave's stragglers are up to ~60 tokens from done when its first
+# request finishes with greedy acceptance, more with sampled acceptance). A
+# drain lasts at most this many decode steps (one token per step), ~47 steps
+# (~5 s) at k = 3's 2.7 tokens/step, against a prefill of at least ~2.2 s that
+# stalls every live request. A request with a larger max_tokens (e.g. 4096) is
+# waited for only in its last 128 tokens.
+DEFAULT_DRAIN_TOKENS = 128
+
+
+def _validated_int(key: str, value, minimum: int) -> int:
+    bad = not isinstance(value, int) or isinstance(value, bool) or value < minimum
+    if bad:
+        raise ValueError(
+            f"additional_config tt.{key} must be an integer >= {minimum}, got {value!r}"
+        )
+    return value
 
 
 @dataclass
 class RefillPolicy:
-    """Hold prefills until ``min_batch`` slots are free, for at most
-    ``max_wait_s`` per hold."""
+    """Hold prefills while near-done requests drain, then until ``min_batch``
+    slots are free for at most ``max_wait_s`` per hold episode."""
 
     min_batch: int
     max_wait_s: float
+    drain_tokens: int = DEFAULT_DRAIN_TOKENS
     clock: Callable[[], float] = time.monotonic
     _held_since: float | None = field(default=None, init=False)
+    _draining: frozenset[str] = field(default=frozenset(), init=False)
 
     @classmethod
     def from_config(
@@ -67,27 +115,28 @@ class RefillPolicy:
         scheduling).
 
         On by default with model-owned speculative decoding: min_batch = every
-        slot of the server, max wait DEFAULT_MAX_WAIT_MS. Off by default without
-        speculative decoding: plain requests of one output length finish on the
-        same step and refill together anyway, and holding a refill for requests
-        of mixed lengths has not been measured (it trades the waiting requests'
-        TTFT against fewer decode stalls). Either default can be overridden
-        with additional_config {"tt": {"spec_refill_min_batch": N,
-        "spec_refill_max_wait_ms": M}}; min_batch 1 turns the policy off."""
+        slot of the server, drain DEFAULT_DRAIN_TOKENS, settle
+        DEFAULT_MAX_WAIT_MS. Off by default without speculative decoding: plain
+        requests of one output length finish on the same step and refill
+        together anyway, and holding a refill for requests of mixed lengths has
+        not been measured (it trades the waiting requests' TTFT against fewer
+        decode stalls). The defaults can be overridden with additional_config
+        {"tt": {"spec_refill_min_batch": N, "spec_refill_max_wait_ms": M,
+        "spec_refill_drain_tokens": T}}; min_batch 1 turns the policy off,
+        drain_tokens 0 turns the drain off (min_batch / max wait only)."""
         tt_config = get_tt_config(vllm_config)
         spec_on = model_owned_spec_tokens(vllm_config) > 0
-        min_batch = tt_config.get(MIN_BATCH_KEY, total_slots if spec_on else 1)
-        max_wait_ms = tt_config.get(MAX_WAIT_MS_KEY, DEFAULT_MAX_WAIT_MS)
-        bad_min_batch = (
-            not isinstance(min_batch, int)
-            or isinstance(min_batch, bool)
-            or min_batch < 1
+        min_batch = _validated_int(
+            MIN_BATCH_KEY,
+            tt_config.get(MIN_BATCH_KEY, total_slots if spec_on else 1),
+            minimum=1,
         )
-        if bad_min_batch:
-            raise ValueError(
-                f"additional_config tt.{MIN_BATCH_KEY} must be an integer >= 1, "
-                f"got {min_batch!r}"
-            )
+        drain_tokens = _validated_int(
+            DRAIN_TOKENS_KEY,
+            tt_config.get(DRAIN_TOKENS_KEY, DEFAULT_DRAIN_TOKENS),
+            minimum=0,
+        )
+        max_wait_ms = tt_config.get(MAX_WAIT_MS_KEY, DEFAULT_MAX_WAIT_MS)
         bad_max_wait = (
             not isinstance(max_wait_ms, (int, float))
             or isinstance(max_wait_ms, bool)
@@ -102,28 +151,60 @@ class RefillPolicy:
             return None
         min_batch = min(min_batch, total_slots)
         logger.info(
-            "Batched refills: a prefill waits until %d slots are free, at most %d ms",
+            "Batched refills: a prefill waits while requests within %d tokens "
+            "of done drain, then until %d slots are free, at most %d ms",
+            drain_tokens,
             min_batch,
             max_wait_ms,
         )
-        return cls(min_batch=min_batch, max_wait_s=max_wait_ms / 1000.0)
+        return cls(
+            min_batch=min_batch,
+            max_wait_s=max_wait_ms / 1000.0,
+            drain_tokens=drain_tokens,
+        )
+
+    def _end_episode(self) -> bool:
+        self._held_since = None
+        self._draining = frozenset()
+        return False
 
     def hold(
-        self, free: int, admissible: int, decoding: int, continuation: bool
+        self,
+        free: int,
+        admissible: int,
+        remaining: Mapping[str, int],
+        continuation: bool,
     ) -> bool:
         """Whether to run a decode step instead of the prefill a lane asks for.
 
         free: free slots. admissible: waiting requests that can take a free slot
-        now (per lane: min(waiting, free slots)). decoding: running requests in
-        decode. continuation: a partial prefill waits for its next chunk."""
-        must_prefill = continuation or decoding == 0 or admissible == 0
+        now (per lane: min(waiting, free slots)). remaining: request id ->
+        tokens left to its max_tokens, for every running request in decode
+        (exact with ignore_eos, an upper bound without). continuation: a
+        partial prefill waits for its next chunk."""
+        must_prefill = continuation or not remaining or admissible == 0
         if must_prefill or free >= self.min_batch:
-            self._held_since = None
-            return False
+            return self._end_episode()
         now = self.clock()
         if self._held_since is None:
+            draining = frozenset(
+                request_id
+                for request_id, left in remaining.items()
+                if left <= self.drain_tokens
+            )
+            # The requests a hold would wait for: the near-done ones, else (the
+            # settle) any decoding one. A hold pays only when they are at least
+            # as many as the waiting requests it delays: a burst of arrivals
+            # beside one or a few decoding requests prefills at once instead of
+            # waiting out their drain.
+            waited_for = len(draining) if draining else len(remaining)
+            if admissible > waited_for:
+                return self._end_episode()
             self._held_since = now
-        if now - self._held_since >= self.max_wait_s:
-            self._held_since = None
-            return False
-        return True
+            self._draining = draining
+        still_draining = not self._draining.isdisjoint(remaining)
+        if still_draining:
+            return True
+        if now - self._held_since < self.max_wait_s:
+            return True
+        return self._end_episode()
