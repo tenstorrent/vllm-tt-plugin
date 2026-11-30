@@ -4,11 +4,11 @@
 
 """The host sampler.
 
-Adapted from vLLM v0.32.0 ``vllm/v1/sample/sampler.py``, without the inputs the
-TT runner never sets (speculative tokens, thinking budget), without the
-CPU-platform greedy kernel (``torch.ops._C.greedy_argmax``), and with the
-custom logits processors applied after the penalties, where vLLM's V2
-interface places them.
+Adapted from vLLM v0.33.0 ``vllm/v1/sample/sampler.py``, without the inputs the
+TT runner never sets (speculative tokens, thinking budget), without the ROCm
+fused sampling kernel, without the CPU-platform greedy kernel
+(``torch.ops._C.greedy_argmax``), and with the custom logits processors applied
+after the penalties, where vLLM's V2 interface places them.
 """
 
 import torch

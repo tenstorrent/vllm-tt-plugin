@@ -4,7 +4,7 @@
 
 """Host block tables of the persistent input batch, one per KV cache group.
 
-Adapted from ``BlockTable`` and ``MultiGroupBlockTable`` in vLLM v0.32.0
+Adapted from ``BlockTable`` and ``MultiGroupBlockTable`` in vLLM v0.33.0
 ``vllm/v1/worker/block_table.py``. Only the host table is kept: the TT runner
 slices it into the page table it sends to the device, so there is no device
 copy, slot mapping, or context parallelism here.
