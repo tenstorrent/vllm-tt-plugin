@@ -893,7 +893,11 @@ token's logprobs, as upstream's rejection sampler does. On an adapter that
 serves only `argmax_ids`, `TTPlatform.validate_request` rejects those five on
 a speculative launch, except structured output on a launch with narrow decode
 (`supports_narrow_decode`), which decodes such a request without speculation;
-while it runs, no request speculates on a step it shares (section 4d).
+while it runs, no request speculates on a step it shares (section 4d). Tool
+requests count too when the server constrains every tool call
+(`--tool-strict-level function` or `parameter`, or a parser default such as
+`glm47`'s); `--tool-strict-level auto` keeps `tool_choice` `auto` requests
+with non-strict tools speculating.
 `logit_bias` is rejected on every speculative launch,
 and vLLM itself rejects it first. Prompt logprobs remain unsupported for all
 TT models. Only vLLM's Python frontend runs these checks, so a speculative

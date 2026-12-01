@@ -483,7 +483,11 @@ def _sampled_params(field, value):
     return SamplingParams(**kwargs)
 
 
-@pytest.mark.parametrize("accept_modes", [("argmax_ids",), ("fused_sample",)])
+@pytest.mark.parametrize(
+    "accept_modes",
+    [("argmax_ids",), ("fused_sample",)],
+    ids=["argmax_ids", "fused_sample"],
+)
 @pytest.mark.parametrize(
     "field, value",
     [
@@ -508,8 +512,8 @@ def test_a_sampled_request_is_admitted_and_decoded_unspeculated(
     (``_request_is_argmax_certifiable``), and the ordinary decode applies its
     grammar bitmask.
     """
-    # A fused_sample plan is served with synchronous scheduling only.
-    vllm_config.scheduler_config.async_scheduling = False
+    # A fused_sample plan is served with synchronous scheduling only, the
+    # fixture's default.
     _speculating_platform(monkeypatch, vllm_config, accept_modes=accept_modes)
     _validate(_sampled_params(field, value))  # must not raise
 

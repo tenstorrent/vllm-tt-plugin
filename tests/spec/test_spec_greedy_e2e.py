@@ -519,7 +519,7 @@ def test_a_draftless_step_still_verifies_while_a_commit_is_unresolved():
     ],
     ids=["temperature", "structured_outputs"],
 )
-def test_a_sampled_row_makes_a_drafted_step_an_ordinary_decode(sampling):
+def test_a_non_speculable_row_makes_a_drafted_step_an_ordinary_decode(sampling):
     """The whole step, for a sampled request beside a drafted greedy one.
 
     A verify would commit the target argmax for the sampled row. So the model

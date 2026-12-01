@@ -685,8 +685,15 @@ request shares. A structured-output request admitted under narrow decode
 costs the same, for its whole lifetime: rule 2 reads the request's
 parameters, so it also covers a reasoning model's thinking tokens, before the
 grammar constrains anything. vLLM turns `response_format`, `tool_choice`
-`required` and named tools into such a request. On a launch with neither narrow decode nor `logits`, every
-step is an `argmax_ids` verify, so
+`required` and named tools into such a request, and also every request with
+tools whose call format the server constrains: `--tool-strict-level function`
+or `parameter`, or a tool parser whose default level is one of those (vLLM
+0.33's `glm47`), while `VLLM_ENFORCE_STRICT_TOOL_CALLING` is on. Under
+`--tool-strict-level auto`, a `tool_choice` `auto` request whose tools are not
+`strict` carries no grammar and keeps speculating.
+
+On a launch with neither narrow decode nor `logits`, every step is an
+`argmax_ids` verify, so
 `TTPlatform._reject_unsupported_speculative_request` refuses a request with a
 non-zero temperature or a penalty when it arrives, using the same conditions
 under which vLLM's `InputBatch.add_request` files the request into
