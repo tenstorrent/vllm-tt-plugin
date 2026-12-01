@@ -37,6 +37,12 @@ include = ["vllm_tt_plugin*"]
 [tool.setuptools.dynamic]
 version = {attr = "vllm_tt_plugin.__version__"}
 
+# The Hy4-preview serving loop keeps to Python 3.10 syntax and to the layout it
+# was measured in (it moved here from tt-metal, whose own environment still
+# imports it from a path): it is neither upgraded nor reformatted.
+[tool.ruff]
+extend-exclude = ["src/vllm_tt_plugin/hy4"]
+
 # Linting aligned to upstream vLLM rules
 [tool.ruff.lint]
 select = [

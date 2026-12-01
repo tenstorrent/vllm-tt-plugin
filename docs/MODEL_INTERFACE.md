@@ -55,6 +55,9 @@ admission tolerates absence, but runtime sampling reads the dictionary directly.
 A model that declares `schedules_device_steps` implements `serve_step`
 instead of `prefill_forward`, `decode_forward` and KV allocation; see
 [model-scheduled serving](MODEL_EXECUTION.md#model-scheduled-serving).
+A model that declares `device_step_engine` implements the device steps of
+[HY4_SERVING_INTERFACE.md](HY4_SERVING_INTERFACE.md) and no `serve_step`: the
+plugin's serving loop schedules them.
 
 The execution page specifies when `read_decode_output` and
 `process_decode_output_host` are needed. Add extension hooks only with the

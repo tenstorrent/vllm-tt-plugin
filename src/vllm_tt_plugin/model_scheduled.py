@@ -10,6 +10,12 @@ a decode pass for the rows it chooses. vLLM keeps the HTTP side, the chat
 template and tokenizer, the parsers, streaming, the stop conditions and the
 request life cycle.
 
+For tencent/Hy4-preview the scheduling is the plugin's own: its model class
+declares ``model_capabilities["device_step_engine"]`` and is a device engine
+(docs/HY4_SERVING_INTERFACE.md); the runner wraps it in
+``vllm_tt_plugin.hy4.vllm_loop.ServingLoop``, which holds the serving loop's
+``Scheduler`` and answers ``serve_step``. Everything below is the same for both.
+
 One engine step is one call of the model's ``serve_step``:
 
 - ``TTModelScheduledScheduler.schedule`` admits every waiting request at once
@@ -247,6 +253,19 @@ class TTModelScheduledRunner(TTModelRunner):
 
     def load_model(self) -> None:
         super().load_model()
+        capabilities = getattr(self.model, "model_capabilities", None) or {}
+        if capabilities.get("device_step_engine", False):
+            # The model is a device engine (docs/HY4_SERVING_INTERFACE.md):
+            # the plugin's serving loop schedules its steps. The loop is what
+            # the rest of this runner steps and, at shutdown, releases.
+            from vllm_tt_plugin.hy4.vllm_loop import ServingLoop
+
+            self.model = ServingLoop.for_engine(
+                self.model,
+                hf_config=self.model_config.hf_config,
+                max_seq_len=self.model_config.max_model_len,
+                max_batch_size=self.scheduler_config.max_num_seqs,
+            )
         serve_step = getattr(self.model, "serve_step", None)
         if not callable(serve_step):
             raise TypeError(

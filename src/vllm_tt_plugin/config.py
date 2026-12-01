@@ -21,6 +21,18 @@ TT_MODEL_SCHEDULED_WORKER_CLS = "vllm_tt_plugin.model_scheduled.TTModelScheduled
 TT_MODEL_SCHEDULED_SCHEDULER_CLS = (
     "vllm_tt_plugin.model_scheduled.TTModelScheduledScheduler"
 )
+# What a model class that declares ``model_capabilities["device_step_engine"]``
+# defines: the steps the plugin's serving loop (vllm_tt_plugin.hy4) drives. The
+# contract is docs/HY4_SERVING_INTERFACE.md.
+TT_DEVICE_STEP_ENGINE_METHODS = (
+    "copy_in",
+    "prefill_pass",
+    "copy_out",
+    "copy_pool",
+    "write_tables",
+    "decode_pass",
+    "close",
+)
 
 
 def _extract_tt_config(
@@ -455,17 +467,45 @@ def resolve_tt_schedules_device_steps(
             "model_capabilities['schedules_device_steps'] as a boolean, got "
             f"{declared!r}"
         )
+    # The other way onto the same path: the model is a device engine and the
+    # plugin's own serving loop (vllm_tt_plugin.hy4) schedules its steps.
+    engine = (model_capabilities or {}).get("device_step_engine", False)
+    if not isinstance(engine, bool):
+        raise ValueError(
+            f"Model {name} must declare "
+            "model_capabilities['device_step_engine'] as a boolean, got "
+            f"{engine!r}"
+        )
+    if declared and engine:
+        raise ValueError(
+            f"Model {name} declares both model_capabilities"
+            "['schedules_device_steps'] and ['device_step_engine']: either the "
+            "model or the plugin's serving loop chooses the device steps"
+        )
     additional = getattr(vllm_config, "additional_config", None)
     if not isinstance(additional, dict):
         additional = {}
         vllm_config.additional_config = additional
-    additional[_SCHEDULES_DEVICE_STEPS_KEY] = declared
-    if not declared:
+    additional[_SCHEDULES_DEVICE_STEPS_KEY] = declared or engine
+    if not (declared or engine):
         return False
 
-    what = f"Model {name} declares model_capabilities['schedules_device_steps']"
-    if not callable(getattr(model_class, "serve_step", None)):
-        raise ValueError(f"{what} and must define serve_step(arrivals, departures)")
+    if engine:
+        what = f"Model {name} declares model_capabilities['device_step_engine']"
+        missing = [
+            step
+            for step in TT_DEVICE_STEP_ENGINE_METHODS
+            if not callable(getattr(model_class, step, None))
+        ]
+        if missing:
+            raise ValueError(
+                f"{what} and must define the engine's steps "
+                f"(docs/HY4_SERVING_INTERFACE.md); missing: {', '.join(missing)}"
+            )
+    else:
+        what = f"Model {name} declares model_capabilities['schedules_device_steps']"
+        if not callable(getattr(model_class, "serve_step", None)):
+            raise ValueError(f"{what} and must define serve_step(arrivals, departures)")
     if vllm_config.speculative_config is not None:
         raise ValueError(
             f"{what}: the model owns its drafts and their verification, so "

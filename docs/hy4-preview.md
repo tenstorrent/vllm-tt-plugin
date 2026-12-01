@@ -81,19 +81,30 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
 
 ## The serving loop as the scheduler
 
-`models.experimental.hy4_preview.fused.serve.generator_vllm_sched:HYV4ScheduledForCausalLM`
-declares `schedules_device_steps`
-([model-scheduled serving](MODEL_EXECUTION.md#model-scheduled-serving)). It
-hands every request to the serving loop tt-metal runs behind its own OpenAI
-server (`fused/serve/scheduler.py`) and turns that loop one iteration per engine
-step. The loop then owns what the table above gives to vLLM: its KV store with
-prefix reuse on the prefill grid (512 positions) and copies for forked
-conversations, the choice between a prefill pass and a decode pass, the order
-of the prefill queue, the rows of verify blocks, the requests left without a
-row while short answers decode, and the decode pass it queues ahead of the
-host. None of those rules exists in the plugin.
+The serving loop of Hy4-preview is the plugin's own:
+[`vllm_tt_plugin/hy4/`](../src/vllm_tt_plugin/hy4/) holds the scheduler, the
+policy, the books of the KV store, the prompt side, the standalone
+OpenAI-compatible server and the trace simulators. tt-metal holds the model: the
+device steps, behind the engine interface of
+[HY4_SERVING_INTERFACE.md](HY4_SERVING_INTERFACE.md).
 
-Select it with `TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm_sched:HYV4ScheduledForCausalLM"`
+Under `vllm serve` the model class is that engine,
+`models.experimental.hy4_preview.fused.serve.generator_vllm_board:HYV4BoardEngine`,
+which declares `device_step_engine`
+([model-scheduled serving](MODEL_EXECUTION.md#model-scheduled-serving)). The
+plugin's runner wraps it in `hy4.vllm_loop.ServingLoop`, which holds the loop's
+`Scheduler` and turns it one iteration per engine step. The loop owns what the
+table above gives to vLLM: its KV store with prefix reuse on the prefill grid
+(512 positions) and copies for forked conversations, the choice between a
+prefill pass and a decode pass, the order of the prefill queue, the rows of
+verify blocks, the requests left without a row while short answers decode, and
+the decode pass it queues ahead of the host. There is one copy of each rule,
+here: the standalone server
+(`python -m vllm_tt_plugin.hy4.server`, the form of record of the measurements),
+the simulators and `vllm serve` run the same `Scheduler` and the same `policy`
+functions, and tt-metal's old module names re-export them.
+
+Select it with `TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm_board:HYV4BoardEngine"`
 (tt-metal's `serve_vllm.sh` with `HY4_VLLM_CLASS=sched`) and launch without
 the KV, prefix-cache, chunking, sampling and speculative settings:
 
@@ -103,6 +114,7 @@ export HY4_VLLM_MODEL_ARGS='{"layers": 78, "check_every": 512, "draft_steps": 2,
 export HY4_VLLM_SERVE='{"policy": "guard", "policy_k": 256, "max_wait_s": 7, "queue": "sjf", "prefill_cap": 8,
     "block_max": 4, "block_rule": "short", "park_rows": 5, "park_short": 256, "park_max_s": 2.0}'
 export HY4_VLLM_ADMIN_PORT=8001 HY4_VLLM_OUT=/path/to/records
+# HY4_VLLM_MODEL_ARGS is the engine's (read in tt-metal); the other three are the loop's (read here).
 vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
   --max-num-seqs 64 --max-model-len 786432 --no-async-scheduling \
   --tokenizer-mode hy4_incremental \
@@ -116,7 +128,8 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
 - Every request is answered with the model's own greedy tokens. A request's
   temperature and penalties are not applied; logprobs, structured output,
   `logit_bias`, `bad_words`, `allowed_token_ids` and `n > 1` are refused.
-- `--tokenizer-mode hy4_incremental` is registered by the adapter's module:
+- `--tokenizer-mode hy4_incremental` is registered by the plugin's entry point
+  (`hy4/vllm_renderer.py`):
   vLLM's renderer with the tokenising of a rendered chat taken from the stored
   prompt of the same conversation, so that only the new turns are tokenised.
   The ids are the tokenizer's own. Without it vLLM tokenises every prompt whole.

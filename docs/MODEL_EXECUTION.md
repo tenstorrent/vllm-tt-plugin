@@ -313,6 +313,12 @@ Rules the model must keep:
   warmed up. `release_persistent_capture` is called at shutdown as for every
   adapter.
 
+A model that declares `device_step_engine` instead is served on the same path
+with the plugin's own serving loop in the model's place: the runner wraps the
+built engine in `vllm_tt_plugin.hy4.vllm_loop.ServingLoop`, and that object is
+the `serve_step` model of this section. The engine's contract is
+[HY4_SERVING_INTERFACE.md](HY4_SERVING_INTERFACE.md).
+
 The model's own statistics do not pass through the plugin. vLLM's metrics
 count requests and tokens as usual; they report no KV usage and no prefix-cache
 hit rate for such a model.
