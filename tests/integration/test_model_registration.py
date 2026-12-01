@@ -106,7 +106,7 @@ class TestModelClassOverrides:
     def test_unset_is_empty(self, monkeypatch: pytest.MonkeyPatch):
         """An unset variable yields no overrides."""
         monkeypatch.delenv("TT_MODEL_CLASS_OVERRIDES", raising=False)
-        assert model_registry._tt_model_class_overrides() == {}
+        assert model_registry._parse_overrides() == {}
 
     def test_parse_multiple_entries(self, monkeypatch: pytest.MonkeyPatch):
         """Comma-separated entries parse; whitespace and empty entries are ignored."""
@@ -114,7 +114,7 @@ class TestModelClassOverrides:
             "TT_MODEL_CLASS_OVERRIDES",
             "ArchA=pkg.mod:ClassA , ArchB=other.mod:ClassB,",
         )
-        assert model_registry._tt_model_class_overrides() == {
+        assert model_registry._parse_overrides() == {
             "ArchA": "pkg.mod:ClassA",
             "ArchB": "other.mod:ClassB",
         }
@@ -132,7 +132,7 @@ class TestModelClassOverrides:
         """An entry not of the form ``Arch=module:Class`` raises."""
         monkeypatch.setenv("TT_MODEL_CLASS_OVERRIDES", raw)
         with pytest.raises(VTTModelRegistryError, match="TT_MODEL_CLASS_OVERRIDES"):
-            model_registry._tt_model_class_overrides()
+            model_registry._parse_overrides()
 
     def test_applied_before_builtins(self, monkeypatch: pytest.MonkeyPatch):
         """An override wins over the built-in target for the same architecture.

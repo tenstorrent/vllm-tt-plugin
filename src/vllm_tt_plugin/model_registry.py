@@ -24,9 +24,8 @@ if TYPE_CHECKING:
 __all__ = [
     "DIFFUSION_GEMMA_TT_ARCHITECTURES",
     "VTTModelRegistryError",
+    "cli_requests_test_models",
     "register_tt_models",
-    "register_tt_test_models",
-    "should_register_test_models_from_cli",
 ]
 
 logger = init_tt_logger(__name__)
@@ -51,8 +50,8 @@ class _TextVersionSelector(NamedTuple):
     targets: dict[str, str]
 
 
-_COMPAT = "models.ttt_compat.tt.generator_vllm"
-_GALAXY = "models.demos.llama3_70b_galaxy.tt.generator_vllm"
+_COMPAT_MODULE = "models.ttt_compat.tt.generator_vllm"
+_GALAXY_MODULE = "models.demos.llama3_70b_galaxy.tt.generator_vllm"
 _GEMMA4 = "models.demos.gemma4.tt.generator_vllm:Gemma4ForCausalLM"
 _GLM53 = "models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM"
 _KOLIBRI1 = (
@@ -75,8 +74,8 @@ _TEXT_VERSION_SELECTORS = {
     "TT_LLAMA_TEXT_VER": _TextVersionSelector(
         "TTLlamaForCausalLM",
         {
-            "ttt_compat": f"{_COMPAT}:LlamaForCausalLM",
-            "llama3_70b_galaxy": f"{_GALAXY}:LlamaForCausalLM",
+            "ttt_compat": f"{_COMPAT_MODULE}:LlamaForCausalLM",
+            "llama3_70b_galaxy": f"{_GALAXY_MODULE}:LlamaForCausalLM",
             "llama31_8b_qb2": (
                 "models.demos.llama31_8b_qb2.tt.generator_vllm:LlamaForCausalLM"
             ),
@@ -85,16 +84,18 @@ _TEXT_VERSION_SELECTORS = {
     "TT_QWEN3_TEXT_VER": _TextVersionSelector(
         "TTQwen3ForCausalLM",
         {
-            "ttt_compat": f"{_COMPAT}:QwenForCausalLM",
-            "qwen3_32b_galaxy": f"{_GALAXY}:QwenForCausalLM",
+            "ttt_compat": f"{_COMPAT_MODULE}:QwenForCausalLM",
+            "qwen3_32b_galaxy": f"{_GALAXY_MODULE}:QwenForCausalLM",
         },
     ),
 }
 """Deprecated ``TT_*_TEXT_VER`` selectors by env var name."""
 
 _BUILTIN_MODELS = {
-    "TTMllamaForConditionalGeneration": f"{_COMPAT}:MllamaForConditionalGeneration",
-    "TTQwen2ForCausalLM": f"{_COMPAT}:QwenForCausalLM",
+    "TTMllamaForConditionalGeneration": (
+        f"{_COMPAT_MODULE}:MllamaForConditionalGeneration"
+    ),
+    "TTQwen2ForCausalLM": f"{_COMPAT_MODULE}:QwenForCausalLM",
     "TTQwen3_5ForConditionalGeneration": (
         "models.demos.blackhole.qwen36.tt.qwen36_vllm:Qwen36ForCausalLM"
     ),
@@ -108,9 +109,13 @@ _BUILTIN_MODELS = {
         "models.demos.audio.qwen3_asr.tt.generator_vllm:"
         "Qwen3ASRForcedAlignerForTokenClassification"
     ),
-    "TTMistralForCausalLM": f"{_COMPAT}:MistralForCausalLM",
-    "TTMistral3ForConditionalGeneration": f"{_COMPAT}:Mistral3ForConditionalGeneration",
-    "TTGemma3ForConditionalGeneration": f"{_COMPAT}:Gemma3ForConditionalGeneration",
+    "TTMistralForCausalLM": f"{_COMPAT_MODULE}:MistralForCausalLM",
+    "TTMistral3ForConditionalGeneration": (
+        f"{_COMPAT_MODULE}:Mistral3ForConditionalGeneration"
+    ),
+    "TTGemma3ForConditionalGeneration": (
+        f"{_COMPAT_MODULE}:Gemma3ForConditionalGeneration"
+    ),
     "Gemma4ForCausalLM": _GEMMA4,
     "Gemma4ForConditionalGeneration": _GEMMA4,
     "Gemma4UnifiedForConditionalGeneration": _GEMMA4,
@@ -123,7 +128,7 @@ _BUILTIN_MODELS = {
     "TTDeepseekV3ForCausalLM": (
         "models.demos.deepseek_v3.tt.generator_vllm:DeepseekV3ForCausalLM"
     ),
-    "TTGptOssForCausalLM": f"{_COMPAT}:GptOssForCausalLM",
+    "TTGptOssForCausalLM": f"{_COMPAT_MODULE}:GptOssForCausalLM",
 }
 """Built-in architectures and targets, each registered only if missing."""
 
@@ -181,7 +186,7 @@ def register_tt_models(register_test_models: bool = False) -> None:
     """
     from vllm.model_executor.models.registry import ModelRegistry
 
-    for arch, target in _tt_model_class_overrides().items():
+    for arch, target in _parse_overrides().items():
         tt_arch = arch if arch.startswith("TT") else "TT" + arch
         # Unconditional: the registry holds every upstream architecture.
         changed = [
@@ -194,8 +199,8 @@ def register_tt_models(register_test_models: bool = False) -> None:
         if changed:
             logger.info("Applied TT_MODEL_CLASS_OVERRIDES: %s -> %s", tt_arch, target)
 
-    _register_models_from_extra_dir(ModelRegistry)
-    _register_models_if_missing(ModelRegistry, _DIFFUSION_GEMMA_MODELS)
+    _register_bundles(ModelRegistry)
+    _register_missing(ModelRegistry, _DIFFUSION_GEMMA_MODELS)
 
     if _builtin_models_enabled():
         for env_var in _TEXT_VERSION_SELECTORS:
@@ -203,26 +208,26 @@ def register_tt_models(register_test_models: bool = False) -> None:
 
         _register_kolibri1_hf_config()
 
-        _register_models_if_missing(ModelRegistry, _BUILTIN_MODELS)
+        _register_missing(ModelRegistry, _BUILTIN_MODELS)
 
         for arch, target in _UPSTREAM_REPLACED_MODELS.items():
-            if _register_model_over_upstream(ModelRegistry, arch, target):
+            if _register_over_upstream(ModelRegistry, arch, target):
                 logger.debug("Registered TT model %s -> %s", arch, target)
     else:
         _log_builtin_models_disabled()
 
     if register_test_models:
-        register_tt_test_models()
+        _register_test_models()
 
 
-def register_tt_test_models() -> None:
+def _register_test_models() -> None:
     """Registers the non-production TT test models, each only if missing."""
     from vllm.model_executor.models.registry import ModelRegistry
 
-    _register_models_if_missing(ModelRegistry, _TEST_MODELS)
+    _register_missing(ModelRegistry, _TEST_MODELS)
 
 
-def should_register_test_models_from_cli() -> bool:
+def cli_requests_test_models() -> bool:
     """Whether ``--additional-config`` in ``sys.argv`` sets ``tt.register_test_models``.
 
     Registration can run before ``VllmConfig`` exists, so the command line is read.
@@ -230,7 +235,7 @@ def should_register_test_models_from_cli() -> bool:
     """
     argv = list(sys.argv[1:])
 
-    def _parse_namespaced_config(raw: str) -> dict | None:
+    def _parse_json_object(raw: str) -> dict | None:
         try:
             parsed = json.loads(raw)
         except Exception:
@@ -242,9 +247,9 @@ def should_register_test_models_from_cli() -> bool:
         if "=" in arg:
             flag, value = arg.split("=", 1)
             if flag.replace("_", "-") == "--additional-config":
-                cfg = _parse_namespaced_config(value) or cfg
+                cfg = _parse_json_object(value) or cfg
         elif arg.replace("_", "-") == "--additional-config" and i + 1 < len(argv):
-            cfg = _parse_namespaced_config(argv[i + 1]) or cfg
+            cfg = _parse_json_object(argv[i + 1]) or cfg
 
     tt_config = cfg.get("tt", {}) if cfg else {}
     return bool(
@@ -252,7 +257,7 @@ def should_register_test_models_from_cli() -> bool:
     )
 
 
-def _tt_model_class_overrides() -> dict[str, str]:
+def _parse_overrides() -> dict[str, str]:
     """Parses ``TT_MODEL_CLASS_OVERRIDES`` into an architecture-to-target map.
 
     Entries are comma-separated ``Architecture=module.path:ClassName``; blank
@@ -293,7 +298,7 @@ def _tt_model_class_overrides() -> dict[str, str]:
     return overrides
 
 
-def _iter_extra_model_bundles() -> Iterator[tuple[str, str, str]]:
+def _iter_bundles() -> Iterator[tuple[str, str, str]]:
     """Finds the model bundles under ``EXTRA_MODELS_DIR``.
 
     A bundle is a subdirectory whose ``vllm_metadata.json`` has ``arch`` and
@@ -341,7 +346,7 @@ def _iter_extra_model_bundles() -> Iterator[tuple[str, str, str]]:
         yield folder, arch, main_class
 
 
-def _register_models_from_extra_dir(registry: "_ModelRegistry") -> int:
+def _register_bundles(registry: "_ModelRegistry") -> int:
     """Registers each ``EXTRA_MODELS_DIR`` bundle under its ``TT``-prefixed name.
 
     Appends each bundle folder to ``sys.path`` so vLLM can import the adapter;
@@ -350,12 +355,12 @@ def _register_models_from_extra_dir(registry: "_ModelRegistry") -> int:
     """
     count = 0
 
-    for folder, arch, main_class in _iter_extra_model_bundles():
+    for folder, arch, main_class in _iter_bundles():
         if folder not in sys.path:
             sys.path.append(folder)
 
         tt_arch = arch if arch.startswith("TT") else "TT" + arch
-        if _register_model_if_missing(registry, tt_arch, main_class):
+        if _register_if_missing(registry, tt_arch, main_class):
             logger.info(
                 "Registered TT model %s -> %s (from EXTRA_MODELS_DIR/%s)",
                 tt_arch,
@@ -434,7 +439,7 @@ def _register_text_version(registry: "_ModelRegistry", env_var: str) -> None:
             "or unset it and select a class with TT_MODEL_CLASS_OVERRIDES"
         )
 
-    _register_models_if_missing(registry, {arch: target})
+    _register_missing(registry, {arch: target})
 
 
 def _register_kolibri1_hf_config() -> None:
@@ -451,18 +456,14 @@ def _register_kolibri1_hf_config() -> None:
     AutoConfig.register("kolibri1", Kolibri1Config, exist_ok=True)
 
 
-def _register_models_if_missing(
-    registry: "_ModelRegistry", models: Mapping[str, str]
-) -> None:
+def _register_missing(registry: "_ModelRegistry", models: Mapping[str, str]) -> None:
     """Registers each missing architecture of ``models`` and logs it at DEBUG."""
     for arch, target in models.items():
-        if _register_model_if_missing(registry, arch, target):
+        if _register_if_missing(registry, arch, target):
             logger.debug("Registered TT model %s -> %s", arch, target)
 
 
-def _register_model_if_missing(
-    registry: "_ModelRegistry", arch: str, target: str
-) -> bool:
+def _register_if_missing(registry: "_ModelRegistry", arch: str, target: str) -> bool:
     """Registers ``arch`` unless the registry already has it; returns whether it did.
 
     Makes repeated registration a no-op and keeps earlier entries.
@@ -475,9 +476,7 @@ def _register_model_if_missing(
     return True
 
 
-def _register_model_over_upstream(
-    registry: "_ModelRegistry", arch: str, target: str
-) -> bool:
+def _register_over_upstream(registry: "_ModelRegistry", arch: str, target: str) -> bool:
     """Registers ``arch`` unless a non-vLLM entry holds it; returns whether it did.
 
     Replaces upstream vLLM's entry but keeps an override or bundle entry.

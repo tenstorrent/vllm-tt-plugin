@@ -50,7 +50,7 @@ def _activate_models() -> None:
     from vllm_tt_plugin import platform as tt_platform
 
     model_registry.register_tt_models(
-        register_test_models=model_registry.should_register_test_models_from_cli()
+        register_test_models=model_registry.cli_requests_test_models()
     )
     tt_platform._install_diffusion_gemma_architecture_patch()
     tt_platform._install_torch_accelerator_cleanup_patch()

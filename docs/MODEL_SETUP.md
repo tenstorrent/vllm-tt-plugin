@@ -28,7 +28,7 @@ read `model_capabilities`. See [Model capabilities](MODEL_CAPABILITIES.md) for
 every supported key, default, and validation rule. Operators request supported
 behavior through vLLM arguments and `additional_config["tt"]`.
 
-Sources: `register_tt_models` and `_register_models_from_extra_dir` in
+Sources: `register_tt_models` and `_register_bundles` in
 [model_registry.py](../src/vllm_tt_plugin/model_registry.py), and
 `TTPlatform.check_and_update_config` in [platform.py](../src/vllm_tt_plugin/platform.py).
 

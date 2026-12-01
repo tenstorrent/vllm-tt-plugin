@@ -73,7 +73,7 @@ def _capture_registry_calls(monkeypatch, module, *, test_models_cli=False):
     events = []
     monkeypatch.setattr(
         module,
-        "should_register_test_models_from_cli",
+        "cli_requests_test_models",
         lambda: test_models_cli,
     )
     monkeypatch.setattr(

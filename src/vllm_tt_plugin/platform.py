@@ -53,8 +53,8 @@ from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.model_registry import (
     DIFFUSION_GEMMA_TT_ARCHITECTURES,
     VTTModelRegistryError,
+    cli_requests_test_models,
     register_tt_models,
-    should_register_test_models_from_cli,
 )
 from vllm_tt_plugin.spec_admission import (
     MODEL_OWNED_DRAFT_METHOD,
@@ -1334,7 +1334,7 @@ class TTPlatform(Platform):
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
-        register_tt_models(register_test_models=should_register_test_models_from_cli())
+        register_tt_models(register_test_models=cli_requests_test_models())
         # Usually a no-op: the general-plugins entry point installs this in
         # every process. But VLLM_PLUGINS filters entry points independently
         # by name, so `VLLM_PLUGINS=tt` keeps the platform while dropping
