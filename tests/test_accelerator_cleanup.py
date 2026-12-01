@@ -145,7 +145,7 @@ def test_original_distributed_cleanup_preserves_host_behavior(
 def test_general_plugin_installation_boundary(
     monkeypatch, active_tt, ttnn_available, tt_active
 ):
-    from vllm_tt_plugin import model_registry
+    from vllm_tt_plugin import entrypoints, model_registry
     from vllm_tt_plugin import platform as tt_platform
 
     calls = []
@@ -160,7 +160,7 @@ def test_general_plugin_installation_boundary(
     )
     if not ttnn_available:
         monkeypatch.setitem(sys.modules, "ttnn", None)
-    model_registry.register_tt_models_from_plugin()
+    entrypoints._activate_models()
     assert calls == (["register"] if ttnn_available else [])
     if ttnn_available and tt_active:
         assert getattr(torch.accelerator.empty_cache, "_tt_availability_guard", False)

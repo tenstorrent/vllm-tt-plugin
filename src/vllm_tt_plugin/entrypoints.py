@@ -14,10 +14,9 @@ logger = init_tt_logger(__name__)
 
 def register() -> None:
     """Registers TT models and missing model-output parsers in this vLLM process."""
-    from vllm_tt_plugin.model_registry import register_tt_models_from_plugin
     from vllm_tt_plugin.parsers.registration import register_parsers
 
-    register_tt_models_from_plugin()
+    _activate_models()
     register_parsers()
 
 
@@ -31,3 +30,27 @@ def platform_plugin() -> str | None:
 
     logger.debug("Confirmed TT plugin platform is available because ttnn is found.")
     return "vllm_tt_plugin.platform.TTPlatform"
+
+
+def _activate_models() -> None:
+    """Registers TT models and installs their runtime patches in this process.
+
+    Notes
+    -----
+    - Without ``ttnn`` it does nothing, so non-TT hosts keep upstream's
+      DiffusionGemma.
+    - Processes that run no platform hook (engine core, workers) still need
+      the DiffusionGemma rewrite.
+    """
+    try:
+        import ttnn  # noqa: F401
+    except Exception:
+        return
+    from vllm_tt_plugin import model_registry
+    from vllm_tt_plugin import platform as tt_platform
+
+    model_registry.register_tt_models(
+        register_test_models=model_registry.should_register_test_models_from_cli()
+    )
+    tt_platform._install_diffusion_gemma_architecture_patch()
+    tt_platform._install_torch_accelerator_cleanup_patch()

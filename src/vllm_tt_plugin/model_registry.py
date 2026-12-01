@@ -4,9 +4,8 @@
 
 ``register_tt_models`` registers ``TT_MODEL_CLASS_OVERRIDES`` entries,
 ``EXTRA_MODELS_DIR`` bundles, and the built-in map, in that precedence.
-``register_tt_models_from_plugin`` is the ``vllm.general_plugins`` entry point.
-Entries are lazy ``module:Class`` strings. The platform imports this module,
-so it imports the platform only inside the entry point.
+Entries are lazy ``module:Class`` strings. The platform, the worker, and
+``vllm_tt_plugin.entrypoints`` call it; this module imports none of them.
 """
 
 import functools
@@ -26,7 +25,6 @@ __all__ = [
     "DIFFUSION_GEMMA_TT_ARCHITECTURES",
     "VTTModelRegistryError",
     "register_tt_models",
-    "register_tt_models_from_plugin",
     "register_tt_test_models",
     "should_register_test_models_from_cli",
 ]
@@ -146,29 +144,6 @@ _TEST_MODELS = {
     ),
 }
 """Non-production test models: multi-process, no-op, spec-decode, dual Galaxy."""
-
-
-def register_tt_models_from_plugin() -> None:
-    """Registers TT models and installs their runtime patches in this process.
-
-    The ``vllm.general_plugins`` entry point; vLLM runs it in every process.
-
-    Notes
-    -----
-    - Without ``ttnn`` it does nothing, so non-TT hosts keep upstream's
-      DiffusionGemma.
-    - Processes that run no platform hook (engine core, workers) still need
-      the DiffusionGemma rewrite.
-    """
-    try:
-        import ttnn  # noqa: F401
-    except Exception:
-        return
-    from vllm_tt_plugin import platform as tt_platform
-
-    register_tt_models(register_test_models=should_register_test_models_from_cli())
-    tt_platform._install_diffusion_gemma_architecture_patch()
-    tt_platform._install_torch_accelerator_cleanup_patch()
 
 
 def register_tt_models(register_test_models: bool = False) -> None:

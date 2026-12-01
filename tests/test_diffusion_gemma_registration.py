@@ -112,11 +112,11 @@ def test_general_plugin_entry_point_installs_architecture_patch(
 ):
     # Engine-core/worker/registry subprocesses never run pre_register_and_
     # update; the rewrite must travel with registration.
-    from vllm_tt_plugin import model_registry
+    from vllm_tt_plugin import entrypoints, model_registry
 
     events = _capture_registry_calls(monkeypatch, model_registry)
 
-    model_registry.register_tt_models_from_plugin()
+    entrypoints._activate_models()
 
     assert events == [("register", False), "patch"]
 
@@ -128,12 +128,12 @@ def test_general_plugin_entry_point_is_inert_without_ttnn(
     # upstream DiffusionGemma serving on a non-TT box.
     import sys
 
-    from vllm_tt_plugin import model_registry
+    from vllm_tt_plugin import entrypoints, model_registry
 
     events = _capture_registry_calls(monkeypatch, model_registry)
     monkeypatch.setitem(sys.modules, "ttnn", None)
 
-    model_registry.register_tt_models_from_plugin()
+    entrypoints._activate_models()
 
     assert events == []
 
