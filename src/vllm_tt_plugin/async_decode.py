@@ -794,10 +794,7 @@ class TTAsyncDecodeController:
         """
         runner = self.runner
         input_batch = runner.input_batch
-        cached_reqs = scheduler_output.scheduled_cached_reqs
-        legacy_prompt = bool(
-            scheduler_output.scheduled_new_reqs or cached_reqs.resumed_req_ids
-        )
+        legacy_prompt = bool(scheduler_output.scheduled_new_reqs)
         if legacy_prompt or runner._decode_layout_changed_since_last_decode:
             return False
         if self.decode_input_update_contract_version() >= 1:
