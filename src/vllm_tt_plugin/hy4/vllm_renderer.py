@@ -18,9 +18,9 @@ captured from the AgentX client; ``tests/test_vllm_renderer.py`` through this cl
 Beside it, ``prime_with_the_prompts_end``: vLLM's stream detokenizer decodes the whole prompt before a request's first
 text (0.5 us a prompt token); it is given the prompt's last tokens instead.
 
-The mode is registered with vLLM's two registries when this module is imported (``register``); the model class's
-module imports it, and vLLM imports that module, in the API server's process, when it resolves the model class: before
-it builds its renderer. No ttnn here, and nothing of vLLM at import.
+The mode is registered with vLLM's two registries by ``register``, which the plugin's general entry point calls
+(``vllm_tt_plugin.entrypoints.register``: vLLM loads it in the API server's process before it builds its renderer,
+and in the engine's). No ttnn here, and nothing of vLLM at import.
 """
 
 from __future__ import annotations
