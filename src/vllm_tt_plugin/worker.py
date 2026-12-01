@@ -56,8 +56,8 @@ from vllm_tt_plugin.config import (
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.mamba_state import check_mamba_launch
 from vllm_tt_plugin.model_registry import (
-    _should_pre_register_tt_test_models_from_cli,
     register_tt_models,
+    should_register_test_models_from_cli,
 )
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.platform import (
@@ -87,7 +87,7 @@ logger = init_tt_logger(__name__)
 # possible. `WorkerWrapperBase.init_worker` imports the worker class module
 # before initializing multimodal caches; without this, early architecture
 # inspection may fail for TT-prefixed architectures.
-register_tt_models(register_test_models=_should_pre_register_tt_test_models_from_cli())
+register_tt_models(register_test_models=should_register_test_models_from_cli())
 
 
 def _bind_visible_devices_env(vllm_config: VllmConfig) -> None:

@@ -51,10 +51,10 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.model_registry import (
-    _DIFFUSION_GEMMA_TT_ARCHITECTURES,
+    DIFFUSION_GEMMA_TT_ARCHITECTURES,
     VTTModelRegistryError,
-    _should_pre_register_tt_test_models_from_cli,
     register_tt_models,
+    should_register_test_models_from_cli,
 )
 from vllm_tt_plugin.spec_admission import (
     MODEL_OWNED_DRAFT_METHOD,
@@ -765,7 +765,7 @@ def _install_diffusion_gemma_architecture_patch() -> None:
         architectures = getattr(hf_config, "architectures", None)
         if architectures:
             hf_config.architectures = [
-                _DIFFUSION_GEMMA_TT_ARCHITECTURES.get(arch, arch)
+                DIFFUSION_GEMMA_TT_ARCHITECTURES.get(arch, arch)
                 for arch in architectures
             ]
         return hf_config
@@ -1334,9 +1334,7 @@ class TTPlatform(Platform):
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
-        register_tt_models(
-            register_test_models=_should_pre_register_tt_test_models_from_cli()
-        )
+        register_tt_models(register_test_models=should_register_test_models_from_cli())
         # Usually a no-op: the general-plugins entry point installs this in
         # every process. But VLLM_PLUGINS filters entry points independently
         # by name, so `VLLM_PLUGINS=tt` keeps the platform while dropping
