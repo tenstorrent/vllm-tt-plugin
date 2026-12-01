@@ -19,8 +19,29 @@ model-output parsers use this layout; existing tests at the root and under
 | [tt/test_systemone.py](tt/test_systemone.py) | `/v1/systemone` structured decisions on a live server; skips on models vLLM does not serve it for |
 
 Engineering and test-design rules live in
-[AGENTS.md](../AGENTS.md#test-design-and-review-evidence). Environment preparation
-is documented in [host and TT setup](../AGENTS.md#3-environment-and-installation).
+[AGENTS.md](../AGENTS.md#test-design-and-review-evidence).
+
+## Host-only setup
+
+The host suite needs no Tenstorrent hardware. [host-stubs/ttnn](host-stubs/ttnn)
+supplies an import-only `ttnn` whose device entry points raise. Work from the
+repository root with `uv` installed. vLLM requires Python 3.11 or newer; CI
+covers Python 3.12.
+
+```bash
+export VIRTUAL_ENV="$PWD/.venv"
+export UV_TORCH_BACKEND=cpu
+uv venv --python 3.12 "$VIRTUAL_ENV"
+uv pip install torch                # stands in for what tt-metal owns
+source docs/install-vllm-tt.sh      # sourced, not executed
+uv pip install -e ".[dev]"
+```
+
+The `dev` extra pins `pytest>=8,<9` because pytest 9's `caplog`
+double-captures records on non-propagating loggers (see
+[unit/test_logger.py](unit/test_logger.py)). This is a plugin requirement,
+independent of tt-metal's pytest version. For a Tenstorrent host, follow the
+[README environment setup](../README.md#environment-setup) instead.
 
 ## Run tests
 
@@ -81,11 +102,26 @@ environment without host stubs, and pass the server's URL and served model name:
   --tt-server-url=http://localhost:8000 --tt-model-name=MODEL
 ```
 
-Replace `MODEL` with the actual served name. See [server testing](../README.md#testing)
+Replace `MODEL` with the actual served name. [tt/conftest.py](tt/conftest.py)
+defines the full option set, including `--tt-max-num-seqs` and
+`--tt-chunked-prefill-budget`. See [server testing](../README.md#testing)
 for model-specific options and [speculative regression tests](tt/spec/README.md)
 for their launch configurations, evidence requirements, and driver.
 
 ## Fixture boundaries
+
+The [fixture rules](../AGENTS.md#8-state-and-fixture-isolation) say what each
+change must update. The mechanics:
+
+- The autouse `reset_tt_platform_class_state` fixture in [conftest.py](conftest.py)
+  restores the `TTPlatform` class attributes named in
+  `_TT_PLATFORM_CONFIG_ATTRS`, plus runtime patches, their aliases, and
+  original-function markers.
+- [tt/conftest.py](tt/conftest.py) defines a fixture with the same name to
+  disable it. Device tests drive a server over HTTP and never touch
+  `TTPlatform` state. The host fixture's plugin import would also run while the
+  plugin entry point has `vllm.platforms` half-initialized, which fails with
+  `cannot import name 'current_platform'`.
 
 [unit/conftest.py](unit/conftest.py) overrides the root
 `reset_tt_platform_class_state` fixture so ordinary full-suite collection also

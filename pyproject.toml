@@ -15,7 +15,7 @@ dependencies = ["PyYAML", "regex"]
 [project.optional-dependencies]
 # Offline Qwen-VL example support.
 examples = ["qwen-vl-utils"]
-# Tool pins and their rationale: AGENTS.md sections 3 and 4.
+# Tool pins and their rationale: AGENTS.md section 4 and tests/README.md.
 dev = ["pre-commit", "ruff==0.14.0", "pytest>=8,<9"]
 
 [project.entry-points."vllm.general_plugins"]

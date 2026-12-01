@@ -7,8 +7,8 @@ follow these rules too.
 
 ## Before making a change
 
-1. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the task-specific references
-   below. Follow their links as needed to understand the affected contract.
+1. Read the task-specific references below. Follow their links as needed to
+   understand the affected contract.
 2. Inspect the implementation, callers, and existing tests. Establish the
    current behavior from code; do not treat nearby code as a design standard.
 3. Identify the responsibility being changed, the behavior to preserve or
@@ -22,9 +22,11 @@ follow these rules too.
 | Model registration, construction, KV storage, execution, lifecycle | [Model interface](docs/MODEL_INTERFACE.md) and its relevant linked contracts |
 | Capability declarations or consumers | [Model capabilities](docs/MODEL_CAPABILITIES.md) and section 6 below |
 | Scheduling or execution modes | [Scheduling](docs/SCHEDULING.md) |
-| Installation or dependency changes | Section 3 below, [install script](docs/install-vllm-tt.sh), and [dependency overrides](docs/vllm-overrides.txt) |
-| vLLM compatibility assessment | [Upgrade assessment prompt](.github/prompts/vllm-upgrade-assessment.prompt.md) |
-| Tests or test setup | Sections 3, 5, 7, and 8 below, plus the applicable `conftest.py` |
+| Installation or dependency changes | [Dependency ownership](README.md#dependency-ownership), [install script](docs/install-vllm-tt.sh), and [dependency overrides](docs/vllm-overrides.txt) |
+| vLLM version bump | [Upgrading vLLM](CONTRIBUTING.md#upgrading-vllm) and the [upgrade assessment prompt](.github/prompts/vllm-upgrade-assessment.prompt.md) |
+| Tests or test setup | Sections 7 and 8 below, the [testing guide](tests/README.md), and the applicable `conftest.py` |
+| CI workflows or required checks | [Continuous integration](CONTRIBUTING.md#continuous-integration) |
+| Issues, commits, and pull requests | [Pull request guidelines](CONTRIBUTING.md#pull-request-guidelines) and section 9 below |
 
 The engineering standards in section 7 apply to new and substantively changed
 code, including internal helpers. A mechanical edit does not require rewriting
@@ -118,117 +120,35 @@ Violating any of these means the change is wrong, not merely imperfect.
 
 ## 3. Environment and installation
 
-There are two environments, and most work needs only the first.
-
-### Host-only, no Tenstorrent hardware
-
-The host suite requires no Tenstorrent hardware. `tests/host-stubs/ttnn/`
-supplies an import-only `ttnn` stand-in whose device entry points raise.
-Work from the repository root with `uv` installed. vLLM requires Python 3.11
-or newer; CI covers Python 3.12.
+- Host-only work needs no Tenstorrent hardware. `tests/host-stubs/ttnn/`
+  supplies an import-only `ttnn` whose device entry points raise.
+- Set up a host-only environment with the
+  [host-only setup](tests/README.md#host-only-setup). On a Tenstorrent host,
+  follow the [README environment setup](README.md#environment-setup).
+- Source `docs/install-vllm-tt.sh` from the repository root; never execute it.
+  It uses `return` on failure because it runs in the caller's shell.
+- Install pytest through the `dev` extra, which pins `pytest>=8,<9`. Do not
+  install an unpinned pytest over it.
+- After installing, confirm the installed vLLM version rather than trusting
+  the pin: `"$VIRTUAL_ENV/bin/python" -c "import vllm; print(vllm.__version__)"`.
+- Run the host suite as below. See the [test commands](tests/README.md#run-tests)
+  for unit, integration, doctest, and device runs.
 
 ```bash
-export VIRTUAL_ENV="$PWD/.venv"
-export UV_TORCH_BACKEND=cpu
-uv venv --python 3.12 "$VIRTUAL_ENV"
-uv pip install torch                # stands in for what tt-metal owns
-source docs/install-vllm-tt.sh      # note: sourced, not executed
-uv pip install "pytest>=8,<9" pre-commit
 PYTHONPATH=tests/host-stubs "$VIRTUAL_ENV/bin/python" -m pytest tests/ --ignore=tests/tt
-```
-
-`docs/install-vllm-tt.sh` must be **sourced**, not executed. It uses `return`
-on failure because it is designed to run in the caller's shell.
-
-The `dev` extra pins `pytest>=8,<9` because pytest 9's `caplog`
-double-captures records on non-propagating loggers (see
-`tests/unit/test_logger.py`). This is a plugin test requirement, independent of
-tt-metal's pytest version. CI installs the extra; do not install an unpinned
-pytest over it.
-
-See the [test commands](tests/README.md#run-tests) for isolated unit tests,
-integration tests, both host-suite modes, doctests, and device tests.
-
-### On a Tenstorrent host
-
-Install tt-metal first, activate its environment, then run
-`source docs/install-vllm-tt.sh` from the repository root. The relative paths
-inside the script assume that working directory.
-
-`tests/tt/` drives a live vLLM server over HTTP. Start a server, then:
-
-```bash
-"$VIRTUAL_ENV/bin/python" -m pytest tests/tt -v \
-  --tt-server-url=http://localhost:8000 --tt-model-name=MODEL
-```
-
-Replace `MODEL` with the served model name. Use the real TTNN environment
-without host stubs for device tests. See
-`tests/tt/conftest.py` for the full option set, including
-`--tt-max-num-seqs` and `--tt-chunked-prefill-budget`.
-
-### The install script owns the dependency set
-
-Read `docs/install-vllm-tt.sh` and `docs/vllm-overrides.txt` before changing
-either. The script owns dependency resolution for vLLM.
-
-Summary of the constraint: vLLM's PyPI metadata is generated on a CUDA machine,
-so `uv` resolves `requirements/cuda.txt` regardless of `VLLM_TARGET_DEVICE`.
-The script therefore fetches `requirements/common.txt` for the pinned version
-explicitly, installs it, and then installs vLLM itself with `--no-deps` and
-`--no-binary vllm`.
-
-`docs/vllm-overrides.txt` forces `numpy<2` and `opencv-python-headless==4.11.0.86`,
-and sets the whole `transformers` range of the install.
-`numpy<2` wins because tt-metal fixes it and it cannot be moved from here.
-
-**When bumping the pinned vLLM version, all of the following must change
-together:**
-
-- `docs/install-vllm-tt.sh`, the `common.txt` URL (the `v0.x` tag)
-- `docs/install-vllm-tt.sh`, the `vllm==0.x` install line. Do **not** touch
-  `torchvision==0.x` line as part of a vLLM version replacement: that pin
-  tracks tt-metal's `requirements-dev.txt` and must match its torch pair.
-- `README.md`: the stated version and the `launcher.py` package-layout note.
-  Leave generic `compat/vllm-X.Y.Z` guidance generic.
-- `docs/diffusion-gemma.md`: the pinned-build version and any affected
-  reasoning/tool parser compatibility guidance.
-- `docs/vllm-overrides.txt`: re-check every override against the new
-  `common.txt` and the tt-metal environment, including version ceilings.
-
-The pin is spread across a sourced shell script that installs with `--no-deps`,
-so what resolved and what the docs claim can diverge silently. After
-installing, confirm the version rather than trusting the pin:
-
-```bash
-"$VIRTUAL_ENV/bin/python" -c "import vllm; print(vllm.__version__)"
 ```
 
 ## 4. Linting, formatting and pre-commit
 
-`.pre-commit-config.yaml` runs `trailing-whitespace`, `end-of-file-fixer`,
-`check-yaml`, `check-toml`, `check-merge-conflict`, `ruff-check --fix`, and
-`ruff-format`.
-
-`ruff` is pinned to `0.14.0` in both `.pre-commit-config.yaml` and the `dev`
-extra in `pyproject.toml`. `pytest>=8,<9` is pinned in that extra for the
-reason in section 3. Keep those pins in step. `README.md` tells humans to
-`pre-commit install` so hooks run on `git commit`; still run `pre-commit run`
-explicitly, because agent environments often have no hooks.
-
-Lint rules are aligned to upstream vLLM and are declared in `pyproject.toml`
-under `[tool.ruff.lint]`.
-
-```bash
-pre-commit run              # staged files
-pre-commit run --all-files
-```
-
-Record the command and result in the pull request's Validation section. Resolve
-hook failures before committing.
-
-Every Python source file carries an SPDX header. New ones need it. Markdown in
-this repository does not carry SPDX headers.
+- Run `pre-commit run` (staged files) or `pre-commit run --all-files`
+  explicitly; agent shells often have no git hooks. Resolve failures before
+  committing, and record the command and result in Validation.
+- [`.pre-commit-config.yaml`](.pre-commit-config.yaml) lists the hooks;
+  `[tool.ruff.lint]` in `pyproject.toml` holds the rules, aligned to upstream
+  vLLM.
+- `ruff` is pinned to `0.14.0` in both `.pre-commit-config.yaml` and the `dev`
+  extra. Keep the two pins in step.
+- Every Python source file carries an SPDX header. Markdown files do not.
 
 ```python
 # SPDX-License-Identifier: Apache-2.0
@@ -237,34 +157,10 @@ this repository does not carry SPDX headers.
 
 ## 5. Continuous integration
 
-[Lint and host tests](.github/workflows/lint-and-host-tests.yaml) runs for
-non-draft pull requests into `main` and `release/*`. Converting to draft
-cancels an in-progress run. `required-checks` gates on `pre-commit` and all
-`host-tests-stubbed` legs; require that aggregate check in branch rules.
-
-The [stubbed host workflow](.github/workflows/host-tests-stubbed.yaml) tests
-Python 3.12 through the documented install script. The release watcher
-also uses it for compatibility checks. `host-tests-ttnn` tests real `ttnn`
-Ubuntu 24.04 release images without hardware and is advisory. Its tag
-resolution is independent of the required stubbed job. Both install pytest
-through `.[dev]`.
-
-CI resolves torch from tt-metal's `tt_metal/python_env/requirements-dev.txt`
-using [.github/scripts/tt-metal-torch-pin.sh](.github/scripts/tt-metal-torch-pin.sh):
-the stable tag for stubbed tests and each tested tag for real-`ttnn` tests.
-Read the workflows for matrix and dispatch details.
-
-**There is no hardware CI in this repository.** Plugin pull requests do not
-dispatch tt-metal `vllm-model-tests`. That workflow is workflow_dispatch, and
-its plugin ref defaults to `main`. Device-affecting plugin changes still need a
-pasted host, model, and mesh result in Validation, or a named tt-metal job
-with `vllm-tt-plugin-ref` set to this branch. The pull request template has a
-`Validation` section for exactly this.
-
-Inactivity automation is defined in
-[close-stale.yaml](.github/workflows/close-stale.yaml) and
-[remove-stale-branches.yaml](.github/workflows/remove-stale-branches.yaml).
-Consult those files for timers, exemptions, and whether deletion is enabled.
+- **There is no hardware CI in this repository.** Device-affecting changes
+  need a pasted host, model, and mesh result in Validation, or a named
+  tt-metal `vllm-model-tests` run with `vllm-tt-plugin-ref` set to the branch.
+  That workflow is dispatched manually, and its plugin ref defaults to `main`.
 
 ## 6. Model interface and capabilities
 
@@ -281,15 +177,10 @@ model-type allowlist. `TTPlatform.check_and_update_config` reads a
 instance exists. The authoritative key inventory, absent-value defaults,
 validation rules, and `SpecPlan` fields are in
 [docs/MODEL_CAPABILITIES.md](docs/MODEL_CAPABILITIES.md). Update that reference
-when changing a capability consumer or a model declaration.
-
-Downstream code reads rewritten scheduler and cache fields,
-`store_tt_*` / `get_tt_*` on `VllmConfig`, or `TTPlatform` class attributes.
-Some consumers also read `model_capabilities` directly: `TTWorker.init_device`
-uses `fabric_config`, `TTModelRunner` checks sampling and hidden-state
-declarations, and `TTAsyncDecodeController.plan_decode_reload` checks
-`supports_async_decode`. Do not assume config-time resolution eliminates all
-runtime reads. Keep class and instance declarations consistent.
+when changing a capability consumer or a model declaration. It also lists the
+runtime consumers that read `model_capabilities` directly and the
+[hooks that are not capability keys](docs/MODEL_CAPABILITIES.md#hooks-that-are-not-capability-keys).
+Keep class and instance declarations consistent.
 
 Absent keys default via `.get`. That is the live contract. Do not add
 fail-on-missing for a new key unless the matching tt-metal generators will
@@ -304,15 +195,6 @@ not remove them in an unrelated pull request:
 
 - lane-DP folding: GPT-OSS identity check
 - GPT-OSS top-K logprobs: `hf_config.model_type == "gpt_oss"`
-
-Other contracts are methods, not dictionary keys: hybrid KV opt-in is
-`get_kv_cache_spec`; recurrent state declared through `MambaSpec` uses
-`zero_kv_cache_blocks`; block-output lifecycle uses `release_request`,
-`release_persistent_capture`, and, for adaptive block output with multiple
-requests, `note_state_slots_moved`; speculative feasibility is `spec_plan`, a
-classmethod specified in [docs/SPEC_DECODE_CONTRACT.md](docs/SPEC_DECODE_CONTRACT.md).
-`supports_narrow_decode` belongs to `SpecPlan`, not `model_capabilities`.
-`SpecPlan` resource declarations do not yet enforce row or byte budgets.
 
 The model classes and their capability declarations live in **tt-metal**, under
 `models.ttt_compat.tt.generator_vllm` and the per-demo generators such as
@@ -540,59 +422,38 @@ changed.
 
 ## 8. State and fixture isolation
 
-Resolved TT state lives in two places. Pick the bucket that matches the
-lifetime of the value:
+Resolved TT state lives in two places. Pick the one that matches the value's
+lifetime:
 
 - **`VllmConfig.additional_config`** via `store_tt_*` / `get_tt_*` in
-  `src/vllm_tt_plugin/config.py`. Use this for anything a scheduler or worker
-  must read after copy or pickle (for example `output_tokens_per_step` and
-  lane count).
-- **`TTPlatform` class attributes.** Process-global. One test that calls
-  `check_and_update_config` configures every later test. Current names in
-  `tests/conftest.py` `_TT_PLATFORM_CONFIG_ATTRS`:
-  `_standard_dp_visible_device_groups`, `_standard_dp_mesh_grids`,
-  `sample_on_device_mode`, `always_compat_sampling`, `_tt_vllm_config`.
-  `always_compat_sampling` is assigned during config validation, not declared
-  on the class body.
+  `src/vllm_tt_plugin/config.py`, for values a scheduler or worker must read
+  after copy or pickle, such as `output_tokens_per_step` and lane count.
+- **`TTPlatform` class attributes**, which are process-global: one test that
+  calls `check_and_update_config` configures every later test.
 
-If you add a new class-level attribute to `TTPlatform`, add its name to
-`_TT_PLATFORM_CONFIG_ATTRS`, or you will leak state into unrelated tests.
+Fixture rules; [fixture boundaries](tests/README.md#fixture-boundaries)
+explains the mechanics:
 
-The autouse `reset_tt_platform_class_state` fixture in
-[tests/conftest.py](tests/conftest.py) also restores runtime patches, their
-aliases, and original-function markers. When adding an `_install_*_patch`,
-extend its restore set for every modified target and marker. Restoring class
-attributes alone does not undo installed wrappers.
-
-**`tests/tt/conftest.py` deliberately neutralizes that fixture by using the
-same name.** Those tests drive a server over HTTP and never touch
-`TTPlatform` class state. The *host* fixture's import lands while
-`vllm.platforms` is still half-initialized by the plugin entry point, which
-errors on `cannot import name 'current_platform'`. A new autouse fixture that
-imports the plugin must be neutralized in `tests/tt/conftest.py` under the
-same name. Host-only tests belong under `tests/`, not `tests/tt/` (plugin CI
-runs `tests/ --ignore=tests/tt`).
-
-**Importing the plugin from a conftest at module scope is circular.** Defer
-plugin imports into the fixture body, as `tests/conftest.py` does.
+- Add each new `TTPlatform` class attribute to `_TT_PLATFORM_CONFIG_ATTRS` in
+  `tests/conftest.py`, or it leaks into unrelated tests.
+- When adding an `_install_*_patch`, extend the restore set of the autouse
+  `reset_tt_platform_class_state` fixture for every modified target and
+  marker. Restoring class attributes alone does not undo installed wrappers.
+- Neutralize a new autouse fixture that imports the plugin in
+  `tests/tt/conftest.py`, under the same name.
+- Defer plugin imports in a conftest into the fixture body; a module-scope
+  import is circular.
+- Put host-only tests under `tests/`, not `tests/tt/`. CI runs
+  `tests/ --ignore=tests/tt`.
 
 ## 9. Pull request conventions
 
-- **Title prefix.** Use one of `[bug]`, `[feat]`, `[perf]`, `[ref]`, `[test]`,
-  `[ci]`, `[doc]`, `[deps]`. Example: `[bug] Reject invalid device IDs for
-  standard TT DP.`
-- **Fill in the template.** `.github/pull_request_template.md` asks for TL;DR,
-  Details, Related Artifacts, and Validation. The Validation section is where
-  the commands and their results go, including hardware, model, and device-mesh
-  configuration for device tests.
-- **One logical change per pull request.** Split independently reviewable
-  changes rather than bundling them.
-- **Link the tt-metal or tt-transformers counterpart** when the change pairs with
-  one, in both directions.
-- **Branch naming.** `<user>/<label>.<short-description>`, dashes not underscores.
-- **Commit messages.** Follow the [contribution guidelines](CONTRIBUTING.md#pull-request-guidelines)
-  for message content and where validation evidence belongs.
-- **Reviewers are assigned by** `.github/CODEOWNERS`.
+- Follow the [pull request guidelines](CONTRIBUTING.md#pull-request-guidelines)
+  for the title prefix, template, branch name, and commit messages.
+- Put commands and results, including hardware, model, and mesh for device
+  tests, in the template's Validation section.
+- Link the tt-metal or tt-transformers counterpart, in both directions, when
+  the change pairs with one.
 
 ### Before opening a pull request
 
@@ -644,9 +505,10 @@ conflicting repository prompts, skills, review instructions, and
   contribution rules there.
 - Give each rule one canonical home. Link to shared rules from agent adapters,
   prompts, and skills instead of copying them. Keep operator instructions in
-  `README.md`, runtime and model contracts in `docs/`, and shared contributor
-  guidance in `CONTRIBUTING.md`. Before removing guidance from this file,
-  ensure its destination contains the full procedure and link to it.
+  `README.md`, runtime and model contracts in `docs/`, test setup and
+  commands in `tests/README.md`, and shared contributor guidance, including CI
+  and release procedures, in `CONTRIBUTING.md`. Before removing guidance from
+  this file, ensure its destination contains the full procedure and link to it.
 - Give each repository-owned prompt or skill a clear purpose and scope,
   required inputs, expected output, action boundaries, and applicable validation.
   Refer to the shared design, docstring, example, and test rules. Task-specific

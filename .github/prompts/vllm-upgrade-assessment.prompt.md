@@ -162,8 +162,8 @@ workarounds (`platform.py` patches, scheduler/lane overrides) for `REDUNDANT` on
 
 ## Phase 4 — Synthesize the change plan
 - Required code edits (each with `file:line` + the concrete change).
-- Version-pin bumps: `docs/install-vllm-tt.sh` (the `requirements/common.txt` URL and the
-  `vllm==<ver>` pin), `README.md`, `docs/diffusion-gemma.md`.
+- Version-pin bumps: every file in the
+  [Upgrading vLLM](../../CONTRIBUTING.md#upgrading-vllm) checklist.
 - Deployment / CI changes (`BREAKING-ENV`) and removable workarounds (`REDUNDANT`).
 - Low / conditional watch items (behavioral deltas, new optional fields, new default methods).
 
