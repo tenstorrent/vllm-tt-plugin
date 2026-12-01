@@ -12,6 +12,8 @@ and ``min_tokens`` rules, and the worst-case refusal.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -197,15 +199,25 @@ def test_a_narrow_grammar_rules_out_the_ids_it_cannot_name_in_its_rows_only():
         compose_token_mask(static[..., :2], grammar)
 
 
-def test_the_static_row_of_a_request_is_cached_until_it_leaves():
+def test_the_static_row_of_a_request_is_cached_while_its_controls_hold():
+    """A request's row is reused while its allowlist and one-token bad words
+    equal the ones it was packed from. A streaming-input continuation keeps
+    the request id but can bring other controls, which need a new row."""
     cache = SpecMaskCache()
     controls = MaskRowControls(
         req_id="a", allowed_ids=[1, 2, 3], bad_words=[[2], [8, 9]]
     )
     first = cache.static_row(controls, V)
-    assert cache.static_row(controls, V) is first
     # the one-token bad word is in the row, the longer one is not
     assert _unpack(first).nonzero().reshape(-1).tolist() == [1, 3]
+    # Equal controls in new lists, as unpickled sampling params bring them.
+    equal = replace(controls, allowed_ids=[1, 2, 3], bad_words=[[2], [8, 9]])
+    assert cache.static_row(replace(equal, drafts=[7]), V) is first
+    allowed = replace(controls, allowed_ids=[1, 3, 5])
+    row = cache.static_row(allowed, V)
+    assert _unpack(row).nonzero().reshape(-1).tolist() == [1, 3, 5]
+    row = cache.static_row(replace(allowed, bad_words=[[3]]), V)
+    assert _unpack(row).nonzero().reshape(-1).tolist() == [1, 5]
     cache.prune(["b"])
     assert len(cache) == 0 and cache.static_row(controls, V) is not first
     assert cache.static_row(MaskRowControls(req_id="b", bad_words=[[8, 9]]), V) is None
