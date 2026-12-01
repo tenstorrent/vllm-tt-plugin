@@ -36,14 +36,14 @@ On the Galaxy (1M, ISL 1024 / OSL 128, 32 requests at concurrency 32, k = 3)
 the 31 later arrivals waited ~5.7 s for the first request's 128 tokens: mean
 TTFT 11.0 s against 5.4 s plain.
 
-``min_batch`` free slots end any hold. It counts free slots, not waiting
-requests: a client that keeps a fixed number of requests in flight (vllm bench
-serve --max-concurrency, AIPerf) sends a new request only when one finishes, so
-the server's queue holds one request per finished slot, never a batch. It never
-holds a prefill when nothing is decoding (the step would make no progress),
-when nothing waiting fits a free slot, or when a partial prefill waits for its
-next chunk. Gathering a burst of arrivals on an idle mesh is not this policy's
-job (nothing decodes then).
+``min_batch`` free slots normally end a hold. A drained wave with
+fewer than ``min_batch`` admissible successors gets a final bounded gather
+(REFILL_GATHER_S): its last successors may still be travelling from the
+closed-loop client. The gather ends immediately when the batch is ready,
+or at its timeout. It does not extend a fresh burst's ordinary gather.
+
+A partial prefill and a step with no admissible requests never wait.
+Without an existing drain, a prefill is not held when nothing decodes.
 """
 
 import time
@@ -85,6 +85,11 @@ DEFAULT_MAX_WAIT_MS = 2000
 # waited for only in its last 128 tokens.
 DEFAULT_DRAIN_TOKENS = 128
 
+# A closed-loop client's last successors arrive only after the last
+# predecessors finish. Give them a short window after a drained wave,
+# independent of how long its earlier arrivals have already waited.
+REFILL_GATHER_S = 0.2
+
 
 def _validated_int(key: str, value, minimum: int) -> int:
     bad = not isinstance(value, int) or isinstance(value, bool) or value < minimum
@@ -106,6 +111,7 @@ class RefillPolicy:
     clock: Callable[[], float] = time.monotonic
     _held_since: float | None = field(default=None, init=False)
     _draining: frozenset[str] = field(default=frozenset(), init=False)
+    _gather_since: float | None = field(default=None, init=False)
 
     @classmethod
     def from_config(
@@ -163,9 +169,25 @@ class RefillPolicy:
             drain_tokens=drain_tokens,
         )
 
-    def _end_episode(self) -> bool:
+    @property
+    def gathering(self) -> bool:
+        """Whether a drained wave is waiting for its last successors."""
+        return self._gather_since is not None
+
+    def reset(self) -> None:
+        """Discard an episode when there is no prefill left to hold."""
+        self._end_episode("no prefill intent")
+
+    def _end_episode(self, reason: str = "released") -> bool:
+        if self._held_since is not None:
+            logger.debug(
+                "Refill hold ended: %s, held %.0f ms",
+                reason,
+                1e3 * (self.clock() - self._held_since),
+            )
         self._held_since = None
         self._draining = frozenset()
+        self._gather_since = None
         return False
 
     def hold(
@@ -182,9 +204,38 @@ class RefillPolicy:
         tokens left to its max_tokens, for every running request in decode
         (exact with ignore_eos, an upper bound without). continuation: a
         partial prefill waits for its next chunk."""
-        must_prefill = continuation or not remaining or admissible == 0
-        if must_prefill or free >= self.min_batch:
-            return self._end_episode()
+        if continuation or admissible == 0:
+            return self._end_episode("continuation or no admissible requests")
+
+        if free >= self.min_batch:
+            if admissible >= self.min_batch:
+                return self._end_episode("batch ready")
+
+            # Only a previously held drain gets a final gather. A fresh
+            # burst on an idle mesh keeps the ordinary gather policy.
+            if (
+                self._held_since is not None
+                and self._draining
+                and self._draining.isdisjoint(remaining)
+            ):
+                now = self.clock()
+                if self._gather_since is None:
+                    self._gather_since = now
+                    logger.debug(
+                        "Refill gather: %d/%d successors ready, waiting %.0f ms",
+                        admissible,
+                        self.min_batch,
+                        1e3 * REFILL_GATHER_S,
+                    )
+                if now - self._gather_since < REFILL_GATHER_S:
+                    return True
+                return self._end_episode("refill gather timeout")
+
+            return self._end_episode("enough free slots")
+
+        if not remaining:
+            return self._end_episode("nothing decoding")
+
         now = self.clock()
         if self._held_since is None:
             draining = frozenset(
@@ -202,9 +253,15 @@ class RefillPolicy:
                 return self._end_episode()
             self._held_since = now
             self._draining = draining
+            logger.debug(
+                "Refill hold started: free=%d admissible=%d draining=%d",
+                free,
+                admissible,
+                len(draining),
+            )
         still_draining = not self._draining.isdisjoint(remaining)
         if still_draining:
             return True
         if now - self._held_since < self.max_wait_s:
             return True
-        return self._end_episode()
+        return self._end_episode("settle timeout")

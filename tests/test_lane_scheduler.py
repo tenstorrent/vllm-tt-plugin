@@ -2084,3 +2084,26 @@ def test_a_held_request_keeps_its_arrival_time_until_released():
     lane.held = set()
     clock[0] = GATHER_MAX_S + 0.1
     assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_released_refill_does_not_gather_twice():
+    coordinator, _, _ = _gather_coordinator(
+        [0.0, 0.01],
+        clock=[0.02],
+    )
+
+    coordinator._refill_gather_released = True
+
+    assert (
+        coordinator._gather(TTSchedulingMode.PREFILL_ONLY)
+        == TTSchedulingMode.PREFILL_ONLY
+    )
+
+    # Ordinary arrivals still use the TEN-140/TEN-161 gather.
+    coordinator._refill_gather_released = False
+
+    assert (
+        coordinator._gather(TTSchedulingMode.PREFILL_ONLY)
+        == TTSchedulingMode.DECODE_ONLY
+    )

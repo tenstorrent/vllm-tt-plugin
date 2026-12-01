@@ -448,3 +448,161 @@ def test_coordinator_without_a_policy_refills_each_slot_at_once():
     ]
     coordinator = _make_coordinator(lanes, per_lane_max=4)
     assert coordinator._negotiate_forced_mode() == TTSchedulingMode.PREFILL_ONLY
+
+
+@pytest.mark.parametrize("missing", [1, 2])
+def test_drained_wave_waits_for_its_last_successors(missing):
+    """Free slots do not imply that their successors have arrived."""
+    policy, clock = _policy(min_batch=32)
+
+    assert policy.hold(1, 1, _live(*[40] * 31), False)
+
+    clock.now += 1.5
+    assert policy.hold(
+        32 - missing,
+        32 - missing,
+        _live(*[1] * missing),
+        False,
+    )
+
+    # The last predecessors finished, but their successors are in transit.
+    clock.now += 0.1
+    assert policy.hold(32, 32 - missing, {}, False)
+
+    # Their successors arrive: prefill the whole wave immediately.
+    clock.now += 0.02
+    assert not policy.hold(32, 32, {}, False)
+
+
+def test_final_refill_gather_has_a_bounded_wait():
+    policy, clock = _policy(min_batch=32)
+
+    assert policy.hold(1, 1, _live(*[40] * 31), False)
+
+    # The drain can outlast the original settle timeout.
+    clock.now += 3.0
+    assert policy.hold(32, 30, {}, False)
+
+    clock.now += 0.1
+    assert policy.hold(32, 30, {}, False)
+
+    # No more successors arrive: release the available batch.
+    clock.now += 0.11
+    assert not policy.hold(32, 30, {}, False)
+
+
+def test_final_refill_gather_does_not_delay_a_full_batch():
+    policy, clock = _policy(min_batch=32)
+
+    assert policy.hold(1, 1, _live(*[40] * 31), False)
+
+    clock.now += 3.0
+    assert not policy.hold(32, 32, {}, False)
+
+
+def test_final_refill_gather_does_not_delay_a_fresh_burst():
+    policy, _ = _policy(min_batch=32)
+
+    # No preceding refill episode.
+    assert not policy.hold(32, 30, {}, False)
+
+
+def test_final_refill_gather_does_not_delay_continuation():
+    policy, clock = _policy(min_batch=32)
+
+    assert policy.hold(1, 1, _live(*[40] * 31), False)
+
+    clock.now += 1.0
+    assert policy.hold(32, 30, {}, False)
+
+    assert not policy.hold(31, 30, {}, True)
+
+
+def test_final_refill_gather_resets_between_waves():
+    policy, clock = _policy(min_batch=32)
+
+    for wave in range(2):
+        live = _live(*[40] * 31, prefix=f"w{wave}-")
+        assert policy.hold(1, 1, live, False)
+
+        clock.now += 3.0
+        assert policy.hold(32, 31, {}, False)
+
+        clock.now += 0.02
+        assert not policy.hold(32, 32, {}, False)
+
+        clock.now += 5.0
+
+
+@pytest.mark.parametrize("missing", [1, 2])
+def test_coordinator_gathers_late_refill_successors(missing):
+    """A drained 32-user wave must not prefill its first 30/31 alone."""
+    lanes = [FakeLane(running=3, waiting=1, remaining=[20] * 3)] + [
+        FakeLane(running=4, remaining=[20] * 4) for _ in range(7)
+    ]
+    coordinator = _make_coordinator(lanes, per_lane_max=4)
+    coordinator._refill, clock = _policy(min_batch=32)
+
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
+
+    clock.now += 3.0
+
+    # All predecessors finished; the last successors have not arrived.
+    for i in range(8):
+        coordinator.lanes[i] = FakeLane(
+            running=0,
+            waiting=4 if i < 7 else 4 - missing,
+        )
+
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
+
+    # The final successors arrive during the bounded gather.
+    clock.now += 0.02
+    coordinator.lanes[7] = FakeLane(running=0, waiting=4)
+
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._refill_gather_released
+
+
+def test_coordinator_releases_incomplete_refill_at_timeout():
+    lanes = [FakeLane(running=3, waiting=1, remaining=[20] * 3)] + [
+        FakeLane(running=4, remaining=[20] * 4) for _ in range(7)
+    ]
+    coordinator = _make_coordinator(lanes, per_lane_max=4)
+    coordinator._refill, clock = _policy(min_batch=32)
+
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
+
+    clock.now += 3.0
+
+    for i in range(8):
+        coordinator.lanes[i] = FakeLane(
+            running=0,
+            waiting=4 if i < 7 else 2,
+        )
+
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
+
+    clock.now += 0.21
+
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._refill_gather_released
+
+
+def test_coordinator_discards_an_abandoned_refill_episode():
+    lanes = [FakeLane(running=3, waiting=1, remaining=[20] * 3)]
+    coordinator = _make_coordinator(lanes, per_lane_max=4)
+    coordinator._refill, clock = _policy(min_batch=4)
+
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
+
+    # The waiting request is cancelled and the old wave disappears.
+    coordinator.lanes[0] = FakeLane()
+
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
+
+    # A later unrelated arrival is not part of the abandoned refill.
+    clock.now += 5.0
+    coordinator.lanes[0] = FakeLane(running=0, waiting=1)
+
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.PREFILL_ONLY
