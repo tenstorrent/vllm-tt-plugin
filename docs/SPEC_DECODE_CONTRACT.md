@@ -554,15 +554,12 @@ these checks in this order:
    model can leave `fused_sample` out of `accept_modes` when
    `vllm_config.scheduler_config.async_scheduling` is set.
 
-`_install_tt_async_spec_method_patch` admits `custom_class` through the upstream
-async method check before platform validation. TT plugin bootstrap installs
-`_install_tt_async_spec_method_patch` in each TT process, including engine-core
-processes. The patch preserves the dispatch marker and capability checks.
-If the installed vLLM implementation has an unrecognized async admission check,
-TT leaves that check unchanged and warns on a `custom_class` launch. Upstream
-vLLM can then reject an explicit `--async-scheduling` request or select
-synchronous execution by default. `--no-async-scheduling` selects synchronous
-execution explicitly.
+vLLM resolves asynchronous scheduling in `VllmConfig.__post_init__`, before
+platform validation. Under vLLM's V2 model runner, which
+`TTPlatform.pre_register_and_update` pins before vLLM builds the `VllmConfig`,
+that resolution does not check the speculative method, so a `custom_class`
+launch keeps asynchronous scheduling until the checks above decide.
+`--no-async-scheduling` selects synchronous execution explicitly.
 
 Asynchronous scheduling changes when the runner applies a step, not what it
 sends. `execute_model` submits and returns nothing; the engine collects the
