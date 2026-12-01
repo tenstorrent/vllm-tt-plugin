@@ -269,17 +269,16 @@ starts reading that environment variable.
 
 ### Design direction and reference examples
 
-Favor clear module and class hierarchies, compact names that use their context,
-small cohesive files, and implementations a reader can follow from entry point
-to result. Apply the same direction to tests: focused scenarios, visible setup
-and assertions, and purposeful fixtures and helpers. Keep code, abstractions,
-comments, and test scaffolding proportional to the behavior they explain or
-verify. Prefer direct control flow and remove duplication and obsolete code
-while preserving explicit contracts and meaningful coverage.
-
-Use these implementations and tests as worked examples of the standards below.
-Adapt their patterns to the responsibility and actual callers of the code being
-changed.
+1. Favor clear module and class hierarchies, small cohesive files, and code a
+   reader can follow from entry point to result.
+2. Keep code, abstractions, comments, and test scaffolding proportional to the
+   behavior they explain or verify.
+3. Prefer direct control flow. Remove duplication and obsolete code while
+   preserving explicit contracts and meaningful coverage.
+4. Apply the same direction to tests: focused scenarios, visible setup and
+   assertions, and purposeful fixtures and helpers.
+5. Use the implementations and tests below as worked examples. Adapt their
+   patterns to the responsibility and actual callers of the code being changed.
 
 | Area | Implementation | Tests |
 |---|---|---|
@@ -289,136 +288,153 @@ changed.
 
 ### Responsibilities, state, and dependencies
 
-- Give each module one explainable responsibility. Its module docstring must
-  state its purpose, principal entry points, and relevant boundaries. Organize
-  its contents so a reader can follow those entry points into their helpers.
-  Keep files compact; split a growing file along responsibility boundaries
-  when its size obscures that flow, keeping related behavior together.
-- Order class members by their role: construction (`__new__`, `__init__`,
-  `__post_init__`, and alternative-constructor classmethods), primary public
-  attributes, properties, and methods, secondary public members, then protected
-  and private helpers. Place helper staticmethods at the bottom. Keep field
-  declarations together where required by Python or dataclasses.
-- Use functions for operations and classes for cohesive state, identity, or
-  lifecycle behavior. Introduce an abstraction only when actual callers need
-  a responsibility that existing objects cannot express clearly. Do not add
-  wrappers, base classes, or delegation layers just to follow a pattern.
-- Give mutable state an explicit owner. Document who initializes, mutates, and
-  releases it, its lifetime, and any ordering or concurrency constraints.
-  Distinguish borrowed and owned buffers where that affects correctness.
-- Keep dependencies directed from orchestration to the operations it uses.
-  Extract behavior that can be understood through a clear interface; moving
-  coupled code to several files without clarifying its contract is insufficient.
-  Prefer an existing responsible module over a miscellaneous helpers module.
-- Identify which interfaces callers may rely on and which helpers are internal.
-  Check callers before changing either. State which observable behaviors a
-  refactor preserves and explain intentional corrections, including changes to
-  exceptions, warnings, or logging.
-- Reuse existing paths, delete code made unreachable by the change, and keep
-  unrelated cleanup separate. Every hunk must serve the stated change; explain
-  changed constants and defaults explicitly.
+1. Give each module one explainable responsibility.
+2. A module docstring states the module's purpose, principal entry points, and
+   relevant boundaries.
+3. Order module contents so a reader can follow the entry points into their
+   helpers.
+4. Keep files compact. Split a growing file along responsibility boundaries
+   when its size obscures that flow; keep related behavior together.
+5. Order class members by role: construction (`__new__`, `__init__`,
+   `__post_init__`, alternative-constructor classmethods); primary public
+   attributes, properties, and methods; secondary public members; protected and
+   private helpers; helper staticmethods last. Keep field declarations together
+   where Python or dataclasses require it.
+6. Use functions for operations and classes for cohesive state, identity, or
+   lifecycle behavior.
+7. Add an abstraction only when actual callers need a responsibility that
+   existing objects cannot express clearly. Do not add wrappers, base classes,
+   or delegation layers just to follow a pattern.
+8. Give mutable state an explicit owner. Document who initializes, mutates, and
+   releases it, its lifetime, and any ordering or concurrency constraints.
+9. Distinguish borrowed and owned buffers where that affects correctness.
+10. Direct dependencies from orchestration to the operations it uses.
+11. Extract behavior only behind a clear interface. Moving coupled code to
+    several files without clarifying its contract is insufficient.
+12. Prefer an existing responsible module over a miscellaneous helpers module.
+13. Identify which interfaces callers may rely on and which helpers are
+    internal. Check callers before changing either.
+14. For a refactor, state which observable behaviors it preserves. Explain
+    intentional corrections, including changes to exceptions, warnings, or
+    logging.
+15. Reuse existing paths, delete code the change makes unreachable, and keep
+    unrelated cleanup separate.
+16. Every hunk serves the stated change. Explain changed constants and
+    defaults explicitly.
 
 ### Types, docstrings, and examples
 
-- Use concise, meaningful names for objects and arguments. Use the enclosing
-  module, class, or function to supply context instead of repeating it in every
-  name: prefer `from_top_k_logprobs(logprobs, ...)` over
-  `from_top_k_logprobs(top_k_logprobs, ...)`. Retain distinctions needed to
-  understand the value; avoid cryptic abbreviations.
-- Annotate new and substantively changed function and method parameters,
-  return values, and non-obvious stored state. Types must describe the runtime
-  values callers actually pass. Avoid `Any` or unstructured containers when
-  the contract is known; do not introduce a runtime wrapper merely to add types.
-- Document every module, class, function or method, and nontrivial variable, including
-  internal ones. Each docstring should begin with a one-liner followed by optional
-  details (see the table below). Use
-  [**numpydoc**](https://numpydoc.readthedocs.io/en/latest/format.html): a
-  concise purpose followed by the applicable sections below. Keep docstrings
-  concise but informative: they carry the contract and the non-obvious
-  reasoning, so the code needs few inline comments. Add a section only when it
-  states something the signature and the one-liner do not.
+1. Use concise, meaningful names. Let the enclosing module, class, or function
+   supply context: prefer `from_top_k_logprobs(logprobs, ...)` over
+   `from_top_k_logprobs(top_k_logprobs, ...)`. Keep distinctions needed to
+   understand the value; avoid cryptic abbreviations.
+2. Annotate parameters, return values, and non-obvious stored state of new and
+   substantively changed functions and methods.
+3. Types describe the runtime values callers actually pass. Avoid `Any` or
+   unstructured containers when the contract is known. Do not add a runtime
+   wrapper merely to add types.
+4. Document every module, class, function or method, and nontrivial variable,
+   including internal ones.
+5. Use [numpydoc](https://numpydoc.readthedocs.io/en/latest/format.html): a
+   one-liner, then optional details and the applicable sections below.
+6. Keep docstrings concise but informative: they carry the contract and the
+   non-obvious reasoning, so the code needs few inline comments.
+7. Add a section only when it states something the signature and the
+   one-liner do not.
 
-  | Section | Required content when applicable |
-  |---|---|
-  | `Parameters` | Meaning, constraints, defaults with behavioral significance, and input ownership |
-  | `Returns` / `Yields` | Result meaning, ordering, ownership, and sentinel values |
-  | `Raises` | Deliberate exception types and the conditions that trigger them |
-  | `Attributes` | Caller-visible state and its meaning |
-  | `Notes` | Non-obvious algorithm, mutation, lifecycle, or concurrency rules |
-  | `Examples` | Minimal use of the principal standalone interfaces |
-  | `See Also` | References to owners of the object, related objects, etc. |
+   | Section | Required content when applicable |
+   |---|---|
+   | `Parameters` | Meaning, constraints, defaults with behavioral significance, and input ownership |
+   | `Returns` / `Yields` | Result meaning, ordering, ownership, and sentinel values |
+   | `Raises` | Deliberate exception types and the conditions that trigger them |
+   | `Attributes` | Caller-visible state and its meaning |
+   | `Notes` | Non-obvious algorithm, mutation, lifecycle, or concurrency rules |
+   | `Examples` | Minimal use of the principal standalone interfaces |
+   | `See Also` | References to owners of the object, related objects, etc. |
 
-- Document tensor shapes, dimension meanings, dtypes, layouts, and units where
-  they form part of the contract. Describe mutation and other side effects.
-  Do not list every incidental exception a dependency might raise.
-- Give principal standalone APIs small, deterministic examples with explicit
-  inputs and observable results. Include imports and required setup; do not
-  require unrelated engine scaffolding. State hardware prerequisites when
-  needed. Run executable examples with doctest or a named test exercising the
-  same example, and record the command and result.
-- Put durable explanations in docstrings. Keep inline comments concise and
-  local to a non-obvious operation, ordering constraint, or invariant. Bug-fix
-  history belongs in commits, pull requests, or issues, not comment blocks
-  above repaired code. Update inaccurate comments and docstrings with the code.
+8. Document tensor shapes, dimension meanings, dtypes, layouts, and units
+   where they form part of the contract.
+9. Describe mutation and other side effects. Do not list every incidental
+   exception a dependency might raise.
+10. Give principal standalone APIs small, deterministic examples with explicit
+    inputs and observable results. Include imports and required setup; do not
+    require unrelated engine scaffolding. State hardware prerequisites when
+    needed.
+11. Run executable examples with doctest or a named test exercising the same
+    example, and record the command and result.
+12. Put durable explanations in docstrings. Keep inline comments concise and
+    local to a non-obvious operation, ordering constraint, or invariant.
+13. Bug-fix history belongs in commits, pull requests, or issues, not in
+    comments above repaired code.
+14. Update inaccurate comments and docstrings with the code.
 
 ### Validation, exceptions, and diagnostics
 
-- Validate at the boundary that owns the requirement. Distinguish invalid
-  caller input from broken execution state. Raise useful exceptions with the
-  relevant offending values; never use runtime `assert` or invent a fallback
-  that continues after a broken invariant.
-- Reuse an appropriate exception type. Prefer domain exceptions or a hierarchy,
-  esp. when callers need that distinction. Preserve the cause when translating
-  exceptions with `raise ... from exc`.
-- Warn for recoverable conditions that need attention. Log meaningful events
-  at the appropriate level with enough context to act. Make the logs concise,
-  readable, traceable, and searchable. Avoid duplicate reports, routine per-step
-  noise, and expensive formatting when logging is disabled.
-- Code that runs more than once per process, such as plugin entry points and
-  platform hooks, logs only what changed. Test it by calling it twice.
+1. Validate at the boundary that owns the requirement.
+2. Distinguish invalid caller input from broken execution state.
+3. Raise useful exceptions with the relevant offending values. Never use
+   runtime `assert` or invent a fallback that continues after a broken
+   invariant.
+4. Reuse an appropriate exception type. Prefer domain exceptions or a
+   hierarchy, especially when callers need that distinction.
+5. Preserve the cause when translating exceptions with `raise ... from exc`.
+6. Warn for recoverable conditions that need attention.
+7. Log meaningful events at the appropriate level with enough context to act.
+   Make logs concise, readable, traceable, and searchable.
+8. Avoid duplicate reports, routine per-step noise, and expensive formatting
+   when logging is disabled.
+9. Code that runs more than once per process, such as plugin entry points and
+   platform hooks, logs only what changed. Test it by calling it twice.
 
 ### Test design and review evidence
 
-- **Write tests first for bug fixes and new behavior.** Each test must fail
-  before the change and pass after it. Do not invent post-hoc tests addressing
-  only symptoms. Refactors follow the retained-coverage rule below.
-- Place new or reorganized module unit tests in `tests/unit/test_<module>.py`.
-  A unit test exercises one plugin module and reads or mutates no
-  process-global vLLM, Transformers, or `TTPlatform` state. Tests that touch
-  such state, such as registries, the platform, or entry points, or that
-  combine plugin components belong in `tests/integration/`, including
-  hardware-free integration tests; device tests belong in `tests/tt/`.
-  Keep unaffected legacy tests in place. See the [testing map](tests/README.md)
-  for commands and fixture boundaries.
-- Test behavior and the mechanism that guarantees it. Private helpers may be
-  tested when they own the relevant mechanism; avoid tests that merely repeat
-  implementation steps or freeze an incidental call shape or full error string.
-- Group related guarantees in focused test files and explain non-obvious intent.
-  Keep setup compact and fixtures and helpers close to the cases they serve.
-  Parameterize equivalent cases with meaningful IDs; keep distinct behaviors
-  readable.
-  Test classes are optional, not a required mirror of production classes, but
-  preferred when have local fixtures and specific, focused testing scenarios or
-  helpers. Give reused or non-obvious fixture and case structures typed, named
-  fields so readers can identify each value without tracing tuple positions.
-- Keep inputs deterministic unless randomness is under test. Restore mutable
-  global state. Share builders through test support modules or fixtures, never
-  imports from neighboring test files. Unit setup must avoid unrelated engine,
-  platform, or device initialization; inspect inherited fixtures as well.
-  Verify isolation both when running unit tests alone and through normal host
-  collection. Keep engine-reset fixtures scoped to the integration tests that
-  need them; see the [unit fixture override](tests/unit/conftest.py).
-- Make fakes and stubs cover every attribute the code under test reads. Prefer
-  copies of real objects, such as vLLM registries, over partial stand-ins.
-- A bug fix needs a regression test that exercises the failed mechanism and
-  fails on the old code, or an explanation of how existing coverage already
-  exercises it. A behavior-preserving refactor may use retained coverage;
-  do not manufacture tests solely to validate a move or rename. Documentation
-  changes need applicable link, example, and consistency checks.
-- Review findings must identify a concrete violated requirement or reachable
-  incorrect behavior, with evidence from the affected code or documentation.
-  Separate optional suggestions from defects; a review with no findings is
-  valid. Do not demand speculative guards, configuration, or abstractions.
+1. **Write tests first for bug fixes and new behavior.** Each test must fail
+   before the change and pass after it. Do not invent post-hoc tests addressing
+   only symptoms.
+2. A bug fix needs a regression test that exercises the failed mechanism and
+   fails on the old code, or an explanation of how existing coverage already
+   exercises it.
+3. A behavior-preserving refactor may use retained coverage. Do not
+   manufacture tests solely to validate a move or rename.
+4. Documentation changes need applicable link, example, and consistency checks.
+5. Place tests by what they touch. Keep unaffected legacy tests in place. See
+   the [testing map](tests/README.md) for commands and fixture boundaries.
+   - `tests/unit/test_<module>.py`: one plugin module, reading or mutating no
+     process-global vLLM, Transformers, or `TTPlatform` state.
+   - `tests/integration/`: tests that touch such state, such as registries,
+     the platform, or entry points, or that combine plugin components,
+     including hardware-free ones.
+   - `tests/tt/`: device tests.
+6. Test behavior and the mechanism that guarantees it. Test private helpers
+   only when they own the relevant mechanism.
+7. Avoid tests that merely repeat implementation steps or freeze an incidental
+   call shape or full error string.
+8. Group related guarantees in focused test files, and explain non-obvious
+   intent.
+9. Keep setup compact, and fixtures and helpers close to the cases they serve.
+10. Parameterize equivalent cases with meaningful IDs; keep distinct behaviors
+    readable.
+11. Test classes are optional, not a required mirror of production classes.
+    Prefer them for local fixtures and specific, focused scenarios or helpers.
+12. Give reused or non-obvious fixture and case structures typed, named fields,
+    so readers can identify each value without tracing tuple positions.
+13. Keep inputs deterministic unless randomness is under test. Restore mutable
+    global state.
+14. Share builders through test support modules or fixtures, never imports
+    from neighboring test files.
+15. Unit setup avoids unrelated engine, platform, or device initialization;
+    inspect inherited fixtures as well. Keep engine-reset fixtures scoped to
+    the integration tests that need them; see the
+    [unit fixture override](tests/unit/conftest.py).
+16. Verify isolation both when running unit tests alone and through normal
+    host collection.
+17. Make fakes and stubs cover every attribute the code under test reads.
+    Prefer copies of real objects, such as vLLM registries, over partial
+    stand-ins.
+18. Review findings must identify a concrete violated requirement or reachable
+    incorrect behavior, with evidence from the affected code or documentation.
+19. Separate optional suggestions from defects; a review with no findings is
+    valid. Do not demand speculative guards, configuration, or abstractions.
 
 ## 8. State and fixture isolation
 
