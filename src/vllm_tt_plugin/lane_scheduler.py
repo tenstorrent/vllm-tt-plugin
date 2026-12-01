@@ -45,6 +45,7 @@ from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 
 from vllm_tt_plugin.config import (
+    get_tt_config,
     get_tt_data_parallel_size,
     get_tt_per_lane_max_num_seqs,
     uses_tt_row_local_kv_cache,
@@ -289,6 +290,40 @@ PREFIX_HOLD_TOKENS_PER_STEP = 128
 # 210 s), the minimum 4 passes on every seed.
 GATHER_QUIET_S = 0.2
 GATHER_MAX_S = 0.5
+# A closed-loop client at concurrency 1 sends its next request a few
+# milliseconds after the last one finished: nothing else is coming, yet the
+# full quiet window cost every such request GATHER_QUIET_S of time to first
+# token (the 1-user points of the 2026-12-01 speculative serving run; targets
+# 0.3-0.7 s below 16K). A lone request on an idle mesh, after a wave of one,
+# that arrives within GATHER_SUCCESSOR_S of the mesh's last busy step waits only
+# GATHER_SINGLETON_S (additional_config tt.gather_singleton_ms). The first wave
+# and a burst after an idle gap (a new benchmark point: seconds) keep the full
+# window, so the first of a burst never goes alone.
+GATHER_SINGLETON_S = 0.02
+GATHER_SUCCESSOR_S = 1.0
+GATHER_SINGLETON_MS_KEY = "gather_singleton_ms"
+GATHER_SINGLETON_MAX_MS = 200  # the override's bound: never longer than the quiet window it shortens
+
+
+def gather_singleton_s(vllm_config: VllmConfig) -> float:
+    """The short gather window of a concurrency-1 successor (seconds): the
+    additional_config tt.gather_singleton_ms override, else GATHER_SINGLETON_S.
+    Between 0 and GATHER_SINGLETON_MAX_MS (the gather uses the shorter of it and
+    the quiet window)."""
+    value = get_tt_config(vllm_config).get(
+        GATHER_SINGLETON_MS_KEY, GATHER_SINGLETON_S * 1000
+    )
+    bad = (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not 0 <= value <= GATHER_SINGLETON_MAX_MS
+    )
+    if bad:
+        raise ValueError(
+            f"additional_config tt.{GATHER_SINGLETON_MS_KEY} must be a number of "
+            f"ms between 0 and {GATHER_SINGLETON_MAX_MS}, got {value!r}"
+        )
+    return value / 1000
 
 
 def sum_prefix_cache_stats(
@@ -460,6 +495,11 @@ class TTLaneCoordinator(SchedulerInterface):
         # waits; and whether the current gather was logged.
         self._arrived: dict[str, float] = {}
         self._gathering = False
+        # The concurrency-1 successor window (GATHER_SINGLETON_S): the last time
+        # a request ran, and whether the last prefill took exactly one request.
+        self._gather_singleton_s = gather_singleton_s(vllm_config)
+        self._last_busy: float | None = None
+        self._last_wave_singleton = False
         # When each row's KV was last prefilled or reused (a counter): a
         # request without a hit is placed on an empty row first, then on the
         # least recently used one (``_overwrite_rank``), so it does not
@@ -895,8 +935,13 @@ class TTLaneCoordinator(SchedulerInterface):
         scheduled as they come, the first arrivals take a pass (or a row split)
         of their own and the rest pay another. A partial prefill never waits (a
         decode step cannot advance it). Only requests this step could admit
-        count: not held for their row, on a lane with a free slot.
+        count: not held for their row, on a lane with a free slot. A
+        concurrency-1 successor waits GATHER_SINGLETON_S instead (see there).
         """
+        now = self._now()
+        busy = any(sched.running for sched in self.lanes)
+        if busy:
+            self._last_busy = now
         if forced_mode != TTSchedulingMode.PREFILL_ONLY:
             return forced_mode
 
@@ -917,7 +962,6 @@ class TTLaneCoordinator(SchedulerInterface):
         if any(partial(r) for sched in self.lanes for r in sched.running):
             self._gathering = False
             return forced_mode
-        now = self._now()
         # Every waiting request keeps its arrival time while it waits (a held
         # request, or one on a full lane, is timed from when it arrived once it
         # can go). Only the ones this step could admit count: not held, on a
@@ -936,9 +980,19 @@ class TTLaneCoordinator(SchedulerInterface):
                     admissible.add(req_id)
         self._arrived = {k: v for k, v in self._arrived.items() if k in waiting}
         times = [self._arrived[k] for k in admissible if k in self._arrived]
+        quiet = GATHER_QUIET_S
+        successor = (
+            self._last_wave_singleton
+            and len(admissible) == 1
+            and not busy
+            and self._last_busy is not None
+            and now - self._last_busy < GATHER_SUCCESSOR_S
+        )
+        if successor:
+            quiet = min(quiet, self._gather_singleton_s)
         if (
             times
-            and now - max(times) < GATHER_QUIET_S
+            and now - max(times) < quiet
             and now - min(times) < GATHER_MAX_S
         ):
             if not self._gathering:
@@ -947,10 +1001,12 @@ class TTLaneCoordinator(SchedulerInterface):
                     " waiting %.0f ms for more before the prefill",
                     len(times),
                     1e3 * (now - max(times)),
-                    1e3 * GATHER_QUIET_S,
+                    1e3 * quiet,
                 )
                 self._gathering = True
             return TTSchedulingMode.DECODE_ONLY
+        if admissible:
+            self._last_wave_singleton = len(admissible) == 1
         self._gathering = False
         return forced_mode
 

@@ -21,6 +21,7 @@ from vllm_tt_plugin import lane_scheduler
 from vllm_tt_plugin.lane_scheduler import (
     GATHER_MAX_S,
     GATHER_QUIET_S,
+    GATHER_SINGLETON_S,
     TTLaneCoordinator,
     TTStepPlan,
     _LaneStepState,
@@ -184,6 +185,9 @@ def _make_coordinator(lanes, *, per_lane_max=32, log_stats=False):
     coordinator._hold_since = {}
     coordinator._hold_expired = set()
     coordinator._now = lambda: 0.0
+    coordinator._gather_singleton_s = GATHER_SINGLETON_S
+    coordinator._last_busy = None
+    coordinator._last_wave_singleton = False
     coordinator._row_used = {}
     coordinator._row_tick = 0
     coordinator._split_rows = set()
@@ -1869,6 +1873,89 @@ def test_a_waiting_request_is_held_at_most_gather_max():
     t = GATHER_MAX_S
     coordinator, _, _ = _gather_coordinator([0.0, t - 0.01], clock=[t])
     assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+def _successor(arrived_at, last_busy, clock_at, last_wave_singleton=True):
+    """One request on an idle mesh: arrived at ``arrived_at``, the mesh last
+    busy at ``last_busy``, the previous prefill wave of one or not."""
+    coordinator, _, clock = _gather_coordinator([arrived_at], clock=[clock_at])
+    coordinator._last_busy = last_busy
+    coordinator._last_wave_singleton = last_wave_singleton
+    return coordinator, clock
+
+
+@uses_gather
+def test_a_concurrency_1_successor_waits_only_the_short_window():
+    """Its predecessor finished 5 ms before it came: it prefills after
+    GATHER_SINGLETON_S, not the full quiet window."""
+    coordinator, clock = _successor(arrived_at=0.0, last_busy=-0.005, clock_at=0.01)
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    clock[0] = GATHER_SINGLETON_S
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_burst_after_an_idle_gap_keeps_the_full_window():
+    """A new benchmark point's first request (the mesh idle for seconds after
+    a run of single waves) waits the full window, so the rest of its burst
+    joins it instead of it prefilling alone."""
+    coordinator, clock = _successor(arrived_at=0.0, last_busy=-5.0, clock_at=GATHER_SINGLETON_S)
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    clock[0] = GATHER_QUIET_S
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_the_first_request_keeps_the_full_window():
+    """No wave yet (and never busy): the full window, whatever came before."""
+    coordinator, _ = _successor(
+        arrived_at=0.0, last_busy=None, clock_at=GATHER_SINGLETON_S, last_wave_singleton=False
+    )
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+
+
+@uses_gather
+def test_after_a_wave_of_several_the_next_lone_request_keeps_the_full_window():
+    """A wave of two ends the single-request run: the next lone request may be
+    the first of another burst."""
+    coordinator, lane, clock = _gather_coordinator([0.0, 0.01], clock=[0.01 + GATHER_QUIET_S])
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._last_wave_singleton is False
+    lane.waiting = [SimpleNamespace(request_id="next")]
+    coordinator._arrived = {"next": 1.0}
+    coordinator._last_busy = 0.99
+    clock[0] = 1.0 + GATHER_SINGLETON_S
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+
+
+@uses_gather
+def test_a_lone_wave_makes_the_next_lone_request_a_successor():
+    coordinator, lane, clock = _gather_coordinator([0.0], clock=[GATHER_QUIET_S])
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._last_wave_singleton is True
+
+
+@uses_gather
+def test_a_running_request_marks_the_mesh_busy_even_on_a_decode_step():
+    coordinator, _, clock = _gather_coordinator([], running=1, clock=[3.0])
+    coordinator._gather(TTSchedulingMode.DECODE_ONLY)
+    assert coordinator._last_busy == 3.0
+
+
+@pytest.mark.parametrize(
+    "tt, want",
+    [({}, GATHER_SINGLETON_S), ({"gather_singleton_ms": 0}, 0.0), ({"gather_singleton_ms": 50}, 0.05)],
+)
+def test_the_successor_window_comes_from_the_tt_config(tt, want):
+    config = SimpleNamespace(additional_config={"tt": tt})
+    assert lane_scheduler.gather_singleton_s(config) == pytest.approx(want)
+
+
+@pytest.mark.parametrize("value", [-1, 201, "20", True])
+def test_a_bad_successor_window_is_refused(value):
+    config = SimpleNamespace(additional_config={"tt": {"gather_singleton_ms": value}})
+    with pytest.raises(ValueError, match="gather_singleton_ms"):
+        lane_scheduler.gather_singleton_s(config)
 
 
 @uses_gather
