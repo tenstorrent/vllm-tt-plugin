@@ -69,6 +69,9 @@ def test_builtin_architectures_resolve_to_the_tt_adapter(
     monkeypatch: pytest.MonkeyPatch, case: BuiltinCase
 ):
     """Built-in names map to the TT adapter; upstream names stay upstream's."""
+    from vllm.model_executor.models.registry import ModelRegistry
+
+    monkeypatch.setattr(ModelRegistry, "models", dict(ModelRegistry.models))
     monkeypatch.delenv("TT_MODEL_CLASS_OVERRIDES", raising=False)
     monkeypatch.delenv("TT_VLLM_BUILTIN_MODELS", raising=False)
 
