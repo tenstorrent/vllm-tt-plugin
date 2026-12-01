@@ -5,21 +5,21 @@ asynchronous scheduling still enabled.
 
 Every other test in this directory calls ``TTPlatform.check_and_update_config``
 directly, against a ``SimpleNamespace`` config. That cannot answer the question
-this file exists for, because the decision under test is not the plugin's: vLLM
-resolves asynchronous scheduling against the speculative method name inside
-``VllmConfig.__post_init__``, and it does so before calling the platform hook.
-An explicitly requested ``--async-scheduling`` raises for any method outside
-EAGLE/MTP/draft_model/NGram GPU/DSpark; the automatic selection rewrites the
-setting to ``False`` for the same set. ``custom_class`` is the only name
-upstream accepts for a proposer it does not own, and it is therefore the name
-the plugin's model-owned drafter has to use.
+this file exists for, because the first decision is not the plugin's: vLLM
+resolves asynchronous scheduling inside ``VllmConfig.__post_init__``, before it
+calls the platform hook. Under vLLM's V1 model runner that resolution refuses
+an explicit ``--async-scheduling`` for any speculative method outside
+EAGLE/MTP/draft_model/NGram GPU/DSpark/DFlash, which includes
+``custom_class``, the method the plugin's model-owned drafter uses. Under the
+V2 model runner, which ``TTPlatform.pre_register_and_update`` pins before a
+launch builds its ``VllmConfig``, the resolution does not check the method, and
+the plugin's own admission decides by capability.
 
-``_install_tt_async_spec_method_patch`` rebinds the one module-level name both
-predicates read, so those two conditions admit the TT model-owned drafter and
-nothing else changes. These tests build real ``ModelConfig``, ``CacheConfig``,
-``SchedulerConfig``, ``SpeculativeConfig`` and ``VllmConfig`` objects so that
-the gate, the patch and the TT hook all run for real, and they assert the
-setting that survives rather than the call that was made.
+These tests build real ``ModelConfig``, ``CacheConfig``, ``SchedulerConfig``,
+``SpeculativeConfig`` and ``VllmConfig`` objects so that upstream's resolution
+and the TT hook both run for real, and they assert the setting that survives
+rather than the call that was made. The root ``conftest.py`` pins the V2 model
+runner for every test, as a launch does.
 
 The model is a registered architecture rather than a monkeypatched resolver,
 again because the resolution has to be the real one: ``ModelConfig`` reads the
@@ -31,7 +31,6 @@ needs.
 from __future__ import annotations
 
 import json
-from typing import get_args
 
 import pytest
 
@@ -40,10 +39,6 @@ import vllm  # noqa: F401
 
 from tests.spec.fake_spec_model import FakeSpecModel
 from vllm_tt_plugin.config import get_tt_spec_plan
-from vllm_tt_plugin.platform import (
-    _install_tt_async_spec_method_patch,
-    _uninstall_tt_async_spec_method_patch,
-)
 from vllm_tt_plugin.spec_admission import (
     MODEL_OWNED_DRAFT_METHOD,
     MODEL_OWNED_DRAFT_SENTINEL,
@@ -121,18 +116,6 @@ def registered_architecture():
     if ARCHITECTURE not in ModelRegistry.get_supported_archs():
         ModelRegistry.register_model(ARCHITECTURE, REGISTERED_TARGET)
     yield
-
-
-@pytest.fixture(autouse=True)
-def unpatched_gate():
-    """Each test installs the patch itself, so the default is upstream's gate.
-
-    Restored afterwards as well: the patch is process-wide, and a test that
-    left it installed would make the next one pass for the wrong reason.
-    """
-    _uninstall_tt_async_spec_method_patch()
-    yield
-    _uninstall_tt_async_spec_method_patch()
 
 
 @pytest.fixture
@@ -243,15 +226,21 @@ def _build_config(
     )
 
 
-# region The gate this patch exists for
+# region Why the V2 pin matters
 
 
-def test_the_unpatched_gate_refuses_an_explicitly_async_speculating_launch(checkpoint):
-    """Upstream's refusal, reproduced, so the tests below prove causation.
+def test_the_v1_model_runner_refuses_an_explicitly_async_speculating_launch(
+    checkpoint, monkeypatch
+):
+    """Upstream's V1-only refusal, reproduced, so the tests below show that the
+    V2 model runner is what admits the model-owned drafter.
 
-    Without this, every assertion that follows could be passing because the
-    gate never objected in the first place.
+    vLLM resolves asynchronous scheduling before it calls
+    ``TTPlatform.check_and_update_config``, so this refusal comes before the
+    plugin's own refusal of a V1 launch.
     """
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+
     with pytest.raises(Exception) as excinfo:
         _build_config(checkpoint, async_scheduling=True)
 
@@ -260,19 +249,12 @@ def test_the_unpatched_gate_refuses_an_explicitly_async_speculating_launch(check
     )
 
 
-def test_the_unpatched_gate_disables_async_for_the_automatic_selection(checkpoint):
-    """The quieter half: no refusal, and asynchronous scheduling turned off."""
-    config = _build_config(checkpoint, async_scheduling=None)
-
-    assert config.scheduler_config.async_scheduling is False
-
-
-# endregion The gate this patch exists for
+# endregion Why the V2 pin matters
 
 # region The supported launch
 
 
-def test_the_patched_launch_keeps_explicit_async_and_publishes_its_plan(checkpoint):
+def test_the_launch_keeps_explicit_async_and_publishes_its_plan(checkpoint):
     """The whole point: the setting survives and the TT worker gets a plan.
 
     Three things are asserted together because any one of them alone would be
@@ -280,8 +262,6 @@ def test_the_patched_launch_keeps_explicit_async_and_publishes_its_plan(checkpoi
     scheduling still on, the speculative plan resolved and published for the
     runner to read, and the TT scheduler in place.
     """
-    _install_tt_async_spec_method_patch()
-
     config = _build_config(checkpoint, async_scheduling=True)
 
     assert config.scheduler_config.async_scheduling is True
@@ -293,10 +273,8 @@ def test_the_patched_launch_keeps_explicit_async_and_publishes_its_plan(checkpoi
     )
 
 
-def test_the_patched_launch_keeps_async_through_the_automatic_selection(checkpoint):
+def test_the_launch_keeps_async_through_the_automatic_selection(checkpoint):
     """An operator who says nothing about async gets it, as upstream intends."""
-    _install_tt_async_spec_method_patch()
-
     config = _build_config(checkpoint, async_scheduling=None)
 
     assert config.scheduler_config.async_scheduling is True
@@ -306,12 +284,10 @@ def test_the_patched_launch_keeps_async_through_the_automatic_selection(checkpoi
 def test_the_method_and_the_sentinel_survive_construction(checkpoint):
     """Neither is rewritten on the way through.
 
-    The patch admits the name; it must not change it. A launch whose method
-    came out as something else would be driving a different proposer, and the
-    sentinel is what says nothing is meant to be imported from that path.
+    A launch whose method came out as something else would be driving a
+    different proposer, and the sentinel is what says nothing is meant to be
+    imported from that path.
     """
-    _install_tt_async_spec_method_patch()
-
     config = _build_config(checkpoint, async_scheduling=True)
 
     assert config.speculative_config.method == MODEL_OWNED_DRAFT_METHOD
@@ -319,9 +295,7 @@ def test_the_method_and_the_sentinel_survive_construction(checkpoint):
 
 
 def test_explicitly_disabled_async_stays_disabled(checkpoint):
-    """``--no-async-scheduling`` is the operator's, and the patch leaves it."""
-    _install_tt_async_spec_method_patch()
-
+    """``--no-async-scheduling`` is the operator's, and the plugin leaves it."""
     config = _build_config(checkpoint, async_scheduling=False)
 
     assert config.scheduler_config.async_scheduling is False
@@ -330,17 +304,16 @@ def test_explicitly_disabled_async_stays_disabled(checkpoint):
 
 # endregion The supported launch
 
-# region What the patch must not admit
+# region What the plugin refuses
 
 
 def test_a_model_not_declaring_the_speculative_async_path_is_refused(checkpoint):
-    """Past upstream's gate, and into the plugin's own refusal.
+    """Past upstream's resolution, and into the plugin's own refusal.
 
-    This is the division of labour the patch creates: upstream stops deciding
-    which TT model may serve the pairing, and the plugin decides it by
-    capability, with a message naming the missing declaration.
+    Under the V2 model runner upstream does not decide which TT model may
+    serve the pairing, and the plugin decides it by capability, with a message
+    naming the missing declaration.
     """
-    _install_tt_async_spec_method_patch()
     checkpoint = _register(
         checkpoint, "TTAsyncAdmissionNoSpecAsync", "NoAsyncSpecDecodeModel"
     )
@@ -362,7 +335,6 @@ def test_a_model_not_declaring_the_ordinary_async_path_decodes_synchronously(
     speculates, and the speculative plan is still resolved: the launch serves,
     synchronously.
     """
-    _install_tt_async_spec_method_patch()
     checkpoint = _register(
         checkpoint, "TTAsyncAdmissionNoAsyncDecode", "NoAsyncDecodeModel"
     )
@@ -376,12 +348,10 @@ def test_a_model_not_declaring_the_ordinary_async_path_decodes_synchronously(
 def test_a_launch_with_a_foreign_proposer_path_is_still_refused(checkpoint):
     """The sentinel is what identifies the TT model-owned drafter.
 
-    The rebind cannot tell one ``custom_class`` launch from another, and does
+    Upstream cannot tell one ``custom_class`` launch from another, and does
     not have to: a launch naming any other proposer path reaches the plugin's
     admission and is refused there, by name.
     """
-    _install_tt_async_spec_method_patch()
-
     with pytest.raises(Exception) as excinfo:
         _build_config(
             checkpoint,
@@ -393,133 +363,4 @@ def test_a_launch_with_a_foreign_proposer_path_is_still_refused(checkpoint):
     assert MODEL_OWNED_DRAFT_SENTINEL in message
 
 
-def test_an_unrelated_speculative_method_keeps_upstream_behaviour(checkpoint):
-    """The patch widens one name by one value, and that value only.
-
-    ``ngram`` is a host proposer upstream also excludes from asynchronous
-    scheduling, and it must still be excluded: a patch that widened the gate
-    generally would show up here.
-    """
-    _install_tt_async_spec_method_patch()
-
-    with pytest.raises(Exception) as excinfo:
-        _build_config(
-            checkpoint,
-            async_scheduling=True,
-            method="ngram",
-            model=None,
-            prompt_lookup_max=4,
-        )
-
-    assert "Async scheduling is not supported by the V1 model runner" in str(
-        excinfo.value
-    )
-
-
-def test_the_padded_drafter_refusal_still_applies(checkpoint):
-    """Upstream's other async-and-speculation condition is untouched."""
-    _install_tt_async_spec_method_patch()
-
-    with pytest.raises(Exception) as excinfo:
-        _build_config(
-            checkpoint,
-            async_scheduling=True,
-            disable_padded_drafter_batch=True,
-        )
-
-    assert "disable_padded_drafter_batch" in str(excinfo.value)
-
-
-# endregion What the patch must not admit
-
-# region The patch itself
-
-
-def test_installing_twice_changes_nothing(checkpoint):
-    """Called from two hooks and on every re-entry into configuration."""
-    import vllm.config.vllm as vllm_config_module
-
-    _install_tt_async_spec_method_patch()
-    once = get_args(vllm_config_module.EagleModelTypes)
-    _install_tt_async_spec_method_patch()
-
-    assert get_args(vllm_config_module.EagleModelTypes) == once
-    assert once.count(MODEL_OWNED_DRAFT_METHOD) == 1
-
-
-def test_the_patch_widens_the_gate_and_nothing_else():
-    """One value added, in one module, and the original kept for restoration."""
-    import vllm.config.speculative as upstream
-    import vllm.config.vllm as vllm_config_module
-
-    before = get_args(vllm_config_module.EagleModelTypes)
-    _install_tt_async_spec_method_patch()
-    after = get_args(vllm_config_module.EagleModelTypes)
-
-    assert set(after) - set(before) == {MODEL_OWNED_DRAFT_METHOD}
-    # The type every other consumer imports is untouched: they bind it in their
-    # own namespaces, which is why rebinding one module's name is enough.
-    assert MODEL_OWNED_DRAFT_METHOD not in get_args(upstream.EagleModelTypes)
-
-    _uninstall_tt_async_spec_method_patch()
-    assert get_args(vllm_config_module.EagleModelTypes) == before
-
-
-@pytest.fixture
-def restructured_gate(monkeypatch):
-    """An upstream gate that no longer matches the shape the patch acts through.
-
-    Returns the warnings the TT hook emits, recorded directly: the TT logger
-    does not propagate to caplog, and ``warning_once`` would deduplicate across
-    tests.
-    """
-    from vllm_tt_plugin import platform as platform_module
-
-    monkeypatch.setattr(platform_module, "_ASYNC_SPEC_GATE_COMPARISONS", 99)
-    warnings = []
-    monkeypatch.setattr(
-        platform_module.logger,
-        "warning_once",
-        lambda message, *args, **kwargs: warnings.append(message),
-    )
-    return warnings
-
-
-def test_a_restructured_upstream_gate_is_left_unpatched(restructured_gate):
-    """The rebind would change nothing on such a gate, so it is not applied.
-
-    Installation runs in every TT process, so it must not raise either.
-    """
-    import vllm.config.vllm as vllm_config_module
-
-    _install_tt_async_spec_method_patch()
-
-    assert MODEL_OWNED_DRAFT_METHOD not in get_args(vllm_config_module.EagleModelTypes)
-
-
-def test_a_launch_without_speculation_starts_on_a_restructured_gate(
-    checkpoint, restructured_gate
-):
-    """A vLLM that restructured the gate must not stop ordinary serving."""
-    _install_tt_async_spec_method_patch()
-
-    config = _build_config(checkpoint, async_scheduling=None, speculative=False)
-
-    assert config.speculative_config is None
-    assert restructured_gate == []
-
-
-def test_a_model_owned_drafter_on_a_restructured_gate_serves_synchronously(
-    checkpoint, restructured_gate
-):
-    """Upstream disables async for the unpatched method; the TT hook says why."""
-    _install_tt_async_spec_method_patch()
-
-    config = _build_config(checkpoint, async_scheduling=None)
-
-    assert config.scheduler_config.async_scheduling is False
-    assert get_tt_spec_plan(config) is not None
-    assert len(restructured_gate) == 1
-
-
-# endregion The patch itself
+# endregion What the plugin refuses

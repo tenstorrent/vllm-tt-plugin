@@ -4,11 +4,11 @@
 
 ``reset_prefix_cache(reset_running_requests=True)`` preempts every running
 request and resumes it in the same step, from position 0 on newly allocated
-blocks. vLLM sends such a request as a cached request in ``resumed_req_ids``
-with its whole new block list. The test drives a real ``TTScheduler`` with its
-``KVCacheManager`` and a real ``TTModelRunner`` over an attention-only model,
-and compares each step's page-table row with the scheduler's own blocks for
-the request.
+blocks. Under vLLM's V2 model runner, vLLM sends such a request in
+``scheduled_new_reqs`` with its whole new block list. The test drives a real
+``TTScheduler`` with its ``KVCacheManager`` and a real ``TTModelRunner`` over
+an attention-only model, and compares each step's page-table row with the
+scheduler's own blocks for the request.
 """
 
 from __future__ import annotations
@@ -148,6 +148,8 @@ class _Harness:
         self.runner.initialize_kv_cache(kv_cache_config)
         self.num_steps = 0
         self.resumed: set[str] = set()
+        # Every request id an earlier step scheduled.
+        self.scheduled_before: set[str] = set()
 
     def add(self, req_id: str, prompt_len: int, max_tokens: int) -> None:
         init_none_hash(sha256)
@@ -165,7 +167,12 @@ class _Harness:
 
     def step(self) -> bool:
         out = self.scheduler.schedule()
-        self.resumed |= out.scheduled_cached_reqs.resumed_req_ids
+        self.resumed |= {
+            new.req_id
+            for new in out.scheduled_new_reqs
+            if new.req_id in self.scheduled_before
+        }
+        self.scheduled_before |= set(out.num_scheduled_tokens)
         model_input = self.runner.build_model_input(out, None)
         if model_input is None:
             return bool(self.scheduler.requests)
