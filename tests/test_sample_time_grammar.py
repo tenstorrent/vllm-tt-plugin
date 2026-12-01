@@ -23,7 +23,6 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import GrammarOutput
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 from vllm_tt_plugin.async_decode import (
     AsyncTTModelRunnerOutput,
@@ -32,6 +31,7 @@ from vllm_tt_plugin.async_decode import (
 )
 from vllm_tt_plugin.model_input import TTModelInput
 from vllm_tt_plugin.model_runner import TTModelRunner, _SyncForward
+from vllm_tt_plugin.request_state import CachedRequestState
 
 VOCAB_WORDS = 2  # int32 words per grammar bitmask row
 
