@@ -38,7 +38,8 @@ TTFT 11.0 s against 5.4 s plain.
 
 ``min_batch`` free slots normally end a hold. A drained wave with
 fewer than ``min_batch`` admissible successors gets a final bounded gather
-(REFILL_GATHER_S): its last successors may still be travelling from the
+(``gather_s``, additional_config tt.spec_refill_gather_ms, default
+DEFAULT_GATHER_MS): its last successors may still be travelling from the
 closed-loop client. The gather ends immediately when the batch is ready,
 or at its timeout. It does not extend a fresh burst's ordinary gather.
 
@@ -64,6 +65,7 @@ logger = init_tt_logger(__name__)
 MIN_BATCH_KEY = "spec_refill_min_batch"
 MAX_WAIT_MS_KEY = "spec_refill_max_wait_ms"
 DRAIN_TOKENS_KEY = "spec_refill_drain_tokens"
+GATHER_MS_KEY = "spec_refill_gather_ms"
 # The settle after the drain: how long a hold episode may wait for min_batch
 # free slots once no near-done request decodes. Speculative requests started
 # together finish within ~2.5 s of one another at OSL 128 (34-58 steps for 127
@@ -87,8 +89,21 @@ DEFAULT_DRAIN_TOKENS = 128
 
 # A closed-loop client's last successors arrive only after the last
 # predecessors finish. Give them a short window after a drained wave,
-# independent of how long its earlier arrivals have already waited.
-REFILL_GATHER_S = 0.2
+# independent of how long its earlier arrivals have already waited. On the
+# Galaxy (1M, c=32, k=3, 2026-12-01) 200 ms filled every refill at ISL 1K and
+# 8K but none at 64K (passes of 19-28 requests), where successors arrive
+# further apart: a longer window there trades the waiting requests' TTFT
+# against fewer prefill passes (not measured yet). 0 turns the gather off.
+DEFAULT_GATHER_MS = 200
+
+
+def _validated_ms(key: str, value) -> float:
+    bad = not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0
+    if bad:
+        raise ValueError(
+            f"additional_config tt.{key} must be a number >= 0, got {value!r}"
+        )
+    return value
 
 
 def _validated_int(key: str, value, minimum: int) -> int:
@@ -108,6 +123,7 @@ class RefillPolicy:
     min_batch: int
     max_wait_s: float
     drain_tokens: int = DEFAULT_DRAIN_TOKENS
+    gather_s: float = DEFAULT_GATHER_MS / 1000.0
     clock: Callable[[], float] = time.monotonic
     _held_since: float | None = field(default=None, init=False)
     _draining: frozenset[str] = field(default=frozenset(), init=False)
@@ -128,8 +144,10 @@ class RefillPolicy:
         not been measured (it trades the waiting requests' TTFT against fewer
         decode stalls). The defaults can be overridden with additional_config
         {"tt": {"spec_refill_min_batch": N, "spec_refill_max_wait_ms": M,
-        "spec_refill_drain_tokens": T}}; min_batch 1 turns the policy off,
-        drain_tokens 0 turns the drain off (min_batch / max wait only)."""
+        "spec_refill_drain_tokens": T, "spec_refill_gather_ms": G}}; min_batch 1
+        turns the policy off, drain_tokens 0 turns the drain off (min_batch /
+        max wait only), gather_ms 0 turns the final gather after a drained
+        wave off."""
         tt_config = get_tt_config(vllm_config)
         spec_on = model_owned_spec_tokens(vllm_config) > 0
         min_batch = _validated_int(
@@ -142,31 +160,29 @@ class RefillPolicy:
             tt_config.get(DRAIN_TOKENS_KEY, DEFAULT_DRAIN_TOKENS),
             minimum=0,
         )
-        max_wait_ms = tt_config.get(MAX_WAIT_MS_KEY, DEFAULT_MAX_WAIT_MS)
-        bad_max_wait = (
-            not isinstance(max_wait_ms, (int, float))
-            or isinstance(max_wait_ms, bool)
-            or max_wait_ms < 0
+        max_wait_ms = _validated_ms(
+            MAX_WAIT_MS_KEY, tt_config.get(MAX_WAIT_MS_KEY, DEFAULT_MAX_WAIT_MS)
         )
-        if bad_max_wait:
-            raise ValueError(
-                f"additional_config tt.{MAX_WAIT_MS_KEY} must be a number >= 0, "
-                f"got {max_wait_ms!r}"
-            )
+        gather_ms = _validated_ms(
+            GATHER_MS_KEY, tt_config.get(GATHER_MS_KEY, DEFAULT_GATHER_MS)
+        )
         if min_batch <= 1:
             return None
         min_batch = min(min_batch, total_slots)
         logger.info(
             "Batched refills: a prefill waits while requests within %d tokens "
-            "of done drain, then until %d slots are free, at most %d ms",
+            "of done drain, then until %d slots are free, at most %d ms; a "
+            "drained wave waits up to %d ms for its last successors",
             drain_tokens,
             min_batch,
             max_wait_ms,
+            gather_ms,
         )
         return cls(
             min_batch=min_batch,
             max_wait_s=max_wait_ms / 1000.0,
             drain_tokens=drain_tokens,
+            gather_s=gather_ms / 1000.0,
         )
 
     @property
@@ -178,12 +194,16 @@ class RefillPolicy:
         """Discard an episode when there is no prefill left to hold."""
         self._end_episode("no prefill intent")
 
-    def _end_episode(self, reason: str = "released") -> bool:
+    def _end_episode(self, reason: str = "released", refill: int | None = None) -> bool:
+        """End a hold episode (no-op without one) -> False (do not hold).
+        refill: the slots the released prefill fills (logged)."""
         if self._held_since is not None:
+            refilled = "" if refill is None else f", refilling {refill} slot(s)"
             logger.debug(
-                "Refill hold ended: %s, held %.0f ms",
+                "Refill hold ended: %s, held %.0f ms%s",
                 reason,
                 1e3 * (self.clock() - self._held_since),
+                refilled,
             )
         self._held_since = None
         self._draining = frozenset()
@@ -209,7 +229,7 @@ class RefillPolicy:
 
         if free >= self.min_batch:
             if admissible >= self.min_batch:
-                return self._end_episode("batch ready")
+                return self._end_episode("batch ready", min(admissible, free))
 
             # Only a previously held drain gets a final gather. A fresh
             # burst on an idle mesh keeps the ordinary gather policy.
@@ -225,13 +245,13 @@ class RefillPolicy:
                         "Refill gather: %d/%d successors ready, waiting %.0f ms",
                         admissible,
                         self.min_batch,
-                        1e3 * REFILL_GATHER_S,
+                        1e3 * self.gather_s,
                     )
-                if now - self._gather_since < REFILL_GATHER_S:
+                if now - self._gather_since < self.gather_s:
                     return True
-                return self._end_episode("refill gather timeout")
+                return self._end_episode("refill gather timeout", min(admissible, free))
 
-            return self._end_episode("enough free slots")
+            return self._end_episode("enough free slots", min(admissible, free))
 
         if not remaining:
             return self._end_episode("nothing decoding")

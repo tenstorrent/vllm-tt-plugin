@@ -9,6 +9,7 @@ import pytest
 from tests.test_lane_scheduler import FAKE_MAX_TOKENS, FakeLane, _make_coordinator
 from vllm_tt_plugin.refill_policy import (
     DEFAULT_DRAIN_TOKENS,
+    DEFAULT_GATHER_MS,
     DEFAULT_MAX_WAIT_MS,
     RefillPolicy,
 )
@@ -24,12 +25,18 @@ class Clock:
         return self.now
 
 
-def _policy(min_batch=8, max_wait_s=2.0, drain_tokens=DEFAULT_DRAIN_TOKENS):
+def _policy(
+    min_batch=8,
+    max_wait_s=2.0,
+    drain_tokens=DEFAULT_DRAIN_TOKENS,
+    gather_s=DEFAULT_GATHER_MS / 1000.0,
+):
     clock = Clock()
     policy = RefillPolicy(
         min_batch=min_batch,
         max_wait_s=max_wait_s,
         drain_tokens=drain_tokens,
+        gather_s=gather_s,
         clock=clock,
     )
     return policy, clock
@@ -104,6 +111,19 @@ def test_config_overrides_and_min_batch_one_turns_it_off():
     assert (plain.min_batch, plain.drain_tokens) == (4, DEFAULT_DRAIN_TOKENS)
 
 
+def test_gather_window_default_and_override():
+    default = RefillPolicy.from_config(_vllm_config(), total_slots=32)
+    assert default.gather_s == DEFAULT_GATHER_MS / 1000.0 == 0.2
+    longer = RefillPolicy.from_config(
+        _vllm_config(tt={"spec_refill_gather_ms": 750}), total_slots=32
+    )
+    assert longer.gather_s == 0.75
+    off = RefillPolicy.from_config(
+        _vllm_config(tt={"spec_refill_gather_ms": 0}), total_slots=32
+    )
+    assert off.gather_s == 0
+
+
 def test_drain_tokens_override():
     policy = RefillPolicy.from_config(
         _vllm_config(tt={"spec_refill_drain_tokens": 512}), total_slots=32
@@ -132,6 +152,9 @@ def test_min_batch_is_capped_at_the_slots():
         {"spec_refill_drain_tokens": 1.5},
         {"spec_refill_drain_tokens": "128"},
         {"spec_refill_drain_tokens": False},
+        {"spec_refill_gather_ms": -1},
+        {"spec_refill_gather_ms": "200"},
+        {"spec_refill_gather_ms": True},
     ],
 )
 def test_bad_config_raises(tt):
@@ -340,9 +363,9 @@ def test_coordinator_an_inflight_prefill_is_no_partial_prefill():
     # is_prefill_chunk (async scheduling), and one request waits. The in-flight
     # prefill needs no prefill step: the hold stands, and it counts as a fresh
     # decode (never near done).
-    lanes = [FakeLane(running=2, waiting=1, remaining=[20, 30], inflight_prefills=1)] + [
-        FakeLane(running=4, remaining=[50] * 4) for _ in range(7)
-    ]
+    lanes = [
+        FakeLane(running=2, waiting=1, remaining=[20, 30], inflight_prefills=1)
+    ] + [FakeLane(running=4, remaining=[50] * 4) for _ in range(7)]
     coordinator = _make_coordinator(lanes, per_lane_max=4)
     seen = []
 
@@ -354,9 +377,11 @@ def test_coordinator_an_inflight_prefill_is_no_partial_prefill():
     coordinator._refill = Spy()
     coordinator._negotiate_forced_mode()
     inflight = lanes[0].running[2]
-    (free, admissible, remaining, continuation), = seen
+    ((free, admissible, remaining, continuation),) = seen
     assert not continuation, "an in-flight prefill is not a partial prefill"
-    assert remaining[inflight.request_id] == FAKE_MAX_TOKENS, "it counts as a fresh decode"
+    assert remaining[inflight.request_id] == FAKE_MAX_TOKENS, (
+        "it counts as a fresh decode"
+    )
     coordinator._refill, _ = _policy(min_batch=32, max_wait_s=2.0)
     assert coordinator._negotiate_forced_mode() == TTSchedulingMode.DECODE_ONLY
 
@@ -367,7 +392,9 @@ def test_coordinator_a_half_scheduled_prompt_is_a_partial_prefill():
     ]
     coordinator = _make_coordinator(lanes, per_lane_max=4)
     coordinator._refill, _ = _policy(min_batch=32, max_wait_s=2.0)
-    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.PREFILL_ONLY, "its next chunk goes on"
+    assert coordinator._negotiate_forced_mode() == TTSchedulingMode.PREFILL_ONLY, (
+        "its next chunk goes on"
+    )
 
 
 def test_coordinator_refills_beside_a_long_request():
@@ -606,3 +633,35 @@ def test_coordinator_discards_an_abandoned_refill_episode():
     coordinator.lanes[0] = FakeLane(running=0, waiting=1)
 
     assert coordinator._negotiate_forced_mode() == TTSchedulingMode.PREFILL_ONLY
+
+
+def test_final_refill_gather_follows_the_configured_window():
+    """spec_refill_gather_ms sets the final gather's window; 0 releases a drained
+    wave's partial batch at once."""
+    policy, clock = _policy(min_batch=32, gather_s=0.5)
+    assert policy.hold(1, 1, _live(*[40] * 31), False)
+    clock.now += 3.0
+    assert policy.hold(32, 30, {}, False)
+    clock.now += 0.4
+    assert policy.hold(32, 30, {}, False), "still inside the 500 ms window"
+    clock.now += 0.11
+    assert not policy.hold(32, 30, {}, False)
+
+    off, clock = _policy(min_batch=32, gather_s=0.0)
+    assert off.hold(1, 1, _live(*[40] * 31), False)
+    clock.now += 3.0
+    assert not off.hold(32, 30, {}, False), "no gather: the partial batch goes now"
+
+
+def test_a_released_hold_logs_the_slots_it_refills(monkeypatch):
+    from vllm_tt_plugin import refill_policy
+
+    lines = []
+    monkeypatch.setattr(
+        refill_policy.logger, "debug", lambda msg, *args: lines.append(msg % args)
+    )
+    policy, clock = _policy(min_batch=32)
+    assert policy.hold(1, 1, _live(*[40] * 31), False)
+    clock.now += 3.0
+    assert not policy.hold(32, 32, {}, False)
+    assert any("batch ready" in s and "refilling 32 slot(s)" in s for s in lines)
