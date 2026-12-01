@@ -25,9 +25,9 @@ expected behavior, and evidence needed to reproduce or assess it. Include releva
 versions and runtime configuration. Add appropriate labels, plus assignees,
 project information, and priority when applicable.
 
-**Open the corresponding issue before submitting a pull request to `main`.**
-The issue describes the problem or proposal; the pull request describes its
-implementation and validation.
+**Open or link the corresponding issue before submitting a pull request to `main`.**
+An existing tracking issue qualifies. The issue describes the problem or
+proposal; the pull request describes its implementation and validation.
 
 ## Prepare the Change
 

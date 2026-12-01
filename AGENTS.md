@@ -47,6 +47,20 @@ The upstream [host-test recipe](https://github.com/tenstorrent/skills/blob/fb21b
 references `ci/host-stubs`; use this repository's `tests/host-stubs` path and
 the command in section 3.
 
+## Before committing
+
+Check each item. The linked section holds the rule.
+
+- [ ] `pre-commit run` passes ([section 4](#4-linting-formatting-and-pre-commit)).
+- [ ] Relevant host tests pass, and the command is recorded ([section 3](#3-environment-and-installation)).
+- [ ] Bug fixes and new behavior have tests written first ([test design](#test-design-and-review-evidence)).
+- [ ] New and changed code has types and numpydoc docstrings ([docstrings](#types-docstrings-and-examples)).
+- [ ] New runtime invariants raise with the offending values, not `assert` ([hard rules](#2-hard-rules)).
+- [ ] No new capability, environment variable, or config option without approval ([authorization](#model-capabilities-and-plugin-configuration-require-human-authorization)).
+- [ ] Test fixtures restore new `TTPlatform` attributes and patches ([section 8](#8-state-and-fixture-isolation)).
+- [ ] Affected docstrings and reference docs change with the code ([before making a change](#before-making-a-change)).
+- [ ] Only intended files are staged, and trailers are accurate ([section 10](#10-ai-assisted-contributions)).
+
 ## 1. What this repository is
 
 `vllm-tt-plugin` integrates Tenstorrent hardware into vLLM through vLLM's
@@ -434,10 +448,13 @@ changed.
   values callers actually pass. Avoid `Any` or unstructured containers when
   the contract is known; do not introduce a runtime wrapper merely to add types.
 - Document every module, class, function or method, and nontrivial variable, including
-  internal ones. Each docstring should begin with a one-liner and followed by optional
-  details (see the table below). Use [**numpydoc**](https://numpydoc.readthedocs.io/en/latest/format.html): a concise purpose followed by the
-  applicable sections below. Omit empty sections and information already clear from the
-  signature.
+  internal ones. Each docstring should begin with a one-liner followed by optional
+  details (see the table below). Use
+  [**numpydoc**](https://numpydoc.readthedocs.io/en/latest/format.html): a
+  concise purpose followed by the applicable sections below. Keep docstrings
+  concise but informative: they carry the contract and the non-obvious
+  reasoning, so the code needs few inline comments. Add a section only when it
+  states something the signature and the one-liner do not.
 
   | Section | Required content when applicable |
   |---|---|
@@ -475,15 +492,20 @@ changed.
   at the appropriate level with enough context to act. Make the logs concise,
   readable, traceable, and searchable. Avoid duplicate reports, routine per-step
   noise, and expensive formatting when logging is disabled.
+- Code that runs more than once per process, such as plugin entry points and
+  platform hooks, logs only what changed. Test it by calling it twice.
 
 ### Test design and review evidence
 
-- **Strictly follow test-driven-development best practices.** Do not invent
-  post-hoc tests addressing only symptoms to fool yourself and others that your
-  implementation is correct.
+- **Write tests first for bug fixes and new behavior.** Each test must fail
+  before the change and pass after it. Do not invent post-hoc tests addressing
+  only symptoms. Refactors follow the retained-coverage rule below.
 - Place new or reorganized module unit tests in `tests/unit/test_<module>.py`.
-  Tests of collaborating plugin components belong in `tests/integration/`,
-  including hardware-free integration tests; device tests belong in `tests/tt/`.
+  A unit test exercises one plugin module and reads or mutates no
+  process-global vLLM, Transformers, or `TTPlatform` state. Tests that touch
+  such state, such as registries, the platform, or entry points, or that
+  combine plugin components belong in `tests/integration/`, including
+  hardware-free integration tests; device tests belong in `tests/tt/`.
   Keep unaffected legacy tests in place. See the [testing map](tests/README.md)
   for commands and fixture boundaries.
 - Test behavior and the mechanism that guarantees it. Private helpers may be
@@ -504,6 +526,8 @@ changed.
   Verify isolation both when running unit tests alone and through normal host
   collection. Keep engine-reset fixtures scoped to the integration tests that
   need them; see the [unit fixture override](tests/unit/conftest.py).
+- Make fakes and stubs cover every attribute the code under test reads. Prefer
+  copies of real objects, such as vLLM registries, over partial stand-ins.
 - A bug fix needs a regression test that exercises the failed mechanism and
   fails on the old code, or an explanation of how existing coverage already
   exercises it. A behavior-preserving refactor may use retained coverage;
@@ -589,6 +613,10 @@ coordinate on the existing pull request. Posting comments requires authorization
 - A human submitter must understand and defend the change end to end. Pure
   agent-authored pull requests are not acceptable.
 - The submitter reviews every changed line and runs the relevant tests.
+- Edit source as reviewable hunks. Use scripted search-and-replace only for
+  simple, repeated edits such as renames.
+- Before committing, check `git status` for changes you did not make, and ask
+  the human whether to include them. Stage files by path, not with `git add -A`.
 - State in the pull request body that AI assistance was used, and record the
   test commands and their results.
 - Add accurate attribution trailers to commits. Use the actual assistant and
