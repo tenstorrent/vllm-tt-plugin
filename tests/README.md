@@ -18,9 +18,6 @@ model-output parsers use this layout; existing tests at the root and under
 | [tt/test_logprobs.py](tt/test_logprobs.py) | Logprobs returned by a live server on TT hardware |
 | [tt/test_systemone.py](tt/test_systemone.py) | `/v1/systemone` structured decisions on a live server; skips on models vLLM does not serve it for |
 
-Engineering and test-design rules live in
-[AGENTS.md](../AGENTS.md#test-design-and-review-evidence).
-
 ## Host-only setup
 
 The host suite needs no Tenstorrent hardware. [host-stubs/ttnn](host-stubs/ttnn)
@@ -166,8 +163,7 @@ replace earlier raw-input scores or qualify an untested runtime revision.
 
 ## Fixture boundaries
 
-The [fixture rules](../AGENTS.md#8-state-and-fixture-isolation) say what each
-change must update. The mechanics:
+How the shared fixtures isolate state:
 
 - The autouse `reset_tt_platform_class_state` fixture in [conftest.py](conftest.py)
   restores the `TTPlatform` class attributes named in
