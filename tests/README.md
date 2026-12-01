@@ -11,7 +11,7 @@ model-output parsers use this layout; existing tests at the root and under
 | [unit/parsers/test_kolibri1.py](unit/parsers/test_kolibri1.py) | Kolibri thinking switches, reasoning/content extraction, streaming, and input ownership |
 | [unit/test_model_registry.py](unit/test_model_registry.py) | `TT_MODEL_CLASS_OVERRIDES` parsing and malformed-entry errors |
 | [integration/test_parser_registration.py](integration/test_parser_registration.py) | General entry point and vLLM registries: lazy resolution, aliases, repeated setup, and existing-name precedence |
-| [integration/test_model_registration.py](integration/test_model_registration.py) | Built-in TT architectures, override precedence, and the Kolibri-1 config type against the vLLM and Transformers registries |
+| [integration/test_model_registration.py](integration/test_model_registration.py) | Built-in TT architectures, deprecated `TT_*_TEXT_VER` selectors, override precedence, `EXTRA_MODELS_DIR` bundles, the Kolibri-1 config type, and `tt.register_test_models` validation against the vLLM and Transformers registries |
 | [integration/test_decode_logprobs.py](integration/test_decode_logprobs.py) | Decode controller and runner cooperating on host logprob payloads |
 | [integration/test_logprob_token_ids.py](integration/test_logprob_token_ids.py) | `SamplingParams.logprob_token_ids` through the input batches, host-sampling routing, and `TTHostSampler`, including batches that mix named-id rows with top-N rows |
 | [support/logprobs.py](support/logprobs.py) | Ranked-payload test data shared by those two modules |

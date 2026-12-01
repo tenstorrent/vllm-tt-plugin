@@ -1567,9 +1567,12 @@ class TTPlatform(Platform):
                 "seeded_sampling_policy='host' requires single-token sampling "
                 "and cannot be combined with speculative decoding."
             )
-        register_test_models = False
-        if tt_config and "register_test_models" in tt_config:
-            register_test_models = tt_config["register_test_models"]
+        register_test_models = tt_config.get("register_test_models", False)
+        if not isinstance(register_test_models, bool):
+            raise VTTModelRegistryError(
+                "tt.register_test_models must be true or false, got "
+                f"{register_test_models!r}"
+            )
         register_tt_models(register_test_models)
 
         parallel_config = vllm_config.parallel_config

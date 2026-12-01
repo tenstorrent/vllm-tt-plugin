@@ -2,22 +2,32 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 """Model registration against vLLM's ``ModelRegistry`` and Transformers' ``AutoConfig``.
 
-Covers the built-in map, ``TT_MODEL_CLASS_OVERRIDES`` precedence, and the
-Kolibri-1 config type. Each test registers into copies of both registries.
+Covers the built-in map, the deprecated ``TT_*_TEXT_VER`` selectors,
+``TT_MODEL_CLASS_OVERRIDES`` precedence, ``EXTRA_MODELS_DIR`` bundles, the
+Kolibri-1 config type, and the ``tt.register_test_models`` option. Each test
+registers into copies of both registries.
 """
 
+import logging
+import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 import vllm.config  # noqa: F401  # finish vLLM init before the plugin package
 
-from vllm_tt_plugin import model_registry
+from vllm_tt_plugin import model_registry, platform
+from vllm_tt_plugin.logger import _log_once
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.registry import _ModelRegistry
 
 _GEMMA4 = "models.demos.gemma4.tt.generator_vllm"
+_COMPAT = "models.ttt_compat.tt.generator_vllm"
+_GALAXY = "models.demos.llama3_70b_galaxy.tt.generator_vllm"
 
 
 @pytest.fixture
@@ -48,6 +58,19 @@ def registry(monkeypatch: pytest.MonkeyPatch) -> "_ModelRegistry":
     ):
         monkeypatch.delenv(env_var, raising=False)
     return ModelRegistry
+
+
+@pytest.fixture
+def logs(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[pytest.LogCaptureFixture]:
+    """Captures ``model_registry`` records from INFO up, with a cleared once-cache."""
+    monkeypatch.setattr(model_registry.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(model_registry.logger, "propagate", False)
+    caplog.set_level(logging.INFO, logger=model_registry.logger.name)
+    _log_once.cache_clear()
+    yield caplog
+    _log_once.cache_clear()
 
 
 @dataclass(frozen=True)
@@ -106,6 +129,106 @@ def test_builtin_architectures_resolve_to_the_tt_adapter(
         assert model_registry._target_of(registry, arch) != case.target, (
             f"{arch} lost upstream's class"
         )
+
+
+@dataclass(frozen=True)
+class SelectorCase:
+    """A ``TT_*_TEXT_VER`` value and the class it selects.
+
+    Attributes
+    ----------
+    env_var
+        Selector environment variable.
+    value
+        Selector value; ``None`` leaves it unset.
+    arch
+        Architecture the selector registers.
+    target
+        ``module:Class`` the value selects.
+    hint
+        Text the deprecation warning must contain; ``None`` expects no warning.
+    """
+
+    env_var: str
+    value: str | None
+    arch: str
+    target: str
+    hint: str | None
+
+
+def _selector_case(env_var: str, arch: str, value: str | None, target: str):
+    """Builds a case; demo values hint the override, ``ttt_compat`` names hint unset."""
+    if value is None:
+        hint = None
+    elif value in ("ttt_compat", "tt_transformers"):
+        hint = f"Unset {env_var}"
+    else:
+        hint = f"TT_MODEL_CLASS_OVERRIDES={arch}={target}"
+    return SelectorCase(env_var, value, arch, target, hint)
+
+
+_LLAMA = ("TT_LLAMA_TEXT_VER", "TTLlamaForCausalLM")
+_QWEN3 = ("TT_QWEN3_TEXT_VER", "TTQwen3ForCausalLM")
+SELECTOR_CASES = {
+    "llama-unset": _selector_case(*_LLAMA, None, f"{_COMPAT}:LlamaForCausalLM"),
+    "llama-ttt_compat": _selector_case(
+        *_LLAMA, "ttt_compat", f"{_COMPAT}:LlamaForCausalLM"
+    ),
+    "llama-tt_transformers": _selector_case(
+        *_LLAMA, "tt_transformers", f"{_COMPAT}:LlamaForCausalLM"
+    ),
+    "llama-galaxy": _selector_case(
+        *_LLAMA, "llama3_70b_galaxy", f"{_GALAXY}:LlamaForCausalLM"
+    ),
+    "llama-qb2": _selector_case(
+        *_LLAMA,
+        "llama31_8b_qb2",
+        "models.demos.llama31_8b_qb2.tt.generator_vllm:LlamaForCausalLM",
+    ),
+    "qwen3-unset": _selector_case(*_QWEN3, None, f"{_COMPAT}:QwenForCausalLM"),
+    "qwen3-galaxy": _selector_case(
+        *_QWEN3, "qwen3_32b_galaxy", f"{_GALAXY}:QwenForCausalLM"
+    ),
+}
+
+
+class TestTextVersionSelectors:
+    """Deprecated ``TT_*_TEXT_VER`` values still select their class, with a warning."""
+
+    @pytest.mark.parametrize("case", SELECTOR_CASES.values(), ids=SELECTOR_CASES.keys())
+    def test_selects_the_class_and_warns_once(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        registry: "_ModelRegistry",
+        logs: pytest.LogCaptureFixture,
+        case: SelectorCase,
+    ):
+        """Each value registers its class; a set value warns once per process."""
+        if case.value is not None:
+            monkeypatch.setenv(case.env_var, case.value)
+
+        model_registry.register_tt_models()
+        model_registry.register_tt_models()
+
+        assert model_registry._target_of(registry, case.arch) == case.target
+        warnings = [
+            record.getMessage()
+            for record in logs.records
+            if record.levelno == logging.WARNING and case.env_var in record.getMessage()
+        ]
+        if case.hint is None:
+            assert warnings == []
+        else:
+            assert len(warnings) == 1, warnings
+            assert case.hint in warnings[0]
+
+    @pytest.mark.usefixtures("registry")
+    def test_rejects_a_removed_value(self, monkeypatch: pytest.MonkeyPatch):
+        """A value with no class, such as the removed ``llama2_70b``, raises."""
+        monkeypatch.setenv("TT_LLAMA_TEXT_VER", "llama2_70b")
+
+        with pytest.raises(model_registry.VTTModelRegistryError, match="llama2_70b"):
+            model_registry.register_tt_models()
 
 
 @pytest.mark.usefixtures("registry")
@@ -210,3 +333,130 @@ class TestModelClassOverrides:
             assert model_registry._target_of(registry, arch) == (
                 "pkg.mod:OperatorKolibri"
             ), f"the Kolibri-1 built-in replaced the override of {arch}"
+
+
+class TestBundles:
+    """``EXTRA_MODELS_DIR`` bundles: registration, precedence, and skip warnings."""
+
+    @pytest.fixture
+    def bundles(
+        self,
+        registry: "_ModelRegistry",
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> Path:
+        """An empty ``EXTRA_MODELS_DIR``; ``sys.path`` is restored after the test."""
+        monkeypatch.setenv("EXTRA_MODELS_DIR", str(tmp_path))
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        return tmp_path
+
+    @pytest.mark.parametrize("arch", ["FooForCausalLM", "TTFooForCausalLM"])
+    def test_registers_under_the_tt_prefixed_name(
+        self,
+        registry: "_ModelRegistry",
+        bundles: Path,
+        logs: pytest.LogCaptureFixture,
+        arch: str,
+    ):
+        """A bundle registers as ``TTFooForCausalLM`` and is importable.
+
+        Repeat calls keep one ``sys.path`` entry and one INFO line.
+        """
+        folder = self._write(
+            bundles, "foo", f'{{"arch": "{arch}", "main_class": "foo_tt:Foo"}}'
+        )
+
+        model_registry.register_tt_models()
+        model_registry.register_tt_models()
+
+        assert model_registry._target_of(registry, "TTFooForCausalLM") == "foo_tt:Foo"
+        assert model_registry._target_of(registry, "FooForCausalLM") is None
+        assert sys.path.count(str(folder)) == 1
+        infos = [r for r in logs.records if "EXTRA_MODELS_DIR/foo" in r.getMessage()]
+        assert len(infos) == 1, infos
+
+    def test_wins_over_a_builtin(self, registry: "_ModelRegistry", bundles: Path):
+        """A bundle registers before the built-ins, which register only if missing."""
+        self._write(
+            bundles, "qwen3", '{"arch": "Qwen3ForCausalLM", "main_class": "q_tt:Q"}'
+        )
+
+        model_registry.register_tt_models()
+
+        assert model_registry._target_of(registry, "TTQwen3ForCausalLM") == "q_tt:Q"
+
+    @pytest.mark.parametrize(
+        "metadata",
+        ["{not json", '{"arch": "FooForCausalLM"}'],
+        ids=["unreadable", "no-main-class"],
+    )
+    def test_skips_an_invalid_bundle_with_one_warning(
+        self,
+        registry: "_ModelRegistry",
+        bundles: Path,
+        logs: pytest.LogCaptureFixture,
+        metadata: str,
+    ):
+        """Invalid metadata skips the bundle and warns once per process."""
+        folder = self._write(bundles, "foo", metadata)
+
+        model_registry.register_tt_models()
+        model_registry.register_tt_models()
+
+        assert model_registry._target_of(registry, "TTFooForCausalLM") is None
+        warnings = [r for r in logs.records if str(folder) in r.getMessage()]
+        assert [r.levelno for r in warnings] == [logging.WARNING]
+
+    @pytest.mark.usefixtures("registry")
+    def test_warns_once_for_a_missing_directory(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        logs: pytest.LogCaptureFixture,
+    ):
+        """A missing ``EXTRA_MODELS_DIR`` is ignored with one warning."""
+        base = tmp_path / "missing"
+        monkeypatch.setenv("EXTRA_MODELS_DIR", str(base))
+
+        model_registry.register_tt_models()
+        model_registry.register_tt_models()
+
+        warnings = [r for r in logs.records if str(base) in r.getMessage()]
+        assert [r.levelno for r in warnings] == [logging.WARNING]
+
+    @staticmethod
+    def _write(base: Path, name: str, metadata: str) -> Path:
+        """Creates bundle ``name`` under ``base`` with ``metadata`` as its JSON."""
+        folder = base / name
+        folder.mkdir()
+        (folder / "vllm_metadata.json").write_text(metadata)
+        return folder
+
+
+@pytest.mark.parametrize("value", ["false", None], ids=["string", "null"])
+def test_register_test_models_must_be_a_bool(
+    monkeypatch: pytest.MonkeyPatch, value: object
+):
+    """A non-boolean ``tt.register_test_models`` raises before any registration.
+
+    The string ``"false"`` is truthy, so accepting it would register test models.
+    """
+    calls: list[object] = []
+    monkeypatch.setattr(platform, "register_tt_models", calls.append)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1
+        ),
+        lora_config=None,
+        model_config=SimpleNamespace(max_logprobs=20, multimodal_config=None),
+        structured_outputs_config=SimpleNamespace(disable_any_whitespace=False),
+        speculative_config=None,
+        additional_config={"tt": {"register_test_models": value}},
+    )
+
+    with pytest.raises(
+        model_registry.VTTModelRegistryError, match="register_test_models"
+    ):
+        platform.TTPlatform._apply_check_and_update_config(config)
+
+    assert calls == []
