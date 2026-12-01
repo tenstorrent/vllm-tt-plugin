@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
-from vllm.v1.core.sched.output import GrammarOutput
+from vllm.v1.core.sched.output import GrammarOutput, NewRequestData, SchedulerOutput
 from vllm.v1.sample.logits_processor import LogitsProcessors
 from vllm.v1.sample.logits_processor.builtin import MinTokensLogitsProcessor
 
@@ -176,7 +176,35 @@ def _runner(model: SampledTarget):
     runner.scheduler_config = SimpleNamespace(async_scheduling=False)
     runner.check_perform_device_sampling = lambda token_masks=False, **_: token_masks
     runner.async_decode = TTAsyncDecodeController(runner)
+    # What ``_update_states`` reads besides the requests and the batch.
+    runner._req_state_slot = {}
+    runner.encoder_cache = {}
     return runner
+
+
+def _schedule_new(runner, req_id: str, params: SamplingParams) -> None:
+    """``_update_states`` for a step whose ``scheduled_new_reqs`` brings
+    ``req_id`` with ``params``: a new request, or a streaming-input
+    continuation under that id. The prompt is the one ``_controlled_greedy``
+    starts from, and the request comes back without output."""
+    prompt = [1 + index for index in range(sync_harness.PROMPT_LEN)]
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id=req_id,
+            prompt_token_ids=prompt,
+            mm_features=[],
+            sampling_params=params,
+            pooling_params=None,
+            block_ids=([0],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=list(prompt),
+        )
+    ]
+    output.num_scheduled_tokens = {req_id: len(prompt)}
+    output.total_num_scheduled_tokens = len(prompt)
+    runner._update_states(output)
 
 
 def _step(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
@@ -302,6 +330,52 @@ def test_a_greedy_row_with_a_token_control_verifies_argmax_ids_to_the_logits_out
         assert len(masked.masks) < masked.verify_modes.count(ACCEPT_MODE_ARGMAX_IDS)
     else:
         assert len(masked.masks) == len(masked.verify_modes)
+
+
+@pytest.mark.parametrize("control", ["allowed", "bad-word"])
+def test_a_streaming_continuation_verifies_under_its_new_controls(control):
+    """A resumable streaming-input request comes back in ``scheduled_new_reqs``
+    under its request id with the next chunk's sampling params, and
+    ``_update_states`` rebuilds its state. Its verifies are masked by the new
+    allowlist or one-token bad word, not by the row the first chunk's controls
+    packed: the output is the ``logits`` runner's, which walks the new controls
+    on the host.
+    """
+    chain = _controlled_greedy(SamplingParams(temperature=0.0), 1, 8)
+    chunks = [
+        SamplingParams(temperature=0.0, ignore_eos=True, max_tokens=64)
+        for _ in range(2)
+    ]
+    if control == "allowed":
+        for params, start in zip(chunks, (0, 1)):
+            params.allowed_token_ids = list(range(start, SAMPLED_VOCAB_SIZE, 2))
+    else:
+        # What ``update_from_tokenizer`` leaves; the test has no tokenizer. The
+        # continuation bans the token the first chunk's row allows first.
+        assert chain[0] != chain[5]
+        chunks[0]._bad_words_token_ids = [[chain[5]]]
+        chunks[1]._bad_words_token_ids = [[chain[0]]]
+    expected = [_controlled_greedy(params, 1, 6) for params in chunks]
+    assert expected[1] != _controlled_greedy(chunks[0], 1, 6)
+
+    def drafts_along(chunk: int):
+        def drafts_for(runner):
+            done = len(sync_harness._output(runner, "s"))
+            return expected[chunk][done : done + DRAFT_LEN]
+
+        return drafts_for
+
+    outputs = {}
+    for name, model in (("masked", MaskedTarget()), ("logits", SampledTarget())):
+        runner = _runner(model)
+        outputs[name] = []
+        for chunk, params in enumerate(chunks):
+            _schedule_new(runner, "s", params)
+            outputs[name].append(_run(runner, "s", 6, drafts_along(chunk)))
+        if name == "masked":
+            masked = model
+    assert outputs["masked"] == outputs["logits"] == expected
+    assert masked.masks and ACCEPT_MODE_LOGITS not in masked.verify_modes
 
 
 def test_the_mask_holds_each_column_s_grammar_and_static_controls():
