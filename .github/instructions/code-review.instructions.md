@@ -6,9 +6,10 @@ excludeAgent: "cloud-agent"
 
 # Code review instructions
 
-Read [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md),
-and their applicable references before reviewing. They define the repository's
-engineering, validation, and authorization rules.
+Read [CONTRIBUTING.md](../../CONTRIBUTING.md) and [AGENTS.md](../../AGENTS.md)
+before reviewing. CONTRIBUTING.md holds the rules for every contributor;
+AGENTS.md adds the hard rules and the authorization rules, and wins on
+conflict.
 During a review, edit files or publish comments only when explicitly requested.
 
 ## 1. Establish intent
@@ -19,6 +20,11 @@ required context is missing, say what remains unclear rather than guessing.
 
 ## 2. Trace impact and check evidence
 
+- Check the [hard rules](../../AGENTS.md#1-hard-rules).
+- Check the [pull request guidelines](../../CONTRIBUTING.md#pull-request-guidelines):
+  a filled Validation section, a device result for device-affecting changes
+  ([continuous integration](../../CONTRIBUTING.md#continuous-integration)), and
+  the [AI-assistance disclosure](../../CONTRIBUTING.md#ai-assisted-contributions).
 - Inspect affected callers, state transitions, and tests alongside the diff.
   Follow the relevant paths in each affected
   [execution mode](../../docs/SCHEDULING.md).
