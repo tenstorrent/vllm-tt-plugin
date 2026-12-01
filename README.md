@@ -210,7 +210,7 @@ login()
 
 For the target model, follow any setup instructions in the corresponding
 tt-metal demo. For Llama 3.1, Llama 3.2, and Qwen 2.5 models, follow the
-[tt-transformers demo instructions](https://github.com/tenstorrent/tt-metal/tree/main/models/tt_transformers)
+[ttt_compat demo instructions](https://github.com/tenstorrent/tt-metal/tree/main/models/ttt_compat)
 for weights and environment variables.
 
 ## Running The Offline Inference Example
@@ -544,14 +544,16 @@ The execution model matches TT hardware characteristics:
   not establish chunked-prefill support.
 - Async scheduling overlaps decode submission with host-side scheduling when
   the model declares support.
-- For models that declare `model_capabilities["folds_dp_into_lanes"]`
-  (see [MODEL_CAPABILITIES.md](docs/MODEL_CAPABILITIES.md)), and for the
-  legacy Galaxy-generator models (Llama3 70B, Qwen3-32B) and GPT-OSS, which
-  fold without declaring it, `--data_parallel_size N` runs as `N` in-process
+- For models whose resolved serving class declares
+  `model_capabilities["folds_dp_into_lanes"]` (see
+  [MODEL_CAPABILITIES.md](docs/MODEL_CAPABILITIES.md)), and for GPT-OSS, which
+  folds without declaring it, `--data_parallel_size N` runs as `N` in-process
   TT lanes scheduled by `TTLaneCoordinator`: one engine process owns the one
   device mesh and submits one merged batch; see
-  [Single-Process Galaxy Serving](#single-process-galaxy-serving). A model
-  whose declaration is absent or `False` keeps standard multi-process DP.
+  [Single-Process Galaxy Serving](#single-process-galaxy-serving). Galaxy
+  environment variables do not select lane-DP, so a class override (e.g.
+  `TT_MODEL_CLASS_OVERRIDES`) that lacks the declaration, or declares
+  `False`, keeps standard multi-process DP.
 - For other models, `--data_parallel_size N` uses standard multi-process DP:
   each DP rank runs an independent engine core with its own TT submesh,
   scheduler, and KV cache. Device groups are discovered at startup and assigned
@@ -684,9 +686,50 @@ Four things an operator needs to know:
 
 The registration environment variables, in the order they are consulted:
 `TT_MODEL_CLASS_OVERRIDES`, `EXTRA_MODELS_DIR`, then the built-in map
-(`TT_VLLM_BUILTIN_MODELS=0` disables it). `TT_LLAMA_TEXT_VER`,
-`TT_QWEN3_TEXT_VER` and `TT_QWEN35_TEXT_VER` select a version WITHIN a built-in
-family and are unrelated to the above.
+(`TT_VLLM_BUILTIN_MODELS=0` disables it). `TT_LLAMA_TEXT_VER` and
+`TT_QWEN3_TEXT_VER` select a version WITHIN a built-in family and are unrelated
+to the above. They default to `ttt_compat`. Their value `tt_transformers` is
+deprecated and will be removed in a future release: it still selects
+`ttt_compat` but logs a warning. Unset these variables instead.
+
+### Serving tt-transformers models (experimental)
+
+[tt-transformers](https://github.com/tenstorrent/tt-transformers) is a
+standalone package of TT model implementations. The built-in map does not
+register it. Select its class for an architecture with
+`TT_MODEL_CLASS_OVERRIDES`:
+
+```bash
+export TT_MODEL_CLASS_OVERRIDES="TTLlamaForCausalLM=tt_transformers.vllm_registry:LlamaForCausalLM"
+```
+
+Each entry has the form `TT<Arch>=tt_transformers.vllm_registry:<Arch>`, for an
+architecture that `tt_transformers.vllm_registry` exports. The class selects its
+generator by the `--model` Hugging Face id, given directly or as a Hugging Face
+cache snapshot of it; it ignores the snapshot's revision.
+
+Every tt-transformers model is experimental, and its
+[support matrix](https://github.com/tenstorrent/tt-transformers/blob/main/SUPPORT.md)
+does not qualify vLLM serving. Before launching:
+
+- Use a tt-transformers environment, not the tt-metal one: the package pins
+  exact `ttnn`, `torch`, and `transformers` versions. Create it with the
+  [tt-transformers install guide](https://github.com/tenstorrent/tt-transformers#install),
+  then run `source docs/install-vllm-tt.sh` from this repository. The script
+  replaces the `transformers` pin with the range vLLM requires; tt-transformers
+  does not qualify that combination.
+- Serve only the checkpoints, pinned revisions, and device geometries that the
+  support matrix lists, and pass the pinned revision with `--revision`. An
+  unlisted checkpoint fails with `UnsupportedModelError` after the device mesh
+  opens. Neither the plugin nor tt-transformers checks the revision or the
+  geometry.
+
+The plugin applies the selected class's `model_capabilities` as for any model;
+see [Model capabilities](docs/MODEL_CAPABILITIES.md). A launch option that the
+class does not declare is rejected or turned off at startup: for example,
+`--speculative-config` without `supports_spec_decode` fails. A request that
+needs an undeclared device-sampling feature, such as structured output without
+`supports_device_grammar`, is sampled on the host.
 
 ## Speculative Decoding
 
@@ -890,8 +933,8 @@ clear error before anything reaches the device:
 - Prefix caching is enabled only for models that declare TT support for it.
 - Async decode overlap is enabled only for models that declare the capability.
 - Multi-host MPI data parallelism is not supported.
-- vLLM's V2 model runner. The plugin implements only the V1 model-runner
-  contract and pins `VLLM_USE_V2_MODEL_RUNNER=0`; setting it to `1` is refused.
+- vLLM's V1 model runner. The plugin implements only the V2 model-runner
+  contract and pins `VLLM_USE_V2_MODEL_RUNNER=1`; any other value is refused.
 
 These are TT runtime characteristics, not vLLM plugin API limitations.
 

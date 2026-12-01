@@ -54,6 +54,7 @@ def _decode_input(
         perform_device_sampling=device_sampling,
         decode_layout_changed=layout_changed,
         block_tables_per_group=[torch.tensor([[page, 0]], dtype=torch.int32)],
+        mamba_state=None,
         # A verify can never use resident inputs: its candidate block is
         # assembled from this step's drafts. Default None, so every test here
         # is about the plain decode unless it says otherwise.
@@ -94,6 +95,7 @@ def _submission_input(
         block_tables=page_table,
         block_tables_per_group=[page_table],
         block_tables_per_layer=None,
+        mamba_state=None,
         unpadded_batch_size=1,
         tt_sampling_params=_sampling_params(),
         perform_device_sampling=device_sampling,
@@ -162,12 +164,12 @@ def _submit(controller, *, spec_mode=None, layout_changed=False):
     )
 
 
-def _cached_reqs(req_ids, *, context_phase=(), resumed=()):
+def _cached_reqs(req_ids, *, context_phase=()):
     req_ids = list(req_ids)
     context_phase = set(context_phase)
     return CachedRequestData(
         req_ids=req_ids,
-        resumed_req_ids=set(resumed),
+        resumed_req_ids=set(),
         new_token_ids=[[] for _ in req_ids],
         all_token_ids={},
         new_block_ids=[None for _ in req_ids],
@@ -220,6 +222,41 @@ def test_page_table_only_refresh_is_overlap_safe():
     assert not plan.reload_inputs
     assert plan.reload_page_table
     assert plan.overlap_safe
+
+
+def test_a_mamba_state_change_alone_reloads_the_page_tables():
+    """``mamba_state`` is a page-table input.
+
+    In mamba_cache_mode ``align`` a decode that crosses into a new block-table
+    column reads its start state from the old column's block and writes the
+    new one. On the next decode the start block is the new one, while the
+    block tables are the same as before: the model must still reload.
+    """
+    from vllm_tt_plugin.mamba_state import MambaGroupState, MambaStepState
+
+    def with_state(start: int):
+        model_input = _decode_input(page=7)
+        model_input.mamba_state = MambaStepState(
+            groups=(
+                MambaGroupState(
+                    layer_names=("model.layers.0.linear_attn",),
+                    windows=torch.tensor([[12]], dtype=torch.int32),
+                    start_blocks=torch.tensor([start], dtype=torch.int32),
+                ),
+            )
+        )
+        return model_input
+
+    controller = _controller()
+    _commit(controller, with_state(start=11))
+
+    plan = _commit(controller, with_state(start=12))
+    assert not plan.reload_inputs
+    assert plan.reload_page_table
+
+    steady = _commit(controller, with_state(start=12))
+    assert not steady.reload_inputs
+    assert not steady.reload_page_table
 
 
 def test_a_verify_always_reloads_its_inputs():
@@ -648,6 +685,7 @@ def test_v0_preserves_host_to_device_overlap_predicate(deferred_grammar):
         bad_words_token_ids_list=[{}],
         max_num_logprobs=[None],
         block_tables_per_group=[torch.zeros((1, 1), dtype=torch.int32)],
+        mamba_state=None,
     )
     # endregion
 
@@ -885,7 +923,9 @@ def test_scheduler_context_phase_distinguishes_chunked_prefill_from_decode():
     input_batch.no_penalties = True
     input_batch.no_allowed_token_ids = True
     input_batch.sampling = SimpleNamespace(
-        bad_words_token_ids={}, has_active_logitsprocs=lambda: False
+        bad_words_token_ids={},
+        logprob_token_ids={},
+        has_active_logitsprocs=lambda: False,
     )
     input_batch.max_num_logprobs = None
     runner.model_config = SimpleNamespace(logits_processors=[])
@@ -913,7 +953,9 @@ def test_scheduler_prediction_rejects_every_front_packed_layout_transition(
         no_penalties=True,
         no_allowed_token_ids=True,
         sampling=SimpleNamespace(
-            bad_words_token_ids={}, has_active_logitsprocs=lambda: False
+            bad_words_token_ids={},
+            logprob_token_ids={},
+            has_active_logitsprocs=lambda: False,
         ),
         max_num_logprobs=None,
     )
@@ -954,12 +996,14 @@ def test_scheduler_prediction_rejects_every_front_packed_layout_transition(
 
     # region Define a helper to describe the next scheduled batch
     def output(ids, *, context=(), resumed=(), scheduled_counts=None):
+        # The V2 scheduler output delivers a resume as a new request.
         ids = list(ids)
         return SimpleNamespace(
             num_scheduled_tokens=scheduled_counts or {req_id: 1 for req_id in ids},
-            scheduled_new_reqs=[],
+            scheduled_new_reqs=[SimpleNamespace(req_id=req_id) for req_id in resumed],
             scheduled_cached_reqs=_cached_reqs(
-                ids, context_phase=context, resumed=resumed
+                [req_id for req_id in ids if req_id not in resumed],
+                context_phase=context,
             ),
             pending_structured_output_tokens=structured_signal == "pending",
         )
@@ -1247,8 +1291,12 @@ def test_ordinary_preemption_or_resume_keeps_inflight_token(lifecycle):
     scheduler_output = SimpleNamespace(
         finished_req_ids=set(),
         preempted_req_ids={"request"} if lifecycle == "preempted" else set(),
+        # The V2 scheduler output delivers a resume as a new request.
+        scheduled_new_reqs=(
+            [SimpleNamespace(req_id="request")] if lifecycle == "resumed" else []
+        ),
         scheduled_cached_reqs=_cached_reqs(
-            ["request"], resumed=["request"] if lifecycle == "resumed" else []
+            [] if lifecycle == "resumed" else ["request"]
         ),
     )
 
@@ -1265,7 +1313,8 @@ def test_only_finished_result_ids_are_suppressed_from_scheduler_output():
     scheduler_output = SimpleNamespace(
         finished_req_ids={"finished"},
         preempted_req_ids={"preempted"},
-        scheduled_cached_reqs=_cached_reqs(["resumed"], resumed=["resumed"]),
+        scheduled_new_reqs=[SimpleNamespace(req_id="resumed")],
+        scheduled_cached_reqs=_cached_reqs([]),
     )
 
     assert TTAsyncDecodeController.suppressed_output_req_ids(scheduler_output) == {

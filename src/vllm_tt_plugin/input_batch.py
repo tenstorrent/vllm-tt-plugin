@@ -110,7 +110,7 @@ def log_prefill_chunks(
     new request starts mid-prompt too, but is not a continuation and is not
     logged.
     """
-    continuing = set(cached_reqs.req_ids) - set(cached_reqs.resumed_req_ids)
+    continuing = set(cached_reqs.req_ids)
     for i, row in enumerate(req_indices):
         req_id = input_batch.req_ids[row]
         start = int(input_positions[i])
@@ -179,17 +179,19 @@ def build_cached_request_state(
 
     ``NewRequestData.prefill_token_ids`` seeds ``output_token_ids``. vLLM's V2
     scheduler output delivers a request resumed after preemption as a new
-    request, and that field is the only place its generated tokens appear. The
-    V1 scheduler output leaves the field ``None`` and reports a resume through
-    ``scheduled_cached_reqs`` instead.
+    request, and that field is the only place its generated tokens appear. Only
+    the V1 scheduler output leaves the field ``None``, so ``None`` is refused:
+    ``_pin_v2_model_runner`` should have made it impossible.
 
     ``held`` is the state the caller still holds for this request id, or
     ``None``: a request resumed after preemption, or a resumable streaming-input
     request back with its next input chunk. The record cannot carry a seeded
     request's host ``torch.Generator``, which has advanced once per draw, so a
-    held request keeps ``held.generator``; a fresh one would repeat the draws
-    already made. Upstream's V1 runner keeps it the same way: it updates a
-    streaming request's ``CachedRequestState`` in place.
+    held request with an unchanged seed keeps ``held.generator``; a fresh one
+    would repeat the draws already made. A streaming-input continuation that
+    brings a different seed gets a generator seeded from it, because
+    ``InputBatch.add_request`` gives the device path that new seed, as vLLM's V2
+    runner does for its own sampler.
     """
     assert new_req_data.sampling_params is not None, (
         "Pooling is not supported for TT yet"
@@ -198,22 +200,25 @@ def build_cached_request_state(
         raise NotImplementedError("TT backend does not support prompt_embeds yet")
     num_prompt_tokens = len(new_req_data.prompt_token_ids)
     prefill_token_ids = new_req_data.prefill_token_ids
-    output_token_ids: list[int] = []
-    if prefill_token_ids is not None:
-        if len(prefill_token_ids) < num_prompt_tokens:
-            raise ValueError(
-                f"Request {new_req_data.req_id}: prefill_token_ids holds "
-                f"{len(prefill_token_ids)} tokens, fewer than its "
-                f"{num_prompt_tokens} prompt tokens"
-            )
-        # Copied, never kept by reference: in a single-process engine
-        # prefill_token_ids can be the scheduler's own Request._all_token_ids,
-        # which keeps growing.
-        output_token_ids = list(prefill_token_ids[num_prompt_tokens:])
+    if prefill_token_ids is None or len(prefill_token_ids) < num_prompt_tokens:
+        raise ValueError(
+            f"Request {new_req_data.req_id}: prefill_token_ids is "
+            f"{'None' if prefill_token_ids is None else len(prefill_token_ids)}, "
+            f"expected at least its {num_prompt_tokens} prompt tokens. The TT "
+            "runner reads only vLLM's V2 scheduler output."
+        )
+    # Copied, never kept by reference: in a single-process engine
+    # prefill_token_ids can be the scheduler's own Request._all_token_ids,
+    # which keeps growing.
+    output_token_ids = list(prefill_token_ids[num_prompt_tokens:])
     sampling_params = new_req_data.sampling_params
     if sampling_params.sampling_type != SamplingType.RANDOM_SEED:
         generator = None
-    elif held is not None and held.generator is not None:
+    elif (
+        held is not None
+        and held.generator is not None
+        and held.sampling_params.seed == sampling_params.seed
+    ):
         generator = held.generator
     else:
         generator = torch.Generator(device="cpu")
@@ -245,20 +250,16 @@ def apply_cached_req_state_update(
     req_state: CachedRequestState,
     num_computed_tokens: int,
     new_block_ids,
-    resumed_from_preemption: bool,
 ) -> None:
     """Apply a ``scheduled_cached_reqs`` update to a request's cached state.
 
-    Identical for front-packed and lane-DP: a request resumed from preemption
-    had its KV freed and rebuilt (replace block IDs), otherwise the newly
-    allocated blocks are appended. Persistent-batch row bookkeeping is left to
-    the caller.
+    Identical for front-packed and lane-DP: the newly allocated blocks are
+    appended. A request resumed after preemption is not a cached request in the
+    V2 scheduler output; it arrives in ``scheduled_new_reqs`` with its new block
+    ids. Persistent-batch row bookkeeping is left to the caller.
     """
     req_state.num_computed_tokens = num_computed_tokens
-    if resumed_from_preemption:
-        assert new_block_ids is not None
-        req_state.block_ids = new_block_ids
-    elif new_block_ids is not None:
+    if new_block_ids is not None:
         for block_ids, new_ids in zip(req_state.block_ids, new_block_ids):
             block_ids.extend(new_ids)
 
@@ -341,6 +342,11 @@ class SamplingInputBatch:
         # req_index -> bad_words_token_ids
         self.bad_words_token_ids: dict[int, list[list[int]]] = {}
 
+        # req_index -> SamplingParams.logprob_token_ids. Kept apart from
+        # num_logprobs, as upstream does: a row that names its tokens asks for
+        # their full-vocabulary logprobs, not for a top-N.
+        self.logprob_token_ids: dict[int, list[int]] = {}
+
     def has_active_logitsprocs(self) -> bool:
         """True if any logits processors have active per-request state."""
         for proc in self.logitsprocs.all:
@@ -385,6 +391,7 @@ class InputBatch:
         logitsprocs: LogitsProcessors | None = None,
         disable_logprobs: bool = False,
         output_tokens_per_step: int = 1,
+        max_num_blocks: list[int] | None = None,
     ):
         self.max_num_reqs = max_num_reqs
         self.max_model_len = max_model_len
@@ -422,7 +429,8 @@ class InputBatch:
             block_sizes=block_sizes,
             # Per-group max blocks per request; TT runs without context
             # parallelism (cp_world_size == 1).
-            max_num_blocks=[cdiv(max_model_len, bs) for bs in block_sizes],
+            max_num_blocks=max_num_blocks
+            or [cdiv(max_model_len, bs) for bs in block_sizes],
         )
 
         self.req_output_token_ids: list[list[int] | None] = []
@@ -612,6 +620,14 @@ class InputBatch:
         else:
             self.sampling.num_logprobs[req_index] = LOGPROBS_NONE_SENTINEL
 
+        # Pop on every add: a reused row must not keep the previous request's ids.
+        if not self.disable_logprobs and sampling_params.logprob_token_ids:
+            self.sampling.logprob_token_ids[req_index] = list(
+                sampling_params.logprob_token_ids
+            )
+        else:
+            self.sampling.logprob_token_ids.pop(req_index, None)
+
         # Allowed token IDs
         if sampling_params.allowed_token_ids:
             self.sampling.has_allowed_token_ids.add(req_id)
@@ -660,6 +676,7 @@ class InputBatch:
         self.sampling.generators.pop(req_index, None)
         self.sampling.has_allowed_token_ids.discard(req_id)
         self.sampling.bad_words_token_ids.pop(req_index, None)
+        self.sampling.logprob_token_ids.pop(req_index, None)
         # Clear the allowlist mask row so a stale "disallowed" set can never
         # survive into a request that later reuses this slot.
         if self.sampling.allowed_token_ids_mask is not None:
@@ -747,6 +764,11 @@ class InputBatch:
             if last_req_index in self.sampling.bad_words_token_ids:
                 self.sampling.bad_words_token_ids[empty_index] = (
                     self.sampling.bad_words_token_ids.pop(last_req_index)
+                )
+
+            if last_req_index in self.sampling.logprob_token_ids:
+                self.sampling.logprob_token_ids[empty_index] = (
+                    self.sampling.logprob_token_ids.pop(last_req_index)
                 )
 
             # Move allowed_token_ids_mask row
@@ -1114,25 +1136,13 @@ class TTLaneInputBatch(InputBatch):
             )
             req_ids_to_add.append(req_id)
 
-        # Running / resumed requests.
+        # Running requests.
         req_data = scheduler_output.scheduled_cached_reqs
         for i, req_id in enumerate(req_data.req_ids):
             req_state = requests[req_id]
             num_computed_tokens = req_data.num_computed_tokens[i]
             new_block_ids = req_data.new_block_ids[i]
-            resumed_from_preemption = req_id in req_data.resumed_req_ids
-            apply_cached_req_state_update(
-                req_state, num_computed_tokens, new_block_ids, resumed_from_preemption
-            )
-            if resumed_from_preemption:
-                # A resume re-places the request wherever the coordinator's free
-                # list sent it, which is rarely the row it left. That row went
-                # back when the preemption was reported, so this removal only
-                # covers a resume whose preemption never was, keeping the
-                # request off two rows at once.
-                layout_changed |= self._free_row(req_id, release_request)
-                req_ids_to_add.append(req_id)
-                continue
+            apply_cached_req_state_update(req_state, num_computed_tokens, new_block_ids)
             req_index = self.req_id_to_index.get(req_id)
             if req_index is None:
                 req_ids_to_add.append(req_id)
@@ -1300,6 +1310,11 @@ class TTLaneInputBatch(InputBatch):
             for i, row in enumerate(rows)
             if row in sampling.bad_words_token_ids
         }
+        logprob_token_ids = {
+            i: sampling.logprob_token_ids[row]
+            for i, row in enumerate(rows)
+            if row in sampling.logprob_token_ids
+        }
         if not no_penalties:
             prompt_token_ids = self.make_prompt_token_ids_tensor(rows).to(torch.int64)
             prompt_token_ids = prompt_token_ids.masked_fill(
@@ -1351,6 +1366,7 @@ class TTLaneInputBatch(InputBatch):
                 i: generators[row] for i, row in enumerate(rows) if row in generators
             },
             max_num_logprobs=self.max_num_logprobs,
+            logprob_token_ids=logprob_token_ids or None,
             no_penalties=no_penalties,
             prompt_token_ids=prompt_token_ids,
             frequency_penalties=frequency,
