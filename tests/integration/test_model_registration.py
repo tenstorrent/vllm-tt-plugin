@@ -296,6 +296,32 @@ class TestModelClassOverrides:
             "the override was dropped for an existing architecture"
         )
 
+    def test_replaces_a_class_object_registration(
+        self, monkeypatch: pytest.MonkeyPatch, registry: "_ModelRegistry"
+    ):
+        """An override replaces an architecture registered as a class object.
+
+        vLLM accepts a class as well as a ``module:Class`` string; an earlier
+        general plugin can register either.
+        """
+        import torch
+
+        class EagerModel(torch.nn.Module):
+            pass
+
+        for arch in ("Gemma4ForCausalLM", "TTGemma4ForCausalLM"):
+            registry.register_model(arch, EagerModel)
+        target = "pkg.mod:MyClass"
+        monkeypatch.setenv("TT_MODEL_CLASS_OVERRIDES", f"Gemma4ForCausalLM={target}")
+
+        model_registry.register_tt_models()
+        model_registry.register_tt_models()
+
+        for arch in ("Gemma4ForCausalLM", "TTGemma4ForCausalLM"):
+            assert model_registry._target_of(registry, arch) == target, (
+                f"the override did not replace the class registered for {arch}"
+            )
+
     def test_registers_the_tt_prefixed_name(
         self, monkeypatch: pytest.MonkeyPatch, registry: "_ModelRegistry"
     ):

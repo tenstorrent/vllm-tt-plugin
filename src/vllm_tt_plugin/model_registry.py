@@ -491,9 +491,13 @@ def _register_over_upstream(registry: "_ModelRegistry", arch: str, target: str) 
 
 
 def _target_of(registry: "_ModelRegistry", arch: str) -> str | None:
-    """Returns the ``module:Class`` registered for ``arch``, or None."""
+    """Returns the ``module:Class`` registered for ``arch``.
+
+    None if ``arch`` is missing or registered as a class object, which has
+    no import path.
+    """
     entry = registry.models.get(arch)
-    if entry is None:
+    if not hasattr(entry, "module_name"):
         return None
     return f"{entry.module_name}:{entry.class_name}"
 
