@@ -302,7 +302,9 @@ GATHER_MAX_S = 0.5
 GATHER_SINGLETON_S = 0.02
 GATHER_SUCCESSOR_S = 1.0
 GATHER_SINGLETON_MS_KEY = "gather_singleton_ms"
-GATHER_SINGLETON_MAX_MS = 200  # the override's bound: never longer than the quiet window it shortens
+GATHER_SINGLETON_MAX_MS = (
+    200  # the override's bound: never longer than the quiet window it shortens
+)
 
 
 def gather_singleton_s(vllm_config: VllmConfig) -> float:
@@ -891,8 +893,19 @@ class TTLaneCoordinator(SchedulerInterface):
         drain so their slots refill together (``_refill_holds``).
         """
         intent = max(self._local_prefill_intent(sched) for sched in self.lanes)
-        if intent and self._refill_holds():
-            intent = 0
+        self._refill_gather_released = False
+        if intent:
+            was_gathering = self._refill is not None and getattr(
+                self._refill, "gathering", False
+            )
+            if self._refill_holds():
+                intent = 0
+            elif was_gathering:
+                # The refill policy already gathered this wave. Do not
+                # charge it another ordinary arrival-gather window.
+                self._refill_gather_released = True
+        elif self._refill is not None:
+            self._refill.reset()
         return TTSchedulingMode.from_prefill_intent(intent)
 
     def _refill_holds(self) -> bool:
@@ -909,9 +922,11 @@ class TTLaneCoordinator(SchedulerInterface):
         remaining: dict[str, int] = {}
         continuation = False
         for sched in self.lanes:
-            queued = len(sched.waiting) + len(
-                getattr(sched, "skipped_waiting", ()) or ()
-            )
+            held = getattr(sched, "held", ())
+            queued = sum(
+                getattr(request, "request_id", None) not in held
+                for request in sched.waiting
+            ) + len(getattr(sched, "skipped_waiting", ()) or ())
             free = max(0, self._per_lane_max - len(sched.running))
             free_slots += free
             admissible += min(queued, free)
@@ -991,7 +1006,8 @@ class TTLaneCoordinator(SchedulerInterface):
         if successor:
             quiet = min(quiet, self._gather_singleton_s)
         if (
-            times
+            not getattr(self, "_refill_gather_released", False)
+            and times
             and now - max(times) < quiet
             and now - min(times) < GATHER_MAX_S
         ):
