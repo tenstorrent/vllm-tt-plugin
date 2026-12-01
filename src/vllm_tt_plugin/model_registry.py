@@ -19,15 +19,22 @@ import json
 import os
 import sys
 
+from vllm_tt_plugin.exceptions import VTTValueError
 from vllm_tt_plugin.logger import init_tt_logger
 
 __all__ = [
+    "VTTModelRegistryError",
     "register_tt_models",
     "register_tt_models_from_plugin",
     "register_tt_test_models",
 ]
 
 logger = init_tt_logger(__name__)
+
+
+class VTTModelRegistryError(VTTValueError):
+    """Reports an invalid TT model registration setting or a missing registration."""
+
 
 _DIFFUSION_GEMMA_TT_ARCHITECTURES = {
     "DiffusionGemmaForBlockDiffusion": "TTDiffusionGemmaForBlockDiffusion",
@@ -393,7 +400,7 @@ def _tt_model_class_overrides() -> dict[str, str]:
         arch = arch.strip()
         target = target.strip()
         if not sep or not arch or ":" not in target:
-            raise ValueError(
+            raise VTTModelRegistryError(
                 f"TT_MODEL_CLASS_OVERRIDES entry {entry!r} is not of the form "
                 "'Architecture=module.path:ClassName'"
             )
@@ -513,7 +520,7 @@ def _register_text_version(ModelRegistry, env_var: str) -> None:
 
     Raises
     ------
-    ValueError
+    VTTModelRegistryError
         The selector names a value with no registered class.
     """
     arch, targets = _TEXT_VERSION_TARGETS[env_var]
@@ -549,7 +556,7 @@ def _register_text_version(ModelRegistry, env_var: str) -> None:
         )
 
     else:
-        raise ValueError(
+        raise VTTModelRegistryError(
             f"Unsupported {env_var}={version!r}; pick one of {sorted(targets)}, "
             "or unset it and select a class with TT_MODEL_CLASS_OVERRIDES"
         )

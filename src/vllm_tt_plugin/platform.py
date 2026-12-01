@@ -52,6 +52,7 @@ from vllm_tt_plugin.config import (
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.model_registry import (
     _DIFFUSION_GEMMA_TT_ARCHITECTURES,
+    VTTModelRegistryError,
     _should_pre_register_tt_test_models_from_cli,
     register_tt_models,
 )
@@ -1571,9 +1572,6 @@ class TTPlatform(Platform):
         register_test_models = False
         if tt_config and "register_test_models" in tt_config:
             register_test_models = tt_config["register_test_models"]
-            assert register_test_models in [True, False], (
-                f"Invalid option register_test_models: {register_test_models}"
-            )
         register_tt_models(register_test_models)
 
         parallel_config = vllm_config.parallel_config
@@ -1607,7 +1605,7 @@ class TTPlatform(Platform):
             tt_archs = sorted(
                 [arch for arch in supported_archs if arch.startswith("TT")]
             )
-            raise ValueError(
+            raise VTTModelRegistryError(
                 f"No TT model architecture is registered for "
                 f"model: '{vllm_config.model_config.model}'. "
                 f"Available TT architectures: {tt_archs}"

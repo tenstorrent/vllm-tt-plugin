@@ -12,6 +12,7 @@ import pytest
 import vllm.config  # noqa: F401  # finish vLLM init before the plugin package
 
 from vllm_tt_plugin import model_registry
+from vllm_tt_plugin.model_registry import VTTModelRegistryError
 
 
 def _target(arch: str) -> str:
@@ -130,7 +131,7 @@ class TestModelClassOverrides:
     def test_malformed_entry_raises(self, monkeypatch: pytest.MonkeyPatch, raw: str):
         """An entry not of the form ``Arch=module:Class`` raises."""
         monkeypatch.setenv("TT_MODEL_CLASS_OVERRIDES", raw)
-        with pytest.raises(ValueError, match="TT_MODEL_CLASS_OVERRIDES"):
+        with pytest.raises(VTTModelRegistryError, match="TT_MODEL_CLASS_OVERRIDES"):
             model_registry._tt_model_class_overrides()
 
     def test_applied_before_builtins(self, monkeypatch: pytest.MonkeyPatch):
