@@ -377,7 +377,7 @@ _LOGITS_ONLY_IDS = [
 
 
 # A launch with narrow decode admits a grammar instead
-# (test_a_sampled_request_is_admitted_and_decoded_unspeculated).
+# (test_a_request_the_walk_cannot_certify_is_admitted_and_decoded_unspeculated).
 _REFUSED_WITHOUT_LOGITS = [
     pytest.param(field, value, narrow, id=f"{launch}-{case_id}")
     for narrow, launch in ((True, "narrow"), (False, "verify-only"))
@@ -386,14 +386,20 @@ _REFUSED_WITHOUT_LOGITS = [
 ]
 
 
+@pytest.mark.parametrize(
+    "accept_modes",
+    [("argmax_ids",), ("fused_sample",)],
+    ids=["argmax_ids", "fused_sample"],
+)
 @pytest.mark.parametrize("field, value, narrow", _REFUSED_WITHOUT_LOGITS)
 def test_a_request_the_greedy_walk_cannot_serve_is_refused(
-    monkeypatch, vllm_config, field, value, narrow
+    monkeypatch, vllm_config, field, value, narrow, accept_modes
 ):
     """Answering greedily anyway would change what was asked for, silently.
 
-    On a model that serves only ``argmax_ids`` the accept walk compares token
-    ids and never sees logits, so it cannot arbitrate a token filter or a
+    On a plan without ``logits`` (``argmax_ids`` or ``fused_sample`` only; a
+    fused_sample plan is served synchronously, the fixture's default) the verify
+    compares token ids and never sees logits, so it cannot arbitrate a token filter or a
     grammar, and it cannot produce logprobs. A verify would answer such a
     request without them, plausible and wrong, so admission refuses it. A
     grammar is the exception on a launch with narrow decode, which decodes such
@@ -409,7 +415,7 @@ def test_a_request_the_greedy_walk_cannot_serve_is_refused(
         monkeypatch,
         vllm_config,
         supports_narrow_decode=narrow,
-        accept_modes=("argmax_ids",),
+        accept_modes=accept_modes,
     )
     params = SamplingParams(temperature=0.0, **{field: value()})
     with pytest.raises(VLLMValidationError) as excinfo:
@@ -495,7 +501,7 @@ def _sampled_params(field, value):
         pytest.param("structured_outputs", _structured(), id="structured_outputs"),
     ],
 )
-def test_a_sampled_request_is_admitted_and_decoded_unspeculated(
+def test_a_request_the_walk_cannot_certify_is_admitted_and_decoded_unspeculated(
     monkeypatch, vllm_config, field, value, accept_modes
 ):
     """Sampling the walk cannot certify is served WITHOUT speculation.

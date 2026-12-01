@@ -2865,14 +2865,14 @@ class TTPlatform(Platform):
         A model serving ``logits`` speculates for every request admission lets
         through: the runner rejection-samples each verify row on the host under
         the row's temperature, top-k, top-p, penalties, logprobs, grammar,
-        allowed_token_ids, bad_words and min_tokens. On a model serving only
-        ``argmax_ids``, which certifies greedy decoding only:
+        allowed_token_ids, bad_words and min_tokens. On a plan without
+        ``logits`` (``argmax_ids`` or ``fused_sample`` only):
 
         - logprobs, allowed_token_ids, bad_words and min_tokens are refused,
           because the greedy walk cannot apply them and a verify would answer
           the request without them, silently;
         - a sampled or penalized request, or one with structured output,
-          decodes without speculation when the model declares
+          decodes without speculation when the SpecPlan keeps
           ``supports_narrow_decode`` (``TTModelRunner._publish_draft`` offers
           it no drafts, and ``_step_verifies`` runs the step as the ordinary
           decode, which applies the request's sampling and grammar), and is
@@ -2916,7 +2916,7 @@ class TTPlatform(Platform):
             # ordinary decode (TTModelRunner._step_verifies), which applies
             # its grammar.
             if (
-                getattr(params, "structured_outputs", None) is not None
+                params.structured_outputs is not None
                 and not spec_plan.supports_narrow_decode
             ):
                 unsupported.append("structured_outputs")

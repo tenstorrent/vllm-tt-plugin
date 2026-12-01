@@ -874,9 +874,10 @@ expect on such an adapter:
   and keep requests within the device sampler's limits (the
   [default top-k](#default-top-k-for-device-sampling) above); a step any row
   of which samples on the host withholds the drafts and runs as before;
-- a presence, frequency or repetition penalty keeps a request plain, and
-  logprobs, structured output, `bad_words`, `allowed_token_ids` and
-  `min_tokens` are refused on a speculative launch exactly as above;
+- a presence, frequency or repetition penalty keeps a request plain;
+  logprobs, `bad_words`, `allowed_token_ids` and `min_tokens` are refused on
+  a speculative launch, and structured output unless the plan keeps
+  `supports_narrow_decode` (see below);
 - on an adapter that also serves `logits`, the device draws take precedence on
   a device-sampled step and the host `logits` walk serves the rest;
 - a launch without narrow decode still refuses sampled and penalized requests
@@ -889,15 +890,17 @@ rules.
 On an adapter that serves `logits`, logprobs, structured output, `bad_words`,
 `allowed_token_ids` and `min_tokens` speculate too: the host accept walk
 applies each of them at every candidate column and returns each committed
-token's logprobs, as upstream's rejection sampler does. On an adapter that
-serves only `argmax_ids`, `TTPlatform.validate_request` rejects those five on
-a speculative launch, except structured output on a launch with narrow decode
+token's logprobs, as upstream's rejection sampler does. On an adapter whose
+speculative plan has no `logits` accept mode (`argmax_ids` or `fused_sample`
+only), `TTPlatform.validate_request` rejects those five on a speculative
+launch, except structured output on a launch with narrow decode
 (`supports_narrow_decode`), which decodes such a request without speculation;
-while it runs, no request speculates on a step it shares (section 4d). Tool
-requests count too when the server constrains every tool call
+while it runs, no request speculates on a step it shares (section 4d of
+[the contract](docs/SPEC_DECODE_CONTRACT.md)). A request with tools is such
+a request too when the server constrains every tool call
 (`--tool-strict-level function` or `parameter`, or a parser default such as
-`glm47`'s); `--tool-strict-level auto` keeps `tool_choice` `auto` requests
-with non-strict tools speculating.
+`glm47`'s); `--tool-strict-level auto` keeps a `tool_choice` `auto` request
+with non-strict tools, and without `parallel_tool_calls: false`, speculating.
 `logit_bias` is rejected on every speculative launch,
 and vLLM itself rejects it first. Prompt logprobs remain unsupported for all
 TT models. Only vLLM's Python frontend runs these checks, so a speculative

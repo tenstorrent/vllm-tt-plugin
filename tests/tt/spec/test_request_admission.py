@@ -29,7 +29,7 @@ CONTROLS = {
 
 
 @pytest.mark.parametrize("name", list(CONTROLS))
-def test_a_control_is_admitted_exactly_when_the_model_serves_logits(
+def test_a_control_is_admitted_exactly_when_the_launch_can_apply_it(
     spec_server, spec_config, ascending_prompt, record, name
 ):
     result = spec_server.complete(

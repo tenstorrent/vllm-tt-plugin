@@ -57,12 +57,13 @@ serve speculative decoding within the following execution limits:
   is a verify, so such a request is refused per request. `min_p`, `top_p` and
   `top_k` alone do not change the argmax, so they do not stop a request
   speculating. Section 4d.
-- on a model serving only `argmax_ids`, a request carrying logprobs, structured
-  output, `bad_words`, `allowed_token_ids` or a nonzero `min_tokens` is refused
-  per request: the greedy walk cannot apply those, so a verify would answer the
-  request without them. Structured output is the exception on a launch
-  whose SpecPlan keeps `supports_narrow_decode`: such a request is admitted and decoded
-  without speculation like a sampled one, and its ordinary decode applies the
+- on a plan without the `logits` accept mode (`argmax_ids` or `fused_sample`
+  only), a request carrying logprobs, structured output, `bad_words`,
+  `allowed_token_ids` or a nonzero `min_tokens` is refused per request: such a
+  verify cannot apply those, so it would answer the request without them.
+  Structured output is the exception on a launch whose SpecPlan keeps
+  `supports_narrow_decode`: such a request is admitted and decoded without
+  speculation like a sampled one, and its ordinary decode applies the
   grammar (section 4d, rule 2). In both modes `logit_bias` is refused. vLLM's
   own request validation refuses `logit_bias`, and a `min_p` above 1e-5, whenever
   speculation is configured, before the plugin sees the request. vLLM's
@@ -641,13 +642,13 @@ order, and the first one that holds decides.
    `TTModelRunner._request_is_speculable` is false for a request with a
    non-zero temperature, a penalty or structured output on a model that does
    not serve `logits`; on a model that does, every admitted request is
-   speculable (section 4h). A verify in `argmax_ids` mode returns the target
-   argmax for every row, so that row would commit the argmax, not a token
-   drawn with its request's temperature and penalties under its grammar. The
-   step is an ordinary decode instead, whatever the other rows carry. On a
-   model declaring `spec_ids_are_sampled` a request whose only
-   such control is its temperature (a penalty keeps it plain) is
-   speculable on a step that samples on the device
+   speculable (section 4h). An id-mode verify (`argmax_ids` or `fused_sample`)
+   answers such a row with the target's own pick, which ignores its
+   penalties and grammar, and its temperature unless the model declares
+   `spec_ids_are_sampled`. The step is an ordinary decode instead, whatever
+   the other rows carry. On a model declaring `spec_ids_are_sampled` a
+   request whose only such control is its temperature (a penalty keeps it
+   plain) is speculable on a step that samples on the device
    (`TTModelRunner._decode_device_sampled`, read before the block is built):
    that model's `argmax_ids` verify of such a step returns the device
    sampler's draws, which the id walk accepts as exact rejection sampling, and
@@ -677,8 +678,8 @@ step commits one token per row and the ordinary commit path records no count.
 
 **A sampled or penalized request is never answered by an `argmax_ids`
 verify.** On a model serving `logits`, a verify carrying such a row asks for
-`logits` and samples it (section 4h). On a model serving only `argmax_ids`
-with narrow decode, rule 2 keeps such a request out of every verify. The cost
+`logits` and samples it (section 4h). On a plan without `logits`, with narrow
+decode, rule 2 keeps such a request out of every verify. The cost
 falls on the other rows of its steps: their drafts are dropped, which the
 scheduler counts as rejected, so no request speculates on a step that such a
 request shares. A structured-output request admitted under narrow decode
@@ -690,7 +691,8 @@ tools whose call format the server constrains: `--tool-strict-level function`
 or `parameter`, or a tool parser whose default level is one of those (vLLM
 0.33's `glm47`), while `VLLM_ENFORCE_STRICT_TOOL_CALLING` is on. Under
 `--tool-strict-level auto`, a `tool_choice` `auto` request whose tools are not
-`strict` carries no grammar and keeps speculating.
+`strict`, and which does not set `parallel_tool_calls: false`, carries no
+grammar and keeps speculating.
 
 On a launch with neither narrow decode nor `logits`, every step is an
 `argmax_ids` verify, so
@@ -1235,11 +1237,11 @@ with `supports_sample_on_device`.
 **Boundaries.** Only the temperature rule is lifted. A request with a
 presence, frequency or repetition penalty stays plain (the draws carry no
 penalty history, and `TTModelRunner._request_is_argmax_certifiable` keeps the
-penalty sets out). The token controls of section 4d are unchanged: on a model
-serving only `argmax_ids`, logprobs, structured output (on a launch without
-narrow decode), `allowed_token_ids`, `bad_words` and a nonzero `min_tokens`
-are still refused per request, and
-`logit_bias` on every speculative launch. `min_p`, `top_p` and `top_k` never
+penalty sets out). The token controls of section 4d are unchanged: on a plan
+without the `logits` accept mode, logprobs, structured output (on a launch
+without narrow decode), `allowed_token_ids`, `bad_words` and a nonzero
+`min_tokens` are still refused per request, and `logit_bias` on every
+speculative launch. `min_p`, `top_p` and `top_k` never
 ruled a request out and still do not; a `top_k` the device sampler cannot
 serve makes the step host-sampled, which is the next rule.
 
@@ -1392,8 +1394,8 @@ checks report the offending values. On a model that does not serve `logits`, a
 non-zero temperature or a penalty is admitted without draft publication on a
 launch with narrow decode, and refused per request on a launch without it
 (section 4d; a model declaring `spec_ids_are_sampled` publishes drafts for a
-sampled request on a device-sampled step, section 4d rule 2), structured
-output follows the same narrow-decode rule, and logprobs, `bad_words`,
+sampled request on a device-sampled step, section 4d rule 2). Structured
+output follows the same narrow-decode rule. Logprobs, `bad_words`,
 `allowed_token_ids` and `min_tokens` are refused; a model that serves `logits`
 speculates for all of them (section 4h). The ordinary async capability check
 separately permits

@@ -118,11 +118,11 @@ controls, structured output without an eligible `supports_device_grammar`
 decode, and unsupported logprob requests. These runtime
 restrictions remain in force when `supports_sample_on_device=True`. Generic
 speculative request restrictions remain separate from ordinary sampling: a
-model whose `spec_plan` offers only `argmax_ids` speculates for greedy
-requests only and refuses logprobs, structured output and token filters on a
-speculating launch (structured output only where the plan does not keep
-`supports_narrow_decode`, which decodes such a request without speculation),
-while a model that also offers `logits` speculates for
+model whose `spec_plan` has no `logits` accept mode (`argmax_ids` or
+`fused_sample` only) speculates for greedy requests only and refuses logprobs
+and token filters on a speculating launch, and structured output unless the
+plan keeps `supports_narrow_decode` (such a request then decodes without
+speculation), while a model that also offers `logits` speculates for
 sampled requests and applies all of those on the host. See
 [SPEC_DECODE_CONTRACT.md](SPEC_DECODE_CONTRACT.md).
 

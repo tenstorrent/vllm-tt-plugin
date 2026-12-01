@@ -520,7 +520,7 @@ def test_a_draftless_step_still_verifies_while_a_commit_is_unresolved():
     ids=["temperature", "structured_outputs"],
 )
 def test_a_non_speculable_row_makes_a_drafted_step_an_ordinary_decode(sampling):
-    """The whole step, for a sampled request beside a drafted greedy one.
+    """The whole step, for a non-speculable request beside a drafted greedy one.
 
     A verify would commit the target argmax for the sampled row. So the model
     is sent its ordinary decode call instead, carrying the greedy row's
@@ -536,7 +536,7 @@ def test_a_non_speculable_row_makes_a_drafted_step_an_ordinary_decode(sampling):
     runner = _runner(model)
     runner._spec_supports_narrow_decode = True
     _add_request(runner, "greedy")
-    _add_request(runner, "sampled", first_token=40, **sampling)
+    _add_request(runner, "plain", first_token=40, **sampling)
     runner._req_accepted_counts["greedy"] = 3
     grammar = None
     allowed = 7
@@ -550,10 +550,10 @@ def test_a_non_speculable_row_makes_a_drafted_step_an_ordinary_decode(sampling):
         # draft rows allow a different token, so a wrong-row read fails.
         bitmask[0, allowed // 32] = 1 << (allowed % 32)
         bitmask[1:, (allowed + 2) // 32] = 1 << ((allowed + 2) % 32)
-        grammar = GrammarOutput(["sampled"], bitmask.numpy())
+        grammar = GrammarOutput(["plain"], bitmask.numpy())
 
     output = _step(
-        runner, "greedy", "sampled", drafts={"greedy": [5, 6, 7]}, grammar=grammar
+        runner, "greedy", "plain", drafts={"greedy": [5, 6, 7]}, grammar=grammar
     )
 
     assert model.verify_calls == []

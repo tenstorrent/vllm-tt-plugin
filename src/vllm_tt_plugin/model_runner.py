@@ -1826,9 +1826,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         might be, and logprobs need the logits themselves. Admission refuses
         all of these on a launch without ``logits``, except a grammar on a
         launch with narrow decode, where every step such a request shares runs
-        as the ordinary decode (``_step_verifies``). Otherwise they only make
-        ``_spec_mode_for_step`` pick ``logits`` on a launch that serves both
-        modes.
+        as the ordinary decode (``_step_verifies``). On a launch that also
+        serves ``logits`` they make ``_spec_mode_for_step`` pick ``logits``.
         """
         batch = self.input_batch
         draws_ids = bool(device_sampled) and bool(
