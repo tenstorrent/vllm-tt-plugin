@@ -138,5 +138,5 @@ plugin's entry point.
 | Check | Where |
 |---|---|
 | the loop's device operations are the same through the standalone path, `serve_step`, and the plugin's scheduler + runner, and the same as before the loop moved here (850 operations of one script in the serving form) | tt-metal `fused/serve/tests/test_generator_vllm_board.py` |
-| each old module name in tt-metal is the plugin's module; the model's side imports nothing that schedules; the store's numbers agree | tt-metal `fused/serve/tests/test_plugin_split.py` |
+| each old module name in tt-metal is the plugin's module; the model's side imports nothing that schedules; the model itself (`fused/model`, `fused/mtp`, the `kv_store` modules it reaches) imports nothing of the plugin and is built without it; the store's numbers agree | tt-metal `fused/serve/tests/test_plugin_split.py` |
 | the declaration, the wrap, the step contract on an emulated engine | `tests/test_hy4_serving_loop.py` |
