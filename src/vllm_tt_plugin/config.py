@@ -435,7 +435,11 @@ def validate_and_store_tt_decode_output_budgets(
 
 
 def get_tt_schedules_device_steps(vllm_config: "VllmConfig") -> bool:
-    """Return whether the model schedules its own device steps."""
+    """Return whether the launch is served one ``serve_step`` per engine step.
+
+    True for a model that schedules its own device steps and for a device
+    engine the plugin's serving loop schedules (``device_step_engine``).
+    """
     additional = getattr(vllm_config, "additional_config", None) or {}
     return bool(additional.get(_SCHEDULES_DEVICE_STEPS_KEY, False))
 
@@ -445,19 +449,27 @@ def resolve_tt_schedules_device_steps(
     model_capabilities: dict | None,
     model_class: type,
 ) -> bool:
-    """Validate ``schedules_device_steps``, store it, and pair the worker.
+    """Validate the two step-serving declarations, store the result, pair the worker.
 
-    A declaring model is served by ``TTModelScheduledWorker``: a launch that
-    names no worker, or the default TT worker, gets it; a launch that names
-    another worker keeps it only if that worker derives from it.
+    ``schedules_device_steps``: the model defines ``serve_step`` and chooses
+    every device pass itself. ``device_step_engine``: the model is a device
+    engine (docs/HY4_SERVING_INTERFACE.md) and the plugin's serving loop
+    (``vllm_tt_plugin.hy4``) chooses; the runner wraps it in that loop, whose
+    ``serve_step`` is then served the same way.
+
+    Either is served by ``TTModelScheduledWorker``: a launch that names no
+    worker, or the default TT worker, gets it; a launch that names another
+    worker keeps it only if that worker derives from it.
 
     Raises
     ------
     ValueError
-        If the declaration is not a boolean, or it is combined with a launch
-        the model-scheduled path does not serve: speculative decoding (the
-        model owns its drafts), data parallelism, a KV connector, an executor
-        other than uniproc, or a worker that is not a model-scheduled one.
+        If a declaration is not a boolean, both are made, the class lacks
+        ``serve_step`` (or, for an engine, one of
+        ``TT_DEVICE_STEP_ENGINE_METHODS``), or the launch is one the path does
+        not serve: speculative decoding (the model owns its drafts), data
+        parallelism, a KV connector, an executor other than uniproc, or a
+        worker that is not a model-scheduled one.
     """
     name = f"{model_class.__module__}.{model_class.__name__}"
     declared = (model_capabilities or {}).get("schedules_device_steps", False)
