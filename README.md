@@ -138,14 +138,6 @@ source "$PYTHON_ENV_DIR/bin/activate"
 `VLLM_TARGET_DEVICE` is a build-time variable only and does not need to be set at
 runtime. The TT platform is detected automatically when `ttnn` is importable.
 
-Install pre-commit hooks once in your active development environment. After
-installation, these checks run automatically on every `git commit`:
-
-```bash
-uv pip install pre-commit
-pre-commit install
-```
-
 ## Verify Plugin Discovery
 
 The editable install registers two vLLM entry points:
@@ -384,7 +376,7 @@ Common options:
 
 ### Default top-k for device sampling
 
-The TT device sampler draws only from the 32 most probable tokens. A model class declares this limit as `max_device_top_k` (see [Sampling limits](#sampling-limits)). When a request has a temperature above 0 and a `top_k` that is unset or above the limit, the plugin samples the whole batch on host for that step. Host sampling reads back the full-vocabulary logits on every decode step, so decode is much slower than with device sampling.
+The TT device sampler draws only from the 32 most probable tokens. A model class declares this limit as `max_device_top_k` (see [sampling capabilities](docs/MODEL_CAPABILITIES.md#sampling-and-async-capabilities)). When a request has a temperature above 0 and a `top_k` that is unset or above the limit, the plugin samples the whole batch on host for that step. Host sampling reads back the full-vocabulary logits on every decode step, so decode is much slower than with device sampling.
 
 Most requests do not set `top_k`: the OpenAI Python client has no `top_k` argument, and `vllm bench serve` sends no sampling parameters. vLLM then uses the default from the model's `generation_config.json`. Llama 3.1, Llama 3.3 and GPT-OSS define no `top_k` default, which means all tokens. Gemma 3 and Gemma 4 define `top_k: 64`. So with these models, every request that does not set `top_k` samples on host.
 
@@ -977,12 +969,17 @@ You can also pass `--random-prefix-len <N>` to `vllm bench serve`.
 
 ## Testing
 
-Run commands from the repository root with the intended virtual environment
-active. The [testing guide](tests/README.md#run-tests) lists the unit, integration,
-stubbed-host, real-TTNN host, doctest, and device commands, including how to select
-individual tests. Test commands use the active environment's interpreter directly.
+The [testing guide](tests/README.md) covers host-only setup, the unit,
+integration, stubbed-host, real-TTNN, doctest, and device commands, and the
+device-test options for reasoning models and GPT-OSS recall.
 
-The plugin ships server-facing tests under `tests/tt`. Start a vLLM server with
+Host tests need no Tenstorrent hardware:
+
+```bash
+PYTHONPATH=tests/host-stubs "$VIRTUAL_ENV/bin/python" -m pytest tests/ --ignore=tests/tt
+```
+
+Device tests under `tests/tt` drive a running server. Start a vLLM server with
 a TT model, use the prepared tt-metal environment without host stubs, then run:
 
 ```bash
@@ -990,78 +987,6 @@ a TT model, use the prepared tt-metal environment without host stubs, then run:
   --tt-server-url=http://localhost:8000 \
   --tt-model-name=meta-llama/Llama-3.1-8B-Instruct
 ```
-
-For reasoning models, pass `--tt-reasoning-token-budget=N` to add `N` to the
-total generation cap in the bad-word and mixed structured/plain chat tests.
-Their original caps (100 tokens for bad words; 8/16/64/16 for
-choice/regex/JSON/plain) form the base allowance, and all output assertions
-remain in place. Reasoning and answer tokens share the resulting total cap.
-The default is 0, preserving existing runs. This option does not change
-raw-completion, recall, penalty or token-count tests.
-
-Choose `N` from matched native-reference completions with a generous discovery
-ceiling and normal EOS stopping; record reasoning and answer counts separately.
-A safety allowance of twice the largest completed reasoning count is a useful
-starting point, not a guarantee for unseen prompts or seeds. Include enough
-space for the final answer and framing when choosing the extra allowance.
-A reference that hits its discovery ceiling or runtime limit has not established
-a usable limit. Keep its failure
-visible and investigate it before treating a larger test budget as a fix.
-
-For GPT-OSS, run the chunked-prefill recall gate through its supported Harmony
-chat rendering. The recall-only options preserve the original user prompts,
-three rounds of four concurrent requests, and complete-identifier matching:
-
-Configure the GPT-OSS server with
-`--structured-outputs-config '{"reasoning_parser":"openai_gptoss"}'` so that
-analysis is separated from the final content returned by chat completions.
-
-```bash
-"$VIRTUAL_ENV/bin/python" -m pytest tests/tt -v \
-  --tt-server-url=http://localhost:8000 \
-  --tt-model-name=openai/gpt-oss-120b \
-  --tt-chunked-prefill-budget=8192 \
-  --tt-recall-reasoning-effort=low \
-  --tt-recall-reasoning-token-budget=1000
-```
-
-The recall cap is the original 24 plus the explicit 1,000-token allowance, totaling
-1024 for both reasoning and answer tokens. This finite diagnostic ceiling was
-used for all 14 original GPT-OSS 120B inputs; it is not inferred from a shorter
-observed answer. The gate requires normal stop and nonempty final content;
-analysis, tool handoffs and length-truncated answers cannot pass. The chosen
-effort is sent to chat completions without rewriting the user's text.
-
-Without `--tt-recall-reasoning-effort`, recall uses the existing legacy requests
-and 24-token cap, even if a recall allowance is supplied. The recall-only options
-do not change the bad-word/structured allowance or any other test's request cap.
-No model name is used to select this behavior. Check the server's effective
-chunked-prefill settings before running; a recall pass alone cannot prove that
-the scheduler split the prompt. Supported-input diagnostic evidence does not
-replace earlier raw-input scores or qualify an untested runtime revision.
-
-Tests cover request isolation, sampling behavior, penalties, logprobs,
-host-only parameter handling, and TT utility helpers.
-
-Hardware-free tests include module unit tests under `tests/unit/`, integration
-tests under `tests/integration/`, and legacy tests directly under `tests/` and
-`tests/spec/`. For example, with real `ttnn` installed:
-
-```bash
-"$VIRTUAL_ENV/bin/python" -m pytest tests/test_lane_scheduler.py
-```
-
-These need no Tenstorrent hardware, only an importable `ttnn`. On a host without
-tt-metal, put the CI stub on the path instead. This is what the
-`host-tests-stubbed` workflow job runs:
-
-```bash
-PYTHONPATH=tests/host-stubs "$VIRTUAL_ENV/bin/python" -m pytest tests/ --ignore=tests/tt
-```
-
-The stub answers only the device-independent `ttnn` names the plugin touches and
-raises from anything that would reach a device, so a test that starts depending
-on real hardware fails loudly rather than passing against a fake.
 
 ## Hybrid Attention Models
 
@@ -1076,16 +1001,6 @@ for specification names, allocation triples, storage sharing, and page-table
 routing. Model-specific device and DP support must be validated for the
 selected adapter and mesh; the interface alone does not establish support.
 
-## Development Notes
-
-- Normal Python changes under `src/vllm_tt_plugin/` take effect after restarting
-  the Python or vLLM process.
-- Reinstall the plugin when package metadata or entry points change, such as
-  edits to `pyproject.toml`.
-- Model capability declarations (`model_capabilities` dict on the model class)
-  are the preferred way to gate features like async decode and prefix caching,
-  rather than hard-coded model-name checks.
-
 ## Contributing
 
 Contributions are welcome! Bug reports and feature requests should be filed via
@@ -1099,23 +1014,3 @@ reviewed weekly. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
   where specified
 - [LICENSE_understanding.txt](LICENSE_understanding.txt): Tenstorrent's
   clarification of how the Apache 2.0 license applies to this repository
-
-## Sampling limits
-
-Single-token-output models may declare `model_capabilities["max_device_top_k"]` to bound stochastic device sampling. Requests submitted in the current step outside `1..max_device_top_k`, including unbounded top-k, use the host sampler with the original distribution. Greedy requests are unaffected. Models without the capability keep their existing routing. To keep requests that do not set `top_k` on the device, see [Default top-k for device sampling](#default-top-k-for-device-sampling).
-
-Block-output models (`output_tokens_per_step > 1`) cannot declare this capability: their model-owned sampler produces a complete canvas, which the host sampler cannot replace. The combination is rejected at startup.
-
-## Request seeds
-
-Sampling batches preserve signed 64-bit request seeds, including through slot compaction. Host generators retain the original seed. A model whose device sampler requires a narrower seed remains responsible for conversion at its device boundary. Host and device samplers need not generate identical random streams.
-
-## Host sampling readback
-
-Models can declare `supports_compact_host_logits` to return only the scheduled
-host sampling rows. `supports_selective_host_readback` additionally permits
-selective device-to-host transfers and requires compact-logit support.
-Adapters must preserve row order, buffer ownership, and asynchronous read
-completion. Active or custom logits processors can require the full slot
-layout. See the [host sampling output contract](docs/DECODE_RELOAD_CONTRACT.md#host-sampling-output-and-selective-reads)
-for the `sample_rows` callbacks and fallback requirements.

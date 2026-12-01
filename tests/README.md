@@ -24,7 +24,10 @@ Engineering and test-design rules live in
 ## Host-only setup
 
 The host suite needs no Tenstorrent hardware. [host-stubs/ttnn](host-stubs/ttnn)
-supplies an import-only `ttnn` whose device entry points raise. Work from the
+supplies an import-only `ttnn` whose device entry points raise. It answers only
+the device-independent `ttnn` names the plugin touches, so a test that starts
+depending on real hardware fails loudly rather than passing against a fake.
+Work from the
 repository root with `uv` installed. vLLM requires Python 3.11 or newer; CI
 covers Python 3.12.
 
@@ -104,9 +107,62 @@ environment without host stubs, and pass the server's URL and served model name:
 
 Replace `MODEL` with the actual served name. [tt/conftest.py](tt/conftest.py)
 defines the full option set, including `--tt-max-num-seqs` and
-`--tt-chunked-prefill-budget`. See [server testing](../README.md#testing)
+`--tt-chunked-prefill-budget`. See [device test options](#device-test-options)
 for model-specific options and [speculative regression tests](tt/spec/README.md)
 for their launch configurations, evidence requirements, and driver.
+
+## Device test options
+
+Device tests cover request isolation, sampling behavior, penalties, logprobs,
+host-only parameter handling, and TT utility helpers.
+
+For reasoning models, pass `--tt-reasoning-token-budget=N` to add `N` to the
+total generation cap in the bad-word and mixed structured/plain chat tests.
+Their original caps (100 tokens for bad words; 8/16/64/16 for
+choice/regex/JSON/plain) form the base allowance, and all output assertions
+remain in place. Reasoning and answer tokens share the resulting total cap.
+The default is 0, preserving existing runs. This option does not change
+raw-completion, recall, penalty or token-count tests.
+
+Choose `N` from matched native-reference completions with a generous discovery
+ceiling and normal EOS stopping; record reasoning and answer counts separately.
+A safety allowance of twice the largest completed reasoning count is a useful
+starting point, not a guarantee for unseen prompts or seeds. Include enough
+space for the final answer and framing when choosing the extra allowance.
+A reference that hits its discovery ceiling or runtime limit has not established
+a usable limit. Keep its failure visible and investigate it before treating a
+larger test budget as a fix.
+
+For GPT-OSS, run the chunked-prefill recall gate through its supported Harmony
+chat rendering. The recall-only options preserve the original user prompts,
+three rounds of four concurrent requests, and complete-identifier matching.
+Configure the GPT-OSS server with
+`--structured-outputs-config '{"reasoning_parser":"openai_gptoss"}'` so that
+analysis is separated from the final content returned by chat completions.
+
+```bash
+"$VIRTUAL_ENV/bin/python" -m pytest tests/tt -v \
+  --tt-server-url=http://localhost:8000 \
+  --tt-model-name=openai/gpt-oss-120b \
+  --tt-chunked-prefill-budget=8192 \
+  --tt-recall-reasoning-effort=low \
+  --tt-recall-reasoning-token-budget=1000
+```
+
+The recall cap is the original 24 plus the explicit 1,000-token allowance, totaling
+1024 for both reasoning and answer tokens. This finite diagnostic ceiling was
+used for all 14 original GPT-OSS 120B inputs; it is not inferred from a shorter
+observed answer. The gate requires normal stop and nonempty final content;
+analysis, tool handoffs and length-truncated answers cannot pass. The chosen
+effort is sent to chat completions without rewriting the user's text.
+
+Without `--tt-recall-reasoning-effort`, recall uses the existing legacy requests
+and 24-token cap, even if a recall allowance is supplied. The recall-only options
+do not change the bad-word/structured allowance or any other test's request cap.
+No model name is used to select this behavior. Check the server's effective
+chunked-prefill settings before running; a recall pass alone cannot prove that
+the scheduler split the prompt. Supported-input diagnostic evidence does not
+replace earlier raw-input scores or qualify an untested runtime revision.
 
 ## Fixture boundaries
 

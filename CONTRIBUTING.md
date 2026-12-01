@@ -33,7 +33,17 @@ proposal; the pull request describes its implementation and validation.
 
 Use the [README environment setup](README.md#environment-setup), or the
 [host-only setup](tests/README.md#host-only-setup) when working without
-Tenstorrent hardware.
+Tenstorrent hardware. Then install the pre-commit hooks once, so the checks run
+on every `git commit`:
+
+```bash
+uv pip install -e ".[dev]"
+pre-commit install
+```
+
+Python changes under `src/vllm_tt_plugin/` take effect after restarting the
+Python or vLLM process. Reinstall the plugin when package metadata or entry
+points change, such as edits to `pyproject.toml`.
 
 The shared [engineering standards](AGENTS.md#7-engineering-standards) define design,
 typing, numpydoc, examples, exceptions, and test expectations. Consult
