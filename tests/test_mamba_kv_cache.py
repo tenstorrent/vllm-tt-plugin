@@ -748,15 +748,17 @@ def _live_runner(cfg, specs, model) -> TTModelRunner:
 def _new_request(
     req_id: str, prompt_len: int, block_ids, num_computed_tokens: int = 0
 ) -> NewRequestData:
+    prompt = list(range(1, prompt_len + 1))
     return NewRequestData(
         req_id=req_id,
-        prompt_token_ids=list(range(1, prompt_len + 1)),
+        prompt_token_ids=prompt,
         mm_features=[],
         sampling_params=SamplingParams(temperature=0.0),
         pooling_params=None,
         block_ids=block_ids,
         num_computed_tokens=num_computed_tokens,
         lora_request=None,
+        prefill_token_ids=list(prompt),
     )
 
 

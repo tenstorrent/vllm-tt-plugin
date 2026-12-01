@@ -421,13 +421,15 @@ def _require_kv_for_every_sequence(vllm_config, kv_cache_config) -> None:
 def scheduler_output_has_prefill_work(scheduler_output: SchedulerOutput) -> bool:
     """Whether the scheduler output contains any context-phase work.
 
-    That is a new or resumed request, or a cached request with no output token
-    yet. ``is_context_phase`` is the exact signal for a cached chunked-prefill
-    continuation; token counts are ambiguous for a one-token final chunk and
-    speculative decode. ``TTModelRunner`` runs such a step as a prefill.
+    That is a new request, or a cached request with no output token yet. Under
+    vLLM's V2 model runner a resumed request also arrives in
+    ``scheduled_new_reqs``. ``is_context_phase`` is the exact signal for a
+    cached chunked-prefill continuation; token counts are ambiguous for a
+    one-token final chunk and speculative decode. ``TTModelRunner`` runs such a
+    step as a prefill.
     """
     cached_reqs = scheduler_output.scheduled_cached_reqs
-    if scheduler_output.scheduled_new_reqs or cached_reqs.resumed_req_ids:
+    if scheduler_output.scheduled_new_reqs:
         return True
     return any(cached_reqs.is_context_phase(req_id) for req_id in cached_reqs.req_ids)
 
@@ -2069,8 +2071,9 @@ class TTScheduler(AsyncScheduler):
         drafts_by_req = scheduler_output.scheduled_spec_decode_tokens
         if not drafts_by_req:
             return
+        # Under vLLM's V2 model runner a resumed request also arrives in
+        # scheduled_new_reqs.
         admitted = {new.req_id for new in scheduler_output.scheduled_new_reqs}
-        admitted |= scheduler_output.scheduled_cached_reqs.resumed_req_ids
         for req_id in sorted(admitted & drafts_by_req.keys()):
             drafts = drafts_by_req[req_id]
             request = self.requests[req_id]
