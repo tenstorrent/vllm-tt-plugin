@@ -22,6 +22,7 @@ follow these rules too.
 | Model registration, construction, KV storage, execution, lifecycle | [Model interface](docs/MODEL_INTERFACE.md) and its relevant linked contracts |
 | Capability declarations or consumers | [Model capabilities](docs/MODEL_CAPABILITIES.md) and section 6 below |
 | Scheduling or execution modes | [Scheduling](docs/SCHEDULING.md) |
+| The Hy4-preview serving loop (`src/vllm_tt_plugin/hy4/`: scheduler, policy, store, standalone server) or its engine contract | [Hy4 serving interface](docs/HY4_SERVING_INTERFACE.md); the package imports no vLLM at module level and keeps to Python 3.10 syntax (tt-metal's environment imports it from a path), and is excluded from ruff |
 | Installation or dependency changes | Section 3 below, [install script](docs/install-vllm-tt.sh), and [dependency overrides](docs/vllm-overrides.txt) |
 | vLLM compatibility assessment | [Upgrade assessment prompt](.github/prompts/vllm-upgrade-assessment.prompt.md) |
 | Tests or test setup | Sections 3, 5, 7, and 8 below, plus the applicable `conftest.py` |
