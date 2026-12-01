@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import os
 import sys
 from types import SimpleNamespace
 
@@ -27,17 +28,24 @@ def reset_tt_platform_class_state():
     import vllm.v1.engine.core as engine_core
     import vllm.v1.engine.core_client as core_client
     import vllm.v1.engine.input_processor as input_processor
+    from vllm.config import vllm as vllm_config_module
     from vllm.distributed.kv_transfer import kv_transfer_state
     from vllm.entrypoints.launchers.utils import server_utils
     from vllm.v1.structured_output import backend_xgrammar
 
     import vllm_tt_plugin.scheduler as tt_scheduler
     from tests.support import parser_patches
-    from vllm_tt_plugin.platform import TTPlatform
+    from vllm_tt_plugin.platform import _V2_MODEL_RUNNER_ENV, TTPlatform
 
     # `TTPlatform.pre_register_and_update` installs the tool-call parser patches.
     restore_parser_patches = parser_patches.snapshot()
 
+    # A launch pins the V2 model runner in TTPlatform.pre_register_and_update,
+    # before any VllmConfig exists. A test that builds a VllmConfig directly
+    # skips that hook, so the pin is applied here. _pin_v2_model_runner writes
+    # os.environ, so the value is restored after the test.
+    saved_v2_env = os.environ.get(_V2_MODEL_RUNNER_ENV)
+    os.environ[_V2_MODEL_RUNNER_ENV] = "1"
     saved_lifespan = server_utils.lifespan
     saved_lifespan_aliases = {
         name: module.lifespan
@@ -51,6 +59,10 @@ def reset_tt_platform_class_state():
     saved = {
         name: TTPlatform.__dict__.get(name, unset) for name in _TT_PLATFORM_CONFIG_ATTRS
     }
+    saved_validate_v2 = vllm_config_module.VllmConfig._validate_v2_model_runner
+    saved_original_validate_v2 = vllm_config_module.__dict__.get(
+        "_tt_original_validate_v2_model_runner", unset
+    )
     saved_xgrammar_post_init = backend_xgrammar.XgrammarBackend.__post_init__
     saved_original_xgrammar_post_init = backend_xgrammar.__dict__.get(
         "_tt_original_xgrammar_post_init", unset
@@ -95,6 +107,11 @@ def reset_tt_platform_class_state():
     yield
 
     restore_parser_patches()
+    if saved_v2_env is None:
+        os.environ.pop(_V2_MODEL_RUNNER_ENV, None)
+    else:
+        os.environ[_V2_MODEL_RUNNER_ENV] = saved_v2_env
+
     for name, value in saved_dp_client_methods.items():
         if value is unset:
             if name in dp_client.__dict__:
@@ -137,6 +154,14 @@ def reset_tt_platform_class_state():
     else:
         async_llm._tt_original_add_streaming_input_request = (
             saved_original_add_streaming_input_request
+        )
+
+    vllm_config_module.VllmConfig._validate_v2_model_runner = saved_validate_v2
+    if saved_original_validate_v2 is unset:
+        vllm_config_module.__dict__.pop("_tt_original_validate_v2_model_runner", None)
+    else:
+        vllm_config_module._tt_original_validate_v2_model_runner = (
+            saved_original_validate_v2
         )
 
     backend_xgrammar.XgrammarBackend.__post_init__ = saved_xgrammar_post_init
@@ -194,6 +219,9 @@ def vllm_config() -> SimpleNamespace:
             original_max_model_len=None,
             is_moe=False,
             multimodal_config=None,
+            logits_processors=None,
+            enable_trace_replay=False,
+            return_sampling_mask=False,
             get_sliding_window=lambda: None,
         ),
         scheduler_config=SimpleNamespace(
@@ -211,4 +239,6 @@ def vllm_config() -> SimpleNamespace:
         kv_transfer_config=None,
         cache_config=SimpleNamespace(enable_prefix_caching=False),
         structured_outputs_config=SimpleNamespace(disable_any_whitespace=False),
+        watermark_config=None,
+        attention_config=SimpleNamespace(hisparse_config=None),
     )

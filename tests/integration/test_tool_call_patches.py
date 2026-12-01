@@ -16,7 +16,7 @@ def test_platform_hook_installs_tool_call_patches(monkeypatch: pytest.MonkeyPatc
     The root fixture restores the patched vLLM attributes afterward.
     """
     for name in (
-        "_pin_v1_model_runner",
+        "_pin_v2_model_runner",
         "_install_tt_harmony_truncation_patch",
         "_install_diffusion_gemma_architecture_patch",
     ):

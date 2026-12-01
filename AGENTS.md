@@ -288,11 +288,12 @@ contradictory values in the error.
 Leftover identity gates still exist. Do not copy them for new work, and do
 not remove them in an unrelated pull request:
 
-- lane-DP folding: legacy Galaxy-generator and GPT-OSS identity checks
+- lane-DP folding: GPT-OSS identity check
 - GPT-OSS top-K logprobs: `hf_config.model_type == "gpt_oss"`
 
 Other contracts are methods, not dictionary keys: hybrid KV opt-in is
-`get_kv_cache_spec`; block-output lifecycle uses `release_request`,
+`get_kv_cache_spec`; recurrent state declared through `MambaSpec` uses
+`zero_kv_cache_blocks`; block-output lifecycle uses `release_request`,
 `release_persistent_capture`, and, for adaptive block output with multiple
 requests, `note_state_slots_moved`; speculative feasibility is `spec_plan`, a
 classmethod specified in [docs/SPEC_DECODE_CONTRACT.md](docs/SPEC_DECODE_CONTRACT.md).
