@@ -2868,13 +2868,14 @@ class TTPlatform(Platform):
         allowed_token_ids, bad_words and min_tokens. On a model serving only
         ``argmax_ids``, which certifies greedy decoding only:
 
-        - logprobs, structured output, allowed_token_ids, bad_words and
-          min_tokens are refused, because the greedy walk cannot apply them and
-          a verify would answer the request without them, silently;
-        - a sampled or penalized request decodes without speculation when the
-          model declares ``supports_narrow_decode``
-          (``TTModelRunner._publish_draft`` offers it no drafts, and
-          ``_step_verifies`` runs the step as the ordinary decode), and is
+        - logprobs, allowed_token_ids, bad_words and min_tokens are refused,
+          because the greedy walk cannot apply them and a verify would answer
+          the request without them, silently;
+        - a sampled or penalized request, or one with structured output,
+          decodes without speculation when the model declares
+          ``supports_narrow_decode`` (``TTModelRunner._publish_draft`` offers
+          it no drafts, and ``_step_verifies`` runs the step as the ordinary
+          decode, which applies the request's sampling and grammar), and is
           refused when it does not, because then every decode step is a verify
           that commits the target argmax. On a model declaring
           ``spec_ids_are_sampled`` a non-zero temperature alone no longer rules
@@ -2911,7 +2912,13 @@ class TTPlatform(Platform):
         if not serves_logits:
             if params.logprobs is not None:
                 unsupported.append(f"logprobs={params.logprobs!r}")
-            if getattr(params, "structured_outputs", None) is not None:
+            # Narrow decode runs every step of a structured request as the
+            # ordinary decode (TTModelRunner._step_verifies), which applies
+            # its grammar.
+            if (
+                getattr(params, "structured_outputs", None) is not None
+                and not spec_plan.supports_narrow_decode
+            ):
                 unsupported.append("structured_outputs")
             if params.bad_words:
                 unsupported.append("bad_words")
@@ -2947,8 +2954,9 @@ class TTPlatform(Platform):
             )
         if unsupported and not serves_logits:
             reasons.append(
-                "Logprobs, grammars and token filters need a model that "
-                "serves the logits accept mode."
+                "Logprobs and token filters need a model that serves the "
+                "logits accept mode; grammars need that or a SpecPlan that "
+                "keeps supports_narrow_decode."
             )
         if sampled:
             reasons.append(
@@ -2965,8 +2973,8 @@ class TTPlatform(Platform):
             )
         elif spec_plan.supports_narrow_decode:
             reasons.append(
-                "Sampled requests (temperature, the penalties) ARE served "
-                "here -- they simply decode without speculation."
+                "Sampled requests (temperature, the penalties) and grammars "
+                "ARE served here -- they simply decode without speculation."
             )
         raise VLLMValidationError(
             f"Speculative decoding on {cls.device_name} cannot serve this "

@@ -42,7 +42,9 @@ if TYPE_CHECKING:
 #                  bad_words, min_tokens) and logprobs at every candidate
 #                  column. It is the only mode that serves those controls, so
 #                  a greedy row carrying one also needs it; a launch without
-#                  it refuses them. It pays a [B, 1+K, V] readback.
+#                  it refuses them, except structured output under narrow
+#                  decode, which decodes such a row without speculation. It
+#                  pays a [B, 1+K, V] readback.
 #   "argmax_ids"   returns the verify argmax ids [B, 1+K]. The host walks
 #                  acceptance greedily, comparing ids, so no logits cross. This
 #                  mode is greedy only.

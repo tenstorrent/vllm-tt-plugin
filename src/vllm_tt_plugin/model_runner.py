@@ -1824,9 +1824,11 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         argmax or asks for more than ids: a grammar, an allowlist, a bad word
         or a pending ``min_tokens`` rules out the token the unfiltered argmax
         might be, and logprobs need the logits themselves. Admission refuses
-        all of these on a launch without ``logits``, so in practice they only
-        make ``_spec_mode_for_step`` pick ``logits`` on a launch that serves
-        both modes.
+        all of these on a launch without ``logits``, except a grammar on a
+        launch with narrow decode, where every step such a request shares runs
+        as the ordinary decode (``_step_verifies``). Otherwise they only make
+        ``_spec_mode_for_step`` pick ``logits`` on a launch that serves both
+        modes.
         """
         batch = self.input_batch
         draws_ids = bool(device_sampled) and bool(

@@ -24,8 +24,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.sampling_params import SamplingParams
-from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.v1.core.sched.output import CachedRequestData, GrammarOutput, SchedulerOutput
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
@@ -46,6 +46,7 @@ from vllm_tt_plugin.spec_decode import (
     SpecPlan,
     VerifyOutput,
 )
+from vllm_tt_plugin.structured_output import grammar_mask_stride
 
 from .fake_spec_model import FAKE_VOCAB_SIZE, FakeSpecModel, make_fake_spec_model
 
@@ -166,7 +167,11 @@ def _runner(
 
 
 def _add_request(
-    runner: SimpleNamespace, req_id: str, first_token: int = 1, temperature: float = 0.0
+    runner: SimpleNamespace,
+    req_id: str,
+    first_token: int = 1,
+    temperature: float = 0.0,
+    structured_outputs: StructuredOutputsParams | None = None,
 ) -> None:
     """Add a decoding request. ``first_token`` shifts its whole prompt.
 
@@ -177,7 +182,9 @@ def _add_request(
         req_id=req_id,
         prompt_token_ids=list(range(first_token, first_token + PROMPT_LEN)),
         mm_features=None,
-        sampling_params=SamplingParams(temperature=temperature),
+        sampling_params=SamplingParams(
+            temperature=temperature, structured_outputs=structured_outputs
+        ),
         generator=None,
         block_ids=([0],),
         # Fully prefilled, so the next step is a decode rather than prompt work.
@@ -212,9 +219,16 @@ def _scheduler_output_for(
 
 
 def _step(
-    runner: SimpleNamespace, *req_ids: str, drafts: dict[str, list[int]] | None = None
+    runner: SimpleNamespace,
+    *req_ids: str,
+    drafts: dict[str, list[int]] | None = None,
+    grammar: GrammarOutput | None = None,
 ):
-    """Run one whole decode step: build, verify, accept, commit, propose."""
+    """Run one whole decode step: build, verify, accept, commit, propose.
+
+    ``grammar`` is the scheduler's grammar output for the step's structured
+    requests, which the sampling tail applies.
+    """
     # Stands in for ``_update_states``, which the real step runs first: the
     # scheduler's computed-token count advances to cover whatever the previous
     # step committed. Without it the builder reads a request as still
@@ -244,7 +258,7 @@ def _step(
     )
     # Through the routing entry point, not straight into the speculative
     # finish: which of the two tails a step takes is itself part of the loop.
-    return runner._finish_front_packed_sync(None, fwd=fwd)
+    return runner._finish_front_packed_sync(grammar, fwd=fwd)
 
 
 # endregion Test helpers
@@ -497,22 +511,50 @@ def test_a_draftless_step_still_verifies_while_a_commit_is_unresolved():
     assert len(model.plain_calls) == 1
 
 
-def test_a_sampled_row_makes_a_drafted_step_an_ordinary_decode():
+@pytest.mark.parametrize(
+    "sampling",
+    [
+        {"temperature": 1.0},
+        {"structured_outputs": StructuredOutputsParams(regex="[a-z]+")},
+    ],
+    ids=["temperature", "structured_outputs"],
+)
+def test_a_sampled_row_makes_a_drafted_step_an_ordinary_decode(sampling):
     """The whole step, for a sampled request beside a drafted greedy one.
 
     A verify would commit the target argmax for the sampled row. So the model
     is sent its ordinary decode call instead, carrying the greedy row's
     unresolved count and nothing else of the verify's. Every row commits one
     token through the sampling tail, and the greedy row's drafts are dropped.
+
+    A greedy request with a grammar is the same case: the target argmax
+    ignores the grammar, so the request is not speculable, and the ordinary
+    decode applies the grammar. Row 0 of its bitmask allows one token that is
+    not the argmax, so the committed token shows the grammar was applied.
     """
     model = FakeSpecModel()
     runner = _runner(model)
     runner._spec_supports_narrow_decode = True
     _add_request(runner, "greedy")
-    _add_request(runner, "sampled", first_token=40, temperature=1.0)
+    _add_request(runner, "sampled", first_token=40, **sampling)
     runner._req_accepted_counts["greedy"] = 3
+    grammar = None
+    allowed = 7
+    if "structured_outputs" in sampling:
+        # Set in TTModelRunner.__init__; the host tail unpacks the bitmask with it.
+        runner.structured_output_arange = torch.arange(0, 32)
+        bitmask = torch.zeros(
+            grammar_mask_stride(DRAFT_LEN), FAKE_VOCAB_SIZE // 32, dtype=torch.int32
+        )
+        # The ordinary decode reads row 0 of the request's 1 + K rows; the
+        # draft rows allow a different token, so a wrong-row read fails.
+        bitmask[0, allowed // 32] = 1 << (allowed % 32)
+        bitmask[1:, (allowed + 2) // 32] = 1 << ((allowed + 2) % 32)
+        grammar = GrammarOutput(["sampled"], bitmask.numpy())
 
-    output = _step(runner, "greedy", "sampled", drafts={"greedy": [5, 6, 7]})
+    output = _step(
+        runner, "greedy", "sampled", drafts={"greedy": [5, 6, 7]}, grammar=grammar
+    )
 
     assert model.verify_calls == []
     assert len(model.plain_calls) == 1
@@ -521,6 +563,8 @@ def test_a_sampled_row_makes_a_drafted_step_an_ordinary_decode():
     # FakeSpecModel's ordinary decode puts the argmax one past the last token.
     assert output.sampled_token_ids[0] == [PROMPT_LEN + 1]
     assert "greedy" not in runner._req_accepted_counts
+    if grammar is not None:
+        assert output.sampled_token_ids[1] == [allowed]
 
 
 # endregion The loop

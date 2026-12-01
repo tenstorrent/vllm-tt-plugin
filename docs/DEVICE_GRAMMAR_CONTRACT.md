@@ -206,9 +206,11 @@ device:
 - structured prefill;
 - logprobs, including `logprobs=0`;
 - row-sharded sampling (`sampling_dp > 1`);
-- speculative decoding: a `logits` verify applies the grammar on the host, and
-  a launch whose model serves only `argmax_ids` rejects structured requests at
-  admission;
+- speculative decoding: a `logits` verify applies the grammar on the host,
+  and a launch whose model serves only `argmax_ids` rejects structured requests
+  at admission unless its plan keeps `supports_narrow_decode`. Narrow decode
+  runs such a request's steps as ordinary decode steps, and those follow
+  sections 2-4 like any decode;
 - block-output models;
 - host-only options (`min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`,
   `min_tokens`, custom logits processors).

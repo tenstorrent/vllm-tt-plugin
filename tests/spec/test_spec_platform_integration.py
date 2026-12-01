@@ -376,8 +376,17 @@ _LOGITS_ONLY_IDS = [
 ]
 
 
-@pytest.mark.parametrize("field, value", _LOGITS_ONLY_CONTROLS, ids=_LOGITS_ONLY_IDS)
-@pytest.mark.parametrize("narrow", [True, False], ids=["narrow", "verify-only"])
+# A launch with narrow decode admits a grammar instead
+# (test_a_sampled_request_is_admitted_and_decoded_unspeculated).
+_REFUSED_WITHOUT_LOGITS = [
+    pytest.param(field, value, narrow, id=f"{launch}-{case_id}")
+    for narrow, launch in ((True, "narrow"), (False, "verify-only"))
+    for (field, value), case_id in zip(_LOGITS_ONLY_CONTROLS, _LOGITS_ONLY_IDS)
+    if not (narrow and field == "structured_outputs")
+]
+
+
+@pytest.mark.parametrize("field, value, narrow", _REFUSED_WITHOUT_LOGITS)
 def test_a_request_the_greedy_walk_cannot_serve_is_refused(
     monkeypatch, vllm_config, field, value, narrow
 ):
@@ -386,8 +395,9 @@ def test_a_request_the_greedy_walk_cannot_serve_is_refused(
     On a model that serves only ``argmax_ids`` the accept walk compares token
     ids and never sees logits, so it cannot arbitrate a token filter or a
     grammar, and it cannot produce logprobs. A verify would answer such a
-    request without them, plausible and wrong, so admission refuses it with or
-    without narrow decode.
+    request without them, plausible and wrong, so admission refuses it. A
+    grammar is the exception on a launch with narrow decode, which decodes such
+    a request without speculation instead.
 
     ``min_p``, ``top_p`` and ``top_k`` are absent from this list because vLLM
     neutralises them itself on a greedy request, so they can only arrive
@@ -473,9 +483,16 @@ def _sampled_params(field, value):
     return SamplingParams(**kwargs)
 
 
-@pytest.mark.parametrize("field, value", _SAMPLED)
+@pytest.mark.parametrize("accept_modes", [("argmax_ids",), ("fused_sample",)])
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        *_SAMPLED,
+        pytest.param("structured_outputs", _structured(), id="structured_outputs"),
+    ],
+)
 def test_a_sampled_request_is_admitted_and_decoded_unspeculated(
-    monkeypatch, vllm_config, field, value
+    monkeypatch, vllm_config, field, value, accept_modes
 ):
     """Sampling the walk cannot certify is served WITHOUT speculation.
 
@@ -485,8 +502,15 @@ def test_a_sampled_request_is_admitted_and_decoded_unspeculated(
     every step such a request shares runs as that decode, which applies the
     full sampling the runner implements, so the request gets what it asked
     for at baseline speed (``_step_verifies``).
+
+    A grammar is served the same way: the runner does not speculate a
+    structured-output request on a model without ``logits`` either
+    (``_request_is_argmax_certifiable``), and the ordinary decode applies its
+    grammar bitmask.
     """
-    _speculating_platform(monkeypatch, vllm_config, accept_modes=("argmax_ids",))
+    # A fused_sample plan is served with synchronous scheduling only.
+    vllm_config.scheduler_config.async_scheduling = False
+    _speculating_platform(monkeypatch, vllm_config, accept_modes=accept_modes)
     _validate(_sampled_params(field, value))  # must not raise
 
 

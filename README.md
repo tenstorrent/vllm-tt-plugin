@@ -891,7 +891,10 @@ On an adapter that serves `logits`, logprobs, structured output, `bad_words`,
 applies each of them at every candidate column and returns each committed
 token's logprobs, as upstream's rejection sampler does. On an adapter that
 serves only `argmax_ids`, `TTPlatform.validate_request` rejects those five on
-a speculative launch. `logit_bias` is rejected on every speculative launch,
+a speculative launch, except structured output on a launch with narrow decode
+(`supports_narrow_decode`), which decodes such a request without speculation;
+while it runs, no request speculates on a step it shares (section 4d).
+`logit_bias` is rejected on every speculative launch,
 and vLLM itself rejects it first. Prompt logprobs remain unsupported for all
 TT models. Only vLLM's Python frontend runs these checks, so a speculative
 launch with `VLLM_USE_RUST_FRONTEND=1` is refused at startup.
