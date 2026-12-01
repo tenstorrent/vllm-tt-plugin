@@ -11,7 +11,8 @@ the controls that rule tokens out:
 - the grammar bitmask the scheduler fills while the forward runs
   (``spec_grammar_bitmask_for_tt_batch``);
 - ``allowed_token_ids`` and the one-token ``bad_words``, the same at every
-  column of every step of a request (``SpecMaskCache``);
+  column of every step while the request's sampling params hold
+  (``SpecMaskCache``);
 - a longer ``bad_words`` entry, which bans its last token at a column whose
   history (committed output plus the row's first ``j`` drafts) ends with the
   rest of the word;
@@ -154,25 +155,43 @@ class MaskRowControls:
 
 
 class SpecMaskCache:
-    """Per request, the packed row of the controls that never change.
+    """Per request, the packed row of the controls that hold at every column.
 
     ``allowed_token_ids`` and the one-token ``bad_words`` of a request apply at
-    every column of every step, so their row is packed once. The runner that
-    builds steps owns the cache, calls it from that one thread, and drops a
-    request's entry when the request finishes (``drop``). Callers copy the
-    row; they never write it.
+    every column of every step, so their row is packed once and reused while
+    the request's controls equal the ones it was packed from. A
+    streaming-input continuation keeps its request id but can bring new
+    sampling params (``TTModelRunner._update_states`` rebuilds its state from
+    ``scheduled_new_reqs``); its controls then differ, and ``static_row``
+    packs a new row. The runner that builds steps owns the cache and calls it
+    from that one thread; ``step_static_token_mask`` prunes the rows of the
+    requests the runner no longer holds. Callers copy a row; they never write
+    it.
     """
 
     def __init__(self) -> None:
-        self._rows: dict[str, torch.Tensor | None] = {}
+        # Per request: the allowlist and one-token bad words the row was
+        # packed from, and the row.
+        self._rows: dict[
+            str, tuple[Sequence[int] | None, list[int], torch.Tensor | None]
+        ] = {}
 
     def static_row(
         self, controls: MaskRowControls, vocab_size: int
     ) -> torch.Tensor | None:
-        """The cached ``[words]`` row of ``controls``; ``None`` without either."""
-        if controls.req_id in self._rows:
-            return self._rows[controls.req_id]
+        """The ``[words]`` row of ``controls``; ``None`` without either control.
+
+        The cached row while ``controls`` has the allowlist and one-token bad
+        words it was packed from, a newly packed one otherwise.
+        """
         singles = [int(word[0]) for word in controls.bad_words if len(word) == 1]
+        cached = self._rows.get(controls.req_id)
+        if (
+            cached is not None
+            and cached[0] == controls.allowed_ids
+            and cached[1] == singles
+        ):
+            return cached[2]
         row: torch.Tensor | None = None
         if controls.allowed_ids:
             row = pack_allowed_ids(controls.allowed_ids, vocab_size)
@@ -180,12 +199,8 @@ class SpecMaskCache:
             if row is None:
                 row = unconstrained_mask(words=mask_words(vocab_size))
             clear_ids_(row, singles, vocab_size)
-        self._rows[controls.req_id] = row
+        self._rows[controls.req_id] = (controls.allowed_ids, singles, row)
         return row
-
-    def drop(self, req_id: str) -> None:
-        """Forget a finished request's row."""
-        self._rows.pop(req_id, None)
 
     def prune(self, live: Collection[str]) -> None:
         """Forget the rows of every request not in ``live``."""
@@ -350,7 +365,8 @@ def step_static_token_mask(
         The ``TTModelRunner`` building the step; its ``requests`` give each
         live row's parameters and committed output, and its ``vocab_size``
         the mask's width. Its ``SpecMaskCache`` (created on first use) keeps
-        the static rows and loses the rows of requests it no longer holds.
+        the static rows, packs a new one for a request whose controls
+        changed, and loses the rows of requests it no longer holds.
     row_req_ids
         The live rows' requests, front-packed: row ``i`` is block row ``i``.
     drafts
