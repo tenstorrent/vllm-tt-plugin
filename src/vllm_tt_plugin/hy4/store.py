@@ -41,9 +41,13 @@ PERIOD = 4096  # positions of one stripe period over the 32 chips: where a prefi
 FRAME_TOKENS = 8192  # positions of one frame
 TABLE_FRAMES = 128  # frames a decode row's table holds: 1,048,576 positions
 UNMAPPED = 0xFFFFFFFF  # table entry of a frame the conversation does not have
-# Bytes of one frame inside a DRAM bank of the widest pool tensor (the latent rows: 78 layers of one 32-row shard
-# of 704 B rows). A table entry on the device is a frame's byte offset inside a bank as uint32: what bounds a pool.
-FRAME_BANK_BYTES = 78 * 32 * 704
+# Bytes of one frame inside a DRAM bank of the widest pool tensor, the latent rows: a layer slot is one 32-row shard
+# of 704 B rows (LAYER_BANK_BYTES) and a frame has the model's 78 layers (FRAME_BANK_BYTES). A model built with
+# drafts keeps its draft layer's cache in one more layer slot of every pool frame (tt-metal:
+# PrefillDecodeModel(draft_steps=): 79 slots, 1,779,712 B). A table entry on the device is a frame's byte offset
+# inside a bank as uint32: what bounds a pool (scheduler.max_pool_frames).
+LAYER_BANK_BYTES = 32 * 704
+FRAME_BANK_BYTES = 78 * LAYER_BANK_BYTES
 
 
 class FramePool:

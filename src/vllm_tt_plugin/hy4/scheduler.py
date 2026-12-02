@@ -20,7 +20,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from vllm_tt_plugin.hy4.store import FRAME_BANK_BYTES, FRAME_TOKENS, UNMAPPED, KvStore, PrefixIndex
+from vllm_tt_plugin.hy4.store import FRAME_BANK_BYTES, FRAME_TOKENS, LAYER_BANK_BYTES, UNMAPPED, KvStore, PrefixIndex
 from vllm_tt_plugin.hy4 import policy as pol
 from vllm_tt_plugin.hy4.config import ServeConfig
 from vllm_tt_plugin.hy4.engine import Block
@@ -60,11 +60,15 @@ class ChainIndex(PrefixIndex):
         return best
 
 
-def max_pool_frames() -> int:
+def max_pool_frames(draft_layer: bool = False) -> int:
     """Frames a pool can have: a table entry is a frame's byte offset inside a DRAM bank as uint32, so the offset
     of the last frame must stay below 2**32 - 1 for the widest pool tensor (``store.FRAME_BANK_BYTES`` a frame:
-    2,445 frames = 20.0 M tokens with 78 latent layers)."""
-    return (UNMAPPED - 1) // FRAME_BANK_BYTES + 1
+    2,445 frames = 20.0 M tokens with 78 latent layers). ``draft_layer``: the pool of a model with verify blocks,
+    whose frames have one more layer slot for the draft layer's cache (``store.LAYER_BANK_BYTES`` more a frame:
+    2,414 frames = 19.8 M tokens). Only an emulated pool is sized by this; an engine on the device reports its
+    ``pool_frames``."""
+    frame = FRAME_BANK_BYTES + (LAYER_BANK_BYTES if draft_layer else 0)
+    return (UNMAPPED - 1) // frame + 1
 
 
 def common_prefix(a: np.ndarray, b: np.ndarray) -> int:
@@ -140,7 +144,9 @@ class Scheduler:
         # where a prefill may restart: the engine's grid (a continued conversation re-does keep % grid tokens)
         self.grid = int(getattr(engine, "grid", 0) or cfg.chunk)
         if pool_frames is None:
-            budget = min(cfg.kv_tokens, max_pool_frames() * FRAME_TOKENS)  # what a row's table can address
+            # what a row's table can address (an engine with verify blocks: frames with the draft layer's slot)
+            drafts = hasattr(engine, "decode_blocks") and getattr(engine, "max_block", 1) > 1
+            budget = min(cfg.kv_tokens, max_pool_frames(drafts) * FRAME_TOKENS)
             self.store = KvStore.for_budget(budget, rows=cfg.rows, on_evict=self._evicted, grid=self.grid)
         else:
             self.store = KvStore(int(pool_frames), rows=cfg.rows, on_evict=self._evicted, grid=self.grid)

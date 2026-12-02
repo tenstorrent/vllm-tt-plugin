@@ -62,7 +62,8 @@ tt-metal holds them against its own address arithmetic
 | `PERIOD` | 4,096 | positions of one stripe period; the default prefill grid and the size of a prefill pass (`chunk`) |
 | `TABLE_FRAMES` | 128 | frames one decode row's table holds |
 | `UNMAPPED` | `0xFFFFFFFF` | table entry of a frame a conversation does not have |
-| `FRAME_BANK_BYTES` | 1,757,184 | bytes of one frame in a DRAM bank of the widest pool tensor; bounds an emulated pool at 2,445 frames |
+| `LAYER_BANK_BYTES` | 22,528 | bytes of one layer slot of a frame in a DRAM bank of the widest pool tensor (the latent rows: one 32-row shard of 704 B rows) |
+| `FRAME_BANK_BYTES` | 1,757,184 | bytes of one frame of the 78 layers in such a bank. A table entry is a frame's byte offset in a bank as uint32, which bounds an emulated pool at 2,445 frames (`scheduler.max_pool_frames()`). A model built with drafts keeps the draft layer's cache in one more layer slot of every frame (79 slots, 1,779,712 B): its pool is bounded at 2,414 frames (`max_pool_frames(draft_layer=True)`, what the loop takes for an emulated engine with verify blocks). An engine on the device reports its own `pool_frames` |
 
 ### Required
 

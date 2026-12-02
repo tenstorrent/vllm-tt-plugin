@@ -31,6 +31,7 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.hy4 import engine as iface
 from vllm_tt_plugin.hy4 import scheduler as sched_mod
+from vllm_tt_plugin.hy4 import store as store_mod
 from vllm_tt_plugin.hy4.config import ServeConfig
 from vllm_tt_plugin.hy4.engine import Block, BlockResult
 from vllm_tt_plugin.hy4.scheduler import Request, Scheduler
@@ -447,6 +448,43 @@ class TestSameDeviceSteps:
         assert got == expected(prompt, 30)
         assert all(b - a <= 1 for a, b in zip(passes, passes[1:]))
         assert loop.stats()["vllm"]["steps"]["prefill"] == 2
+
+
+class TestThePoolATableAddresses:
+    """A table entry is a frame's byte offset inside a DRAM bank as uint32."""
+
+    @pytest.mark.parametrize(
+        ("draft_layer", "layer_slots", "frames"),
+        [(False, 78, 2445), (True, 79, 2414)],
+        ids=["78-layers", "with-the-draft-layers-slot"],
+    )
+    def test_the_bound_is_the_last_frame_whose_offset_fits(
+        self, draft_layer, layer_slots, frames
+    ):
+        frame_bytes = layer_slots * store_mod.LAYER_BANK_BYTES
+
+        assert sched_mod.max_pool_frames(draft_layer) == frames
+        assert (frames - 1) * frame_bytes < store_mod.UNMAPPED <= frames * frame_bytes
+        # tt-metal's pool log of a 78-layer model with drafts: 314 frames,
+        # "latent 4263 MB" a chip over the 8 banks.
+        assert (314 * 79 * store_mod.LAYER_BANK_BYTES * 8) >> 20 == 4263
+
+    @pytest.mark.parametrize(
+        ("block_max", "frames"), [(1, 2445), (4, 2414)], ids=["plain", "blocks"]
+    )
+    def test_an_emulated_pool_follows_its_engine(self, block_max, frames):
+        cfg = ServeConfig.load(
+            time_scale=0.0, pass_rows=True, kv_tokens=1e9, block_max=block_max
+        )
+
+        sched = Scheduler(cfg, iface.EmulatedEngine(cfg))
+
+        assert sched.store.num_frames == frames
+
+    def test_an_engine_on_the_device_reports_its_pool(self):
+        sched = Scheduler(ServeConfig.load(**FORM, kv_tokens=1e9), RecordingEngine())
+
+        assert sched.store.num_frames == RecordingEngine.pool_frames
 
 
 class TestThePackageStandsAlone:
