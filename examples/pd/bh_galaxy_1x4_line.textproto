@@ -1,0 +1,11 @@
+# Four Blackhole chips in a line: one 1x4 row of a BH Galaxy, opened alone with
+# TT_VISIBLE_DEVICES, for a TP=4 P or D server (docs/PD_DISAGGREGATION.md).
+mesh_descriptors {
+  name: "M0"
+  arch: BLACKHOLE
+  device_topology { dims: [ 1, 4 ] }
+  host_topology   { dims: [ 1, 1 ] }
+  channels { count: 2 policy: RELAXED }
+}
+
+top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }

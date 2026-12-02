@@ -78,6 +78,8 @@ source "$PYTHON_ENV_DIR/bin/activate"
 `VLLM_TARGET_DEVICE` is a build-time variable only and does not need to be set at
 runtime. The TT platform is detected automatically when `ttnn` is importable.
 
+Prefill/decode disaggregation needs more: see [Prefill/decode disaggregation](PD_DISAGGREGATION.md#install).
+
 ## Verify Plugin Discovery
 
 The editable install registers two vLLM entry points:
