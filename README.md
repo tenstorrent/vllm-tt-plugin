@@ -114,7 +114,7 @@ MESH_DEVICE=T3K python examples/server_example_tt.py
 
 TT options go in vLLM's `--additional-config` under the `tt` key, for example
 `--additional-config '{"tt": {"sample_on_device_mode": "all"}}'`.
-[Configuration](docs/CONFIGURATION.md) lists every option and covers device
+[Configuration](docs/CONFIGURATION.md) lists the common options and covers device
 sampling and its default top-k, structured outputs, fabric, chunked prefill,
 and how `--max-model-len` relates to KV cache capacity.
 
