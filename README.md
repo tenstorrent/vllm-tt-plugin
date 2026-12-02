@@ -37,6 +37,7 @@ and links to the capability, speculative-decode, and input-reload contracts.
 |   +-- spec_admission.py    # Speculative configuration and model-plan validation
 |   +-- spec_decode.py       # Candidate/verification types and greedy acceptance
 |   +-- spec_accept.py       # Host sampled acceptance for the logits accept mode
+|   +-- sample/              # Host sampler, its ops, and host logits processors
 |   +-- parsers/             # Model-output adapters and lazy parser registration
 |   +-- utils/               # Common helpers such as device discovery tools for DP
 +-- docs/                    # TT runtime notes
@@ -248,7 +249,7 @@ To run Llama 70B on Wormhole Galaxy:
 ```bash
 MESH_DEVICE=TG \
 LLAMA_DIR=<path-to-weights> \
-TT_LLAMA_TEXT_VER=llama3_70b_galaxy \
+TT_MODEL_CLASS_OVERRIDES="TTLlamaForCausalLM=models.demos.llama3_70b_galaxy.tt.generator_vllm:LlamaForCausalLM" \
 python examples/offline_inference_tt.py \
   --model "meta-llama/Llama-3.1-70B-Instruct" \
   --additional-config '{"tt": {"dispatch_core_axis": "col", "sample_on_device_mode": "all", "worker_l1_size": 1344544, "trace_region_size": 216580672}}'
@@ -267,7 +268,7 @@ To run Qwen3-32B on Blackhole Galaxy:
 
 ```bash
 MESH_DEVICE=TG \
-TT_QWEN3_TEXT_VER=qwen3_32b_galaxy \
+TT_MODEL_CLASS_OVERRIDES="TTQwen3ForCausalLM=models.demos.llama3_70b_galaxy.tt.generator_vllm:QwenForCausalLM" \
 python examples/offline_inference_tt.py \
   --model "Qwen/Qwen3-32B" \
   --additional-config '{"tt": {"dispatch_core_axis": "col", "sample_on_device_mode": "all", "worker_l1_size": 1345000, "trace_region_size": 184915840}}'
@@ -329,7 +330,7 @@ curl http://localhost:8000/v1/completions \
 
 Before a forward is submitted, TT selects one sampling path for the whole
 submitted batch. If any request or batch feature cannot use on-device
-sampling, the batch uses vLLM's host-side path. Structured outputs have
+sampling, the batch uses the host-side path. Structured outputs have
 additional rules; see [Structured Output Sampling](#structured-output-sampling).
 
 Single-token-output models can explicitly use
@@ -373,7 +374,7 @@ Common options:
 | `fabric_config` | Fabric config such as `DISABLED`, `FABRIC_1D`, `FABRIC_2D`, `FABRIC_1D_RING`, `FABRIC_2D_TORUS_XY`, or `CUSTOM`. Any `ttnn.FabricConfig` name is accepted. Overrides model defaults; otherwise defaults to Wormhole Galaxy `FABRIC_1D_RING`, Blackhole Galaxy `FABRIC_2D_TORUS_XY`, other multi-device `FABRIC_1D`. |
 | `fabric_reliability_mode` | Fabric reliability mode, such as `STRICT_INIT` or `RELAXED_INIT`. |
 | `dispatch_core_axis` | Dispatch core axis, `row` or `col`. |
-| `always_compat_sampling` | Use vLLM's LogitProcessor and sampler path even when not required by the batch. Default: `false`. |
+| `always_compat_sampling` | Use the host logits processor and sampler path even when not required by the batch. Default: `false`. |
 | `decode_interleave_enabled` | Insert decode-only steps into a run of consecutive prefill steps, so a running request's inter-token latency does not scale with another request's prompt length. Default: `true`. |
 | `decode_interleave_prefill_steps` | Consecutive prefill steps allowed before one insertion. Raise it to favor time to first token, lower it to favor inter-token latency. Default: `2`. |
 | `decode_interleave_decode_steps` | How many decode-only steps one insertion runs. Reaching this count stops the policy choosing decode; it never forces a prefill step. Does not loosen the latency bound; buys more decode progress per insertion, and more cheaply than a shorter prefill run does. Default: `1`. |
@@ -580,10 +581,12 @@ documented in [`docs/MODEL_CAPABILITIES.md`](docs/MODEL_CAPABILITIES.md).
 ## Single-Process Galaxy Serving
 
 Galaxy text models served by the single-execute Galaxy generator
-(Llama 3.3 70B via `TT_LLAMA_TEXT_VER=llama3_70b_galaxy`, Qwen3-32B via
-`TT_QWEN3_TEXT_VER=qwen3_32b_galaxy`) run on a single Galaxy device mesh, so
-they use single-process TT lanes: one vLLM engine process with internal TT
-lanes.
+(Llama 3.3 70B, Qwen3-32B) run on a single Galaxy device mesh, so they use
+single-process TT lanes: one vLLM engine process with internal TT lanes. Select
+the Galaxy class with `TT_MODEL_CLASS_OVERRIDES`
+(`TTLlamaForCausalLM=models.demos.llama3_70b_galaxy.tt.generator_vllm:LlamaForCausalLM`
+or
+`TTQwen3ForCausalLM=models.demos.llama3_70b_galaxy.tt.generator_vllm:QwenForCausalLM`).
 
 Serve them with the familiar `--data_parallel_size N --max_num_seqs M` flags;
 the TT backend transparently maps them to `N` in-process lanes. No config
@@ -591,7 +594,7 @@ changes are needed. Wormhole Galaxy example (fabric defaults to `FABRIC_1D_RING`
 
 ```bash
 MESH_DEVICE=TG \
-TT_LLAMA_TEXT_VER=llama3_70b_galaxy \
+TT_MODEL_CLASS_OVERRIDES="TTLlamaForCausalLM=models.demos.llama3_70b_galaxy.tt.generator_vllm:LlamaForCausalLM" \
 python examples/server_example_tt.py \
   --model "meta-llama/Llama-3.3-70B-Instruct" \
   --data_parallel_size 4 \
@@ -632,7 +635,7 @@ environment variables are documented in the corresponding tt-metal model demos.
 
 ### Registering models dynamically (`EXTRA_MODELS_DIR`)
 
-Instead of adding a hard-coded line to `platform.py`, a model can be registered at
+Instead of adding a hard-coded line to `model_registry.py`, a model can be registered at
 startup by dropping a **bundle folder** under a directory named by the
 `EXTRA_MODELS_DIR` environment variable. Each subfolder holds a `vllm_metadata.json`
 and the adapter class (plus its dependencies):
@@ -687,10 +690,11 @@ Four things an operator needs to know:
 The registration environment variables, in the order they are consulted:
 `TT_MODEL_CLASS_OVERRIDES`, `EXTRA_MODELS_DIR`, then the built-in map
 (`TT_VLLM_BUILTIN_MODELS=0` disables it). `TT_LLAMA_TEXT_VER` and
-`TT_QWEN3_TEXT_VER` select a version WITHIN a built-in family and are unrelated
-to the above. They default to `ttt_compat`. Their value `tt_transformers` is
-deprecated and will be removed in a future release: it still selects
-`ttt_compat` but logs a warning. Unset these variables instead.
+`TT_QWEN3_TEXT_VER` are deprecated and will be removed in a future release.
+They still work and log a warning: a demo value (`llama3_70b_galaxy`,
+`llama31_8b_qb2`, `qwen3_32b_galaxy`) names the equivalent
+`TT_MODEL_CLASS_OVERRIDES` entry to use instead, and `ttt_compat` or
+`tt_transformers` selects the default class. Unset them.
 
 ### Serving tt-transformers models (experimental)
 
@@ -744,7 +748,7 @@ Two drafting methods execute today:
 
 | `speculative_config.method` | Proposal source | Required model implementation |
 | --- | --- | --- |
-| `ngram` | vLLM's host `NgramProposer` | `spec_plan` and multi-position verification; no model-side proposer |
+| `ngram` | The plugin's host `NgramProposer` | `spec_plan` and multi-position verification; no model-side proposer |
 | `custom_class` | The selected adapter's `propose_draft_tokens` | `spec_plan`, multi-position verification and `device_propose` in `spec_requirements` |
 
 Three accept modes execute, chosen per step from the adapter's `SpecPlan`. With
@@ -1116,6 +1120,16 @@ Block-output models (`output_tokens_per_step > 1`) cannot declare this capabilit
 ## Request seeds
 
 Sampling batches preserve signed 64-bit request seeds, including through slot compaction. Host generators retain the original seed. A model whose device sampler requires a narrower seed remains responsible for conversion at its device boundary. Host and device samplers need not generate identical random streams.
+
+## Custom logits processors
+
+Classes named by `--logits-processors`, and processors installed under the `vllm.logits_processors` entry-point group, must implement vLLM's V2 interface, `vllm.v1.worker.gpu.sample.logits_processor.LogitsProcessor`. `TTModelRunner` refuses any other class when it starts. While custom processors are loaded, every step samples on the host. The host sampler applies them after the penalties and before temperature, `min_p`, top-k and top-p.
+
+A request keeps its processor slot, and the processors' per-request state, from its admission until it finishes, is preempted, or comes back in a `scheduled_new_reqs` entry, as in vLLM's V2 runner. `add_request` runs once per such lifetime; a step that does not schedule the request does not call it again. The `req_states` buffers are host tensors: `.gpu`, `.cpu` and `.np` name the same storage.
+
+The processors see only the rows whose sampled token the runner keeps, each at its request's last committed position. A request that a step does not schedule is not shown, as in vLLM's V2 runner. A request whose step prefills an intermediate chunk of its prompt is not shown either, but vLLM's V2 runner shows it. The TT runner does not sample a step in which every row is an intermediate chunk, so if it showed intermediate chunks, the number of `apply` calls for a request would depend on the other requests in its steps.
+
+Custom processors from either source are refused with speculative decoding and with block-output models.
 
 ## Host sampling readback
 
