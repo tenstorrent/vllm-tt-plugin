@@ -144,7 +144,14 @@ if [ -z "$NIC" ]; then
 elif [ ! -d /sys/class/infiniband/"$NIC" ]; then
     fail "RDMA device $NIC does not exist"
 else
-    DRIVER=$(basename "$(readlink -f /sys/class/infiniband/"$NIC"/device/driver/module 2>/dev/null)")
+    # The PCI device belongs to the Ethernet driver (bnxt_en); the RDMA driver
+    # (bnxt_re) is the ib_core user that has a libibverbs provider.
+    DRIVER=""
+    for h in /sys/module/ib_core/holders/*; do
+        m=$(basename "$h")
+        [ -e /etc/libibverbs.d/"$m".driver ] && { DRIVER=$m; break; }
+    done
+    [ -n "$DRIVER" ] || DRIVER=$(basename "$(readlink -f /sys/class/infiniband/"$NIC"/device/driver/module 2>/dev/null)")
     DRVVER=$(cat /sys/module/"$DRIVER"/version 2>/dev/null)
     pass "$NIC: $(cat /sys/class/infiniband/"$NIC"/ports/1/state 2>/dev/null | awk '{print $2}'), $(cat /sys/class/infiniband/"$NIC"/ports/1/rate 2>/dev/null), driver $DRIVER ${DRVVER:-(in-kernel)}, firmware $(cat /sys/class/infiniband/"$NIC"/fw_ver 2>/dev/null)"
     case $DRIVER in
@@ -167,16 +174,31 @@ done
 if [ $UVERBS_OK = 1 ]; then pass "/dev/infiniband/uverbs* readable and writable"; else fail "this user cannot open /dev/infiniband/uverbs*"; fi
 info "memlock limit: $(ulimit -l) (all tested hosts: no change needed; minimum not known)"
 
-# The kernel driver registers the card's dma-buf, but the user-space provider must
-# pass the request on. Ubuntu 22.04's rdma-core 39 returns errno 95 with the
-# in-kernel bnxt_re; rdma-core 50 and 66 work.
+# The kernel driver registers the card's dma-buf, but the network card's
+# user-space provider library must pass the request on. Ubuntu 22.04's
+# rdma-core 39 provider returns errno 95 with the in-kernel bnxt_re; the
+# rdma-core 50 provider and Broadcom's own provider work. A vendor provider
+# comes from no distribution package, so the package version alone misleads.
 RDMA_CORE=$(dpkg-query -W -f='${Version}' ibverbs-providers 2>/dev/null || rpm -q --qf '%{VERSION}' rdma-core 2>/dev/null)
-if [ -z "$RDMA_CORE" ]; then
-    warn "rdma-core version unknown (no ibverbs-providers package); tested: 50.0 and 66"
+PROVIDERS=""
+if [ -n "${DRIVER:-}" ]; then
+    PROVIDERS=$( { ldconfig -p | awk -v p="lib$DRIVER-rdmav" 'index($1, p) == 1 {print $NF}'
+                   ls /usr/lib/x86_64-linux-gnu/libibverbs/lib"$DRIVER"-rdmav*.so /usr/lib64/libibverbs/lib"$DRIVER"-rdmav*.so \
+                      /usr/local/lib/lib"$DRIVER"-rdmav*.so /usr/local/lib64/lib"$DRIVER"-rdmav*.so 2>/dev/null; } |
+                 xargs -r readlink -f | sort -u)
+fi
+VENDOR=""
+for p in $PROVIDERS; do
+    dpkg -S "$p" > /dev/null 2>&1 || rpm -qf "$p" > /dev/null 2>&1 || VENDOR="$VENDOR $p"
+done
+if [ -n "$VENDOR" ]; then
+    pass "user-space provider from outside the distribution (vendor build):$VENDOR"
+elif [ -z "$RDMA_CORE" ]; then
+    warn "rdma-core version unknown and no ${DRIVER:-RDMA} provider library found; run the self-test"
 elif version_ge "${RDMA_CORE%%[-+~]*}" 50; then
     pass "rdma-core $RDMA_CORE"
 else
-    warn "rdma-core $RDMA_CORE: dma-buf registration failed with rdma-core 39 and bnxt_re; 50.0 and 66 work"
+    warn "rdma-core $RDMA_CORE provider: dma-buf registration failed with rdma-core 39 and bnxt_re; rdma-core 50 or the vendor provider works"
 fi
 
 if grep -qw 'iommu=pt' /proc/cmdline; then

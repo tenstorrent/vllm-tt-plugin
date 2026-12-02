@@ -49,7 +49,7 @@ Every P and D host needs all of these. `bash docs/pd-check-host.sh` checks each 
 | tt-kmd 2.10.0 or later | Exports a DRAM bank as a dma-buf | 2.11.0, 2.12.0 | yes |
 | Blackhole cards with 8 DRAM banks | The KV layout spreads each block over 8 banks | BH Galaxy, card firmware 19.16.0.0 | Blackhole: yes. Banks: at server start |
 | RDMA network card, RoCE v2, an IPv4 address on its port | D's network card reads P's card DRAM | Broadcom BCM57608, 100 Gb/s, driver `bnxt_re` 237.1.137.0 (Broadcom DKMS), NIC firmware 237.1.148.0 | yes |
-| rdma-core user space that registers dma-buf memory | `ibv_reg_dmabuf_mr` must reach the driver | rdma-core 66, and 50.0 built from source | version only: rdma-core 39 (Ubuntu 22.04) fails with errno 95 |
+| A user-space RDMA provider that registers dma-buf memory | `ibv_reg_dmabuf_mr` must reach the driver | Broadcom's provider (`/usr/local/lib/libbnxt_re-rdmav34.so`, installed next to Ubuntu's rdma-core 39 on Exabox); rdma-core 50.0 built from source | yes: a vendor provider passes; otherwise the rdma-core version (39 fails with errno 95) |
 | PCIe peer-to-peer between the network card and the Tenstorrent cards | The network card writes to card memory over PCIe | AMD EPYC 9354P with `iommu=pt` | IOMMU mode only |
 | A routed RoCE network between the P and D hosts | RDMA traffic between hosts | Two hosts in different /27 subnets, one router hop, MTU 9000 | no |
 | PFC or ECN on the switches, or the UCX read limits | Without flow control, large RDMA reads overflow the receiving network card | Switches without PFC, with the UCX read limits (set by `examples/pd/serve.sh`) | no |
@@ -170,6 +170,7 @@ A line with `Num failed transfers` means a pull failed. With `"kv_load_failure_p
 | `UCX_RC_VERBS_TX_NUM_GET_BYTES=512K`, `UCX_RC_VERBS_MAX_GET_ZCOPY=64K` | Smaller RDMA reads, fewer in flight | Needed on networks without PFC or ECN; tested with TP=4 |
 | `TT_VISIBLE_DEVICES`, `MESH_DEVICE`, `TT_MESH_GRAPH_DESC_PATH`, `fabric_config` | 1 chip: `P150`. 4 chips: `P150x4`, `examples/pd/bh_galaxy_1x4_line.textproto`, `FABRIC_1D` | Opens one Galaxy row as its own 1x4 mesh |
 | `TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS`, `TT_METAL_LOGS_PATH` | Port from the first chip, a log folder per server | Two tt-metal processes on one host must not share them |
+| `HF_MODEL` | `MODEL`, unless already set | tt-metal's model code reads the model from it, not from `--model` |
 | `trace_region_size`, `sample_on_device_mode` | `76000000`, `all` | The tested Llama-3.1-8B setting |
 
 NIXL's Tenstorrent build sets `UCX_TLS=rc`, `UCX_ZCOPY_THRESH=0` and `UCX_RC_TX_INLINE_RESP=0` itself, because the CPU cannot touch card memory. Do not override them.
@@ -187,7 +188,8 @@ NIXL's Tenstorrent build sets `UCX_TLS=rc`, `UCX_ZCOPY_THRESH=0` and `UCX_RC_TX_
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Server start: `ibv_reg_dmabuf_mr` fails with errno 95 (Operation not supported) | rdma-core user space too old for dma-buf (seen with rdma-core 39 and `bnxt_re`) | Install rdma-core 50 or later |
+| Server start: `ibv_reg_dmabuf_mr` fails with errno 95 (Operation not supported) | The RDMA provider cannot register dma-buf memory (seen with Ubuntu's rdma-core 39 provider and `bnxt_re`) | Install rdma-core 50 or later, or the network card vendor's provider |
+| Server start: `ValueError: Please set HF_MODEL` | Server started without `serve.sh`, with a model folder | Set `HF_MODEL` to the same value as `--model` |
 | P and D on one host: the first pull fails with `local QP operation error` | The network card does not send RDMA to its own port (seen with Broadcom NIC firmware 231.2.26.0 and the in-kernel `bnxt_re`) | NIC firmware 237.1.148.0 and Broadcom's `bnxt_re` 237.1.137.0 work, or put P and D on two hosts |
 | Pulls slow down or stop; `rx_roce_discards` on D's network card rises | RDMA reads overflow the receiving network card | Keep the UCX read limits of `serve.sh`, or enable PFC on the switches |
 | First pull hangs, then `transport retry counter exceeded` | Wrong `UCX_IB_GID_INDEX`, or no route between the RoCE addresses | Use `pd-check-host.sh --env`; check that the hosts reach each other's RoCE address |

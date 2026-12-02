@@ -26,6 +26,8 @@ shift 4
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 MODEL=${MODEL:-meta-llama/Llama-3.1-8B-Instruct}
+# tt-metal's model code reads the model from HF_MODEL, not from --model.
+export HF_MODEL=${HF_MODEL:-$MODEL}
 
 case $ROLE in
     prefill) KV_ROLE=kv_producer ;;
