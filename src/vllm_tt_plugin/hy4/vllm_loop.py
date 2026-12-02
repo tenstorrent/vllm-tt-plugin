@@ -21,6 +21,9 @@ What differs from ``server.py`` and why.
     - A request's END is vLLM's. The loop still ends a request at its limit and at the model's end token (it then
       hands vLLM that token, which vLLM stops on); a stop vLLM alone knows (another stop token, a stop string, an
       abort) reaches the loop as a cancel at the next step: one pass late, as a client's cancel is in server.py.
+    - A turn that raises ends the ENGINE, where server.py answers errors and /health 503 until it is stopped: vLLM's
+      /health knows only whether its engine process lives. ``serve_step`` raises, and the plugin's worker closes the
+      device before vLLM hears of it (model_scheduled.TTModelScheduledWorker.execute_model says why in that order).
     - A request that names no output limit reaches the loop with what the context leaves (vLLM's default). The loop
       serves it with ``ServeConfig.default_max_new`` at most and says so in the step's ``limits``; the plugin's
       scheduler lowers vLLM's limit of the request to it, so vLLM ends it there with finish reason "length".
@@ -229,9 +232,17 @@ class ServingLoop:
         busy0 = sum(self.engine.busy_s.values())
         try:
             what = sched.turn()
-        except Exception:  # (the loop said why and ended its requests with an error: server.py's "fatal")
-            logger.exception("HY4_VLLM loop: the device loop ended by itself; serving errors until SIGTERM")
-            what = pol.IDLE
+        except Exception:
+            # The loop said why (Scheduler.fatal, printed) and ended its requests with an error: server.py's "fatal".
+            # Nothing is served from this state, so the step fails: the plugin's worker releases the model and closes
+            # the mesh on this thread and only then lets vLLM see its engine end
+            # (model_scheduled.TTModelScheduledWorker.execute_model). A step after it (the release failed and the
+            # engine stays up) answers every request with an error: Scheduler.submit and turn do, with ``fatal`` set.
+            logger.error(
+                "HY4_VLLM loop: the device loop ended by itself; the engine ends once the model is released and the "
+                "mesh is closed"
+            )
+            raise
         if self._new:  # (admitted: what the store held of the prompt)
             still = []
             for rid, req in self._new:

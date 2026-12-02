@@ -133,7 +133,11 @@ leaves; the loop serves it with `ServeConfig.default_max_new` and reports that
 limit in the step's `limits`, where vLLM then ends the request. The runner hands
 the loop a probe of vLLM's input queue (no pass is
 queued ahead past what waits there) and a way to ask for a step when another
-thread gave the loop an order. The launch's environment: `HY4_VLLM_SERVE`
+thread gave the loop an order. A turn that raises fails the step: the plugin's
+worker then calls the loop's `release_persistent_capture` (which calls the
+engine's `close()`), closes the mesh, and ends vLLM's engine
+([when the loop fails](hy4-preview.md#when-the-loop-fails)). The launch's
+environment: `HY4_VLLM_SERVE`
 (`ServeConfig` fields as JSON), `HY4_VLLM_ADMIN_PORT` (`/stats`, `/health`,
 `/metrics`, `/admin/*`: the standalone server's own handlers), `HY4_VLLM_OUT`
 (the loop's records). `--tokenizer-mode hy4_incremental` is registered by the

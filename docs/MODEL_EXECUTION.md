@@ -311,6 +311,15 @@ Rules the model must keep:
   define `set_step_request(request_step)`: the runner hands it a zero-argument
   callable, safe from any thread, that asks for a `serve_step` with no
   arrivals even when no request is live.
+- An exception out of `serve_step` ends the engine: the model serves nothing
+  after it. `TTModelScheduledWorker.execute_model` first releases the model
+  (`release_persistent_capture`) and closes the mesh on the stepping thread,
+  and then lets the exception reach vLLM, whose API server reports unhealthy
+  and exits. vLLM alone would tell the API server first and tear the worker
+  down afterwards, while the API server already signals the engine process. If
+  that release fails, the engine stays up and answers every request with an
+  error until it is stopped. A model that can go on after a failure must catch
+  it and report the affected requests in `errors` instead.
 - The model builds and captures its own programs when it is constructed;
   the optional `warmup_serve_steps()` is called where an ordinary adapter is
   warmed up. `release_persistent_capture` is called at shutdown as for every

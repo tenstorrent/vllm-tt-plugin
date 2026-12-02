@@ -458,12 +458,103 @@ class TTModelScheduledRunner(TTModelRunner):
 
 
 class TTModelScheduledWorker(TTWorker):
-    """The TT worker of a model that schedules its own device steps."""
+    """The TT worker of a model that schedules its own device steps.
+
+    Attributes
+    ----------
+    _unreleased_failure : str | None
+        Why a step failed, kept only when the release that followed failed
+        too. While set, the device may be open and the engine stays up: every
+        step answers its requests with this error.
+    """
 
     model_runner_cls = TTModelScheduledRunner
     tt_scheduler_cls = TT_MODEL_SCHEDULED_SCHEDULER_CLS
     # The model owns its KV store: vLLM plans no KV block for it.
     uses_token_kv_cache = False
+    _unreleased_failure: str | None = None
+
+    def execute_model(
+        self, scheduler_output: SchedulerOutput
+    ) -> ModelRunnerOutput | None:
+        """Run one ``serve_step``; a step that raises ends the engine, device first.
+
+        A model whose step raises serves nothing any more, and vLLM's
+        ``/health`` only knows whether the engine process lives. So the failure
+        ends the engine: the API server then reports unhealthy and exits, and
+        whoever supervises the launch restarts it.
+
+        The order is what matters. vLLM answers an exception out of a step by
+        telling the API server that the engine is dead and only then tearing
+        the worker down, with the default SIGTERM action already restored. The
+        API server, told so, stops within seconds and sends the engine process
+        a SIGTERM. A mesh still open at that moment is killed open, which
+        wedges the board until it is reset. So the model is released and the
+        mesh closed here first, on the stepping thread, through ``shutdown``
+        (the hook an orderly stop takes; it is idempotent, so vLLM's later
+        teardown finds nothing to close), and the exception goes to vLLM
+        afterwards.
+
+        Raises
+        ------
+        Exception
+            The step's own exception, once the model is released and the mesh
+            is closed.
+
+        Notes
+        -----
+        If the release fails, the mesh may still be open, and a process with
+        an open mesh must not be ended from here. The engine then stays up:
+        this and every later step answer all their requests with an error, and
+        one SIGTERM stops the launch the ordinary way.
+        """
+        if self._unreleased_failure is not None:
+            return self._fail_step(scheduler_output)
+        try:
+            return super().execute_model(scheduler_output)
+        except Exception as error:
+            logger.exception(
+                "A step of the model failed. Releasing the model and closing "
+                "the mesh before the engine ends."
+            )
+            try:
+                self.shutdown()
+            except Exception:
+                logger.exception(
+                    "The release after a failed step failed too: the mesh may "
+                    "still be open, so the engine is NOT ended. Every request "
+                    "is answered with an error; stop the launch with one "
+                    "SIGTERM."
+                )
+                self._unreleased_failure = (
+                    f"error: a step of the model failed ({error!r}) and the "
+                    "device could not be released"
+                )
+                return self._fail_step(scheduler_output)
+            logger.error(
+                "The model is released and the mesh is closed; the engine ends "
+                "with the step's error."
+            )
+            raise
+
+    def _fail_step(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput:
+        """Answer every request of a step with ``_unreleased_failure``."""
+        req_ids = list(scheduler_output.num_scheduled_tokens)
+        if req_ids:
+            setattr(
+                scheduler_output,
+                _STEP_ERRORS_ATTR,
+                dict.fromkeys(req_ids, self._unreleased_failure),
+            )
+        time.sleep(_IDLE_STEP_WAIT_S)
+        return ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
+            sampled_token_ids=[[] for _ in req_ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        )
 
 
 def _max_tokens(sampling_params: "SamplingParams | None") -> int:

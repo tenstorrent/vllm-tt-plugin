@@ -165,8 +165,10 @@ A request is admitted when the store has frames for its prompt and its output
 limit together, `ceil((prompt + limit) / 8192)` frames, and it holds them until
 it ends. The frames are not grown while it decodes.
 
-- **A request that names no limit.** vLLM gives it what the context leaves,
-  `--max-model-len` minus the prompt, which would reserve a whole conversation
+- **A request that names no limit.** vLLM gives a chat completion without
+  `max_tokens` what the context leaves, `--max-model-len` minus the prompt
+  (a `/v1/completions` request without it gets vLLM's own default of 16
+  tokens). That would reserve a whole conversation
   (128 frames of the pool's 314 at 1,048,576 positions) whatever the prompt.
   The loop serves such a request with `default_max_new` output tokens instead:
   65,536, which is 8 frames. The client sees the answer end with
@@ -318,6 +320,32 @@ loop's state to vLLM's `/metrics` instead:
 - `vllm:kv_cache_usage_perc` stays 0. The store's frames, the three queues
   (`hy4_serve_requests_waiting_kv`, `_waiting_prefill`, `_waiting_row`), the
   rows bound and the evictions are on the admin port's `/metrics` and `/stats`.
+
+### When the loop fails
+
+If a pass raises (a device call that does not come back within
+`TT_METAL_OPERATION_TIMEOUT_SECONDS`, or a pass the loop cannot explain and
+stops itself on), nothing is served from that state. The loop ends the
+requests in flight with an error, and the engine ends:
+
+1. the engine process releases the model and closes the mesh, on the thread
+   that owns the device (the same steps as after a SIGTERM; `stats_final.json`
+   is written);
+2. only then vLLM is told. Its API server answers the requests in flight with
+   HTTP 500, `/health` stops answering 200 (503, then the port closes), and
+   both processes exit by themselves within seconds.
+
+A supervisor that restarts the launch on exit gets a fresh server; nothing has
+to be killed. The order in step 1 and 2 is deliberate: vLLM's API server sends
+its engine process a SIGTERM about a second after it learns of the death, and a
+process that still had the mesh open then would leave the board wedged. During
+step 1 (the time the model's release and the mesh's close take) the launch
+still answers `/health` with 200 and serves nothing.
+
+If the release itself fails, the mesh may still be open and the engine is not
+ended: every request is answered with an error, the log says so, and one
+SIGTERM stops the launch the ordinary way. The standalone server keeps its own
+behaviour in every case: errors and `/health` 503 until it is stopped.
 
 ## Limits
 
