@@ -163,6 +163,13 @@ class ServeConfig:
     short_first: int = 0  # with first_burst: a request with at most this many tokens left to generate goes before
     #                       the long ones (shortest first); 0: off. The length is known: max_tokens with ignore_eos
     trim: bool = True  # give back the frames of the generated tokens when a request ends
+    # The output limit of a request that names none, under ``vllm serve`` (vllm_loop.ServingLoop). vLLM hands such a
+    # request over with what the context leaves (max_model_len - prompt; a larger limit is cut to the same number),
+    # and admission reserves frames for prompt + limit: 128 frames of a pool of 314 at 1,048,576 positions, whatever
+    # the prompt. With this, a request whose limit is all the context leaves is served with at most this many output
+    # tokens (65,536: 8 frames) and ends there with finish reason "length". 0: off (the limit vLLM gives). The
+    # standalone server has its own default for a request without max_tokens (1,024) and does not read this.
+    default_max_new: int = 65536
     # Rows for the SHORT answers when the pass is crowded (policy.park_rows; verify blocks only). An answer of at most
     # park_short tokens makes 2.7 .. 2.9 tokens a pass with block rows and 1.0 .. 1.5 on a single row, and it is on a
     # single row when 6 or more other requests decode, because every request in decode keeps a row of the pass. With

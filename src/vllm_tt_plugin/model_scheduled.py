@@ -24,8 +24,9 @@ One engine step is one call of the model's ``serve_step``:
   arrived (``StepArrival``) and the ids of the requests vLLM ended since the
   previous step, and returns the tokens the model committed, per request.
 - ``TTModelScheduledScheduler.update_from_output`` appends those tokens through
-  vLLM's own stop checks, records the prompt tokens the model reused, and ends
-  the requests the model failed.
+  vLLM's own stop checks, records the prompt tokens the model reused, lowers a
+  request's output limit to the one the model serves it with, and ends the
+  requests the model failed.
 
 ``TTModelScheduledWorker`` pairs the three; ``TTPlatform`` selects it for a
 declaring model. The contract is in docs/MODEL_EXECUTION.md.
@@ -59,7 +60,7 @@ if TYPE_CHECKING:
 
 logger = init_tt_logger(__name__)
 
-# What a step returns beside its tokens. The runner sets both on the step's
+# What a step returns beside its tokens. The runner sets them on the step's
 # ``SchedulerOutput`` after the model ran, and the scheduler reads them when it
 # commits that step: the pair shares one process (the uniproc executor) and the
 # engine hands the same object to both. They are results, not scheduling
@@ -67,6 +68,7 @@ logger = init_tt_logger(__name__)
 # in ``TT_SCHEDULER_OUTPUT_FIELDS``.
 _STEP_CACHED_TOKENS_ATTR = "_tt_model_step_cached_tokens"
 _STEP_ERRORS_ATTR = "_tt_model_step_errors"
+_STEP_LIMITS_ATTR = "_tt_model_step_limits"
 
 # How long a step that ran nothing on the device waits before the engine asks
 # again. The engine reads its input queue only between steps.
@@ -215,6 +217,13 @@ class TTModelScheduledScheduler(TTScheduler):
             request.prefill_stats.set(
                 num_prompt, max(0, min(int(num_cached), num_prompt)), 0
             )
+        limits = getattr(scheduler_output, _STEP_LIMITS_ATTR, None) or {}
+        for req_id, limit in limits.items():
+            request = self.requests.get(req_id)
+            if request is not None:
+                # Before this step's tokens are appended: vLLM's own stop
+                # check then ends the request at the model's limit.
+                request.max_tokens = max(1, min(request.max_tokens, int(limit)))
         outputs = super().update_from_output(scheduler_output, model_runner_output)
         errors = getattr(scheduler_output, _STEP_ERRORS_ATTR, None) or {}
         if errors:
@@ -319,6 +328,9 @@ class TTModelScheduledRunner(TTModelRunner):
         errors = getattr(outcome, "errors", None)
         if errors:
             setattr(scheduler_output, _STEP_ERRORS_ATTR, dict(errors))
+        limits = getattr(outcome, "limits", None)
+        if limits:
+            setattr(scheduler_output, _STEP_LIMITS_ATTR, dict(limits))
         if getattr(outcome, "idle", False) and scheduler_output.num_scheduled_tokens:
             # Nothing ran on the device although requests are live (they wait
             # for room in the model's store): do not spin on the engine loop.

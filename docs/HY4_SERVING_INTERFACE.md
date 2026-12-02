@@ -125,7 +125,10 @@ tt-metal holds them against its own address arithmetic
 `ServingLoop.serve_step(arrivals, departures)` is the `serve_step` of
 [MODEL_EXECUTION.md](MODEL_EXECUTION.md): departures become cancels, arrivals
 become the loop's requests, then exactly one `Scheduler.turn()` (at most one
-device pass). The runner hands the loop a probe of vLLM's input queue (no pass is
+device pass). A request that names no output limit arrives with what the context
+leaves; the loop serves it with `ServeConfig.default_max_new` and reports that
+limit in the step's `limits`, where vLLM then ends the request. The runner hands
+the loop a probe of vLLM's input queue (no pass is
 queued ahead past what waits there) and a way to ask for a step when another
 thread gave the loop an order. The launch's environment: `HY4_VLLM_SERVE`
 (`ServeConfig` fields as JSON), `HY4_VLLM_ADMIN_PORT` (`/stats`, `/health`,

@@ -289,12 +289,14 @@ pass, and returns an object with these attributes:
 | `tokens` | `request_id -> token ids` the step committed for that request, in order. Several tokens are allowed; a request without an entry got none this step (it is being prefilled, waits, or has no row). vLLM appends them one by one under its own stop checks and drops what follows a stop. |
 | `cached_tokens` | `request_id -> prompt tokens the model served from its own store`, reported once per request, no later than the step that returns its first token. It becomes the request's `prompt_tokens_details.cached_tokens`. |
 | `errors` | `request_id -> reason` for requests the model cannot serve. The scheduler ends each with finish reason `error`. |
+| `limits` | Optional. `request_id -> output limit` for requests the model serves with fewer output tokens than their `max_tokens`, reported in the step the request arrives. The scheduler lowers the request's limit to it before it appends the step's tokens, so vLLM ends the request there with finish reason `length`. Hy4-preview's loop reports its default for a request that names no limit ([what to expect from the scheduler](hy4-preview.md#what-to-expect-from-the-scheduler)). |
 | `idle` | True when nothing ran on the device. The runner then waits half a millisecond before the engine asks again. |
 
 Rules the model must keep:
 
 - A request's end is vLLM's. The model may stop producing for a request at its
-  `max_tokens`, and should hand vLLM the `eos_token_id` it stops on so that vLLM
+  `max_tokens`, or at a lower limit it reported in `limits`, and should hand
+  vLLM the `eos_token_id` it stops on so that vLLM
   ends the request there too. A stop only vLLM knows reaches the model as a
   departure at the next step, so the model may have run one pass more for it.
 - Tokens returned for a request vLLM has already ended are ignored.

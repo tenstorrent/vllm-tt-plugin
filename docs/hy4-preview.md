@@ -152,6 +152,51 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
 - The limits below do not apply to this adapter, except
   `--data-parallel-size 1`.
 
+## What to expect from the scheduler
+
+What the serving loop does to a request's waits, as bounds read off
+`hy4/scheduler.py` and `hy4/policy.py`. The settings are the serving form's
+(`HY4_VLLM_SERVE` above); every name in `code` is a `ServeConfig` field that
+`HY4_VLLM_SERVE` sets.
+
+### Room in the store, and a request without `max_tokens`
+
+A request is admitted when the store has frames for its prompt and its output
+limit together, `ceil((prompt + limit) / 8192)` frames, and it holds them until
+it ends. The frames are not grown while it decodes.
+
+- **A request that names no limit.** vLLM gives it what the context leaves,
+  `--max-model-len` minus the prompt, which would reserve a whole conversation
+  (128 frames of the pool's 314 at 1,048,576 positions) whatever the prompt.
+  The loop serves such a request with `default_max_new` output tokens instead:
+  65,536, which is 8 frames. The client sees the answer end with
+  `finish_reason: "length"` after 65,536 completion tokens, unless the model's
+  end token or a stop condition ends it earlier. A request that wants more names
+  its `max_tokens` (or `max_completion_tokens`); a named limit below what the
+  context leaves is served as it is. A named limit at or above what the context
+  leaves reaches the loop as the same number as no limit (vLLM cuts it to that)
+  and gets the default too. `"default_max_new": 0` turns the default off. The
+  standalone server has its own default for a request without `max_tokens`,
+  1,024 tokens, and does not read this field.
+- **A request that does not fit now** waits, and the requests behind it are
+  tried: one that fits is admitted past it. Idle stored conversations are
+  evicted for a request, least recently used first; conversations of requests
+  in flight are not. Once a waiting request has waited `max_wait_s` (7 s),
+  nothing is admitted past it, so the frames that requests in flight give back
+  go to it. Its wait is then bounded by the requests that were in flight when
+  it came of age: it is admitted when enough of them have ended.
+- **A request that can never fit**, more frames than the pool has or more than
+  the 128 of one conversation, is refused with an error when it arrives.
+- `--override-generation-config '{"max_new_tokens": N}'` is not the way to set
+  the default: vLLM 0.33 applies that number as a ceiling to every request,
+  also to one that names a larger `max_tokens`.
+
+Reserving a small number of frames and growing a conversation while it decodes
+is not built. It needs a frame allocation that can fail in the middle of an
+answer (and then a rule for which request waits or ends), a table write at
+every frame a row crosses, the pass queued ahead held back at a frame's end,
+and on the model's side a row's table that can be extended after admission.
+
 ## Limits
 
 - `--data-parallel-size 1` only; at most 8 running requests (`--max-num-seqs`).
