@@ -347,9 +347,13 @@ class SamplingInputBatch:
         # their full-vocabulary logprobs, not for a top-N.
         self.logprob_token_ids: dict[int, list[int]] = {}
 
-    def has_active_logitsprocs(self) -> bool:
+    def has_active_logitsprocs(self, include_min_tokens: bool = True) -> bool:
         """True if custom logits processors are loaded, or a built-in one has
-        per-request state."""
+        per-request state.
+
+        ``include_min_tokens`` False leaves out ``min_tokens``, which a
+        verify's device token mask applies (``supports_spec_device_mask``).
+        """
         if self.logitsprocs.custom is not None:
             return True
         for proc in self.logitsprocs.all:
@@ -357,7 +361,11 @@ class SamplingInputBatch:
                 return True
             if isinstance(proc, LogitBiasLogitsProcessor) and proc.biases:
                 return True
-            if isinstance(proc, MinTokensLogitsProcessor) and proc.min_toks:
+            if (
+                include_min_tokens
+                and isinstance(proc, MinTokensLogitsProcessor)
+                and proc.min_toks
+            ):
                 return True
         return False
 
