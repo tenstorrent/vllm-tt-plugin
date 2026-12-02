@@ -9,7 +9,9 @@ model-output parsers use this layout; existing tests at the root and under
 | [unit/test_logprobs.py](unit/test_logprobs.py) | Public packing helpers, deterministic tensor inputs, shapes, ranks, and ownership |
 | [unit/test_logger.py](unit/test_logger.py) | Logger setup, warning deduplication, record context, and stdlib-only startup |
 | [unit/parsers/test_kolibri1.py](unit/parsers/test_kolibri1.py) | Kolibri thinking switches, reasoning/content extraction, streaming, and input ownership |
+| [unit/test_model_registry.py](unit/test_model_registry.py) | `TT_MODEL_CLASS_OVERRIDES` parsing and malformed-entry errors |
 | [integration/test_parser_registration.py](integration/test_parser_registration.py) | General entry point and vLLM registries: lazy resolution, aliases, repeated setup, and existing-name precedence |
+| [integration/test_model_registration.py](integration/test_model_registration.py) | Built-in TT architectures, deprecated `TT_*_TEXT_VER` selectors, override precedence, `EXTRA_MODELS_DIR` bundles, the Kolibri-1 config type, and `tt.register_test_models` validation against the vLLM and Transformers registries |
 | [integration/test_custom_logits_processors.py](integration/test_custom_logits_processors.py) | V2-interface custom logits processors through the input batches, `Sampler`, the runner's request lifecycle and sampling paths, and the platform config hook: slot lifetimes, token history, and which rows the processors see |
 | [integration/test_decode_logprobs.py](integration/test_decode_logprobs.py) | Decode controller and runner cooperating on host logprob payloads |
 | [integration/test_logprob_token_ids.py](integration/test_logprob_token_ids.py) | `SamplingParams.logprob_token_ids` through the input batches, host-sampling routing, and `TTHostSampler`, including batches that mix named-id rows with top-N rows |
@@ -103,3 +105,7 @@ eager and lazy registries, restored after each test. They replace model
 registration when exercising the general entry point so the check stays focused
 on parser activation. Kolibri unit tests use a deterministic tokenizer and real
 chat request objects, with no downloaded model files.
+
+Model registration integration tests register into a copy of vLLM's
+`ModelRegistry` holding only upstream entries, and a copy of Transformers'
+`AutoConfig` mapping; both are restored after each test.

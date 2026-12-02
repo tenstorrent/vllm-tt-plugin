@@ -249,7 +249,7 @@ To run Llama 70B on Wormhole Galaxy:
 ```bash
 MESH_DEVICE=TG \
 LLAMA_DIR=<path-to-weights> \
-TT_LLAMA_TEXT_VER=llama3_70b_galaxy \
+TT_MODEL_CLASS_OVERRIDES="TTLlamaForCausalLM=models.demos.llama3_70b_galaxy.tt.generator_vllm:LlamaForCausalLM" \
 python examples/offline_inference_tt.py \
   --model "meta-llama/Llama-3.1-70B-Instruct" \
   --additional-config '{"tt": {"dispatch_core_axis": "col", "sample_on_device_mode": "all", "worker_l1_size": 1344544, "trace_region_size": 216580672}}'
@@ -268,7 +268,7 @@ To run Qwen3-32B on Blackhole Galaxy:
 
 ```bash
 MESH_DEVICE=TG \
-TT_QWEN3_TEXT_VER=qwen3_32b_galaxy \
+TT_MODEL_CLASS_OVERRIDES="TTQwen3ForCausalLM=models.demos.llama3_70b_galaxy.tt.generator_vllm:QwenForCausalLM" \
 python examples/offline_inference_tt.py \
   --model "Qwen/Qwen3-32B" \
   --additional-config '{"tt": {"dispatch_core_axis": "col", "sample_on_device_mode": "all", "worker_l1_size": 1345000, "trace_region_size": 184915840}}'
@@ -581,10 +581,12 @@ documented in [`docs/MODEL_CAPABILITIES.md`](docs/MODEL_CAPABILITIES.md).
 ## Single-Process Galaxy Serving
 
 Galaxy text models served by the single-execute Galaxy generator
-(Llama 3.3 70B via `TT_LLAMA_TEXT_VER=llama3_70b_galaxy`, Qwen3-32B via
-`TT_QWEN3_TEXT_VER=qwen3_32b_galaxy`) run on a single Galaxy device mesh, so
-they use single-process TT lanes: one vLLM engine process with internal TT
-lanes.
+(Llama 3.3 70B, Qwen3-32B) run on a single Galaxy device mesh, so they use
+single-process TT lanes: one vLLM engine process with internal TT lanes. Select
+the Galaxy class with `TT_MODEL_CLASS_OVERRIDES`
+(`TTLlamaForCausalLM=models.demos.llama3_70b_galaxy.tt.generator_vllm:LlamaForCausalLM`
+or
+`TTQwen3ForCausalLM=models.demos.llama3_70b_galaxy.tt.generator_vllm:QwenForCausalLM`).
 
 Serve them with the familiar `--data_parallel_size N --max_num_seqs M` flags;
 the TT backend transparently maps them to `N` in-process lanes. No config
@@ -592,7 +594,7 @@ changes are needed. Wormhole Galaxy example (fabric defaults to `FABRIC_1D_RING`
 
 ```bash
 MESH_DEVICE=TG \
-TT_LLAMA_TEXT_VER=llama3_70b_galaxy \
+TT_MODEL_CLASS_OVERRIDES="TTLlamaForCausalLM=models.demos.llama3_70b_galaxy.tt.generator_vllm:LlamaForCausalLM" \
 python examples/server_example_tt.py \
   --model "meta-llama/Llama-3.3-70B-Instruct" \
   --data_parallel_size 4 \
@@ -633,7 +635,7 @@ environment variables are documented in the corresponding tt-metal model demos.
 
 ### Registering models dynamically (`EXTRA_MODELS_DIR`)
 
-Instead of adding a hard-coded line to `platform.py`, a model can be registered at
+Instead of adding a hard-coded line to `model_registry.py`, a model can be registered at
 startup by dropping a **bundle folder** under a directory named by the
 `EXTRA_MODELS_DIR` environment variable. Each subfolder holds a `vllm_metadata.json`
 and the adapter class (plus its dependencies):
@@ -688,10 +690,11 @@ Four things an operator needs to know:
 The registration environment variables, in the order they are consulted:
 `TT_MODEL_CLASS_OVERRIDES`, `EXTRA_MODELS_DIR`, then the built-in map
 (`TT_VLLM_BUILTIN_MODELS=0` disables it). `TT_LLAMA_TEXT_VER` and
-`TT_QWEN3_TEXT_VER` select a version WITHIN a built-in family and are unrelated
-to the above. They default to `ttt_compat`. Their value `tt_transformers` is
-deprecated and will be removed in a future release: it still selects
-`ttt_compat` but logs a warning. Unset these variables instead.
+`TT_QWEN3_TEXT_VER` are deprecated and will be removed in a future release.
+They still work and log a warning: a demo value (`llama3_70b_galaxy`,
+`llama31_8b_qb2`, `qwen3_32b_galaxy`) names the equivalent
+`TT_MODEL_CLASS_OVERRIDES` entry to use instead, and `ttt_compat` or
+`tt_transformers` selects the default class. Unset them.
 
 ### Serving tt-transformers models (experimental)
 
