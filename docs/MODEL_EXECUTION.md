@@ -315,6 +315,11 @@ contain per-row Python lists: `temperature`, `top_k`, `top_p`,
 `num_logprobs`, and `enable_log_probs`. The plugin converts unspecified seeds
 to `None` and pads decode sampling rows with neutral defaults.
 
+Sampling batches preserve signed 64-bit request seeds, including through slot
+compaction, and host generators retain the original seed. An adapter whose
+device sampler requires a narrower seed converts it at its device boundary.
+Host and device samplers need not generate identical random streams.
+
 `supports_sample_on_device` permits device sampling; the declaration does not
 force device sampling. `TTModelRunner.check_perform_device_sampling` selects
 one sampling path for the submitted batch. Ordinary adapters must return
