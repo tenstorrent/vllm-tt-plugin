@@ -89,13 +89,16 @@ class StepResult(NamedTuple):
     committed for it, in order (several with verify blocks; no entry: none). cached_tokens: request id -> prompt
     tokens the store already held, once a request, when it is admitted. errors: request id -> why the loop ended it.
     idle: no device pass ran. limits: request id -> the output limit the loop serves the request with where that is
-    below its max_tokens (``ServeConfig.default_max_new``), in the step the request arrived."""
+    below its max_tokens (``ServeConfig.default_max_new``), in the step the request arrived. started: ids of the
+    requests whose FIRST device pass ran in this step (a prefill pass, or the decode pass that bound a request whose
+    whole prompt the store held): until then a request waits in the loop, and vLLM's statistics count it so."""
 
     tokens: dict
     cached_tokens: dict
     errors: dict
     idle: bool
     limits: dict = {}
+    started: tuple = ()
 
 
 def on_mock() -> bool:
@@ -138,6 +141,7 @@ class ServingLoop:
         self._live = {}  # vLLM's request id -> the loop's Request, until it ends on either side
         self._tokens, self._errors, self._cached, self._limits = {}, {}, {}, {}
         self._new = []  # requests whose admission has not been reported (cached_tokens)
+        self._waiting = {}  # vLLM's request id -> the loop's Request, until its first device pass (StepResult.started)
         # the steps: how many of each kind, the seconds inside serve_step beside the engine's calls, and the seconds
         # OUTSIDE it behind a step of each kind (vLLM and the plugin between two steps: what a pass waits for when
         # it is not queued ahead)
@@ -218,6 +222,7 @@ class ServingLoop:
             req = Request(ids, limit, self._emitter(a.request_id, host), ignore_eos=not own_eos, host=host)
             self._live[a.request_id] = req
             self._new.append((a.request_id, req))
+            self._waiting[a.request_id] = req
             self.c["arrivals"] += 1
             self.c["prompt_tokens"] += len(ids)
             sched.submit(req)
@@ -239,12 +244,15 @@ class ServingLoop:
         cached, self._cached = self._cached, {}
         errors, self._errors = self._errors, {}
         limits, self._limits = self._limits, {}
+        # (the turn ran at most one pass: whoever has a first prefill pass or a row now got it in this step)
+        started = tuple(rid for rid, req in self._waiting.items() if req.t_pf_start is not None or req.t_bound is not None)
+        self._waiting = {rid: req for rid, req in self._waiting.items() if rid not in started and req.state != "done"}
         kind = what if what in self.steps else "idle"
         self.steps[kind] += 1
         t_out = time.perf_counter()
         self.inside_s += (t_out - t_in) - (sum(self.engine.busy_s.values()) - busy0)
         self._last = (kind, t_out)
-        return StepResult(tokens, cached, errors, what == pol.IDLE, limits)
+        return StepResult(tokens, cached, errors, what == pol.IDLE, limits, started)
 
     def _limit(self, rid, asked: int, prompt: int) -> int:
         """The output limit a request of ``prompt`` tokens is served with; ``asked``: vLLM's max_tokens for it.
@@ -287,7 +295,7 @@ class ServingLoop:
         s = self.sched.stats()
         n = {k: max(1, v) for k, v in self.steps.items()}
         s["vllm"] = dict(
-            self.c, steps=dict(self.steps), live=len(self._live),
+            self.c, steps=dict(self.steps), live=len(self._live), waiting_first_pass=len(self._waiting),
             outside_s={k: round(v, 6) for k, v in self.outside_s.items()},
             # ms a step that vLLM and the plugin's runner take between two steps, behind a step of each kind
             outside_ms_a_step={k: round(1e3 * self.outside_s[k] / n[k], 4) for k in self.steps},

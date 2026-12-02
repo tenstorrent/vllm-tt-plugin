@@ -291,6 +291,7 @@ pass, and returns an object with these attributes:
 | `errors` | `request_id -> reason` for requests the model cannot serve. The scheduler ends each with finish reason `error`. |
 | `limits` | Optional. `request_id -> output limit` for requests the model serves with fewer output tokens than their `max_tokens`, reported in the step the request arrives. The scheduler lowers the request's limit to it before it appends the step's tokens, so vLLM ends the request there with finish reason `length`. Hy4-preview's loop reports its default for a request that names no limit ([what to expect from the scheduler](hy4-preview.md#what-to-expect-from-the-scheduler)). |
 | `idle` | True when nothing ran on the device. The runner then waits half a millisecond before the engine asks again. |
+| `started` | Optional. Ids of the requests whose first device pass ran in this step. A model that has the attribute holds a request without running it until then: the request counts as waiting in vLLM's statistics, and its `SCHEDULED` event carries the time that step began. A request that returns tokens has started whatever was reported. Without the attribute a request starts when it arrives. |
 
 Rules the model must keep:
 
@@ -321,9 +322,24 @@ built engine in `vllm_tt_plugin.hy4.vllm_loop.ServingLoop`, and that object is
 the `serve_step` model of this section. The engine's contract is
 [HY4_SERVING_INTERFACE.md](HY4_SERVING_INTERFACE.md).
 
-The model's own statistics do not pass through the plugin. vLLM's metrics
-count requests and tokens as usual; they report no KV usage and no prefix-cache
-hit rate for such a model.
+vLLM keeps every request of such a model in its running list from arrival, so
+the scheduler corrects the statistics it hands to vLLM's metrics
+(`TTModelScheduledScheduler.make_stats`):
+
+| vLLM metric | What it shows on this path |
+|---|---|
+| `vllm:num_requests_waiting` | requests the model holds that have not had their first device pass (`started`); for a model without `started`, only requests beyond `max_num_seqs` |
+| `vllm:num_requests_running` | requests that have had a device pass and have not ended. Not the rows of a pass: a request that waits for further prefill passes or for a decode row is among them |
+| `vllm:request_queue_time_seconds` | from the request's arrival in the engine to its first device pass (the `SCHEDULED` event) |
+| `vllm:request_prefill_time_seconds` | from the first device pass to the first token, the model's waits between them included |
+| `vllm:prefix_cache_queries`, `vllm:prefix_cache_hits` | per admitted request its prompt tokens and the tokens the model reported in `cached_tokens` |
+| `vllm:kv_cache_usage_perc` | 0: the model's store is not vLLM's block pool |
+
+The model's own breakdown (which queue a request waits in, rows in use, the
+store's frames and evictions) does not pass through vLLM's metrics: vLLM's
+statistics object has no field for it, and the model lives in the engine
+process while `/metrics` is served by the API server. Hy4-preview's loop serves
+it on its own port ([what to expect from the scheduler](hy4-preview.md#what-vllms-metrics-show)).
 
 Sources: [model_scheduled.py](../src/vllm_tt_plugin/model_scheduled.py),
 [config.py](../src/vllm_tt_plugin/config.py), and

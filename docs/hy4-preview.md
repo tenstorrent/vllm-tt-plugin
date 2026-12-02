@@ -298,6 +298,27 @@ back in the same pass, and with nine requests and eight rows one of them would
 be in decode without a row and without the park rule's 2 s limit. That needs a
 hand-over rule of its own and is not built.
 
+### What vLLM's metrics show
+
+vLLM hands every request to the loop when it arrives (up to `--max-num-seqs`)
+and lists it as running from then on. The plugin's scheduler reports the
+loop's state to vLLM's `/metrics` instead:
+
+- `vllm:num_requests_waiting` counts the requests that have not had their
+  first device pass: they wait for room in the store or for their first
+  prefill pass. `vllm:num_requests_running` counts the others that have not
+  ended; it can exceed the 8 rows, because a request between two prefill
+  passes, waiting for a row, or parked is among them.
+- `vllm:request_queue_time_seconds` is the time from a request's arrival to
+  its first device pass, and `vllm:request_prefill_time_seconds` the time from
+  there to its first token.
+- `vllm:prefix_cache_queries` and `vllm:prefix_cache_hits` count, per admitted
+  request, its prompt tokens and the tokens the loop's store reused: the same
+  number as `prompt_tokens_details.cached_tokens` in the response.
+- `vllm:kv_cache_usage_perc` stays 0. The store's frames, the three queues
+  (`hy4_serve_requests_waiting_kv`, `_waiting_prefill`, `_waiting_row`), the
+  rows bound and the evictions are on the admin port's `/metrics` and `/stats`.
+
 ## Limits
 
 - `--data-parallel-size 1` only; at most 8 running requests (`--max-num-seqs`).

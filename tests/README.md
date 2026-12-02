@@ -8,7 +8,10 @@ model-output parsers use this layout; existing tests at the root and under
 |---|---|
 | [unit/test_logprobs.py](unit/test_logprobs.py) | Public packing helpers, deterministic tensor inputs, shapes, ranks, and ownership |
 | [unit/test_logger.py](unit/test_logger.py) | Logger setup, warning deduplication, record context, and stdlib-only startup |
+| [unit/test_hy4_policy.py](unit/test_hy4_policy.py) | Hy4-preview's pure scheduling rules: the prefill queue's order and aging, the cap on prefill passes, the park rule's stretches |
+| [unit/test_hy4_scheduler.py](unit/test_hy4_scheduler.py) | Hy4-preview's serving loop on an emulated engine and a test-driven clock: admission past a waiting request, starvation and its bound, the waits docs/hy4-preview.md states |
 | [unit/parsers/test_kolibri1.py](unit/parsers/test_kolibri1.py) | Kolibri thinking switches, reasoning/content extraction, streaming, and input ownership |
+| [integration/test_hy4_default_limit.py](integration/test_hy4_default_limit.py), [integration/test_hy4_metrics.py](integration/test_hy4_metrics.py) | Hy4-preview's loop behind the plugin's scheduler and runner: a request without an output limit, and what vLLM's statistics show |
 | [integration/test_parser_registration.py](integration/test_parser_registration.py) | General entry point and vLLM registries: lazy resolution, aliases, repeated setup, and existing-name precedence |
 | [integration/test_decode_logprobs.py](integration/test_decode_logprobs.py) | Decode controller and runner cooperating on host logprob payloads |
 | [support/logprobs.py](support/logprobs.py) | Ranked-payload test data shared by those two modules |
