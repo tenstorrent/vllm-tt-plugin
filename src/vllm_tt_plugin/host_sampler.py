@@ -11,12 +11,13 @@ from threading import Lock
 
 import torch
 from vllm.v1.outputs import LogprobsTensors
-from vllm.v1.sample.ops.topk_topp_sampler import (
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+
+from vllm_tt_plugin.sample.sampler import Sampler
+from vllm_tt_plugin.sample.topk_topp_sampler import (
     TopKTopPSampler,
-    apply_top_k_top_p,
     sample_with_exponential_noise,
 )
-from vllm.v1.sample.sampler import Sampler
 
 
 @dataclass
@@ -30,7 +31,6 @@ class _PrefetchedNoise:
 class TTTopKTopPSampler(TopKTopPSampler):
     def __init__(self, logprobs_mode="raw_logprobs", use_fp64_gumbel=False):
         super().__init__(logprobs_mode, use_fp64_gumbel)
-        self.forward = self.forward_native
         self._sampling_pool = None
         self._noise_cache = OrderedDict()
         self._cached_bytes = 0
@@ -185,16 +185,10 @@ def _pad_columns(t: torch.Tensor, width: int, value) -> torch.Tensor:
 
 
 class TTHostSampler(Sampler):
-    def forward(
-        self,
-        logits,
-        sampling_metadata,
-        predict_bonus_token=False,
-        logprobs_mode_override=None,
-    ):
-        # Upstream V1 returns the named-token result for every row when any
-        # row names ids, so a top-N row gets its sampled token plus padding.
-        # Clearing max_num_logprobs makes upstream return the
+    def forward(self, logits, sampling_metadata):
+        # Sampler returns the named-token result for every row when any row
+        # names ids, so a top-N row gets its sampled token plus padding.
+        # Clearing max_num_logprobs makes Sampler return the
         # gather_specific_token_logprobs result as is, which here holds the
         # right columns for each row.
         num_logprobs = sampling_metadata.max_num_logprobs
@@ -206,9 +200,7 @@ class TTHostSampler(Sampler):
                     sampling_metadata.logprob_token_ids, num_logprobs
                 ),
             )
-        return super().forward(
-            logits, sampling_metadata, predict_bonus_token, logprobs_mode_override
-        )
+        return super().forward(logits, sampling_metadata)
 
     def gather_specific_token_logprobs(self, logprobs, logprob_token_ids, sampled):
         named = super().gather_specific_token_logprobs(
