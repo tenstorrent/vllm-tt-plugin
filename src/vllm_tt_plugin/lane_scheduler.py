@@ -333,13 +333,17 @@ def gather_singleton_s(vllm_config: VllmConfig) -> float:
 # prompts reaches the engine one request at a time, seconds apart (the API
 # server tokenizes them one after the other, ~2.6 s per 1M-token prompt), far
 # beyond GATHER_MAX_S, so the quiet window alone sends the first arrival into a
-# prefill of its own and the rest pay another. While the API server counts more
-# generation requests in flight than the engine has, and slots are free for
-# them, a wanted prefill waits for them, at most GATHER_FRONTEND_MAX_S from
-# the oldest waiting request (additional_config tt.gather_frontend_max_ms; 0:
-# off). The bound only guards against a request that never arrives (a client
-# stalled in its upload): the count is exact, so it is generous. Off without
-# the API server's middleware (no count).
+# prefill of its own and the rest pay another. While the API server has
+# accepted more generation requests than have reached the engine (not counting
+# the ones it refused), and slots are free for them, a wanted prefill waits for
+# them, at most GATHER_FRONTEND_MAX_S from the oldest waiting request
+# (additional_config tt.gather_frontend_max_ms; 0: off). Requests are compared
+# by count, so one whose response a slow client is still reading (it reached
+# the engine long ago) is not waited for; a count that drifted (a request that
+# made several engine requests, or ended in a way the API server could not
+# classify) is corrected whenever the API server holds no request. The bound
+# only guards against a request that never arrives (a client stalled in its
+# upload). Off without the API server's middleware (no count).
 GATHER_FRONTEND_MAX_S = 300.0
 GATHER_FRONTEND_MAX_MS_KEY = "gather_frontend_max_ms"
 GATHER_FRONTEND_MAX_MS_BOUND = 3_600_000
@@ -544,6 +548,10 @@ class TTLaneCoordinator(SchedulerInterface):
         self._frontend = FrontendLoadReader.from_env()
         self._gather_frontend_max_s = gather_frontend_max_s(vllm_config)
         self._frontend_wait_since: float | None = None
+        # Requests that reached the coordinator, and the correction of the
+        # API server's count against it (``_frontend_coming``).
+        self._arrivals_total = 0
+        self._frontend_offset = 0
         # When each row's KV was last prefilled or reused (a counter): a
         # request without a hit is placed on an empty row first, then on the
         # least recently used one (``_overwrite_rank``), so it does not
@@ -1096,23 +1104,27 @@ class TTLaneCoordinator(SchedulerInterface):
         return forced_mode
 
     def _frontend_coming(self, admissible: int) -> int:
-        """Generation requests the API server holds that the engine does not
-        have yet and that a prefill of the ``admissible`` waiting ones would
-        leave a free slot for; 0 without the API server's count."""
+        """Generation requests the API server accepted that have not reached
+        the engine yet and that a prefill of the ``admissible`` waiting ones
+        would leave a free slot for; 0 without the API server's count."""
         reader = getattr(self, "_frontend", None)
         if reader is None or not getattr(self, "_gather_frontend_max_s", 0):
             return 0
-        in_flight = reader.in_flight()
-        if not in_flight:
+        counts = reader.counts()
+        if counts is None:
             return 0
-        known = sum(
-            len(sched.waiting)
-            + len(sched.running)
-            + len(getattr(sched, "skipped_waiting", ()))
-            for sched in self.lanes
-        )
+        started, ended, rejected = counts
+        arrived = getattr(self, "_arrivals_total", 0)
+        offset = getattr(self, "_frontend_offset", 0)
+        on_the_way = started - rejected - arrived - offset
+        open_requests = started - ended
+        if open_requests <= 0 or on_the_way < 0:
+            # Nothing can be on its way (the API server holds no request), or
+            # more arrived than it accepted: the counts drifted, start afresh.
+            self._frontend_offset = offset + on_the_way
+            return 0
         free = sum(self._per_lane_max - len(sched.running) for sched in self.lanes)
-        return max(0, min(in_flight - known, free - admissible))
+        return max(0, min(on_the_way, open_requests, free - admissible))
 
     def _schedule_all_lanes(
         self, forced_mode: TTSchedulingMode
@@ -1638,6 +1650,7 @@ class TTLaneCoordinator(SchedulerInterface):
     def add_request(self, request: Request) -> None:
         now = self._now()
         self._arrived[request.request_id] = now
+        self._arrivals_total = getattr(self, "_arrivals_total", 0) + 1
         logger.debug("Arrival %s at %.3f s", request.request_id, now)
         # Bind the request before handing it to a lane scheduler. The binding is
         # coordinator-owned state; the shared vLLM Request object stays generic.

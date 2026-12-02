@@ -103,6 +103,25 @@ def test_a_failed_request_is_counted_out(path):
     with pytest.raises(RuntimeError):
         asyncio.run(middleware(_scope(), None, None))
     assert reader.in_flight() == 0
+    assert reader.counts() == (1, 1, 1)  # ended without a response: refused
+    middleware.writer.close()
+
+
+@pytest.mark.parametrize("status, rejected", [(200, 0), (400, 1), (503, 1)])
+def test_only_a_successful_response_counts_as_served(path, status, rejected):
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": status})
+        await send({"type": "http.response.body", "body": b""})
+
+    middleware, reader = _middleware(path, app)
+    asyncio.run(middleware(_scope(), None, send))
+    assert reader.counts() == (1, 1, rejected)
+    assert [m["type"] for m in sent] == ["http.response.start", "http.response.body"]
     middleware.writer.close()
 
 

@@ -11,11 +11,15 @@ that is alone. The API server knows: every request of the burst is already in
 its hands.
 
 ``InFlightMiddleware`` (vLLM ``--middleware
-vllm_tt_plugin.frontend_load.InFlightMiddleware``) counts the generation
-requests the API server has accepted and the ones it has finished, in a small
-memory-mapped file. ``FrontendLoadReader`` reads the two counters in the engine
-process. Their difference is the number of requests in flight: the ones still
-being prepared plus the ones the engine already has.
+vllm_tt_plugin.frontend_load.InFlightMiddleware``) counts, in a small
+memory-mapped file, the generation requests the API server has accepted, the
+ones it has finished, and the ones that ended without a successful response
+(refused, failed, or dropped by the client before one started).
+``FrontendLoadReader`` reads the three counters in the engine process. The
+scheduler compares the accepted requests that were not refused with the
+requests that reached it: the difference is still being prepared. A request
+whose response a slow client is still reading has reached the engine, so it
+does not count as on its way.
 
 The file's path travels in the environment (``FRONTEND_LOAD_FILE_ENV``).
 ``announce`` sets it in the API server before the engine process starts, so
@@ -46,8 +50,9 @@ GENERATE_PATHS = frozenset(
         "/v1/messages",
     }
 )
-# started, ended: requests accepted and requests finished since the server began.
-_COUNTERS = struct.Struct("<QQ")
+# started, ended, rejected: requests accepted, requests finished, and requests
+# that ended without a successful response, since the server began.
+_COUNTERS = struct.Struct("<QQQ")
 
 
 def announce() -> str:
@@ -67,7 +72,7 @@ def announce() -> str:
 
 
 class FrontendLoadWriter:
-    """The API server's side: the two counters, zeroed when it starts."""
+    """The API server's side: the counters, zeroed when it starts."""
 
     def __init__(self, path: str):
         self.path = path
@@ -77,14 +82,18 @@ class FrontendLoadWriter:
             self._map = mmap.mmap(fd, _COUNTERS.size)
         finally:
             os.close(fd)
-        self._started = self._ended = 0
+        self._started = self._ended = self._rejected = 0
         atexit.register(self.close)
 
     def started(self) -> None:
         self._started += 1
         struct.pack_into("<Q", self._map, 0, self._started)
 
-    def ended(self) -> None:
+    def ended(self, served: bool = True) -> None:
+        """A request is finished; ``served``: a successful response started."""
+        if not served:
+            self._rejected += 1
+            struct.pack_into("<Q", self._map, 16, self._rejected)
         self._ended += 1
         struct.pack_into("<Q", self._map, 8, self._ended)
 
@@ -109,14 +118,20 @@ class FrontendLoadReader:
     def from_env(cls) -> FrontendLoadReader:
         return cls(os.environ.get(FRONTEND_LOAD_FILE_ENV))
 
-    def in_flight(self) -> int | None:
-        """Requests accepted and not finished, or None while the API server
-        does not count them (no middleware, or it has not started yet)."""
+    def counts(self) -> tuple[int, int, int] | None:
+        """(started, ended, rejected), or None while the API server does not
+        count its requests (no middleware, or it has not started yet)."""
         if self._map is None and not self._open():
             return None
-        started, ended = _COUNTERS.unpack_from(self._map, 0)
-        # The two counters are written one after the other.
-        return max(0, started - ended)
+        return _COUNTERS.unpack_from(self._map, 0)
+
+    def in_flight(self) -> int | None:
+        """Requests accepted and not finished, or None without the counts."""
+        counts = self.counts()
+        if counts is None:
+            return None
+        # The counters are written one after the other.
+        return max(0, counts[0] - counts[1])
 
     def _open(self) -> bool:
         if not self.path:
@@ -155,8 +170,16 @@ class InFlightMiddleware:
         if not counted:
             await self.app(scope, receive, send)
             return
+        served = False
+
+        async def watch(message):
+            nonlocal served
+            if message["type"] == "http.response.start":
+                served = 200 <= message.get("status", 500) < 300
+            await send(message)
+
         self.writer.started()
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, watch)
         finally:
-            self.writer.ended()
+            self.writer.ended(served)
