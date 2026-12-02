@@ -65,11 +65,8 @@ from vllm_tt_plugin.spec_admission import (
     validate_prefill_over_pending_spec,
     validate_spec_device_mask,
 )
-from vllm_tt_plugin.spec_decode import (
-    ACCEPT_MODE_ARGMAX_IDS,
-    ACCEPT_MODE_FUSED_SAMPLE,
-    ACCEPT_MODE_LOGITS,
-)
+from vllm_tt_plugin.spec_decode import ACCEPT_MODE_FUSED_SAMPLE, ACCEPT_MODE_LOGITS
+from vllm_tt_plugin.spec_token_mask import spec_masks_offered
 from vllm_tt_plugin.utils.dp_discovery import (
     StandardDPAssignmentT,
     run_standard_dp_visible_device_group_discovery,
@@ -2406,15 +2403,17 @@ class TTPlatform(Platform):
         if spec_plan is None:
             return
         serves_logits = ACCEPT_MODE_LOGITS in spec_plan.accept_modes
-        # The launch's argmax_ids verifies can carry a device token mask (what
-        # spec_token_mask.spec_masks_on_device reads in the engine), and a
-        # step whose verify cannot carry it runs as the ordinary decode.
-        masks_token_controls = bool(
-            spec_plan.supports_narrow_decode
-            and ACCEPT_MODE_ARGMAX_IDS in spec_plan.accept_modes
-            and get_tt_spec_device_mask(vllm_config)
-            and get_tt_config(vllm_config).get("sample_on_device_mode") is not None
-            and not uses_tt_lane_coordinator(vllm_config)
+        # The launch's verifies can carry a device token mask, by the rule the
+        # engine applies per step (spec_masks_offered, which
+        # spec_masks_on_device also reads), and a step whose verify cannot
+        # carry it runs as the ordinary decode (narrow decode).
+        masks_token_controls = spec_plan.supports_narrow_decode and spec_masks_offered(
+            declared=get_tt_spec_device_mask(vllm_config),
+            accept_modes=spec_plan.accept_modes,
+            sample_on_device_mode=get_tt_config(vllm_config).get(
+                "sample_on_device_mode"
+            ),
+            lane_mode=uses_tt_lane_coordinator(vllm_config),
         )
 
         unsupported = []

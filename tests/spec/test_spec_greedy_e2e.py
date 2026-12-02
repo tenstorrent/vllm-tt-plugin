@@ -775,6 +775,11 @@ def test_a_verify_answering_in_another_mode_is_refused():
     assert masked == ACCEPT_MODE_ARGMAX_IDS
     unmasked = TTModelRunner._spec_mode_for_step(chooser, ["r"], True)
     assert unmasked == ACCEPT_MODE_FUSED_SAMPLE
+    # spec_masks_on_device requires argmax_ids, so a masked step on a plan
+    # without it is a defect, not a fused_sample verify.
+    chooser = SimpleNamespace(_spec_accept_modes=(ACCEPT_MODE_FUSED_SAMPLE,))
+    with pytest.raises(RuntimeError, match="argmax_ids"):
+        TTModelRunner._spec_mode_for_step(chooser, ["r"], True, True)
 
     pad = PLACEHOLDER_TOKEN_ID
     ids = torch.tensor([[5, 6, 7, 8, 9, pad], [4, pad, pad, pad, pad, pad]])

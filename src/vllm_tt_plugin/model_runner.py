@@ -1803,11 +1803,16 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # verify carries a device token mask: the mask reaches the model at
         # ``sample_tokens``, after the forward, and a ``fused_sample`` verify
         # accepts inside the forward. Such a step is one deferred, unchained
-        # ``argmax_ids`` verify.
+        # ``argmax_ids`` verify, which ``spec_masks_on_device`` requires the
+        # plan to offer.
+        if masked and ACCEPT_MODE_ARGMAX_IDS not in modes:
+            raise RuntimeError(
+                "a step whose verify carries a device token mask is an "
+                f"argmax_ids verify, and this launch's plan offers {modes}"
+            )
         id_mode = (
             ACCEPT_MODE_FUSED_SAMPLE
-            if ACCEPT_MODE_FUSED_SAMPLE in modes
-            and not (masked and ACCEPT_MODE_ARGMAX_IDS in modes)
+            if ACCEPT_MODE_FUSED_SAMPLE in modes and not masked
             else ACCEPT_MODE_ARGMAX_IDS
         )
         if ACCEPT_MODE_LOGITS not in modes:

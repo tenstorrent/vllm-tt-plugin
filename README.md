@@ -912,8 +912,9 @@ launch with `VLLM_USE_RUST_FRONTEND=1` is refused at startup.
 
 On an adapter declaring `supports_spec_device_mask`, a speculative step whose
 rows carry structured output, `allowed_token_ids`, `bad_words` or a pending
-`min_tokens` verifies in `argmax_ids` mode under a device token mask, also on
-a plan that offers `fused_sample`. Without `logits`, such a launch admits
+`min_tokens` verifies in `argmax_ids` mode under a device token mask when the
+step samples on the device and the mask certifies its rows, also on a plan
+that offers `fused_sample`. Without `logits`, such a launch admits
 those four when its plan keeps `supports_narrow_decode`, a
 `sample_on_device_mode` is set and it runs no TT lanes; a step that cannot
 carry the mask runs as the ordinary decode (section 4j of

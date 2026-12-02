@@ -2075,23 +2075,34 @@ def test_a_sampled_row_keeps_the_overlap_whatever_the_greedy_row_proposed():
     # (``supports_spec_device_mask``) the proposal makes the next step a verify
     # as well.
     params = runner.requests["s"].sampling_params
+    saved_allowed = params.allowed_token_ids
+    unset = object()
+    launch = {
+        "_spec_accept_modes": (ACCEPT_MODE_ARGMAX_IDS,),
+        "sample_on_device_mode": "decode_only",
+        "vocab_size": TARGET_VOCAB_SIZE,
+    }
+    saved = {name: getattr(runner, name, unset) for name in launch}
     params.allowed_token_ids = list(range(0, TARGET_VOCAB_SIZE, 2))
     model.model_capabilities = {
         **declared,
         "spec_ids_are_sampled": True,
         "supports_spec_device_mask": True,
     }
-    runner._spec_accept_modes = (ACCEPT_MODE_ARGMAX_IDS,)
-    runner.sample_on_device_mode = "decode_only"
-    runner.vocab_size = TARGET_VOCAB_SIZE
+    for name, value in launch.items():
+        setattr(runner, name, value)
     try:
         assert runner.async_decode.must_drain_pending_async_steps(
             steady_decode_candidate=True, scheduler_output=scheduler_output
         ), "a token-masked verify was built over the outstanding step"
     finally:
         model.model_capabilities = declared
-        params.allowed_token_ids = None
-        del runner._spec_accept_modes, runner.sample_on_device_mode
+        params.allowed_token_ids = saved_allowed
+        for name, value in saved.items():
+            if value is unset:
+                delattr(runner, name)
+            else:
+                setattr(runner, name, value)
 
     model.release()
     outstanding.get_output()
