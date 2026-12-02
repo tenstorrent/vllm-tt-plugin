@@ -22,8 +22,12 @@ _TT_CONFIG_SHIMS = {
 
 def register() -> None:
     """Register TT config shims, models and parsers in every vLLM process."""
+    from vllm_tt_plugin.frontend_load import announce
     from vllm_tt_plugin.model_registry import register_tt_models_from_plugin
 
+    # First in the API server, before it starts the engine: the engine inherits
+    # where the API server counts its requests in flight.
+    announce()
     _register_tt_config_shims()
     register_tt_models_from_plugin()
     _register_tt_reasoning_parsers()
