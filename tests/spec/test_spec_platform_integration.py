@@ -327,12 +327,28 @@ def _validate(params):
 
 
 def _speculating_platform(
-    monkeypatch, vllm_config, supports_narrow_decode=True, accept_modes=None
+    monkeypatch,
+    vllm_config,
+    supports_narrow_decode=True,
+    accept_modes=None,
+    token_masks=False,
 ):
-    """Run the hook so a spec plan is live, and return the platform."""
+    """Run the hook so a spec plan is live, and return the platform.
+
+    ``token_masks`` launches a model declaring ``supports_spec_device_mask``
+    with a ``sample_on_device_mode``.
+    """
     from vllm_tt_plugin.platform import TTPlatform
 
     knobs = {} if accept_modes is None else {"accept_modes": accept_modes}
+    if token_masks:
+        knobs["model_capabilities"] = {
+            **FakeSpecModel.model_capabilities,
+            "supports_sample_on_device": True,
+            "spec_ids_are_sampled": True,
+            "supports_spec_device_mask": True,
+        }
+        vllm_config.additional_config["tt"] = {"sample_on_device_mode": "decode_only"}
     model = make_fake_spec_model(
         max_supported_num_seqs=4,
         supports_narrow_decode=supports_narrow_decode,
@@ -376,24 +392,29 @@ _LOGITS_ONLY_IDS = [
 ]
 
 
-# A launch with narrow decode admits a grammar instead
+# Launches whose plan serves no logits: narrow decode, the accept modes, and
+# whether the model declares supports_spec_device_mask on a launch that
+# samples on the device. A launch with narrow decode admits a grammar whatever
+# its mask
 # (test_a_request_the_walk_cannot_certify_is_admitted_and_decoded_unspeculated).
-_REFUSED_WITHOUT_LOGITS = [
-    pytest.param(field, value, narrow, id=f"{launch}-{case_id}")
-    for narrow, launch in ((True, "narrow"), (False, "verify-only"))
-    for (field, value), case_id in zip(_LOGITS_ONLY_CONTROLS, _LOGITS_ONLY_IDS)
-    if not (narrow and field == "structured_outputs")
+_ID_MODE_LAUNCHES = [
+    pytest.param(True, ("argmax_ids",), False, id="narrow"),
+    pytest.param(False, ("argmax_ids",), False, id="verify-only"),
+    pytest.param(True, ("fused_sample",), False, id="narrow-fused"),
+    pytest.param(False, ("fused_sample",), False, id="verify-only-fused"),
+    pytest.param(True, ("argmax_ids",), True, id="narrow-masked"),
+    pytest.param(True, ("argmax_ids", "fused_sample"), True, id="narrow-fused-masked"),
+    pytest.param(
+        False, ("argmax_ids", "fused_sample"), True, id="verify-only-fused-masked"
+    ),
+    pytest.param(True, ("fused_sample",), True, id="narrow-fused-only-masked"),
 ]
 
 
-@pytest.mark.parametrize(
-    "accept_modes",
-    [("argmax_ids",), ("fused_sample",)],
-    ids=["argmax_ids", "fused_sample"],
-)
-@pytest.mark.parametrize("field, value, narrow", _REFUSED_WITHOUT_LOGITS)
+@pytest.mark.parametrize("field, value", _LOGITS_ONLY_CONTROLS, ids=_LOGITS_ONLY_IDS)
+@pytest.mark.parametrize("narrow, modes, token_masks", _ID_MODE_LAUNCHES)
 def test_a_request_the_greedy_walk_cannot_serve_is_refused(
-    monkeypatch, vllm_config, field, value, narrow, accept_modes
+    monkeypatch, vllm_config, field, value, narrow, modes, token_masks
 ):
     """Answering greedily anyway would change what was asked for, silently.
 
@@ -408,6 +429,12 @@ def test_a_request_the_greedy_walk_cannot_serve_is_refused(
     ``min_p``, ``top_p`` and ``top_k`` are absent from this list because vLLM
     neutralises them itself on a greedy request, so they can only arrive
     alongside a temperature, which a later test covers.
+
+    A launch whose ``argmax_ids`` verifies can carry a device token mask
+    admits the four token controls (a masked verify applies them, and a step
+    that cannot carry the mask runs as the ordinary decode). Logprobs stay
+    refused there, and the controls stay refused without narrow decode (such
+    a step would be a verify) or without ``argmax_ids``.
     """
     from vllm.sampling_params import SamplingParams
 
@@ -415,9 +442,17 @@ def test_a_request_the_greedy_walk_cannot_serve_is_refused(
         monkeypatch,
         vllm_config,
         supports_narrow_decode=narrow,
-        accept_modes=accept_modes,
+        accept_modes=modes,
+        token_masks=token_masks,
     )
     params = SamplingParams(temperature=0.0, **{field: value()})
+    if (
+        narrow
+        and field != "logprobs"
+        and (field == "structured_outputs" or (token_masks and "argmax_ids" in modes))
+    ):
+        _validate(params)  # must not raise
+        return
     with pytest.raises(VLLMValidationError) as excinfo:
         _validate(params)
     message = str(excinfo.value)
@@ -826,19 +861,106 @@ def test_another_request_being_sampled_does_not_block_this_one():
     assert _speculable(random=["other"]) is True
 
 
-def _publish(tokens, **batch_kwargs):
-    """Drive the single publish choke point every proposer goes through."""
+def _publish(tokens, params=None, modes=None, **batch_kwargs):
+    """Drive the single publish choke point every proposer goes through.
+
+    ``params`` are the request's sampling params, and ``modes`` the accept
+    modes of a launch that samples on the device and whose model declares
+    ``supports_spec_device_mask``.
+    """
     from vllm_tt_plugin.model_runner import TTModelRunner
 
     runner = object.__new__(TTModelRunner)
     runner.input_batch = _FakeBatch(**batch_kwargs)
     runner._proposed_draft_token_ids = {"r0": [9, 9]}  # a stale earlier offer
+    if params is not None:
+        runner.requests = {
+            "r0": SimpleNamespace(sampling_params=params, output_token_ids=[])
+        }
+        runner.vocab_size = 64
+    if modes is not None:
+        runner.model = SimpleNamespace(
+            model_capabilities={
+                "spec_ids_are_sampled": True,
+                "supports_spec_device_mask": True,
+            }
+        )
+        runner._spec_accept_modes = modes
+        runner._num_speculative_tokens = 3
+        runner.sample_on_device_mode = "decode_only"
     TTModelRunner._publish_draft(runner, "r0", tokens, False)
     return runner._proposed_draft_token_ids
 
 
-def test_a_greedy_request_publishes_its_drafts():
-    assert _publish([1, 2, 3]) == {"r0": [1, 2, 3]}
+_MASKED = ("argmax_ids", "fused_sample")
+_ALLOWLIST = {"allowed_token_ids": [1, 2]}
+
+
+@pytest.mark.parametrize(
+    "controls, modes, batch, published",
+    [
+        pytest.param(None, None, {}, True, id="greedy"),
+        pytest.param(_ALLOWLIST, _MASKED, {}, True, id="allowlist-masked"),
+        pytest.param(
+            _ALLOWLIST, ("argmax_ids",), {}, True, id="allowlist-masked-argmax_ids"
+        ),
+        pytest.param(
+            {"structured_outputs": _structured}, _MASKED, {}, True, id="grammar"
+        ),
+        pytest.param(
+            {"min_tokens": 4, "stop_token_ids": [3]}, _MASKED, {}, True, id="min-tokens"
+        ),
+        pytest.param({"_bad_words_token_ids": [[5]]}, _MASKED, {}, True, id="bad-word"),
+        pytest.param(
+            {**_ALLOWLIST, "temperature": 0.7},
+            _MASKED,
+            {"random": ["r0"]},
+            True,
+            id="sampled-allowlist",
+        ),
+        pytest.param(_ALLOWLIST, None, {}, False, id="allowlist-without-mask"),
+        pytest.param(
+            _ALLOWLIST, ("fused_sample",), {}, False, id="allowlist-fused_sample-only"
+        ),
+        pytest.param(
+            {**_ALLOWLIST, "logprobs": 1}, _MASKED, {}, False, id="allowlist-logprobs"
+        ),
+        pytest.param(
+            _ALLOWLIST, _MASKED, {"presence": ["r0"]}, False, id="allowlist-penalty"
+        ),
+        pytest.param(
+            {"structured_outputs": _structured, "_bad_words_token_ids": [[5]]},
+            _MASKED,
+            {},
+            False,
+            id="mask-may-allow-nothing",
+        ),
+    ],
+)
+def test_a_request_publishes_its_drafts_where_a_verify_certifies_it(
+    controls, modes, batch, published
+):
+    """A greedy request publishes. A request with a token control a device
+    token mask carries publishes on a launch whose ``argmax_ids`` verifies can
+    carry one, beside ``fused_sample`` too, and sampled as well as greedy: the
+    masked verify samples on the device. It publishes nothing without the
+    capability or ``argmax_ids``, or where the mask cannot certify it.
+    """
+    from vllm.sampling_params import SamplingParams
+
+    params = None
+    if controls is not None:
+        kwargs = {
+            name: value() if callable(value) else value
+            for name, value in controls.items()
+            if not name.startswith("_")
+        }
+        params = SamplingParams(**{"temperature": 0.0, **kwargs})
+        if "_bad_words_token_ids" in controls:
+            # What ``update_from_tokenizer`` leaves; the test has no tokenizer.
+            params._bad_words_token_ids = controls["_bad_words_token_ids"]
+    expected = {"r0": [1, 2, 3]} if published else {}
+    assert _publish([1, 2, 3], params, modes, **batch) == expected
 
 
 def test_a_sampled_request_publishes_nothing_and_erases_the_stale_offer():

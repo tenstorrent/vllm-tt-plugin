@@ -23,6 +23,7 @@ from vllm_tt_plugin.config import (
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
     get_tt_seeded_sampling_policy,
+    get_tt_spec_device_mask,
     get_tt_spec_plan,
     get_tt_supports_multimodal_prefill_resume,
     is_tt_adaptive_block_output_model,
@@ -36,6 +37,7 @@ from vllm_tt_plugin.config import (
     store_tt_lane_count,
     store_tt_output_tokens_per_step,
     store_tt_prefill_over_pending_spec,
+    store_tt_spec_device_mask,
     store_tt_spec_plan,
     store_tt_supports_device_grammar,
     tt_requests_cannot_resume,
@@ -63,7 +65,11 @@ from vllm_tt_plugin.spec_admission import (
     validate_prefill_over_pending_spec,
     validate_spec_device_mask,
 )
-from vllm_tt_plugin.spec_decode import ACCEPT_MODE_FUSED_SAMPLE, ACCEPT_MODE_LOGITS
+from vllm_tt_plugin.spec_decode import (
+    ACCEPT_MODE_ARGMAX_IDS,
+    ACCEPT_MODE_FUSED_SAMPLE,
+    ACCEPT_MODE_LOGITS,
+)
 from vllm_tt_plugin.utils.dp_discovery import (
     StandardDPAssignmentT,
     run_standard_dp_visible_device_group_discovery,
@@ -2079,7 +2085,10 @@ class TTPlatform(Platform):
             vllm_config.scheduler_config.async_scheduling = False
 
         validate_chained_spec_verify(model_capabilities, model_class.__name__)
-        validate_spec_device_mask(model_capabilities, model_class.__name__)
+        store_tt_spec_device_mask(
+            vllm_config,
+            validate_spec_device_mask(model_capabilities, model_class.__name__),
+        )
         store_tt_prefill_over_pending_spec(
             vllm_config,
             validate_prefill_over_pending_spec(
@@ -2361,11 +2370,20 @@ class TTPlatform(Platform):
         - logprobs, allowed_token_ids, bad_words and min_tokens are refused,
           because the greedy walk cannot apply them and a verify would answer
           the request without them, silently;
-        - a sampled or penalized request, or one with structured output,
-          decodes without speculation when the SpecPlan keeps
-          ``supports_narrow_decode`` (``TTModelRunner._publish_draft`` offers
-          it no drafts, and ``_step_verifies`` runs the step as the ordinary
-          decode, which applies the request's sampling and grammar), and is
+        - except that structured output, allowed_token_ids, bad_words and
+          min_tokens are admitted on a launch whose ``argmax_ids`` verifies
+          can carry a device token mask (the model declares
+          ``supports_spec_device_mask``, the SpecPlan keeps
+          ``supports_narrow_decode``, a ``sample_on_device_mode`` is set, no
+          TT lanes): a step whose verify carries the mask applies them on the
+          device, and any other step runs as the ordinary decode, which
+          applies them on the host;
+        - a sampled or penalized request, or one with structured output on a
+          launch whose verifies cannot carry the mask, decodes without
+          speculation when the SpecPlan keeps ``supports_narrow_decode``
+          (``TTModelRunner._publish_draft`` offers it no drafts, and
+          ``_step_verifies`` runs the step as the ordinary decode, which
+          applies the request's sampling and grammar), and is
           refused when it does not, because then every decode step is a verify
           that commits the target argmax. On a model declaring
           ``spec_ids_are_sampled`` a non-zero temperature alone no longer rules
@@ -2388,6 +2406,16 @@ class TTPlatform(Platform):
         if spec_plan is None:
             return
         serves_logits = ACCEPT_MODE_LOGITS in spec_plan.accept_modes
+        # The launch's argmax_ids verifies can carry a device token mask (what
+        # spec_token_mask.spec_masks_on_device reads in the engine), and a
+        # step whose verify cannot carry it runs as the ordinary decode.
+        masks_token_controls = bool(
+            spec_plan.supports_narrow_decode
+            and ACCEPT_MODE_ARGMAX_IDS in spec_plan.accept_modes
+            and get_tt_spec_device_mask(vllm_config)
+            and get_tt_config(vllm_config).get("sample_on_device_mode") is not None
+            and not uses_tt_lane_coordinator(vllm_config)
+        )
 
         unsupported = []
         if params.logit_bias:
@@ -2399,12 +2427,13 @@ class TTPlatform(Platform):
         # temperature and the penalties are absent: those requests speculate
         # in logits mode, or decode without speculation. ``sampled`` below
         # covers a launch that has neither.
-        if not serves_logits:
-            if params.logprobs is not None:
-                unsupported.append(f"logprobs={params.logprobs!r}")
-            # Narrow decode runs every step of a structured request as the
-            # ordinary decode (TTModelRunner._step_verifies), which applies
-            # its grammar.
+        if not serves_logits and params.logprobs is not None:
+            unsupported.append(f"logprobs={params.logprobs!r}")
+        # The four token controls, which a token-masked verify applies too.
+        # Narrow decode also runs every step of a structured request as the
+        # ordinary decode (TTModelRunner._step_verifies), which applies its
+        # grammar.
+        if not (serves_logits or masks_token_controls):
             if (
                 params.structured_outputs is not None
                 and not spec_plan.supports_narrow_decode
@@ -2444,9 +2473,12 @@ class TTPlatform(Platform):
             )
         if unsupported and not serves_logits:
             reasons.append(
-                "Logprobs and token filters need a model that serves the "
-                "logits accept mode; grammars need that or a SpecPlan that "
-                "keeps supports_narrow_decode."
+                "Logprobs need a model that serves the logits accept mode; "
+                "token filters need that, or a model declaring "
+                "supports_spec_device_mask on a launch whose SpecPlan offers "
+                "argmax_ids and keeps supports_narrow_decode, that samples on "
+                "the device and runs no TT lanes; grammars need one of those "
+                "or a SpecPlan that keeps supports_narrow_decode."
             )
         if sampled:
             reasons.append(

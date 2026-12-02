@@ -35,6 +35,7 @@ from vllm_tt_plugin.sample.logits_processor import (
 from vllm_tt_plugin.spec_admission import validate_spec_device_mask
 from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_ARGMAX_IDS,
+    ACCEPT_MODE_FUSED_SAMPLE,
     ACCEPT_MODE_LOGITS,
     PLACEHOLDER_TOKEN_ID,
     VerifyOutput,
@@ -107,6 +108,62 @@ class MaskedTarget(SampledTarget):
                 probs = torch.softmax(logits[row] / temperature, dim=-1)
                 ids[row] = torch.multinomial(probs, 1, generator=self.generator)[:, 0]
         return VerifyOutput(spec_mode=ACCEPT_MODE_ARGMAX_IDS, argmax_ids=ids.int())
+
+
+class FusedMaskedTarget(MaskedTarget):
+    """``MaskedTarget`` on a plan offering ``fused_sample`` beside
+    ``argmax_ids``, without ``logits`` and with narrow decode, as a model
+    running several device steps per call declares it. Its ``fused_sample``
+    verify walks the drafts against its own argmax and returns the commit, as
+    a device would.
+    """
+
+    accept_modes = (ACCEPT_MODE_ARGMAX_IDS, ACCEPT_MODE_FUSED_SAMPLE)
+    supports_narrow_decode = True
+
+    def decode_forward(self, tokens, start_pos, spec_mode=None, **kwargs):
+        if spec_mode != ACCEPT_MODE_FUSED_SAMPLE:
+            return super().decode_forward(tokens, start_pos, spec_mode, **kwargs)
+        if kwargs.get("defer_device_sampling"):
+            raise ValueError("a fused_sample verify accepts inside its forward")
+        self.verify_modes.append(spec_mode)
+        argmax = rule_logits(tokens, start_pos).argmax(dim=-1)
+        ids = torch.full_like(argmax, PLACEHOLDER_TOKEN_ID)
+        counts = []
+        for row, valid in enumerate(kwargs["num_valid_drafts"].tolist()):
+            count = 1
+            while count <= valid and int(tokens[row, count]) == int(
+                argmax[row, count - 1]
+            ):
+                count += 1
+            ids[row, :count] = argmax[row, :count]
+            counts.append(count)
+        return VerifyOutput(
+            spec_mode=ACCEPT_MODE_FUSED_SAMPLE,
+            accepted_token_ids=ids.int(),
+            accepted_counts=torch.tensor(counts, dtype=torch.int32),
+        )
+
+
+# The plans a model declaring the capability may offer: ``argmax_ids`` with
+# ``logits``; ``fused_sample`` beside ``argmax_ids`` with narrow decode; and
+# all three, every step a verify.
+PLANS = {
+    "argmax_ids-logits": MaskedTarget,
+    "fused_sample-argmax_ids-narrow": FusedMaskedTarget,
+    "fused_sample-argmax_ids-logits": type(
+        "FusedLogitsMaskedTarget",
+        (FusedMaskedTarget,),
+        {
+            "accept_modes": (
+                ACCEPT_MODE_ARGMAX_IDS,
+                ACCEPT_MODE_FUSED_SAMPLE,
+                ACCEPT_MODE_LOGITS,
+            ),
+            "supports_narrow_decode": False,
+        },
+    ),
+}
 
 
 def _allowed(mask: torch.Tensor) -> torch.Tensor:
@@ -300,15 +357,19 @@ CASES = ("structured", "allowed", "bad-words", "min-tokens")
 # region The mode and the output
 
 
+@pytest.mark.parametrize("plan", PLANS)
 @pytest.mark.parametrize("drafts", ["right", "wrong"])
 @pytest.mark.parametrize("case", CASES)
 def test_a_greedy_row_with_a_token_control_verifies_argmax_ids_to_the_logits_output(
-    case, drafts
+    case, drafts, plan
 ):
     """Every verify of the row is a token-masked ``argmax_ids`` verify, and the
     output is the ``logits`` runner's, which equals the greedy chain under the
     controls. Right drafts are accepted, so every column's mask has to be that
     column's; wrong drafts are rejected, so the correction is the masked argmax.
+    A plan offering ``fused_sample`` asks for ``argmax_ids`` on a masked step
+    (a ``fused_sample`` verify accepts before the mask exists) and for
+    ``fused_sample`` on a step without a mask.
     """
     params = _params(case, temperature=0.0)
     expected = _controlled_greedy(params, 1, 40)
@@ -326,7 +387,7 @@ def test_a_greedy_row_with_a_token_control_verifies_argmax_ids_to_the_logits_out
 
     drafts_for = right if drafts == "right" else wrong
     outputs = {}
-    for name, model in (("masked", MaskedTarget()), ("logits", SampledTarget())):
+    for name, model in (("masked", PLANS[plan]()), ("logits", SampledTarget())):
         runner = _runner(model)
         sync_harness._add_request(runner, "c", params)
         outputs[name] = _run(runner, "c", 30, drafts_for)
@@ -335,11 +396,20 @@ def test_a_greedy_row_with_a_token_control_verifies_argmax_ids_to_the_logits_out
     assert outputs["masked"] == outputs["logits"] == expected[:30]
     assert masked.masks and masked.payload is None
     assert ACCEPT_MODE_LOGITS not in masked.verify_modes
+    masks = len(masked.masks)
+    assert masked.verify_modes[:masks] == [ACCEPT_MODE_ARGMAX_IDS] * masks
     if case == "min-tokens":
-        # Reached at token 6: plain argmax_ids verifies after it, no mask.
-        assert len(masked.masks) < masked.verify_modes.count(ACCEPT_MODE_ARGMAX_IDS)
+        # Reached at token 6: the verifies after it carry no mask and ask for
+        # the plan's own id mode.
+        unmasked = (
+            ACCEPT_MODE_FUSED_SAMPLE
+            if ACCEPT_MODE_FUSED_SAMPLE in masked.accept_modes
+            else ACCEPT_MODE_ARGMAX_IDS
+        )
+        assert masks < len(masked.verify_modes)
+        assert set(masked.verify_modes[masks:]) == {unmasked}
     else:
-        assert len(masked.masks) == len(masked.verify_modes)
+        assert masks == len(masked.verify_modes)
 
 
 @pytest.mark.parametrize("control", ["allowed", "bad-word"])
@@ -479,13 +549,31 @@ def test_a_sampled_row_draws_inside_its_controls_on_the_device():
     assert set(model.verify_modes) == {ACCEPT_MODE_ARGMAX_IDS} and model.masks
 
 
-def test_without_the_capability_a_token_control_asks_for_logits():
-    model = SampledTarget()
+@pytest.mark.parametrize(
+    "model_class",
+    [
+        SampledTarget,
+        type(
+            "FusedOnlyMaskedTarget",
+            (MaskedTarget,),
+            {"accept_modes": (ACCEPT_MODE_FUSED_SAMPLE, ACCEPT_MODE_LOGITS)},
+        ),
+    ],
+    ids=["no-capability", "fused_sample-without-argmax_ids"],
+)
+def test_without_the_capability_or_argmax_ids_a_token_control_asks_for_logits(
+    model_class,
+):
+    """A plan offering ``fused_sample`` but not ``argmax_ids`` has no verify
+    to defer: a ``fused_sample`` verify accepts inside its forward, before the
+    mask exists."""
+    model = model_class()
     runner = _runner(model)
     sync_harness._add_request(runner, "c", _params("allowed", temperature=0.0))
     _step(runner, "c")
     _step(runner, "c", drafts={"c": [0, 2, 4]})
     assert set(model.verify_modes) == {ACCEPT_MODE_LOGITS}
+    assert not getattr(model, "masks", None)
 
 
 def test_the_submitted_mask_is_ignored_by_a_row_past_its_drafts():
@@ -525,7 +613,8 @@ def test_the_submitted_mask_is_ignored_by_a_row_past_its_drafts():
 )
 def test_the_capability_is_a_bool_that_needs_device_draws(capabilities, error):
     if error is None:
-        validate_spec_device_mask(capabilities, "M")
+        declared = capabilities.get("supports_spec_device_mask", False)
+        assert validate_spec_device_mask(capabilities, "M") is declared
         return
     with pytest.raises(ValueError, match=error):
         validate_spec_device_mask(capabilities, "M")

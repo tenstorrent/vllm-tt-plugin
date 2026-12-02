@@ -68,6 +68,9 @@ _SUPPORTS_MULTIMODAL_PREFILL_RESUME_KEY = "_tt_supports_multimodal_prefill_resum
 # Platform-derived from the model's ``supports_prefill_over_pending_spec``,
 # for ``TTScheduler``, which has no model to ask.
 _PREFILL_OVER_PENDING_SPEC_KEY = "_tt_prefill_over_pending_spec"
+# Platform-derived from the model's ``supports_spec_device_mask``, for
+# ``TTPlatform.validate_request``, which has no model to ask.
+_SPEC_DEVICE_MASK_KEY = "_tt_spec_device_mask"
 _SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY = "_tt_supports_prefill_next_token_ids"
 
 
@@ -336,6 +339,26 @@ def store_tt_prefill_over_pending_spec(
         additional = {}
         vllm_config.additional_config = additional
     additional[_PREFILL_OVER_PENDING_SPEC_KEY] = supported
+
+
+def get_tt_spec_device_mask(vllm_config: "VllmConfig") -> bool:
+    """Return the model's validated ``supports_spec_device_mask``."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return additional.get(_SPEC_DEVICE_MASK_KEY, False) is True
+
+
+def store_tt_spec_device_mask(vllm_config: "VllmConfig", supported: bool) -> None:
+    """Store the model's validated ``supports_spec_device_mask``."""
+    if not isinstance(supported, bool):
+        raise ValueError(
+            "resolved TT supports_spec_device_mask must be a boolean, "
+            f"got {supported!r}"
+        )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_SPEC_DEVICE_MASK_KEY] = supported
 
 
 def get_tt_supports_multimodal_prefill_resume(vllm_config: "VllmConfig") -> bool:

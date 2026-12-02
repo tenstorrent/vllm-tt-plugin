@@ -765,6 +765,16 @@ def test_a_verify_answering_in_another_mode_is_refused():
     )
     assert TTModelRunner._spec_mode_for_step(chooser, ["g"]) == ACCEPT_MODE_FUSED_SAMPLE
     assert TTModelRunner._spec_mode_for_step(chooser, ["g", "s"]) == ACCEPT_MODE_LOGITS
+    # A step whose verify carries a device token mask asks for argmax_ids where
+    # the plan offers it beside fused_sample: the mask reaches the model at
+    # sample_tokens, after the forward, and fused_sample accepts inside it.
+    chooser = SimpleNamespace(
+        _spec_accept_modes=(ACCEPT_MODE_ARGMAX_IDS, ACCEPT_MODE_FUSED_SAMPLE)
+    )
+    masked = TTModelRunner._spec_mode_for_step(chooser, ["r"], True, True)
+    assert masked == ACCEPT_MODE_ARGMAX_IDS
+    unmasked = TTModelRunner._spec_mode_for_step(chooser, ["r"], True)
+    assert unmasked == ACCEPT_MODE_FUSED_SAMPLE
 
     pad = PLACEHOLDER_TOKEN_ID
     ids = torch.tensor([[5, 6, 7, 8, 9, pad], [4, pad, pad, pad, pad, pad]])

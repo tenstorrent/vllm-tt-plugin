@@ -33,6 +33,7 @@ from vllm_tt_plugin.spec_decode import (
     PLACEHOLDER_TOKEN_ID,
     VerifyOutput,
 )
+from vllm_tt_plugin.spec_token_mask import spec_masks_on_device
 from vllm_tt_plugin.stage_outputs import TTStageFrame, pop_tt_stage_outputs
 from vllm_tt_plugin.structured_output import (
     has_scheduled_structured_outputs,
@@ -1234,8 +1235,9 @@ class TTAsyncDecodeController:
         if not runner._pending_async_steps:
             return False
         scheduled = scheduler_output.num_scheduled_tokens
+        masked = spec_masks_on_device(runner)
         if runner._spec_supports_narrow_decode and not all(
-            runner._request_is_speculable(req_id, device_sampled=True)
+            runner._request_is_speculable(req_id, device_sampled=True, masked=masked)
             for req_id in scheduled
         ):
             # ``_step_verifies`` sends such a step as the ordinary decode,
@@ -1249,7 +1251,10 @@ class TTAsyncDecodeController:
             # the device. Reading it as speculable drains before a verify
             # that may come; reading it as plain would build that verify over
             # the outstanding step. On every other model the flag changes
-            # nothing (``_request_is_argmax_certifiable``).
+            # nothing (``_request_is_argmax_certifiable``). ``masked`` errs the
+            # same way: on a launch whose verifies can carry a device token
+            # mask, a row with a token control is speculable on a step whose
+            # verify carries one (``_decode_mask_sampled``).
             return False
         drafts = scheduler_output.scheduled_spec_decode_tokens
         for req_id in scheduled:

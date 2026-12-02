@@ -44,7 +44,7 @@ import numpy as np
 import torch
 
 from vllm_tt_plugin.spec_admission import SUPPORTS_SPEC_DEVICE_MASK
-from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS, ACCEPT_MODE_FUSED_SAMPLE
+from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS
 
 WORD_BITS = 32
 
@@ -350,10 +350,11 @@ def mask_may_allow_nothing(
 def spec_masks_on_device(runner: Any) -> bool:
     """Whether a decode step of ``runner`` may verify under a device token mask.
 
-    The model declares ``supports_spec_device_mask``, the launch speculates
-    with an ``argmax_ids`` verify that ``fused_sample`` does not stand in for,
-    the step is front-packed (a lane-DP verify keeps its token controls on the
-    host) and the launch samples on the device.
+    The model declares ``supports_spec_device_mask``, the launch's plan
+    offers ``argmax_ids`` (beside ``fused_sample`` or not: a masked step asks
+    for ``argmax_ids``, ``TTModelRunner._spec_mode_for_step``), the step is
+    front-packed (a lane-DP verify keeps its token controls on the host) and
+    the launch samples on the device.
     """
     capabilities = getattr(getattr(runner, "model", None), "model_capabilities", None)
     modes = getattr(runner, "_spec_accept_modes", ())
@@ -361,7 +362,6 @@ def spec_masks_on_device(runner: Any) -> bool:
         (capabilities or {}).get(SUPPORTS_SPEC_DEVICE_MASK, False) is True
         and getattr(runner, "_num_speculative_tokens", 0)
         and ACCEPT_MODE_ARGMAX_IDS in modes
-        and ACCEPT_MODE_FUSED_SAMPLE not in modes
         and not getattr(runner, "_is_lane_mode", False)
         and getattr(runner, "sample_on_device_mode", None) is not None
     )

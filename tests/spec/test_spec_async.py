@@ -57,7 +57,11 @@ from vllm_tt_plugin.scheduler import (
     get_tt_forced_reset_discard_counts,
     set_tt_forced_reset_discard_counts,
 )
-from vllm_tt_plugin.spec_decode import ACCEPT_MODE_FUSED_SAMPLE, PLACEHOLDER_TOKEN_ID
+from vllm_tt_plugin.spec_decode import (
+    ACCEPT_MODE_ARGMAX_IDS,
+    ACCEPT_MODE_FUSED_SAMPLE,
+    PLACEHOLDER_TOKEN_ID,
+)
 
 from .deterministic_target import (
     TARGET_VOCAB_SIZE,
@@ -2066,6 +2070,28 @@ def test_a_sampled_row_keeps_the_overlap_whatever_the_greedy_row_proposed():
         ), "a verify of a sampled row was built over the outstanding step"
     finally:
         model.model_capabilities = declared
+    # A row with a token control is speculable on a step whose verify carries
+    # a device token mask, so on a launch whose verifies can carry one
+    # (``supports_spec_device_mask``) the proposal makes the next step a verify
+    # as well.
+    params = runner.requests["s"].sampling_params
+    params.allowed_token_ids = list(range(0, TARGET_VOCAB_SIZE, 2))
+    model.model_capabilities = {
+        **declared,
+        "spec_ids_are_sampled": True,
+        "supports_spec_device_mask": True,
+    }
+    runner._spec_accept_modes = (ACCEPT_MODE_ARGMAX_IDS,)
+    runner.sample_on_device_mode = "decode_only"
+    runner.vocab_size = TARGET_VOCAB_SIZE
+    try:
+        assert runner.async_decode.must_drain_pending_async_steps(
+            steady_decode_candidate=True, scheduler_output=scheduler_output
+        ), "a token-masked verify was built over the outstanding step"
+    finally:
+        model.model_capabilities = declared
+        params.allowed_token_ids = None
+        del runner._spec_accept_modes, runner.sample_on_device_mode
 
     model.release()
     outstanding.get_output()
