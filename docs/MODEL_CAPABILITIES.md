@@ -13,7 +13,7 @@ Capability declarations describe an interface promise. A declaration does not
 establish numerical correctness, device execution, or performance for every
 model, mesh, prompt length, and batch size. Use the selected model class and
 the corresponding model guide to determine model-specific support.
-See [README.md](../README.md) for launch instructions and
+See [Serving](SERVING.md) for launch instructions and
 [SPEC_DECODE_CONTRACT.md](SPEC_DECODE_CONTRACT.md) for speculative execution,
 request restrictions, and lifecycle requirements.
 Start with the [model-plugin interface](MODEL_INTERFACE.md) for construction,
@@ -154,7 +154,7 @@ Sources: [platform.py](../src/vllm_tt_plugin/platform.py),
 | `fabric_config` | `None` | Supplies a dictionary of keyword arguments to `ttnn.set_fabric_config`, using TTNN enum and configuration objects. `set_fabric` merges hardware defaults, then model defaults, then explicit `tt.fabric_config` and `tt.fabric_reliability_mode` launch overrides. `set_fabric` does nothing for a single-device mesh. The plugin forwards the merged dictionary to TTNN; the model declaration is not the string accepted by the operator's `tt.fabric_config` setting. |
 
 Sources: [worker.py](../src/vllm_tt_plugin/worker.py) and the
-[README fabric configuration example](../README.md#model-fabric-configuration).
+[fabric configuration example](CONFIGURATION.md#model-fabric-configuration).
 
 ## Pipeline-stage capability
 

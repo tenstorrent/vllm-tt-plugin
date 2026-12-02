@@ -8,7 +8,7 @@ below. The plugin side that reads it is
 
 The design this implements is
 https://github.com/tenstorrent/vllm-tt-plugin/issues/110. For launch settings and
-current model adapters, see [Speculative Decoding](../README.md#speculative-decoding).
+current model adapters, see [Speculative decoding](SPECULATIVE_DECODING.md).
 For every `model_capabilities` key consumed by the plugin, see
 [MODEL_CAPABILITIES.md](MODEL_CAPABILITIES.md).
 For common model construction, KV allocation, execution, and lifecycle hooks,
