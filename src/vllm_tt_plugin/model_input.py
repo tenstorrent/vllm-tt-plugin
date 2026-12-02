@@ -16,9 +16,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from vllm.v1.sample.logits_processor import LogitsProcessors
 
 from vllm_tt_plugin.mamba_state import MambaStepState
+from vllm_tt_plugin.sample.logits_processor import LogitsProcessors
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS
 
 

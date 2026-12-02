@@ -107,9 +107,9 @@ def clear_ids_(row: torch.Tensor, ids: Sequence[int], vocab_size: int) -> None:
 def _bad_word_token(word: Sequence[int], history: Sequence[int]) -> int | None:
     """The token ``word`` bans after ``history``, or ``None``.
 
-    vLLM's rule (``vllm.v1.sample.ops.bad_words``): a word bans its last token
-    when the tokens before it end the history; a one-token word always bans
-    its token.
+    The rule the ``logits`` walk applies (``vllm_tt_plugin.sample.bad_words``,
+    adapted from vLLM): a word bans its last token when the tokens before it
+    end the history; a one-token word always bans its token.
     """
     prefix = len(word) - 1
     if prefix > len(history):
@@ -273,38 +273,54 @@ def static_token_mask(
 
 
 def compose_token_mask(
-    static: torch.Tensor | None, grammar: torch.Tensor | None
+    static: torch.Tensor | None, grammar: torch.Tensor | None, *, vocab_size: int
 ) -> torch.Tensor | None:
     """The mask a deferred verify samples under: ``static`` AND ``grammar``.
 
-    Both are ``[rows, 1+K, words]`` int32 over the same rows, or ``None``. A
-    grammar narrower than ``static`` covers the tokenizer's ids only, and an id
-    no grammar names is disallowed: every column of a row the grammar
-    constrains anywhere is padded with zero words, as the ``logits`` walk pads
-    it (``spec_accept._apply_grammar_bitmask``). Never edits its arguments.
+    Parameters
+    ----------
+    static
+        ``[rows, 1+K, mask_words(vocab_size)]`` int32, or ``None``.
+    grammar
+        ``[rows, 1+K, words]`` int32 over the same rows, or ``None``. Its
+        width is the structured-output backend's vocabulary, which can differ
+        from the model's: vLLM's xgrammar backend takes
+        ``len(tokenizer.vocab)`` for a Mistral tokenizer, and its guidance
+        backend at least ``len(tokenizer)``.
+    vocab_size
+        The model's vocabulary.
+
+    Returns
+    -------
+    torch.Tensor or None
+        ``[rows, 1+K, mask_words(vocab_size)]`` int32, or ``None`` when both
+        are ``None``. The grammar is fitted as the ``logits`` walk fits it
+        (``spec_accept._apply_grammar_bitmask``): an id no grammar names is
+        disallowed, so every column of a row the grammar constrains anywhere
+        is padded with zero words, and the words past the vocabulary are
+        dropped. Never edits its arguments.
 
     Examples
     --------
     >>> a = torch.tensor([[[3, -1]]], dtype=torch.int32)
     >>> b = torch.tensor([[[-1, 5]]], dtype=torch.int32)
-    >>> compose_token_mask(a, b).tolist()
+    >>> compose_token_mask(a, b, vocab_size=64).tolist()
     [[[3, 5]]]
+    >>> compose_token_mask(None, b[..., 1:], vocab_size=64).tolist()
+    [[[5, 0]]]
     """
-    if static is None or grammar is None:
-        return grammar if static is None else static
+    if grammar is None:
+        return static
     grammar = grammar.to(torch.int32)
     width = int(grammar.shape[-1])
-    words = int(static.shape[-1])
+    words = mask_words(vocab_size)
     if width > words:
-        raise ValueError(
-            f"a grammar bitmask of {width} words is wider than the {words} words "
-            "of the step's token mask"
-        )
-    if width < words:
+        grammar = grammar[..., :words]
+    elif width < words:
         pad = torch.zeros((*grammar.shape[:-1], words - width), dtype=torch.int32)
         constrained = (grammar != -1).flatten(1).any(dim=1).reshape(-1, 1, 1)
         grammar = torch.cat([grammar, torch.where(constrained, pad, pad - 1)], dim=-1)
-    return static & grammar
+    return grammar if static is None else static & grammar
 
 
 def mask_may_allow_nothing(
