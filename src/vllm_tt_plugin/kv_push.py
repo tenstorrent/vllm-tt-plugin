@@ -11,7 +11,7 @@ the rest of the prefill:
 
 * ``ChunkedPushScheduler`` lists, with each step, the blocks the step fills.
 * ``ChunkedPushWorker`` writes them to the decode server after the step's
-  forward.
+  forward, and cuts upstream's final write down to the blocks still unsent.
 
 The rest is upstream's and unchanged: the registration, the writer thread, the
 handshake, the final write and its "done" notification, which is what the
@@ -249,13 +249,8 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
         chunk = registration_data.get("chunk")
         if chunk is not None:
             self._write_chunk(request_id, chunk)
-            return
-        push = self._pushes.pop(request_id, None)
-        if push is not None:
-            # Upstream's final write sends every block. It carries the "done"
-            # notification, so it starts when the chunk writes have ended.
-            self._chunk_writes_ended(request_id, push)
-        super()._do_start_push_kv(request_id, local_block_ids, registration_data)
+        else:
+            self._write_rest(request_id, local_block_ids, registration_data)
 
     def _write_chunk(self, request_id: str, chunk: PushChunk) -> None:
         """Write the request's unsent filled blocks, if the decode server is known.
@@ -295,6 +290,37 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
             remote = decode_blocks[start - held : len(push.blocks) - held]
             push.handles.append(self._write_blocks(engine_id, local, remote))
         push.sent = len(push.blocks)
+
+    def _write_rest(
+        self,
+        request_id: str,
+        local_block_ids: BlockIds,
+        registration_data: dict[str, Any],
+    ) -> None:
+        """Upstream's final write, cut down to the blocks no chunk write sent.
+
+        The final write carries the "done" notification, so it starts only
+        when every chunk write has ended, and it is never empty: upstream
+        sends no notification for an empty write.
+        """
+        push = self._pushes.pop(request_id, None)
+        if (
+            push is None
+            or not self._chunk_writes_ended(request_id, push)
+            or push.sent == 0
+        ):
+            # A chunk write failed, or nothing went ahead: write every block.
+            super()._do_start_push_kv(request_id, local_block_ids, registration_data)
+            return
+        (blocks,) = self._as_grouped_block_ids(local_block_ids)
+        (decode_blocks,) = self._as_grouped_block_ids(
+            registration_data["local_block_ids"]
+        )
+        unsent = max(len(blocks) - push.sent, 1)
+        # Upstream pairs the decode server's blocks with the end of this
+        # server's, so its last ``unsent`` blocks select this server's last.
+        rest = dict(registration_data, local_block_ids=(decode_blocks[-unsent:],))
+        super()._do_start_push_kv(request_id, local_block_ids, rest)
 
     def _chunk_writes_ended(self, request_id: str, push: _Push) -> bool:
         """Wait for the request's chunk writes; whether all of them succeeded.

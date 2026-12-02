@@ -82,7 +82,17 @@ region. While a server runs, the driver refuses to reset its cards.
 
 `NixlPushConnector` (push mode: the prefill server writes the decode server's
 cards) takes the same configuration under its own name, and gets the same
-launch check and worker setup.
+launch check and worker setup. The decode server learns of a request before
+its prefill has ended (vLLM's push proxy sends a request to both servers at
+once), so on TT the prefill server also sends the KV chunk by chunk: after
+each engine step of a chunked prefill it writes the blocks that step filled,
+while the card computes the next chunk, and the write at the end of the
+prefill carries only the blocks still unsent. This needs a block size that
+divides `prefill_chunk_alignment` and one KV cache group; a launch without
+them logs why and sends each request's KV in one write at the end, as
+upstream does. NIXL times a write until its end is polled, and a chunk write
+is polled when the prefill ends, so `vllm:nixl_xfer_time_seconds` reads too
+high for chunk writes.
 
 Restrictions: both servers must use the same KV block size, or the handshake
 refuses the peer (vLLM would cut a larger block into contiguous byte ranges,

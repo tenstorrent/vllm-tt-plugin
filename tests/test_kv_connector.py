@@ -1415,3 +1415,64 @@ class TestChunkedPushWorker:
         assert ended_before == [True]
         assert _written(prefill)[-1][2] == DONE
         assert prefill.connector_worker._pushes == {}
+
+
+class TestChunkedPushFinalWrite:
+    """Upstream's final write sends what the chunk writes did not."""
+
+    def test_the_final_write_sends_only_the_unsent_blocks(self, chunked_pair):
+        prefill, decode = chunked_pair
+        registration = _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+
+        _finish(prefill, registration)
+
+        assert _written(prefill) == [([3, 1], [0, 2], b""), ([2, 0], [1, 3], DONE)]
+
+    def test_the_final_write_sends_the_last_block_when_none_is_unsent(
+        self, chunked_pair
+    ):
+        # Upstream sends no notification for an empty write, and the decode
+        # server would wait for its KV until the request expires.
+        prefill, decode = chunked_pair
+        registration = _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+        _chunk(prefill, 2, [2, 0])
+
+        _finish(prefill, registration)
+
+        assert _written(prefill)[-1] == ([0], [3], DONE)
+
+    def test_the_final_write_sends_every_block_after_a_failed_chunk_write(
+        self, chunked_pair
+    ):
+        prefill, decode = chunked_pair
+        registration = _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+        prefill.connector_worker.nixl_wrapper.fail_transfers = True
+
+        _finish(prefill, registration)
+
+        assert _written(prefill)[-1] == (PROMPT_BLOCKS, [0, 2, 1, 3], DONE)
+
+    def test_the_final_write_sends_every_block_when_no_chunk_was_written(
+        self, chunked_pair
+    ):
+        prefill, decode = chunked_pair
+        # The registration arrives when the prefill has ended.
+        _chunk(prefill, 0, [3, 1])
+        _chunk(prefill, 2, [2, 0])
+
+        _finish(prefill, _registration(prefill, decode, DECODE_REQUEST, [0, 2, 1, 3]))
+
+        assert _written(prefill) == [(PROMPT_BLOCKS, [0, 2, 1, 3], DONE)]
+
+    def test_the_final_write_skips_blocks_the_decode_server_holds(self, chunked_pair):
+        prefill, decode = chunked_pair
+        # The decode server holds prompt block 0 and registered the other three.
+        registration = _register(prefill, decode, [2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+
+        _finish(prefill, registration)
+
+        assert _written(prefill) == [([1], [2], b""), ([2, 0], [1, 3], DONE)]
