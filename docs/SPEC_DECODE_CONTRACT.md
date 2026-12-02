@@ -1516,8 +1516,12 @@ draw from vLLM's full-vocabulary nucleus at the row's temperature: the
 largest tokens while the mass before them is below `top_p`. The model draws on
 the device when it can prove the nucleus lies inside the candidates its device
 sampler draws from, and otherwise draws the column again from the step's full
-logits when the verify is read, before its ids are returned. The ids it
-returns are never an approximation of the nucleus.
+logits when the verify is read, before its ids are returned. A column whose
+nucleus cut lies within the model's floating-point error of `top_p` is not
+proven: the model draws it again, computing the nucleus in at least float64.
+vLLM's own host cut adds float32 probabilities in ascending order, so for a
+cut within float32 rounding of `1 - top_p` the two can keep different tokens;
+outside that band the ids the model returns are draws from the same nucleus.
 
 **What the runner does.** A read may draw columns again from device logits, so
 the runner keeps every device operation that could overwrite those logits
