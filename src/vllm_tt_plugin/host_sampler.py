@@ -159,10 +159,14 @@ class TTTopKTopPSampler(TopKTopPSampler):
         vLLM's top-k keeps every logit at or above the row's k-th largest
         value. When the last candidate is below that value, so is every logit
         outside the candidates, and vLLM's full-vocabulary path removes them
-        all. The candidates then hold the same kept tokens, and top-p and
-        softmax over them give the same probabilities, up to float32 rounding
-        of the normalization. A tie at the k-th value that reaches the last
-        candidate may continue past it, so such a batch returns ``None``.
+        all. Top-p and softmax over the candidates then keep as many tokens,
+        with the same logits and probabilities, up to float32 rounding of the
+        normalization. When the top-p cut falls inside a group of equal
+        logits, which members of the group stay follows the order
+        ``torch.sort`` gives equal values, which vLLM leaves unspecified: the
+        candidates can keep other members of the group than the
+        full-vocabulary path does. A tie at the k-th value that reaches the
+        last candidate may continue past it, so such a batch returns ``None``.
         """
         if (
             k is None

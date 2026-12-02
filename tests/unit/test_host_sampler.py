@@ -6,7 +6,10 @@
 ``top_k + 64`` largest logits when every row has ``1 <= top_k <= 1024``.
 These tests compare that path with vLLM's full-vocabulary path: the same kept
 tokens, the same probabilities and the same sampled distribution, and the full
-path for every batch outside those bounds.
+path for every batch outside those bounds. Where the top-p cut falls inside a
+group of equal logits, the two paths keep as many tokens with the same logits,
+but may keep different members of the group: vLLM's sort leaves their order
+unspecified.
 """
 
 from typing import NamedTuple
@@ -59,6 +62,26 @@ def test_candidates_keep_the_full_vocabulary_tokens_and_probabilities(
     probs = torch.zeros_like(expected_probs).scatter_(1, ids, values.softmax(dim=-1))
     assert torch.equal(kept, expected_kept)
     torch.testing.assert_close(probs, expected_probs, rtol=1e-5, atol=1e-7)
+
+
+def test_a_top_p_cut_inside_equal_logits_keeps_the_same_logits():
+    """Logits 2 and five 1s, top-k 6 and top-p 0.6: both paths keep the 2 and
+    two of the 1s. Which two 1s depends on each path's sort of equal values."""
+    logits = torch.full((1, 4096), float("-inf"))
+    logits[0, :6] = torch.tensor([2.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    k, p = torch.tensor([6], dtype=torch.int32), torch.tensor([0.6])
+    expected = apply_top_k_top_p(logits.clone(), k, p)
+
+    values, ids = TTTopKTopPSampler()._top_k_candidates(logits.clone(), k, p)
+
+    kept = values[torch.isfinite(values)]
+    assert sorted(kept.tolist()) == sorted(expected[torch.isfinite(expected)].tolist())
+    assert sorted(kept.tolist()) == [1.0, 1.0, 2.0]
+    assert set(ids[torch.isfinite(values)].tolist()) <= set(range(6))
+    torch.testing.assert_close(
+        kept.softmax(-1).sort().values,
+        expected[torch.isfinite(expected)].softmax(-1).sort().values,
+    )
 
 
 def test_sampled_frequencies_follow_the_full_vocabulary_probabilities():
