@@ -1463,9 +1463,14 @@ penalties, and `prompt_tokens` and `output_tokens` carry each row's prompt and
 committed output (`-1` padded), as on any device-sampled step with a penalty.
 On a chained verify `output_tokens` lacks the predecessor's commit, which the
 runner has not read yet; the model counts that commit itself, from the count it
-continues the row from. The model keeps the penalty state of a request across
-commits, `slot_remap` row moves, `release_request` and a new prefill into the
-slot.
+continues the row from. The model keeps a request's penalty history across
+the request's commits, its chained verifies and `slot_remap` row moves. The
+history belongs to the request, not to the slot: `release_request(slot)` ends
+the released request's history, and a prefill into a slot starts the
+prefilled request's history from its own prompt and output, so the first
+penalised draw of a request that reuses a slot never counts the tokens of the
+request that held the slot before. An adapter without `release_request` must
+still drop the old history at the new prefill.
 
 **With a token mask.** On a model that also declares
 `supports_spec_device_mask`, a penalised row with structured output or a token
