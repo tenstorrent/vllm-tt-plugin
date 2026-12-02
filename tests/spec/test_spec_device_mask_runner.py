@@ -23,13 +23,15 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import GrammarOutput, NewRequestData, SchedulerOutput
-from vllm.v1.sample.logits_processor import LogitsProcessors
-from vllm.v1.sample.logits_processor.builtin import MinTokensLogitsProcessor
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
 from vllm_tt_plugin.async_decode import TTAsyncDecodeController
 from vllm_tt_plugin.input_batch import InputBatch
 from vllm_tt_plugin.model_runner import _SyncForward
+from vllm_tt_plugin.sample.logits_processor import (
+    LogitsProcessors,
+    MinTokensLogitsProcessor,
+)
 from vllm_tt_plugin.spec_admission import validate_spec_device_mask
 from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_ARGMAX_IDS,
@@ -169,12 +171,9 @@ def _runner(model: SampledTarget):
     runner.input_batch = InputBatch(
         max_num_reqs=sync_harness.MAX_NUM_REQS,
         max_model_len=sync_harness.MAX_MODEL_LEN,
-        max_num_batched_tokens=sync_harness.MAX_MODEL_LEN,
         vocab_size=SAMPLED_VOCAB_SIZE,
         block_sizes=[sync_harness.BLOCK_SIZE],
-        logitsprocs=LogitsProcessors(
-            [MinTokensLogitsProcessor(None, torch.device("cpu"), False)]
-        ),
+        logitsprocs=LogitsProcessors([MinTokensLogitsProcessor()]),
     )
     runner.structured_output_arange = torch.arange(0, 32)
     runner.sample_on_device_mode = "decode_only"

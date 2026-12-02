@@ -72,7 +72,6 @@ def _runner(max_num_reqs: int) -> TTModelRunner:
     runner.input_batch = InputBatch(
         max_num_reqs=max_num_reqs,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=64,
         block_sizes=[BLOCK_SIZE],
     )

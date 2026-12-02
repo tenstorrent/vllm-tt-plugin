@@ -101,9 +101,9 @@ def clear_ids_(row: torch.Tensor, ids: Sequence[int], vocab_size: int) -> None:
 def _bad_word_token(word: Sequence[int], history: Sequence[int]) -> int | None:
     """The token ``word`` bans after ``history``, or ``None``.
 
-    vLLM's rule (``vllm.v1.sample.ops.bad_words``): a word bans its last token
-    when the tokens before it end the history; a one-token word always bans
-    its token.
+    The rule the ``logits`` walk applies (``vllm_tt_plugin.sample.bad_words``,
+    adapted from vLLM): a word bans its last token when the tokens before it
+    end the history; a one-token word always bans its token.
     """
     prefix = len(word) - 1
     if prefix > len(history):

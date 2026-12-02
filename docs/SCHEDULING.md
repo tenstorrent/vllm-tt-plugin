@@ -842,8 +842,7 @@ step.
 For single-execute models, `--data_parallel_size N` is transparently folded
 into `N` in-process lanes. This covers models that declare
 `folds_dp_into_lanes`, such as the Galaxy generators selected with
-`TT_LLAMA_TEXT_VER=llama3_70b_galaxy` or
-`TT_QWEN3_TEXT_VER=qwen3_32b_galaxy`, and GPT-OSS selected by its model
+`TT_MODEL_CLASS_OVERRIDES`, and GPT-OSS selected by its model
 architecture. The user-provided `--max_num_seqs M` remains the capacity per
 lane, so the engine's global capacity becomes `N * M`.
 
