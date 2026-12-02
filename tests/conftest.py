@@ -34,7 +34,11 @@ def reset_tt_platform_class_state():
     from vllm.v1.structured_output import backend_xgrammar
 
     import vllm_tt_plugin.scheduler as tt_scheduler
+    from tests.support import parser_patches
     from vllm_tt_plugin.platform import _V2_MODEL_RUNNER_ENV, TTPlatform
+
+    # `TTPlatform.pre_register_and_update` installs the tool-call parser patches.
+    restore_parser_patches = parser_patches.snapshot()
 
     # A launch pins the V2 model runner in TTPlatform.pre_register_and_update,
     # before any VllmConfig exists. A test that builds a VllmConfig directly
@@ -102,6 +106,7 @@ def reset_tt_platform_class_state():
 
     yield
 
+    restore_parser_patches()
     if saved_v2_env is None:
         os.environ.pop(_V2_MODEL_RUNNER_ENV, None)
     else:
