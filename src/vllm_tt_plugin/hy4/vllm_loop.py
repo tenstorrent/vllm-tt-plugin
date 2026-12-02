@@ -34,8 +34,9 @@ What differs from ``server.py`` and why.
 
 Environment (the launch's):
     HY4_VLLM_SERVE        JSON: ServeConfig fields (policy, policy_k, max_wait_s, prefill_cap, queue, block_max,
-                          block_rule, park_rows, park_short, park_max_s, ...). Defaults here: policy guard 256 / 7 s,
-                          queue sjf (server.py's own default policy, prefill_first, is refused off the mock).
+                          block_rule, park_rows, park_short, park_max_s, default_max_new, ...). Defaults here: policy
+                          guard 256 / 7 s, queue sjf, at most 8 prefill passes in a row while any row can decode
+                          (server.py's own default policy, prefill_first, is refused off the mock).
     HY4_VLLM_ADMIN_PORT   a second HTTP port in the engine's process with server.py's own handlers: GET /stats
                           (?work_area=1), /health, /metrics; POST /admin/policy, /admin/block_max, /admin/clear_store,
                           /admin/model (park_rows, prefill_grid, and the engine's own switches). The drivers of the

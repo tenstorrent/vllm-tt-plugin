@@ -117,7 +117,10 @@ tt-metal holds them against its own address arithmetic
   row at that time; a row's frames are not given to another conversation while
   the row is bound.
 - Every policy runs with a cap on consecutive prefill passes
-  (`ServeConfig.prefill_cap`); `prefill_first` is refused off the mock.
+  (`ServeConfig.prefill_cap`) that holds while any row can decode: a request
+  is bound to a row, or prefilled and waiting for one. When nothing can decode,
+  prefill passes run back to back as long as the queue has work.
+  `prefill_first` is refused off the mock.
 - The loop reads no model state except through the members above.
 
 ## What vLLM adds around the loop

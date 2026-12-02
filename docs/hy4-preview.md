@@ -215,6 +215,54 @@ first-come-first-served from then on: a long prompt that has come of age keeps
 the workbench until it is prefilled, and the short prompts that arrive
 meanwhile wait behind it.
 
+### Prefill against decode: the worst cases
+
+Every pass uses the whole device, so a prefill pass stalls every decoding row
+for its length. Three rules decide which pass runs (`hy4/policy.py`):
+
+- `guard`: a prefill pass runs whenever a request waits for one, unless an
+  answer with an output limit of at most `policy_k` (256) tokens is decoding;
+  it runs anyway once the oldest waiting request has waited `max_wait_s` (7 s).
+- The cap: at most `prefill_cap` (8) prefill passes in a row **while any row
+  can decode**, that is while a request is bound to a decode row or prefilled
+  and waiting for one. When nothing can decode there is nobody to stall and
+  no cap: a prompt of 511K tokens then runs its 125 passes back to back.
+- The park rule: while an answer of at most `park_short` (256) tokens decodes
+  and more than `park_rows` (5) requests are in decode, the longest answers
+  beyond 5 that have had their first token get no row of the pass, for at most
+  `park_max_s` (2 s) at a time.
+
+The bounds below follow from those rules. `P` is the time of one prefill pass
+with its store copies, `D` the time of one decode pass; the last column is for
+`P` = 0.9 s (a full pass of 4,096 tokens at 78 layers) and `D` = 0.03 s.
+
+| What waits | Bound | Serving form |
+|---|---|---|
+| A decoding row, for its next pass, while requests are prefilled | `prefill_cap * P` | 7.2 s |
+| ... and again after ONE decode pass, for as long as the guard lets prefill run (no short answer decodes, or a waiting request is 7 s old) and the queue has work: one decode pass per `prefill_cap * P + D` | rate, not a single gap | 1 pass per 7.2 s |
+| The oldest request of the prefill queue, for its first pass, while a short answer decodes | `max_wait_s + max(P, D) + D` | 7.9 s |
+| Any request of the prefill queue, for its first pass | the line above, plus the passes still owed to the requests admitted before it: `passes * (P + D / prefill_cap)` | |
+| A parked answer, between two tokens | `park_max_s + 2 * D`; with prefill passes before the decode pass that brings it back, up to `park_max_s + prefill_cap * P + 2 * D` | 2.1 s; 9.3 s |
+| A parked answer, between two such stretches | it keeps a row for at least `park_max_s` | 2 s |
+
+- The stall at the cap is not a one-off. A fresh prompt of 500K tokens that
+  arrives while only long answers decode is 123 passes: those answers get one
+  decode pass per 7.2 s for about 110 s. The guard protects answers of up to
+  256 tokens, and those for 7 s.
+- The 7 s of the guard are counted from the admission of the oldest request in
+  the prefill queue, and the pass that then runs goes to that request (the
+  queue's aging above), so the bound is on the request that waited.
+- A parked answer is in decode and bound: it is not prefilled again, and it has
+  its row back in the first decode pass the loop lays out after 2 s, or as soon
+  as no short answer decodes. With short answers arriving all the time, a long
+  answer in a crowded pass alternates stretches of up to 2 s without tokens
+  and at least 2 s with them.
+- `"park_rows": 0` turns the park rule off; a smaller `prefill_cap` or a
+  larger `max_wait_s` trades prefill waits for decode stalls. On the admin
+  port, `POST /admin/policy` changes the policy, its `k`, `max_wait_s` and the
+  queue's order while serving, and `POST /admin/model` the park rule;
+  `prefill_cap` is the launch's.
+
 ## Limits
 
 - `--data-parallel-size 1` only; at most 8 running requests (`--max-num-seqs`).

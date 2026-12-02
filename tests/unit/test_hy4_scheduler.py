@@ -207,3 +207,118 @@ class TestAgingInThePrefillQueue:
         # and less than one pass and the rest of the context.
         assert named.passes == 1 and unnamed.passes == 0
         assert pol.pick_prefill([unnamed, whole_context], "sjf") is unnamed
+
+
+class TestTheBoundsOfThePolicy:
+    """The waits docs/hy4-preview.md states for the serving form, on a clock.
+
+    A prefill pass costs ``PASS_S`` and a decode pass ``DECODE_S``; the loop is
+    turned as vLLM's engine turns it, one pass a turn.
+    """
+
+    PASS_S, DECODE_S = 0.9, 0.03
+    CAP, PARK_MAX_S = 8, 2.0
+
+    def timed(self, clock, prompt: int, limit: int) -> Request:
+        """A request that notes when each of its tokens came (``req.times``)."""
+        times: list[float] = []
+        req = request(prompt, limit)
+        req.emit = (
+            lambda token, finish: times.append(clock.t) if finish is None else None
+        )
+        req.times = times
+        return req
+
+    def turn(self, sched, clock) -> str:
+        what = sched.turn()
+        clock.t += {pol.PREFILL: self.PASS_S, pol.DECODE: self.DECODE_S}.get(what, 0.01)
+        return what
+
+    def gaps(self, req: Request) -> list[float]:
+        return [b - a for a, b in zip(req.times, req.times[1:])]
+
+    def test_a_decoding_row_waits_at_most_cap_prefill_passes(self, clock):
+        sched = scheduler(frames=64, prefill_cap=self.CAP)
+        answer = self.timed(clock, 600, 2000)  # (longer than a short answer)
+        sched.submit(answer)
+        while not answer.times:
+            self.turn(sched, clock)
+        sched.submit(request(30 * 4096, 2000))  # 30 passes of prefill work
+
+        kinds = [self.turn(sched, clock) for _ in range(33)]
+
+        # The guard holds no prefill back for a long answer: cap passes, one
+        # decode pass, cap passes, for as long as the queue has work.
+        round_ = [pol.PREFILL] * self.CAP + [pol.DECODE]
+        assert kinds == round_ * 3 + [pol.PREFILL] * 6
+        stall = self.CAP * self.PASS_S + self.DECODE_S
+        assert max(self.gaps(answer)) == pytest.approx(stall)
+        assert sched.stats()["prefill_run_max"] == self.CAP
+
+    def test_no_cap_while_nothing_can_decode(self, clock):
+        sched = scheduler(frames=64, prefill_cap=self.CAP)
+        sched.submit(request(30 * 4096, 100))
+
+        kinds = [self.turn(sched, clock) for _ in range(30)]
+
+        assert kinds == [pol.PREFILL] * 30
+        assert sched.stats()["prefill_run_max"] == 30
+
+    def test_a_prefill_waits_for_a_short_answer_at_most_max_wait_s(self, clock):
+        sched = scheduler(frames=64, prefill_cap=self.CAP)
+        short = self.timed(clock, 600, 256)
+        sched.submit(short)
+        while not short.times:
+            self.turn(sched, clock)
+        waiting = request(3 * 4096, 100)
+        sched.submit(waiting)
+
+        while True:
+            what = self.turn(sched, clock)
+            if waiting.t_pf_start is not None:
+                break
+            assert what == pol.DECODE
+
+        waited = waiting.t_pf_start - waiting.t_admit
+        assert MAX_WAIT_S <= waited <= MAX_WAIT_S + self.DECODE_S
+        assert short.generated < 256  # (the short answer was still decoding)
+
+    def test_a_parked_answer_is_without_a_row_for_about_park_max_s_at_a_time(
+        self, clock
+    ):
+        sched = scheduler(
+            frames=96,
+            prefill_cap=self.CAP,
+            block_max=4,
+            block_rule="short",
+            park_rows=5,
+            park_short=256,
+            park_max_s=self.PARK_MAX_S,
+        )
+        long = [self.timed(clock, 600 + 16 * k, 3000 + k) for k in range(6)]
+        for req in long:
+            sched.submit(req)
+        while not all(req.times for req in long):
+            self.turn(sched, clock)
+        # Short answers one after the other: a seventh request in decode.
+        short, served = None, 0
+        while served < 12:
+            if short is None or short.state == "done":
+                short, served = self.timed(clock, 500, 200), served + 1
+                sched.submit(short)
+            self.turn(sched, clock)
+
+        stats = sched.stats()
+        parked = [req for req in long if req.parks]
+        assert stats["parks"] > 0 and parked
+        # A stretch without a row ends at the first decode pass park_max_s after
+        # it began. A prefill pass for the next short answer may run before that
+        # decode pass (the guard holds it back only while a short one decodes).
+        longest = self.PARK_MAX_S + self.PASS_S + 2 * self.DECODE_S
+        for req in parked:
+            assert self.PARK_MAX_S <= max(self.gaps(req)) <= longest
+            assert req.parked_s / req.parks <= longest
+        # ... and the answers never parked (the shortest limits) saw no such gap.
+        for req in long:
+            if not req.parks:
+                assert max(self.gaps(req)) <= self.PASS_S + 2 * self.DECODE_S
