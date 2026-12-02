@@ -263,6 +263,41 @@ with its store copies, `D` the time of one decode pass; the last column is for
   queue's order while serving, and `POST /admin/model` the park rule;
   `prefill_cap` is the launch's.
 
+### Waiting for a decode row
+
+A pass has 8 rows and the loop binds at most 8 requests to them. A prefilled
+request is bound in the next decode pass when one of the 8 places is free
+(before any further prefill pass). When all 8 are taken it waits, first come
+first served, until a bound request **ends**: at its limit, on a stop, or by a
+cancel. In the serving form a request keeps its place to the end of its answer
+(`row_quantum` 0, `first_burst` 0), and a parked request keeps its place while
+it is parked. So with more than 8 requests prefilled at once:
+
+| What waits | Bound |
+|---|---|
+| A prefilled request, for a row, while 8 requests are bound | the shortest answer still to come among the 8: its remaining tokens (at most its limit) at one or more tokens a pass, `remaining * D`, plus the stalls of the section above. Seconds behind short answers; minutes behind eight long ones |
+| The same, while fewer than 8 are bound | one pass: `max(P, D)` |
+
+With at most 8 requests in flight, as with 8 users who each wait for their
+answer, nobody waits for a row. Two switches trade the wait, both off in the
+serving form because every hand-over is a table write, the loop queues no
+decode pass ahead while a request waits for a hand-over, and more answers are
+part-way through at any moment:
+
+- `row_quantum` = q > 0: when all rows are taken and a request waits, the
+  requests that held a row longest hand theirs over every q passes (one table
+  write a round) and wait in turn.
+- `first_burst` = b > 0: a new request gets its first b tokens at once, then
+  the rows stay with the oldest requests; `short_first` = n puts requests with
+  at most n tokens left before the long ones.
+
+A waiting request does not take the place of a parked one. A parked request
+holds one of the 8 places, not a row of the pass, so that would mean more
+places than rows: when the short answers end, every parked request has its row
+back in the same pass, and with nine requests and eight rows one of them would
+be in decode without a row and without the park rule's 2 s limit. That needs a
+hand-over rule of its own and is not built.
+
 ## Limits
 
 - `--data-parallel-size 1` only; at most 8 running requests (`--max-num-seqs`).

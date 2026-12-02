@@ -322,3 +322,48 @@ class TestTheBoundsOfThePolicy:
         for req in long:
             if not req.parks:
                 assert max(self.gaps(req)) <= self.PASS_S + 2 * self.DECODE_S
+
+
+class TestWaitingForARow:
+    """Nine prefilled requests and eight rows, in the serving form."""
+
+    DECODE_S = 0.03
+
+    def test_a_ninth_request_gets_the_row_of_the_first_answer_that_ends(self, clock):
+        sched = scheduler(frames=96)
+        limits = [900, 60, 700, 800, 500, 600, 400, 300]
+        bound = [request(100 + 8 * k, limit) for k, limit in enumerate(limits)]
+        for req in bound:
+            sched.submit(req)
+        while not all(req.generated for req in bound):
+            sched.turn()
+        ninth = request(90, 50)
+        sched.submit(ninth)
+        while ninth.t_ready is None:
+            sched.turn()
+        left = min(req.max_new - req.generated for req in bound)
+
+        passes = 0
+        while ninth.row is None:
+            assert sched.turn() == pol.DECODE
+            clock.t += self.DECODE_S
+            passes += 1
+
+        # It waited for the shortest answer still to come, one token a pass,
+        # and has that request's row; nobody handed a row over.
+        assert passes == left + 1 and bound[1].state == "done"
+        assert ninth.t_bound - ninth.t_ready == pytest.approx(left * self.DECODE_S)
+        assert sched.stats()["rebinds"] == 0
+
+    def test_with_a_free_row_it_is_bound_in_the_next_pass(self, clock):
+        sched = scheduler(frames=96)
+        first = request(100, 500)
+        sched.submit(first)
+        while not first.generated:
+            sched.turn()
+        second = request(90, 50)
+        sched.submit(second)
+        while second.t_ready is None:
+            sched.turn()
+
+        assert sched.turn() == pol.DECODE and second.row is not None
