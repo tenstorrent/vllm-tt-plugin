@@ -1761,16 +1761,19 @@ def register_tt_models(register_test_models=False) -> None:
 
     # Hy4-preview (tt-metal models/experimental/hy4_preview): the prefill
     # stack, the paged pool and the fused decode model on the 32 chips of a
-    # Blackhole Galaxy. The adapter takes vLLM's KV blocks as its pool frames,
-    # so it is launched with --block-size 8192 and
-    # tt.prefill_chunk_alignment 4096. vLLM registers the checkpoint's bare
+    # Blackhole Galaxy. The registered class is the device engine: it declares
+    # ``device_step_engine`` and the plugin's serving loop (vllm_tt_plugin.hy4)
+    # schedules its steps, which is the form docs/hy4-preview.md measures. The
+    # older adapter, which takes vLLM's KV blocks as its pool frames
+    # (generator_vllm_engine:HYV4EngineForCausalLM), is selected with
+    # TT_MODEL_CLASS_OVERRIDES. vLLM registers the checkpoint's bare
     # HYV4ForCausalLM itself (its own hy_v4 config and model), so the
-    # TT-prefixed name is the one that selects the tt-metal adapter.
+    # TT-prefixed name is the one that selects the tt-metal class.
     _register_model_if_missing(
         ModelRegistry,
         "TTHYV4ForCausalLM",
-        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine:"
-        "HYV4EngineForCausalLM",
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_board:"
+        "HYV4BoardEngine",
     )
 
     # DiffusionGemma registers above the builtin-map switch: one complete

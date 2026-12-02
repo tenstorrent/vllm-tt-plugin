@@ -1,15 +1,27 @@
 # Hy4-preview on a Blackhole Galaxy
 
-`tencent/Hy4-preview` (architecture `HYV4ForCausalLM`) is served by the tt-metal adapter
-`models.experimental.hy4_preview.fused.serve.generator_vllm_engine:HYV4EngineForCausalLM`
-on the 32 chips of one Blackhole Galaxy: a prefill stack that writes up to 4,096
-prompt tokens of one request per pass, a pool of KV frames of 8,192 positions, and
-a fused decode step of 8 rows that reads and appends pool frames through per-row
-frame tables. The adapter runs without prefill-decode disaggregation: both paths
-are resident on the one mesh, and a step is either prefill or decode.
+`tencent/Hy4-preview` (architecture `HYV4ForCausalLM`) is served by tt-metal's
+`models.experimental.hy4_preview` on the 32 chips of one Blackhole Galaxy: a
+prefill stack that writes up to 4,096 prompt tokens of one request per pass, a
+pool of KV frames of 8,192 positions, and a fused decode step of 8 rows that
+reads and appends pool frames through per-row frame tables. It runs without
+prefill-decode disaggregation: both paths are resident on the one mesh, and a
+step is either prefill or decode.
 
 vLLM 0.33 carries the checkpoint's `hy_v4` config, its reasoning parser and its
-tool-call parser; the plugin registers the adapter under `TTHYV4ForCausalLM`.
+tool-call parser. Two tt-metal classes serve the model, and the plugin registers
+the first under `TTHYV4ForCausalLM`:
+
+| Class (`models.experimental.hy4_preview.fused.serve.`) | Who schedules the device | Selected by |
+|---|---|---|
+| `generator_vllm_board:HYV4BoardEngine` | the plugin's serving loop ([below](#the-serving-loop-as-the-scheduler)): the form the published figures were measured in | default: a launch that sets no `TT_MODEL_CLASS_OVERRIDES` |
+| `generator_vllm_engine:HYV4EngineForCausalLM` | vLLM's scheduler, with vLLM's KV blocks as the pool frames (the next two sections and [Limits](#limits)) | `TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm_engine:HYV4EngineForCausalLM"` |
+
+The two take different launch arguments; each section below gives its own. The
+first launch below is the older adapter's and needs its override in the
+environment. tt-metal's `fused/serve/serve_vllm.sh` sets an override for every
+value of its `HY4_VLLM_CLASS` (`sched`: the board engine; `engine`, that
+script's own default: the older adapter).
 
 ## What the adapter takes from vLLM
 
@@ -104,9 +116,10 @@ here: the standalone server
 the simulators and `vllm serve` run the same `Scheduler` and the same `policy`
 functions, and tt-metal's old module names re-export them.
 
-Select it with `TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm_board:HYV4BoardEngine"`
-(tt-metal's `serve_vllm.sh` with `HY4_VLLM_CLASS=sched`) and launch without
-the KV, prefix-cache, chunking, sampling and speculative settings:
+It is the class the plugin registers for `TTHYV4ForCausalLM`, so a launch needs
+no `TT_MODEL_CLASS_OVERRIDES` for it (tt-metal's `serve_vllm.sh` with
+`HY4_VLLM_CLASS=sched` sets the same class explicitly). Launch without the KV,
+prefix-cache, chunking, sampling and speculative settings:
 
 ```bash
 export HY4_VLLM_MODEL_ARGS='{"layers": 78, "check_every": 512, "draft_steps": 2, "shard_tables": true,
