@@ -22,7 +22,8 @@ adapter must provide.
 The setup, execution, and lifecycle pages describe the common interface.
 The capability, reload, and speculative references define their respective
 extensions. [Scheduling](SCHEDULING.md) explains plugin orchestration;
-the [README](../README.md) provides installation and launch instructions.
+[Installation](INSTALLATION.md) and [Serving](SERVING.md) provide installation
+and launch instructions.
 
 ## Ownership and call order
 

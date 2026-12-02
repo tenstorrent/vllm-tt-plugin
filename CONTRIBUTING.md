@@ -57,7 +57,7 @@ and all three (data-parallelism) execution modes live here.
 
 ## Prepare the Change
 
-Use the [README environment setup](README.md#environment-setup), or the
+Use the [environment setup](docs/INSTALLATION.md#environment-setup), or the
 [host-only setup](tests/README.md#host-only-setup) when working without
 Tenstorrent hardware. Then install the pre-commit hooks once, so the checks run
 on every `git commit`:
@@ -91,7 +91,7 @@ plugin release; `pyproject.toml` reads it dynamically.
 ### Upgrading vLLM
 
 [`docs/install-vllm-tt.sh`](docs/install-vllm-tt.sh) owns vLLM dependency
-resolution; [dependency ownership](README.md#dependency-ownership) explains
+resolution; [dependency ownership](docs/INSTALLATION.md#dependency-ownership) explains
 why. Read it and [`docs/vllm-overrides.txt`](docs/vllm-overrides.txt) before
 changing either. Agents assess upstream changes with
 `.github/prompts/vllm-upgrade-assessment.prompt.md`.
@@ -103,6 +103,7 @@ When bumping the pinned vLLM version, change all of the following together:
   tracks tt-metal's `requirements-dev.txt` and must match its torch pair.
 - `README.md`: the stated version and the `launcher.py` package-layout note.
   Leave generic `compat/vllm-X.Y.Z` guidance generic.
+- `docs/INSTALLATION.md`: the vLLM version in the dependency table.
 - `docs/diffusion-gemma.md`: the pinned-build version and any affected
   reasoning/tool parser compatibility guidance.
 - `docs/vllm-overrides.txt`: re-check every override against the new

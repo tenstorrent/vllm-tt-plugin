@@ -1,8 +1,8 @@
 # Device grammar sampling: what a model adapter must implement
 
 > This page specifies what a model adapter must implement for device grammar
-> sampling. The operator view is in the README section
-> [Structured Output Sampling](../README.md#structured-output-sampling),
+> sampling. The operator view is in
+> [Structured Output Sampling](CONFIGURATION.md#structured-output-sampling),
 > capability keys are in the [capability reference](MODEL_CAPABILITIES.md),
 > and decode input commands are in the
 > [decode reload contract](DECODE_RELOAD_CONTRACT.md).
@@ -62,14 +62,14 @@ plugin never submits another decode before consuming it.
 
 ## When the plugin uses the contract
 
-The startup gates and per-step routing are in the README section
-[Structured Output Sampling](../README.md#structured-output-sampling), the
+The startup gates and per-step routing are in
+[Structured Output Sampling](CONFIGURATION.md#structured-output-sampling), the
 [capability reference](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)
 and [scheduling](SCHEDULING.md#when-steady-async-decode-is-allowed). In
 short: decode steps only, and one ineligible request
 moves the whole step to host sampling. Random-sampling requests without
 `top_k` stay on device only with a server
-[default top-k](../README.md#default-top-k-for-device-sampling).
+[default top-k](CONFIGURATION.md#default-top-k-for-device-sampling).
 
 ## 1. Capability declaration
 

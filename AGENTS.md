@@ -24,7 +24,7 @@ rules too.
 | Model registration, construction, KV storage, execution, lifecycle | [Model interface](docs/MODEL_INTERFACE.md) and its relevant linked contracts |
 | Capability declarations or consumers | [Model capabilities](docs/MODEL_CAPABILITIES.md), [capability rules](CONTRIBUTING.md#model-interface-and-capabilities), and section 3 below |
 | Scheduling or execution modes | [Scheduling](docs/SCHEDULING.md) |
-| Installation or dependency changes | [Dependency ownership](README.md#dependency-ownership), [install script](docs/install-vllm-tt.sh), and [dependency overrides](docs/vllm-overrides.txt) |
+| Installation or dependency changes | [Dependency ownership](docs/INSTALLATION.md#dependency-ownership), [install script](docs/install-vllm-tt.sh), and [dependency overrides](docs/vllm-overrides.txt) |
 | vLLM version bump | [Upgrading vLLM](CONTRIBUTING.md#upgrading-vllm) and the [upgrade assessment prompt](.github/prompts/vllm-upgrade-assessment.prompt.md) |
 | Tests or test setup | [Test design](CONTRIBUTING.md#test-design-and-review-evidence), [state and fixture isolation](CONTRIBUTING.md#state-and-fixture-isolation), the [testing guide](tests/README.md), and the applicable `conftest.py` |
 | CI workflows or required checks | [Continuous integration](CONTRIBUTING.md#continuous-integration) |
@@ -92,7 +92,7 @@ Violating any of these means the change is wrong, not merely imperfect.
 
 - Set up a host-only environment with the
   [host-only setup](tests/README.md#host-only-setup). On a Tenstorrent host,
-  follow the [README environment setup](README.md#environment-setup).
+  follow the [environment setup](docs/INSTALLATION.md#environment-setup).
 - Source `docs/install-vllm-tt.sh` from the repository root; never execute it.
   It uses `return` on failure because it runs in the caller's shell.
 - Install pytest through the `dev` extra, which pins `pytest>=8,<9`. Do not

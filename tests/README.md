@@ -41,7 +41,7 @@ The `dev` extra pins `pytest>=8,<9` because pytest 9's `caplog`
 double-captures records on non-propagating loggers (see
 [unit/test_logger.py](unit/test_logger.py)). This is a plugin requirement,
 independent of tt-metal's pytest version. For a Tenstorrent host, follow the
-[README environment setup](../README.md#environment-setup) instead.
+[environment setup](../docs/INSTALLATION.md#environment-setup) instead.
 
 ## Run tests
 
