@@ -1742,8 +1742,19 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         (``TTModelInput.perform_device_sampling``, handed down by the proposer),
         and the step that verifies it decides again over its own rows
         (``_spec_decode_rows``).
+
+        A request with a control a device token mask carries
+        (``_needs_token_mask``) is speculable under the mask on a launch whose
+        verifies can carry one (``spec_masks_on_device``): the step that
+        verifies it is a token-masked ``argmax_ids`` verify, which samples on
+        the device, and that step decides again over its own rows
+        (``_decode_mask_sampled``). A request the mask cannot certify
+        (logprobs, a penalty, ``mask_may_allow_nothing``) publishes nothing.
         """
-        if tokens and self._request_is_speculable(req_id, device_sampled):
+        masked = spec_masks_on_device(self) and self._needs_token_mask(req_id)
+        if tokens and self._request_is_speculable(
+            req_id, device_sampled or masked, masked
+        ):
             self._proposed_draft_token_ids[req_id] = list(tokens)
         else:
             self._proposed_draft_token_ids.pop(req_id, None)
@@ -1788,10 +1799,20 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # device commits under the same greedy / spec_ids_are_sampled rules),
         # so it stands in for ``argmax_ids`` wherever that would be chosen, and
         # a model offering it has asked for it: the device's commit may span
-        # more tokens than the drafts the runner sent.
+        # more tokens than the drafts the runner sent. Not on a step whose
+        # verify carries a device token mask: the mask reaches the model at
+        # ``sample_tokens``, after the forward, and a ``fused_sample`` verify
+        # accepts inside the forward. Such a step is one deferred, unchained
+        # ``argmax_ids`` verify, which ``spec_masks_on_device`` requires the
+        # plan to offer.
+        if masked and ACCEPT_MODE_ARGMAX_IDS not in modes:
+            raise RuntimeError(
+                "a step whose verify carries a device token mask is an "
+                f"argmax_ids verify, and this launch's plan offers {modes}"
+            )
         id_mode = (
             ACCEPT_MODE_FUSED_SAMPLE
-            if ACCEPT_MODE_FUSED_SAMPLE in modes
+            if ACCEPT_MODE_FUSED_SAMPLE in modes and not masked
             else ACCEPT_MODE_ARGMAX_IDS
         )
         if ACCEPT_MODE_LOGITS not in modes:
@@ -1836,9 +1857,12 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         argmax or asks for more than ids: a grammar, an allowlist, a bad word
         or a pending ``min_tokens`` rules out the token the unfiltered argmax
         might be, and logprobs need the logits themselves. Admission refuses
-        all of these on a launch without ``logits``, so in practice they only
-        make ``_spec_mode_for_step`` pick ``logits`` on a launch that serves
-        both modes.
+        all of these on a launch without ``logits``, except the four a device
+        token mask carries on a launch whose verifies can carry one
+        (``masked`` below), and a grammar on a launch with narrow decode; a
+        step that cannot carry the mask runs as the ordinary decode
+        (``_step_verifies``). On a launch that also serves ``logits`` they
+        make ``_spec_mode_for_step`` pick ``logits``.
 
         ``masked`` is True for a step whose ``argmax_ids`` verify carries a
         device token mask (``_decode_mask_sampled``: a model declaring

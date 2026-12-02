@@ -337,10 +337,11 @@ SUPPORTS_SPEC_DEVICE_MASK = "supports_spec_device_mask"
 
 def validate_spec_device_mask(
     model_capabilities: Mapping[str, Any] | None, model_name: str
-) -> None:
-    """Raise for a ``supports_spec_device_mask`` declaration the plugin cannot
-    honor: not a bool, or without ``spec_ids_are_sampled``, whose device draws
-    the masked draws of a verify are."""
+) -> bool:
+    """Return the model's ``supports_spec_device_mask``; raise for a
+    declaration the plugin cannot honor: not a bool, or without
+    ``spec_ids_are_sampled``, whose device draws the masked draws of a verify
+    are."""
     value = (model_capabilities or {}).get(SUPPORTS_SPEC_DEVICE_MASK, False)
     if not isinstance(value, bool):
         raise ValueError(
@@ -353,6 +354,7 @@ def validate_spec_device_mask(
             "spec_ids_are_sampled; a masked verify answers argmax_ids with the "
             "device sampler's draws"
         )
+    return value
 
 
 SUPPORTS_PREFILL_OVER_PENDING_SPEC = "supports_prefill_over_pending_spec"
