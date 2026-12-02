@@ -1476,3 +1476,46 @@ class TestChunkedPushFinalWrite:
         _finish(prefill, registration)
 
         assert _written(prefill) == [([1], [2], b""), ([2, 0], [1, 3], DONE)]
+
+
+class TestChunkedPushCleanup:
+    """A prefill that gets no final write leaves nothing in the worker."""
+
+    def test_a_cancelled_prefill_is_forgotten_when_its_chunk_writes_have_ended(
+        self, chunked_pair
+    ):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+            NixlConnectorMetadata,
+        )
+
+        prefill, decode = chunked_pair
+        worker = prefill.connector_worker
+        worker.nixl_wrapper.polls_until_done = 3
+        _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+        (chunk_write,) = worker.nixl_wrapper.transfers
+        # The scheduler lists a request aborted before its prefill ended here.
+        metadata = NixlConnectorMetadata()
+        metadata.reqs_not_processed = {PREFILL_REQUEST}
+
+        worker.start_load_kv(metadata)
+
+        _wait_for(lambda: worker._pushes == {})
+        assert chunk_write.done
+
+    def test_a_prefill_no_decode_server_asked_for_is_forgotten_when_it_expires(
+        self, chunked_pair
+    ):
+        prefill, _ = chunked_pair
+        worker = prefill.connector_worker
+        _chunk(prefill, 0, [3, 1])
+        assert PREFILL_REQUEST in worker._pushes
+        # The prefill ended, and its blocks were held for a decode server
+        # until a moment ago.
+        worker._reqs_to_process.add(PREFILL_REQUEST)
+        worker._reqs_to_send[PREFILL_REQUEST] = time.perf_counter() - 1
+
+        results = worker.get_transfer_results()
+
+        assert results.finished_sending == {PREFILL_REQUEST}
+        _wait_for(lambda: worker._pushes == {})

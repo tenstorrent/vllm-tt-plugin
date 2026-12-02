@@ -24,7 +24,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    KVConnectorTransferResults,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
 )
@@ -49,6 +52,10 @@ logger = init_tt_logger(__name__)
 
 _CHUNK_WRITE_TIMEOUT_S = 30.0
 """How long the final write waits for a request's chunk writes to end."""
+
+_FORGET: dict[str, Any] = {"forget": True}
+"""What the engine thread puts on the writer's inbox, in place of a decode
+server's registration, for a request that gets no final write."""
 
 
 @dataclass
@@ -213,6 +220,11 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
     chunks over through upstream's ``_deferred_push_inbox``, whose items the
     writer passes to ``_do_start_push_kv``; a chunk travels as
     ``registration_data == {"chunk": PushChunk}``.
+
+    The final write removes a request from ``_pushes``. A request that gets
+    no final write is removed by a ``_FORGET`` item on the same inbox: one
+    aborted before its prefill ended, or one whose blocks no decode server
+    asked for before their lease ran out.
     """
 
     def __init__(
@@ -237,8 +249,25 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
             self._deferred_push_inbox.put(
                 (request_id, (chunk.blocks,), {"chunk": chunk})
             )
-        if chunks:
+        # Requests aborted before their prefill ended.
+        for request_id in metadata.reqs_not_processed:
+            self._deferred_push_inbox.put((request_id, ((),), _FORGET))
+        if chunks or metadata.reqs_not_processed:
             self._push_writer_wake.set()
+
+    def get_transfer_results(self) -> KVConnectorTransferResults:
+        """Upstream's results; the writer thread forgets every request in
+        ``finished_sending``.
+
+        A request whose final write ended is forgotten already. This reaches
+        the one whose lease ran out with no final write.
+        """
+        results = super().get_transfer_results()
+        for request_id in results.finished_sending:
+            self._deferred_push_inbox.put((request_id, ((),), _FORGET))
+        if results.finished_sending:
+            self._push_writer_wake.set()
+        return results
 
     def _do_start_push_kv(
         self,
@@ -249,8 +278,19 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
         chunk = registration_data.get("chunk")
         if chunk is not None:
             self._write_chunk(request_id, chunk)
+        elif registration_data is _FORGET:
+            self._forget(request_id)
         else:
             self._write_rest(request_id, local_block_ids, registration_data)
+
+    def _forget(self, request_id: str) -> None:
+        """Drop what ``_pushes`` holds of a request that gets no final write.
+
+        Waits for the request's chunk writes, which releases their handles.
+        """
+        push = self._pushes.pop(request_id, None)
+        if push is not None:
+            self._chunk_writes_ended(request_id, push)
 
     def _write_chunk(self, request_id: str, chunk: PushChunk) -> None:
         """Write the request's unsent filled blocks, if the decode server is known.
