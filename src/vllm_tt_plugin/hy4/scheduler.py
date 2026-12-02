@@ -132,6 +132,9 @@ class Scheduler:
         self.cfg, self.engine, self.eos_id, self.on_done = cfg, engine, eos_id, on_done
         self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s, cfg.prefill_cap)
         self.queue = cfg.queue  # the prefill queue's order (set_policy(queue=) changes it while serving)
+        # The wait in force (set_policy(max_wait_s=) changes it with the policy's): a request that has waited this
+        # long for room in the store has nothing admitted past it (_admit)
+        self.max_wait_s = float(cfg.max_wait_s)
         assert (engine.rows, engine.chunk) == (cfg.rows, cfg.chunk), (engine.rows, engine.chunk, cfg.rows, cfg.chunk)
         # an engine on the device says how many frames its pool has and how long a conversation may be (its key
         # store and workbench); the emulated one takes the configuration's
@@ -202,7 +205,7 @@ class Scheduler:
             "prefill_tokens": 0, "prefill_passes": 0, "decode_passes": 0, "rows_served": 0, "table_writes": 0,
             "swaps": 0, "forks": 0, "new": 0, "continued": 0, "after_eviction": 0, "kv_waits": 0, "rebinds": 0,
             "idle_s": 0.0, "draft_rows": 0, "drafts_accepted": 0, "layouts": 0, "stale_rows": 0,
-            "parks": 0, "park_changes": 0, "parked_s": 0.0,
+            "parks": 0, "park_changes": 0, "parked_s": 0.0, "kv_passed": 0,
         }  # fmt: skip
         self.thread = threading.Thread(target=self._run, name="device-owner", daemon=True)
 
@@ -387,6 +390,7 @@ class Scheduler:
         if self._policy_next is not None:
             asked, self._policy_next = self._policy_next, None
             self.policy = pol.make(*asked, self.cfg.prefill_cap)
+            self.max_wait_s = float(asked[2])
             self._decode_since_prefill = 0
         if self._park_next is not None:
             self.park, self._park_next = self._park_next, None
@@ -543,22 +547,34 @@ class Scheduler:
         return True
 
     def _admit(self) -> None:
+        """Room in the store for the waiting requests, in the order they arrived. A request that does not fit now
+        (``_resolve``: nothing is evicted for it and nothing changes) stays where it is in the line and the requests
+        behind it are tried, so a small request does not wait behind a large one. Not for ever: once a waiting
+        request has waited ``max_wait_s`` since it was submitted nothing is admitted past it, and the frames that
+        the requests in flight give back are its own."""
         if not self._kv_dirty:
             return
-        while self.wait_kv:
-            req = self.wait_kv[0]
+        now = time.perf_counter()
+        waiting = False  # a request ahead in the line does not fit now
+        for req in list(self.wait_kv):
             try:
                 ok = self._resolve(req)
             except ValueError as e:  # more frames than the pool or a row's table has
-                self.wait_kv.popleft()
+                self.wait_kv.remove(req)
                 self.c["rejected"] += 1
                 req.state = "done"
                 req.emit(None, f"error: {e}")
                 continue
             if not ok:
-                self.c["kv_waits"] += 1
-                break
-            self.wait_kv.popleft()
+                if not waiting:
+                    self.c["kv_waits"] += 1
+                waiting = True
+                if now - req.t_submit >= self.max_wait_s:
+                    break
+                continue
+            self.wait_kv.remove(req)
+            if waiting:
+                self.c["kv_passed"] += 1
             self._admit_seq += 1
             req.admit_seq = self._admit_seq
             req.t_admit = time.perf_counter()
