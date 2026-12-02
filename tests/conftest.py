@@ -139,11 +139,15 @@ def reset_tt_platform_class_state():
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector"
     )
     if nixl_connector is not None:
-        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import push_scheduler
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            push_scheduler,
+            push_worker,
+        )
 
         nixl_connector.NixlPushConnectorScheduler = (
             push_scheduler.NixlPushConnectorScheduler
         )
+        nixl_connector.NixlPushConnectorWorker = push_worker.NixlPushConnectorWorker
 
     engine_core.EngineCore.reset_prefix_cache = saved_reset_prefix_cache
     engine_core.EngineCore.pause_scheduler = saved_pause_scheduler

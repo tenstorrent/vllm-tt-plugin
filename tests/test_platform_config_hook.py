@@ -114,7 +114,7 @@ def test_only_a_nixl_launch_patches_the_nixl_worker(connector, patched, monkeypa
 @pytest.mark.parametrize(
     ("connector", "chunked"), [("NixlPushConnector", True), ("NixlConnector", False)]
 )
-def test_only_a_push_launch_builds_the_chunked_push_scheduler(
+def test_only_a_push_launch_builds_the_chunked_push_classes(
     connector, chunked, monkeypatch
 ):
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
@@ -122,7 +122,7 @@ def test_only_a_push_launch_builds_the_chunked_push_scheduler(
         connector as nixl_connector,
     )
 
-    from vllm_tt_plugin.kv_push import ChunkedPushScheduler
+    from vllm_tt_plugin.kv_push import ChunkedPushScheduler, ChunkedPushWorker
 
     # Without NIXL installed there is no agent class to patch.
     monkeypatch.setattr(base_worker, "NixlWrapper", object)
@@ -134,3 +134,5 @@ def test_only_a_push_launch_builds_the_chunked_push_scheduler(
 
     scheduler_cls = nixl_connector.NixlPushConnectorScheduler
     assert (scheduler_cls is ChunkedPushScheduler) is chunked
+    worker_cls = nixl_connector.NixlPushConnectorWorker
+    assert (worker_cls is ChunkedPushWorker) is chunked

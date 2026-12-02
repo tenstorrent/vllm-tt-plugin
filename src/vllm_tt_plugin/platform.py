@@ -897,30 +897,32 @@ def _install_tt_nixl_dmabuf_backend_patch() -> None:
 
 
 def _install_tt_nixl_chunked_push_patch() -> None:
-    """Make ``NixlPushConnector`` list the blocks each prefill chunk fills.
+    """Make ``NixlPushConnector`` send KV after each prefill chunk.
 
     Upstream's push connector writes a request's KV to the decode server in
-    one transfer when the prefill ends. ``vllm_tt_plugin.kv_push`` extends its
-    scheduler to list the blocks each engine step fills, so that they can be
-    sent while the prefill continues. ``NixlPushConnector`` builds its
-    scheduler from a name in its module, which this points at that class.
+    one transfer when the prefill ends. The classes in
+    ``vllm_tt_plugin.kv_push`` extend its scheduler and its worker to send the
+    blocks each engine step fills, so the transfer overlaps the prefill.
+    ``NixlPushConnector`` builds its scheduler and worker from two names in its
+    module, which this points at those classes.
 
     Raises
     ------
     RuntimeError
-        When vLLM's NIXL ``connector`` module no longer has the name.
+        When vLLM's NIXL ``connector`` module no longer has the two names.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
 
-    from vllm_tt_plugin.kv_push import ChunkedPushScheduler
+    from vllm_tt_plugin.kv_push import ChunkedPushScheduler, ChunkedPushWorker
 
-    if not hasattr(connector, "NixlPushConnectorScheduler"):
-        raise RuntimeError(
-            "vLLM's NIXL connector module no longer has "
-            "NixlPushConnectorScheduler; update "
-            "_install_tt_nixl_chunked_push_patch for this vLLM version."
-        )
+    for name in ("NixlPushConnectorScheduler", "NixlPushConnectorWorker"):
+        if not hasattr(connector, name):
+            raise RuntimeError(
+                f"vLLM's NIXL connector module no longer has {name}; update "
+                "_install_tt_nixl_chunked_push_patch for this vLLM version."
+            )
     connector.NixlPushConnectorScheduler = ChunkedPushScheduler
+    connector.NixlPushConnectorWorker = ChunkedPushWorker
 
 
 def _install_tt_nixl_dram_registration_patch() -> None:

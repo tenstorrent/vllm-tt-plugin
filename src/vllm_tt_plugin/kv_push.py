@@ -6,23 +6,33 @@ With vLLM's ``NixlPushConnector`` the decode server registers the blocks it
 needs filled, and the prefill server writes the whole KV into them in one
 transfer when the prefill ends. A chunked prefill computes a prompt over
 several engine steps, and the blocks a step fills are final when the step
-ends, so they can be sent then and the transfer overlaps the rest of the
-prefill.
+ends. The two classes here send those blocks then, so the transfer overlaps
+the rest of the prefill:
 
-``ChunkedPushScheduler`` lists, with each step, the blocks the step fills.
-``platform._install_tt_nixl_chunked_push_patch`` makes ``NixlPushConnector``
-build it in place of upstream's scheduler.
+* ``ChunkedPushScheduler`` lists, with each step, the blocks the step fills.
+* ``ChunkedPushWorker`` writes them to the decode server after the step's
+  forward.
+
+The rest is upstream's and unchanged: the registration, the writer thread, the
+handshake, the final write and its "done" notification, which is what the
+decode server waits for. ``platform._install_tt_nixl_chunked_push_patch`` makes
+``NixlPushConnector`` build these two classes.
 """
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
+from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
     NixlPushConnectorScheduler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
+    NixlPushConnectorWorker,
 )
 
 from vllm_tt_plugin.config import get_tt_prefill_chunk_alignment
@@ -36,6 +46,9 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_tt_logger(__name__)
+
+_CHUNK_WRITE_TIMEOUT_S = 30.0
+"""How long the final write waits for a request's chunk writes to end."""
 
 
 @dataclass
@@ -168,3 +181,182 @@ class ChunkedPushScheduler(NixlPushConnectorScheduler):
             if request_id in self._reqs_need_save
         }
         return meta
+
+
+@dataclass
+class _Push:
+    """What the worker has sent of one prefilling request.
+
+    Attributes
+    ----------
+    blocks
+        The request's filled blocks so far, in prompt order.
+    sent
+        How many of the prompt's leading blocks are settled: written to the
+        decode server, or held there already from its prefix cache.
+    handles
+        NIXL handles of the chunk writes not yet seen to end.
+    """
+
+    blocks: list[int] = field(default_factory=list)
+    sent: int = 0
+    handles: list[Any] = field(default_factory=list)
+
+
+class ChunkedPushWorker(NixlPushConnectorWorker):
+    """Writes each step's filled blocks to the decode server.
+
+    Notes
+    -----
+    Every NIXL transfer starts on upstream's ``nixl-push-writer`` thread, and
+    ``_pushes`` belongs to that thread. The engine thread hands a step's
+    chunks over through upstream's ``_deferred_push_inbox``, whose items the
+    writer passes to ``_do_start_push_kv``; a chunk travels as
+    ``registration_data == {"chunk": PushChunk}``.
+    """
+
+    def __init__(
+        self,
+        vllm_config: "VllmConfig",
+        engine_id: str,
+        kv_cache_config: "KVCacheConfig",
+    ):
+        super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._pushes: dict[str, _Push] = {}
+
+    def start_load_kv(self, metadata: NixlConnectorMetadata) -> None:
+        """Hand this step's chunks to the writer thread.
+
+        vLLM calls this after the step's forward (the prefill server loads no
+        KV, so the step has no load to start before it), when the blocks the
+        step fills hold their KV.
+        """
+        super().start_load_kv(metadata)
+        chunks: dict[str, PushChunk] = getattr(metadata, "push_chunks", {})
+        for request_id, chunk in chunks.items():
+            self._deferred_push_inbox.put(
+                (request_id, (chunk.blocks,), {"chunk": chunk})
+            )
+        if chunks:
+            self._push_writer_wake.set()
+
+    def _do_start_push_kv(
+        self,
+        request_id: str,
+        local_block_ids: BlockIds,
+        registration_data: dict[str, Any],
+    ) -> None:
+        chunk = registration_data.get("chunk")
+        if chunk is not None:
+            self._write_chunk(request_id, chunk)
+            return
+        push = self._pushes.pop(request_id, None)
+        if push is not None:
+            # Upstream's final write sends every block. It carries the "done"
+            # notification, so it starts when the chunk writes have ended.
+            self._chunk_writes_ended(request_id, push)
+        super()._do_start_push_kv(request_id, local_block_ids, registration_data)
+
+    def _write_chunk(self, request_id: str, chunk: PushChunk) -> None:
+        """Write the request's unsent filled blocks, if the decode server is known.
+
+        Without the decode server's registration, or while the connection to
+        it is being set up, the blocks stay unsent and go with a later write.
+        """
+        push = self._pushes.setdefault(request_id, _Push())
+        if chunk.first < len(push.blocks):
+            # Preempted: the prompt is computed again from its start, and a
+            # write of the freed blocks may still have been in flight.
+            push.sent = 0
+        push.blocks[chunk.first :] = chunk.blocks
+
+        registration = self._pop_matching_registration(request_id)
+        if registration is None:
+            return
+        # Upstream's final write looks the registration up again.
+        self._pending_d_registrations[registration["request_id"]] = registration
+        engine_id = registration["decode_engine_id"]
+        connecting = self._ensure_handshake(
+            engine_id,
+            registration["decode_host"],
+            registration["decode_port"],
+            registration["decode_tp_size"],
+        )
+        if connecting is not None:
+            return
+
+        # The decode server registered the blocks it lacks, the prompt's end;
+        # it holds the first ``held`` blocks from its prefix cache.
+        (decode_blocks,) = self._as_grouped_block_ids(registration["local_block_ids"])
+        held = chunk.total - len(decode_blocks)
+        start = max(push.sent, held)
+        local = push.blocks[start:]
+        if local:
+            remote = decode_blocks[start - held : len(push.blocks) - held]
+            push.handles.append(self._write_blocks(engine_id, local, remote))
+        push.sent = len(push.blocks)
+
+    def _chunk_writes_ended(self, request_id: str, push: _Push) -> bool:
+        """Wait for the request's chunk writes; whether all of them succeeded.
+
+        Blocks the writer thread, for at most the transfer time of the last
+        chunk in the usual case. ``_pop_done_transfers`` is upstream's poll:
+        it releases each ended handle and records a failed one.
+        """
+        transfers = {request_id: push.handles}
+        succeeded = True
+        deadline = time.perf_counter() + _CHUNK_WRITE_TIMEOUT_S
+        while transfers:
+            # The engine thread polls its own handles under this lock.
+            with self._sending_transfers_lock:
+                _, failed = self._pop_done_transfers(transfers)
+            succeeded = succeeded and not failed
+            if time.perf_counter() > deadline:
+                logger.error(
+                    "Chunk writes of request %s did not end within %.0f s.",
+                    request_id,
+                    _CHUNK_WRITE_TIMEOUT_S,
+                )
+                return False
+            if transfers:
+                time.sleep(0.0002)
+        return succeeded
+
+    def _write_blocks(self, engine_id: str, local: list[int], remote: list[int]) -> Any:
+        """Start one WRITE of this server's blocks ``local`` into the decode
+        server's blocks ``remote``, with no notification; returns its handle.
+
+        The descriptors and handles are the ones upstream's ``_xfer_blocks``
+        uses for a decode server of tensor-parallel size 1, which is what the
+        TT registration accepts.
+        """
+        assert self.transfer_topo is not None
+        info = self.transfer_topo.get_engine_info(engine_id)
+        local_descs = self._compute_desc_ids(
+            block_ids=(local,),
+            dst_num_blocks=self.dst_num_blocks[self.engine_id],
+            block_size_ratio=None,
+            physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
+            region_num_blocks=self.dst_region_num_blocks[self.engine_id],
+            region_group_ids=self.region_group_ids,
+            uses_region_group_mapping=self._uses_region_group_mapping,
+        )
+        remote_descs = self._compute_desc_ids(
+            block_ids=(remote,),
+            dst_num_blocks=self.dst_num_blocks[engine_id],
+            block_size_ratio=None,
+            physical_blocks_per_logical=info.remote_physical_blocks_per_logical,
+            region_num_blocks=self.dst_region_num_blocks[engine_id],
+            region_group_ids=self.dst_region_group_ids[engine_id],
+            uses_region_group_mapping=self.dst_uses_region_group_mapping[engine_id],
+        )
+        handle = self.nixl_wrapper.make_prepped_xfer(
+            "WRITE",
+            self.src_xfer_handles_by_block_size[info.remote_block_size],
+            local_descs,
+            self.dst_xfer_side_handles[engine_id][0],
+            remote_descs,
+        )
+        self.nixl_wrapper.transfer(handle)
+        self._engine_last_active[engine_id] = time.perf_counter()
+        return handle

@@ -1242,3 +1242,176 @@ class TestChunkedPushScheduler:
         assert scheduler.push_chunks_obstacle == "chunks split blocks"
         assert step.push_chunks == {}
         assert scheduler._reqs_need_save == {}
+
+
+PREFILL_REQUEST = "cmpl-A-0-0000000a"  # the same request on the prefill server
+DECODE_REQUEST = "cmpl-A-0-0000000d"  # and on the decode server
+PROMPT_BLOCKS = [3, 1, 2, 0]  # the prefill server's blocks of a 4-block prompt
+DONE = DECODE_REQUEST.encode() + b":1"  # what tells the decode server it has the KV
+
+
+@pytest.fixture
+def chunked_pair(push_pair):
+    """A push pair built with the plugin's chunked push classes; the prefill
+    worker is connected to the decode worker."""
+    prefill, decode = push_pair(_install_tt_nixl_chunked_push_patch)
+    worker = prefill.connector_worker
+    worker._ensure_handshake(decode.engine_id, "localhost", 0, 1)
+    _wait_for(lambda: decode.engine_id in worker._remote_agents)
+    return prefill, decode
+
+
+def _register(prefill, decode, blocks: list[int]) -> dict:
+    """The decode server's registration, as it waits in the prefill worker."""
+    registration = _registration(prefill, decode, DECODE_REQUEST, blocks)
+    prefill.connector_worker._pending_d_registrations[DECODE_REQUEST] = registration
+    return registration
+
+
+def _chunk(prefill, first: int, blocks: list[int]) -> None:
+    """The writer thread's call for the chunk a step hands over."""
+    from vllm_tt_plugin.kv_push import PushChunk
+
+    chunk = PushChunk(first, blocks, total=len(PROMPT_BLOCKS))
+    prefill.connector_worker._do_start_push_kv(
+        PREFILL_REQUEST, (blocks,), {"chunk": chunk}
+    )
+
+
+def _finish(prefill, registration: dict) -> None:
+    """The writer thread's call when the prefill has ended: upstream's final write."""
+    prefill.connector_worker._do_start_push_kv(
+        PREFILL_REQUEST, (PROMPT_BLOCKS,), registration
+    )
+
+
+def _written(prefill) -> list[tuple[list[int], list[int], bytes]]:
+    """Per write the prefill worker started: its blocks, the decode worker's
+    blocks they go into, and the notification."""
+    writes = []
+    for transfer in prefill.connector_worker.nixl_wrapper.transfers:
+        local = transfer.local[: len(transfer.local) // PUSH_REGIONS]
+        remote = transfer.remote[: len(transfer.remote) // PUSH_REGIONS]
+        # Every region of the block, on both sides.
+        assert transfer.operation == "WRITE"
+        assert transfer.local == _push_descs(local)
+        assert transfer.remote == _push_descs(remote)
+        writes.append((local, remote, transfer.notif))
+    return writes
+
+
+class TestChunkedPushWorker:
+    """The prefill worker writes a step's blocks when the step has run."""
+
+    def test_a_chunk_goes_into_the_registered_blocks_at_the_same_place(
+        self, chunked_pair
+    ):
+        prefill, decode = chunked_pair
+        _register(prefill, decode, [0, 2, 1, 3])
+
+        _chunk(prefill, 0, [3, 1])
+        _chunk(prefill, 2, [2])
+
+        # No notification: the decode server must wait for the rest.
+        assert _written(prefill) == [([3, 1], [0, 2], b""), ([2], [1], b"")]
+        # Upstream's final write finds the registration where it left it.
+        assert DECODE_REQUEST in prefill.connector_worker._pending_d_registrations
+
+    def test_a_step_hands_its_chunks_to_the_writer_thread(self, chunked_pair):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+            NixlConnectorMetadata,
+        )
+
+        from vllm_tt_plugin.kv_push import PushChunk
+
+        prefill, decode = chunked_pair
+        _register(prefill, decode, [0, 2, 1, 3])
+        metadata = NixlConnectorMetadata()
+        metadata.push_chunks = {PREFILL_REQUEST: PushChunk(0, [3, 1], total=4)}
+
+        prefill.connector_worker.start_load_kv(metadata)
+
+        _wait_for(lambda: prefill.connector_worker.nixl_wrapper.transfers)
+        assert _written(prefill) == [([3, 1], [0, 2], b"")]
+
+    def test_blocks_wait_for_a_late_registration(self, chunked_pair):
+        prefill, decode = chunked_pair
+
+        _chunk(prefill, 0, [3, 1])
+        assert _written(prefill) == []
+
+        _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 2, [2])
+        assert _written(prefill) == [([3, 1, 2], [0, 2, 1], b"")]
+
+    def test_blocks_wait_while_the_decode_server_is_being_connected(self, push_pair):
+        prefill, decode = push_pair(_install_tt_nixl_chunked_push_patch)
+        worker = prefill.connector_worker
+        _register(prefill, decode, [0, 2, 1, 3])
+
+        # This call starts the handshake, in the background.
+        _chunk(prefill, 0, [3, 1])
+        assert _written(prefill) == []
+
+        _wait_for(lambda: decode.engine_id in worker._remote_agents)
+        _chunk(prefill, 2, [2])
+        assert _written(prefill) == [([3, 1, 2], [0, 2, 1], b"")]
+
+    @pytest.mark.parametrize(
+        ("registered", "writes"),
+        [
+            # Decode holds prompt block 0: only block 1 of the first chunk goes.
+            ([2, 1, 3], [([1], [2], b""), ([2], [1], b"")]),
+            # Decode holds prompt blocks 0 and 1: the first chunk is skipped.
+            ([1, 3], [([2], [1], b"")]),
+        ],
+        ids=["one block held", "a whole chunk held"],
+    )
+    def test_blocks_the_decode_server_holds_are_skipped(
+        self, chunked_pair, registered, writes
+    ):
+        """On a prefix cache hit the decode server registers only the blocks
+        it lacks, the end of the prompt."""
+        prefill, decode = chunked_pair
+        _register(prefill, decode, registered)
+
+        _chunk(prefill, 0, [3, 1])
+        _chunk(prefill, 2, [2])
+
+        assert _written(prefill) == writes
+
+    def test_a_preempted_request_is_sent_from_its_start_again(self, chunked_pair):
+        prefill, decode = chunked_pair
+        _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+
+        # The request lost blocks 3 and 1 and computes the prompt again.
+        _chunk(prefill, 0, [2, 0])
+
+        assert _written(prefill)[-1] == ([2, 0], [0, 2], b"")
+
+    def test_the_final_write_starts_when_the_chunk_writes_have_ended(
+        self, chunked_pair
+    ):
+        """The final write tells the decode server its KV is complete, so no
+        chunk write may still be running."""
+        prefill, decode = chunked_pair
+        agent = prefill.connector_worker.nixl_wrapper
+        agent.polls_until_done = 3
+        registration = _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+        (chunk_write,) = agent.transfers
+        ended_before = []
+        make_prepped_xfer = agent.make_prepped_xfer
+
+        def record_then_make(*args, **kwargs):
+            ended_before.append(chunk_write.done)
+            return make_prepped_xfer(*args, **kwargs)
+
+        agent.make_prepped_xfer = record_then_make
+
+        _finish(prefill, registration)
+
+        assert ended_before == [True]
+        assert _written(prefill)[-1][2] == DONE
+        assert prefill.connector_worker._pushes == {}
