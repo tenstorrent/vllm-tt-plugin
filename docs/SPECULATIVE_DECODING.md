@@ -14,7 +14,7 @@ Two drafting methods execute today:
 
 | `speculative_config.method` | Proposal source | Required model implementation |
 | --- | --- | --- |
-| `ngram` | vLLM's host `NgramProposer` | `spec_plan` and multi-position verification; no model-side proposer |
+| `ngram` | The plugin's host `NgramProposer` | `spec_plan` and multi-position verification; no model-side proposer |
 | `custom_class` | The selected adapter's `propose_draft_tokens` | `spec_plan`, multi-position verification and `device_propose` in `spec_requirements` |
 
 Three accept modes execute, chosen per step from the adapter's `SpecPlan`. With

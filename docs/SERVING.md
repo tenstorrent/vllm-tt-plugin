@@ -119,7 +119,7 @@ curl http://localhost:8000/v1/completions \
 
 Before a forward is submitted, TT selects one sampling path for the whole
 submitted batch. If any request or batch feature cannot use on-device
-sampling, the batch uses vLLM's host-side path. Structured outputs have
+sampling, the batch uses the host-side path. Structured outputs have
 additional rules; see [Structured Output Sampling](CONFIGURATION.md#structured-output-sampling).
 
 Single-token-output models can explicitly use

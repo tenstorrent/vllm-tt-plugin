@@ -61,6 +61,7 @@ from vllm_tt_plugin.spec_admission import (
     resolve_speculative_plan,
     validate_chained_spec_verify,
     validate_prefill_over_pending_spec,
+    validate_spec_device_mask,
 )
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_FUSED_SAMPLE, ACCEPT_MODE_LOGITS
 from vllm_tt_plugin.utils.dp_discovery import (
@@ -960,10 +961,7 @@ def _refuse_unimplemented_v2_features(vllm_config: "VllmConfig") -> None:
     ``_pin_v2_model_runner`` would let them through silently. Watermarking
     (``--watermark-config``) and HiSparse attention
     (``attention_config.hisparse_config``) select V2 whatever the pin says, and
-    ``TTModelRunner`` implements neither. Custom logits
-    processors are refused because vLLM's ``InputProcessor`` loads them with the
-    V2 interface under V2, while ``TTModelRunner`` builds them with the V1
-    ``build_logitsprocs``: neither interface would load in both places.
+    ``TTModelRunner`` implements neither.
     """
     model_config = vllm_config.model_config
     options = [
@@ -975,7 +973,6 @@ def _refuse_unimplemented_v2_features(vllm_config: "VllmConfig") -> None:
     ]
     if model_config is not None:
         options += [
-            ("--logits-processors", bool(model_config.logits_processors)),
             ("--enable-trace-replay", model_config.enable_trace_replay),
             ("--return-sampling-mask", model_config.return_sampling_mask),
         ]
@@ -1975,10 +1972,16 @@ class TTPlatform(Platform):
                     "Rust frontend bypasses the TT request validation; unset "
                     "VLLM_USE_RUST_FRONTEND"
                 )
-            if model_config.logits_processors:
+            from vllm_tt_plugin.sample.logits_processor.custom import (
+                custom_logitsproc_names,
+            )
+
+            if names := custom_logitsproc_names(model_config.logits_processors or ()):
                 raise ValueError(
-                    "Block-output models do not support --logits-processors "
-                    "because output is sampled inside the model"
+                    "Block-output models do not support custom logits "
+                    "processors because output is sampled inside the model; "
+                    "loaded from --logits-processors or installed "
+                    f"vllm.logits_processors entry points: {names}"
                 )
             if (
                 vllm_config.scheduler_config.async_scheduling
@@ -2076,6 +2079,7 @@ class TTPlatform(Platform):
             vllm_config.scheduler_config.async_scheduling = False
 
         validate_chained_spec_verify(model_capabilities, model_class.__name__)
+        validate_spec_device_mask(model_capabilities, model_class.__name__)
         store_tt_prefill_over_pending_spec(
             vllm_config,
             validate_prefill_over_pending_spec(

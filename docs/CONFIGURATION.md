@@ -26,7 +26,7 @@ Common options:
 | `fabric_config` | Fabric config such as `DISABLED`, `FABRIC_1D`, `FABRIC_2D`, `FABRIC_1D_RING`, `FABRIC_2D_TORUS_XY`, or `CUSTOM`. Any `ttnn.FabricConfig` name is accepted. Overrides model defaults; otherwise defaults to Wormhole Galaxy `FABRIC_1D_RING`, Blackhole Galaxy `FABRIC_2D_TORUS_XY`, other multi-device `FABRIC_1D`. |
 | `fabric_reliability_mode` | Fabric reliability mode, such as `STRICT_INIT` or `RELAXED_INIT`. |
 | `dispatch_core_axis` | Dispatch core axis, `row` or `col`. |
-| `always_compat_sampling` | Use vLLM's LogitProcessor and sampler path even when not required by the batch. Default: `false`. |
+| `always_compat_sampling` | Use the host logits processor and sampler path even when not required by the batch. Default: `false`. |
 | `decode_interleave_enabled` | Insert decode-only steps into a run of consecutive prefill steps, so a running request's inter-token latency does not scale with another request's prompt length. Default: `true`. |
 | `decode_interleave_prefill_steps` | Consecutive prefill steps allowed before one insertion. Raise it to favor time to first token, lower it to favor inter-token latency. Default: `2`. |
 | `decode_interleave_decode_steps` | How many decode-only steps one insertion runs. Reaching this count stops the policy choosing decode; it never forces a prefill step. Does not loosen the latency bound; buys more decode progress per insertion, and more cheaply than a shorter prefill run does. Default: `1`. |
@@ -110,6 +110,16 @@ for the execution flow and
 [`docs/MODEL_CAPABILITIES.md`](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)
 for the capability contract. Model authors implement the
 [device grammar contract](DEVICE_GRAMMAR_CONTRACT.md).
+
+## Custom logits processors
+
+Classes named by `--logits-processors`, and processors installed under the `vllm.logits_processors` entry-point group, must implement vLLM's V2 interface, `vllm.v1.worker.gpu.sample.logits_processor.LogitsProcessor`. `TTModelRunner` refuses any other class when it starts. While custom processors are loaded, every step samples on the host. The host sampler applies them after the penalties and before temperature, `min_p`, top-k and top-p.
+
+A request keeps its processor slot, and the processors' per-request state, from its admission until it finishes, is preempted, or comes back in a `scheduled_new_reqs` entry, as in vLLM's V2 runner. `add_request` runs once per such lifetime; a step that does not schedule the request does not call it again. The `req_states` buffers are host tensors: `.gpu`, `.cpu` and `.np` name the same storage.
+
+The processors see only the rows whose sampled token the runner keeps, each at its request's last committed position. A request that a step does not schedule is not shown, as in vLLM's V2 runner. A request whose step prefills an intermediate chunk of its prompt is not shown either, but vLLM's V2 runner shows it. The TT runner does not sample a step in which every row is an intermediate chunk, so if it showed intermediate chunks, the number of `apply` calls for a request would depend on the other requests in its steps.
+
+Custom processors from either source are refused with speculative decoding and with block-output models.
 
 ## Model Fabric Configuration
 

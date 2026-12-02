@@ -37,6 +37,7 @@ and links to the capability, speculative-decode, and input-reload contracts.
 |   +-- spec_admission.py    # Speculative configuration and model-plan validation
 |   +-- spec_decode.py       # Candidate/verification types and greedy acceptance
 |   +-- spec_accept.py       # Host sampled acceptance for the logits accept mode
+|   +-- sample/              # Host sampler, its ops, and host logits processors
 |   +-- parsers/             # Model-output adapters and lazy parser registration
 |   +-- utils/               # Common helpers such as device discovery tools for DP
 +-- docs/                    # Operator guides and model contracts; see docs/README.md
@@ -115,8 +116,8 @@ MESH_DEVICE=T3K python examples/server_example_tt.py
 TT options go in vLLM's `--additional-config` under the `tt` key, for example
 `--additional-config '{"tt": {"sample_on_device_mode": "all"}}'`.
 [Configuration](docs/CONFIGURATION.md) lists the common options and covers device
-sampling and its default top-k, structured outputs, fabric, chunked prefill,
-and how `--max-model-len` relates to KV cache capacity.
+sampling and its default top-k, structured outputs, custom logits processors,
+fabric, chunked prefill, and how `--max-model-len` relates to KV cache capacity.
 
 ## Supported Models
 

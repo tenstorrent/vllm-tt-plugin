@@ -9,7 +9,7 @@ Model contracts specify what a TT model adapter must implement.
 |---|---|
 | [Installation](INSTALLATION.md) | Environment setup, dependency ownership, plugin discovery |
 | [Serving](SERVING.md) | Offline and server examples, Galaxy lanes, model-output parsers, benchmarking |
-| [Configuration](CONFIGURATION.md) | `--additional-config` options, device sampling, structured outputs, fabric, KV capacity, chunked prefill |
+| [Configuration](CONFIGURATION.md) | `--additional-config` options, device sampling, structured outputs, custom logits processors, fabric, KV capacity, chunked prefill |
 | [Supported models](MODELS.md) | Model families, `EXTRA_MODELS_DIR`, `TT_MODEL_CLASS_OVERRIDES`, tt-transformers |
 | [Speculative decoding](SPECULATIVE_DECODING.md) | Drafting methods, accept modes, launch settings, request limits |
 | [DiffusionGemma block serving](diffusion-gemma.md) | Launch command, request validation, and block metrics |

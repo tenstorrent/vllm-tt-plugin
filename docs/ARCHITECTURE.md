@@ -23,11 +23,11 @@ inherited or explicit, and the request is unset, `TTLaneCoordinator`, or a class
 The execution model matches TT hardware characteristics:
 
 - A TT step is either prefill-only or decode-only.
-- Token-chunked prefill is available to any model whose tt-metal class declares
+- Token-chunked prefill is available to any model whose serving class declares
   `model_capabilities['supports_chunked_prefill']`: a long prompt is split across
   prefill steps and only the chunk that completes the prompt emits a token.
-  Support belongs to the selected tt-metal serving class, including any
-  `TT_MODEL_CLASS_OVERRIDES` selection. Model-family registration alone does
+  Support belongs to the selected serving class, whether built in, a bundle, or
+  a `TT_MODEL_CLASS_OVERRIDES` selection. Model-family registration alone does
   not establish chunked-prefill support.
 - Async scheduling overlaps decode submission with host-side scheduling when
   the model declares support.
