@@ -1113,8 +1113,11 @@ class TTAsyncDecodeController:
         for completed in completed_steps:
             if completed.runner_output is None:
                 continue
+            output_req_indices = {
+                rid: idx for idx, rid in enumerate(completed.runner_output.req_ids)
+            }
             for req_id in completed.context.req_ids:
-                req_idx = completed.runner_output.req_id_to_index.get(req_id)
+                req_idx = output_req_indices.get(req_id)
                 if (
                     req_idx is not None
                     and completed.runner_output.sampled_token_ids[req_idx]
@@ -1135,8 +1138,11 @@ class TTAsyncDecodeController:
         for completed in completed_steps:
             published_req_ids: set[str] = set()
             if completed.runner_output is not None:
+                output_req_indices = {
+                    rid: idx for idx, rid in enumerate(completed.runner_output.req_ids)
+                }
                 for req_id in completed.context.req_ids:
-                    req_idx = completed.runner_output.req_id_to_index.get(req_id)
+                    req_idx = output_req_indices.get(req_id)
                     if (
                         req_idx is not None
                         and completed.runner_output.sampled_token_ids[req_idx]
@@ -1401,8 +1407,11 @@ class TTAsyncDecodeController:
                 "mutating a published runner output is only ordered correctly "
                 "under the batch-queue step loop"
             )
+            output_req_indices = {
+                rid: idx for idx, rid in enumerate(completed.runner_output.req_ids)
+            }
             for req_id in suppressed:
-                req_idx = completed.runner_output.req_id_to_index.get(req_id)
+                req_idx = output_req_indices.get(req_id)
                 if req_idx is not None:
                     completed.runner_output.sampled_token_ids[req_idx] = []
         if isinstance(completed, CompletedSpecDecodeStep):

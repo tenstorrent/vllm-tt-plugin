@@ -34,7 +34,10 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.mamba_state import mamba_attention_block_size
-from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHOD
+from vllm_tt_plugin.spec_admission import (
+    MODEL_OWNED_DRAFT_METHOD,
+    resolve_speculative_method,
+)
 from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID
 
 if TYPE_CHECKING:
@@ -407,16 +410,23 @@ def prefill_qualifies_behind_verify(scheduler_output: SchedulerOutput) -> bool:
     continuation, none is resumed or preempted, and none carries multimodal
     input. ``TTScheduler`` and ``TTModelRunner`` decide with this one rule."""
     cached = scheduler_output.scheduled_cached_reqs
-    if (
-        cached.resumed_req_ids
-        or scheduler_output.preempted_req_ids
-        or get_tt_forced_reset_discard_counts(scheduler_output)
+    if scheduler_output.preempted_req_ids or get_tt_forced_reset_discard_counts(
+        scheduler_output
     ):
         return False
-    if any(
-        getattr(r, "mm_features", None) for r in scheduler_output.scheduled_new_reqs
-    ):
-        return False
+    for r in scheduler_output.scheduled_new_reqs:
+        if getattr(r, "mm_features", None):
+            return False
+        # A request resumed after preemption arrives in ``scheduled_new_reqs``
+        # with its prior output tokens appended to ``prefill_token_ids``.
+        prefill_ids = getattr(r, "prefill_token_ids", None)
+        prompt_ids = getattr(r, "prompt_token_ids", None)
+        if (
+            prefill_ids is not None
+            and prompt_ids is not None
+            and len(prefill_ids) > len(prompt_ids)
+        ):
+            return False
     prefill = {r.req_id for r in scheduler_output.scheduled_new_reqs} | {
         r for r in cached.req_ids if cached.is_context_phase(r)
     }
@@ -635,7 +645,7 @@ class TTScheduler(AsyncScheduler):
             spec_lookahead_tokens(
                 get_tt_spec_plan(self.vllm_config),
                 self.num_spec_tokens,
-                speculative_config.method if speculative_config is not None else None,
+                resolve_speculative_method(speculative_config),
             ),
         )
         if self._is_block_output_model:
@@ -827,9 +837,9 @@ class TTScheduler(AsyncScheduler):
         item starts after the checkpoint.
         """
         if getattr(self, "_multimodal_prefill_block_size", 0) and request.mm_features:
-            # Request.__init__ derives the flag from the sampling parameters;
-            # the KV cache manager reads it at the prefix-cache lookup.
-            request.skip_reading_prefix_cache = True
+            # Request.__init__ derives prefix_cache_hit_limit from the sampling
+            # parameters; the KV cache manager skips prefix lookups when it is 0.
+            request.prefix_cache_hit_limit = 0
         if self._is_block_output_model:
             existing = self.requests.get(request.request_id)
             if existing is not None and existing.streaming_queue is None:
@@ -906,6 +916,14 @@ class TTScheduler(AsyncScheduler):
                 "ordinary tokens)",
                 request.request_id,
             )
+            if request.prompt_is_token_ids is not None:
+                # Request.prefill_token_ids falls back to prompt_token_ids once
+                # prompt_is_token_ids is cleared; copy the zeroed prompt slice
+                # from _all_token_ids so out-of-vocab embed sentinels do not
+                # resurface.
+                request.prompt_token_ids = list(
+                    request._all_token_ids[: request.num_prompt_tokens]
+                )
             request.prompt_embeds = None
             request.prompt_is_token_ids = None
 

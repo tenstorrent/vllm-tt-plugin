@@ -235,7 +235,7 @@ start the prompt in its middle, and a chunk end before the end of the last item
 would leave an item, or part of it, to a later step. So for such a model, and
 only for it:
 
-- `TTScheduler.add_request` sets `skip_reading_prefix_cache` on a request
+- `TTScheduler.add_request` sets `prefix_cache_hit_limit = 0` on a request
   with multimodal items, so it never reads the prefix cache. (vLLM's
   `strip_covered_mm_data` would also drop the pixels of an item a hit
   covers.) vLLM still caches its blocks. Their hashes carry the item

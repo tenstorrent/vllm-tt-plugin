@@ -92,7 +92,10 @@ from vllm_tt_plugin.pooling import execute_pooling_step, supported_pooling_tasks
 from vllm_tt_plugin.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from vllm_tt_plugin.sample.metadata import SamplingMetadata
 from vllm_tt_plugin.spec_accept import accept_sampled_drafts, spec_sampling_inputs
-from vllm_tt_plugin.spec_admission import method_requirements
+from vllm_tt_plugin.spec_admission import (
+    method_requirements,
+    resolve_speculative_method,
+)
 from vllm_tt_plugin.spec_chain import (
     ChainPlan,
     chained_rows,
@@ -358,7 +361,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         self._spec_plan = spec_plan
         self._num_speculative_tokens = spec_plan.effective_k if spec_plan else 0
         self._spec_method = (
-            str(vllm_config.speculative_config.method) if spec_plan else None
+            resolve_speculative_method(vllm_config.speculative_config)
+            if spec_plan
+            else None
         )
         # A model that also serves a narrow [B, 1] decode lets a step on which
         # no request carries drafts run as the ordinary decode it is, which is
@@ -4366,7 +4371,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         """
         return ModelRunnerOutput(
             req_ids=list(row_req_ids),
-            req_id_to_index={req: idx for idx, req in enumerate(row_req_ids)},
             sampled_token_ids=[list(prefix) for prefix in prefixes],
             logprobs=logprobs,
             prompt_logprobs_dict=dict.fromkeys(row_req_ids, None),
@@ -4595,11 +4599,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         runner_output = ModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index=(
-                dict(req_id_to_index)
-                if req_id_to_index is not None
-                else {req_id: idx for idx, req_id in enumerate(req_ids)}
-            ),
             sampled_token_ids=sampled_token_id_lists,
             logprobs=logprobs,
             prompt_logprobs_dict=dict.fromkeys(req_ids, None),
@@ -5287,11 +5286,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             if req_ids is not None
             else list(self.input_batch.req_ids[:num_reqs])
         )
-        output_req_id_to_index = (
-            dict(req_id_to_index)
-            if req_id_to_index is not None
-            else {req_id: idx for idx, req_id in enumerate(output_req_ids)}
-        )
         sampled_token_ids = _coerce_output_block(
             sampled_token_ids, num_reqs, self._tt_committed_width(sampled_token_ids)
         )
@@ -5309,7 +5303,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         output = ModelRunnerOutput(
             req_ids=output_req_ids,
-            req_id_to_index=output_req_id_to_index,
             sampled_token_ids=sampled_token_id_lists,
             logprobs=logprobs,
             prompt_logprobs_dict=prompt_logprobs_dict,

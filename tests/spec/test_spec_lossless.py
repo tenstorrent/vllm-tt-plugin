@@ -168,9 +168,7 @@ def _step(runner: SimpleNamespace, drafts: list[int] | None = None):
     scheduler_output.total_num_scheduled_tokens = 1
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=["r"],
-        resumed_req_ids=set(),
         new_token_ids=[[]],
-        all_token_ids={},
         new_block_ids=[None],
         num_computed_tokens=[int(runner.input_batch.num_tokens[row])],
         num_output_tokens=[0],
@@ -389,9 +387,7 @@ def test_two_rows_with_different_drafts_each_commit_their_own_sequence():
     scheduler_output.total_num_scheduled_tokens = 2
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=["a", "b"],
-        resumed_req_ids=set(),
         new_token_ids=[[], []],
-        all_token_ids={},
         new_block_ids=[None, None],
         num_computed_tokens=[
             int(runner.input_batch.num_tokens[rows["a"]]),

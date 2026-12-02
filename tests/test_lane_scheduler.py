@@ -56,6 +56,7 @@ class FakeLane:
     ):
         self.waiting = [object()] * waiting
         self.kv_holding_waiting = [object()] * kv_holding_waiting
+        self.async_kv_waiting = []
         self.running = [
             SimpleNamespace(is_prefill_chunk=False) for _ in range(running)
         ] + [
@@ -572,23 +573,19 @@ def test_lanes_record_request_events_and_leave_stats_to_the_coordinator():
 
 
 def test_merge_combines_nonempty_lane_outputs():
-    # Two lanes each scheduling a cached (decode) request, plus new requests,
-    # preemption/invalid-spec reported by only one lane, and per-lane common
-    # prefix block counts.
+    # Two lanes each scheduling a cached (decode) request, plus new requests
+    # and preemption/invalid-spec reported by only one lane.
     lane0 = SchedulerOutput.make_empty()
     lane0.scheduled_new_reqs = ["new-a"]
     lane0.scheduled_cached_reqs = CachedRequestData(
         req_ids=["a"],
-        resumed_req_ids=set(),
         new_token_ids=[[11]],
-        all_token_ids={},
         new_block_ids=[([0],)],
         num_computed_tokens=[1],
         num_output_tokens=[1],
     )
     lane0.num_scheduled_tokens = {"a": 1}
     lane0.total_num_scheduled_tokens = 1
-    lane0.num_common_prefix_blocks = [2, 1]
     lane0.finished_req_ids = {"fin-0"}
     lane0.free_encoder_mm_hashes = ["h0"]
     lane0.preempted_req_ids = {"pre-0"}
@@ -599,16 +596,13 @@ def test_merge_combines_nonempty_lane_outputs():
     lane1.scheduled_new_reqs = ["new-b", "new-c"]
     lane1.scheduled_cached_reqs = CachedRequestData(
         req_ids=["b"],
-        resumed_req_ids=set(),
         new_token_ids=[[22]],
-        all_token_ids={},
         new_block_ids=[([0],)],
         num_computed_tokens=[5],
         num_output_tokens=[2],
     )
     lane1.num_scheduled_tokens = {"b": 1}
     lane1.total_num_scheduled_tokens = 1
-    lane1.num_common_prefix_blocks = [1, 3]
     lane1.finished_req_ids = {"fin-1"}
     lane1.free_encoder_mm_hashes = ["h1"]
     # lane1 reports no preemption and no invalid spec tokens.
@@ -628,8 +622,6 @@ def test_merge_combines_nonempty_lane_outputs():
     # Scheduled-token dicts merged; total recomputed from the merged dict.
     assert merged.num_scheduled_tokens == {"a": 1, "b": 1}
     assert merged.total_num_scheduled_tokens == 2
-    # Elementwise max across the (equal-length) per-lane prefix-block lists.
-    assert merged.num_common_prefix_blocks == [2, 3]
     # Finished unioned, free-encoder hashes extended.
     assert merged.finished_req_ids == {"fin-0", "fin-1"}
     assert merged.free_encoder_mm_hashes == ["h0", "h1"]
@@ -651,23 +643,6 @@ def test_merge_preserves_none_for_absent_optional_fields():
 
     assert merged.preempted_req_ids is None
     assert merged.num_invalid_spec_tokens is None
-
-
-def test_merge_raises_on_mismatched_common_prefix_block_counts():
-    # Lanes share one kv_cache_config, so their num_common_prefix_blocks lists
-    # must be equal length (one entry per KV cache group). A mismatch is an
-    # upstream bug; the merge must raise, not silently drop the extra groups.
-    lane0 = SchedulerOutput.make_empty()
-    lane0.num_common_prefix_blocks = [2, 1]
-    lane1 = SchedulerOutput.make_empty()
-    lane1.num_common_prefix_blocks = [1, 3, 5]
-
-    try:
-        merge_lane_scheduler_outputs([lane0, lane1])
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("expected ValueError on mismatched group counts")
 
 
 def test_schedule_attaches_runner_step_plan_with_stable_rows():

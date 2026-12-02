@@ -67,19 +67,26 @@ def test_the_scheduler_reads_only_the_platform_stored_value():
 
 
 class _Cached:
-    def __init__(self, req_ids=(), context=(), resumed=()):
+    def __init__(self, req_ids=(), context=()):
         self.req_ids = list(req_ids)
-        self.resumed_req_ids = set(resumed)
         self._context = set(context)
 
     def is_context_phase(self, req_id):
         return req_id in self._context
 
 
-def _step(new=(), cached=None, preempted=(), mm=(), spec=None, scheduled=None):
+def _step(
+    new=(), cached=None, preempted=(), mm=(), resumed=(), spec=None, scheduled=None
+):
     cached = cached or _Cached()
     new_reqs = [
-        SimpleNamespace(req_id=r, mm_features=[1] if r in mm else []) for r in new
+        SimpleNamespace(
+            req_id=r,
+            mm_features=[1] if r in mm else [],
+            prompt_token_ids=[1, 2],
+            prefill_token_ids=[1, 2, 3] if r in resumed else [1, 2],
+        )
+        for r in new
     ]
     if scheduled is None:
         scheduled = [*new, *cached.req_ids]
@@ -99,7 +106,7 @@ def _step(new=(), cached=None, preempted=(), mm=(), spec=None, scheduled=None):
         (_step(new=["J"]), True),
         (_step(new=["J", "L"]), True),
         (_step(cached=_Cached(["J"], context=["J"])), True),
-        (_step(new=["J"], cached=_Cached(["R"], context=["R"], resumed=["R"])), False),
+        (_step(new=["J", "R"], resumed=["R"]), False),
         (_step(new=["J"], preempted=["A"]), False),
         (_step(new=["J"], mm=["J"]), False),
         (_step(new=["J"], cached=_Cached(["A"])), False),

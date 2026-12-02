@@ -270,6 +270,8 @@ def _scheduler(kv_cache_config: KVCacheConfig) -> TTScheduler:
 
 
 class _CacheConfig(SimpleNamespace):
+    enable_extensible_kv_cache: bool = False
+
     def get_resolved_kv_cache_layout(self):
         return KVCacheLayout[self.kv_cache_layout]
 

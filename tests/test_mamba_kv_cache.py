@@ -87,6 +87,8 @@ def _layer_specs(attention_block_size: int = BLOCK_SIZE, **mamba_kwargs) -> dict
 
 
 class _CacheConfig(SimpleNamespace):
+    enable_extensible_kv_cache: bool = False
+
     def get_resolved_kv_cache_layout(self):
         return KVCacheLayout[self.kv_cache_layout]
 
@@ -774,9 +776,7 @@ def _step(
     output.scheduled_new_reqs = list(new)
     output.scheduled_cached_reqs = CachedRequestData(
         req_ids=[req_id for req_id, _, _ in cached],
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in cached],
-        all_token_ids={},
         new_block_ids=[block_ids for _, _, block_ids in cached],
         num_computed_tokens=[computed for _, computed, _ in cached],
         num_output_tokens=[0 for _ in cached],
@@ -1108,7 +1108,10 @@ def test_each_accepted_count_reads_its_window_column(
         "model.layers.0.linear_attn"
     ]
     upstream = UpstreamAlignRunner(
-        SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]), [0]
+        SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec, layer_names=[])]
+        ),
+        [0],
     )
 
     def step(computed, scheduled, counts):

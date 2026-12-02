@@ -503,9 +503,7 @@ def _scheduler_output(
     scheduled = [spec[0] for spec in new] + list(resumed) + list(decoding)
     output.scheduled_cached_reqs = CachedRequestData(
         req_ids=list(decoding),
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in decoding],
-        all_token_ids={},
         new_block_ids=[None for _ in decoding],
         num_computed_tokens=[_computed_tokens(runner, req_id) for req_id in decoding],
         num_output_tokens=[
@@ -1186,7 +1184,7 @@ def test_one_step_commits_zero_partial_and_full_acceptance_apart():
     _drain(runner, "none", "part", "full")
 
     for req_id, tokens in expected.items():
-        row = output.req_id_to_index[req_id]
+        row = output.req_ids.index(req_id)
         assert output.sampled_token_ids[row] == tokens, req_id
         assert runner.requests[req_id].output_token_ids == tokens, req_id
         assert runner._req_accepted_counts[req_id] == len(tokens), req_id

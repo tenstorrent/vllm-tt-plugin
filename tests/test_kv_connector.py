@@ -143,7 +143,6 @@ def _runner(vllm_config, calls: list[str], *, async_decode: bool) -> SimpleNames
     def _runner_output(*_args, **_kwargs):
         return ModelRunnerOutput(
             req_ids=list(scheduled),
-            req_id_to_index={req_id: i for i, req_id in enumerate(scheduled)},
             sampled_token_ids=[[7] for _ in scheduled],
             prompt_logprobs_dict={},
             pooler_output=[],

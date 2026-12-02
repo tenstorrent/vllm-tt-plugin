@@ -557,10 +557,18 @@ def test_every_mapped_method_name_is_one_vllm_knows():
     from typing import get_args
 
     from vllm.config.speculative import SpeculativeMethod
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        registered_speculative_methods,
+    )
 
-    from vllm_tt_plugin.spec_admission import _build_method_requirements
+    from vllm_tt_plugin.spec_admission import (
+        _build_method_requirements,
+        register_tt_speculative_methods,
+    )
 
-    assert set(_build_method_requirements()) <= set(get_args(SpeculativeMethod))
+    register_tt_speculative_methods()
+    known = set(get_args(SpeculativeMethod)) | set(registered_speculative_methods())
+    assert set(_build_method_requirements()) <= known
 
 
 def test_the_refusal_quotes_method_names_the_backend_does_serve():

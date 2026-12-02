@@ -167,7 +167,9 @@ def test_kv_cache_layout_resolves_to_lbnhc_for_mixed_specs():
         for num_kv_heads in (1, 4)
     ]
     vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(kv_cache_layout=None),
+        cache_config=SimpleNamespace(
+            kv_cache_layout=None, enable_extensible_kv_cache=False
+        ),
         kv_transfer_config=None,
     )
     supported = TTWorker.get_supported_kv_cache_layouts(TTWorker.__new__(TTWorker))
@@ -186,9 +188,7 @@ def _prepare(runner, *rows):
     out.total_num_scheduled_tokens = sum(s for _, s, _, _ in rows)
     out.scheduled_cached_reqs = CachedRequestData(
         req_ids=[r for r, *_ in rows],
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in rows],
-        all_token_ids={},
         new_block_ids=[None for _ in rows],
         num_computed_tokens=[c for _, _, c, _ in rows],
         num_output_tokens=[o for *_, o in rows],
@@ -223,9 +223,7 @@ def test_cached_chunked_prefill_classification(
     scheduler_output.total_num_scheduled_tokens = num_scheduled_tokens
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=["r"],
-        resumed_req_ids=set(),
         new_token_ids=[[]],
-        all_token_ids={},
         new_block_ids=[None],
         num_computed_tokens=[num_computed_tokens],
         num_output_tokens=[0],
@@ -320,9 +318,7 @@ def test_resumed_replay_past_prompt_length_remains_prefill():
 
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=["r"],
-        resumed_req_ids=set(),
         new_token_ids=[[]],
-        all_token_ids={},
         new_block_ids=[None],
         num_computed_tokens=[num_computed_tokens],
         num_output_tokens=[6],
@@ -470,9 +466,7 @@ def test_completed_cached_request_builds_decode_input(output_len: int):
     scheduler_output.total_num_scheduled_tokens = num_scheduled_tokens
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=["r"],
-        resumed_req_ids=set(),
         new_token_ids=[[]],
-        all_token_ids={},
         new_block_ids=[None],
         num_computed_tokens=[num_computed_tokens],
         num_output_tokens=[output_len],
@@ -814,9 +808,7 @@ def test_structured_decode_submits_next_forward_before_readback(
         output.total_num_scheduled_tokens = 1
         output.scheduled_cached_reqs = CachedRequestData(
             req_ids=["r"],
-            resumed_req_ids=set(),
             new_token_ids=[[]],
-            all_token_ids={},
             new_block_ids=[None],
             num_computed_tokens=[4 + step],
             num_output_tokens=[1 + step],

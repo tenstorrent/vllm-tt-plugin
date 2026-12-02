@@ -177,7 +177,7 @@ def register_tt_models(register_test_models: bool = False) -> None:
     vLLM resolves the bare checkpoint architecture before the platform adds
     ``TT``, so some built-ins also take the bare name:
 
-    - Gemma4: vLLM 0.33 has its own Gemma4 classes, so only the ``TT``
+    - Gemma4: vLLM 0.34 has its own Gemma4 classes, so only the ``TT``
       names select the text-only TT class; the bare names apply only when
       vLLM lacks them.
     - Kolibri-1: the bare name replaces vLLM's entry; its HF config type is

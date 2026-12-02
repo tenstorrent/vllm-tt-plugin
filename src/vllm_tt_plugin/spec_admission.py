@@ -38,13 +38,71 @@ if TYPE_CHECKING:
 
 logger = init_tt_logger(__name__)
 
-# Upstream custom_class is a user-provided proposer extension that needs no
-# separate draft checkpoint configuration. The TT runner uses that category
-# to call the loaded model's propose_draft_tokens instead of importing and
-# constructing an upstream proposer. The model value is therefore a fixed TT
-# dispatch marker, not an executable class path or a weights location.
+# The TT runner routes this custom speculative method to the loaded model's
+# ``propose_draft_tokens`` instead of constructing an upstream proposer. The
+# method is registered with vLLM's custom-speculator registry via
+# ``register_tt_speculative_methods`` so ``SpeculativeConfig`` accepts it
+# without requiring a separate draft checkpoint. The model value stays pinned
+# to a fixed TT dispatch marker rather than an executable class path or weights
+# location.
 MODEL_OWNED_DRAFT_METHOD = "custom_class"
 MODEL_OWNED_DRAFT_SENTINEL = "vllm_tt_plugin.model_owned_drafter"
+
+# Cached SpeculatorConfig subclass registered for MODEL_OWNED_DRAFT_METHOD so
+# repeated registration calls pass the identical class object.
+_MODEL_OWNED_SPECULATOR_CONFIG: type | None = None
+
+
+def register_tt_speculative_methods() -> None:
+    """Register TT's custom speculative methods with vLLM's speculator registry.
+
+    Idempotent across repeated calls in the same process. Called from the
+    general plugin entry point (so every vLLM process sees the method before
+    constructing ``SpeculativeConfig``) and from
+    ``TTPlatform.pre_register_and_update`` (for launches where ``VLLM_PLUGINS``
+    filters out the general entry point).
+    """
+    global _MODEL_OWNED_SPECULATOR_CONFIG
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        SpeculatorConfig,
+        register_speculative_method,
+    )
+
+    if _MODEL_OWNED_SPECULATOR_CONFIG is None:
+
+        class _TTModelOwnedSpeculatorConfig(SpeculatorConfig):
+            """Speculator config for TT model-owned drafting (``custom_class``).
+
+            ``TTModelRunner`` drives drafting through the target model's
+            ``propose_draft_tokens`` hook and never instantiates
+            ``speculator_class``; the sentinel satisfies vLLM's non-None
+            custom-speculator check.
+            """
+
+            speculator_class = MODEL_OWNED_DRAFT_SENTINEL
+
+        _MODEL_OWNED_SPECULATOR_CONFIG = _TTModelOwnedSpeculatorConfig
+
+    register_speculative_method(
+        MODEL_OWNED_DRAFT_METHOD, _MODEL_OWNED_SPECULATOR_CONFIG
+    )
+
+
+def resolve_speculative_method(speculative_config: Any | None) -> str | None:
+    """Return the active speculative method name from a vLLM ``SpeculativeConfig``.
+
+    For a registered custom speculative method, vLLM stores the method name in
+    ``custom_method`` and sets ``method`` to the speculator's ``base_method``
+    (``None`` for standalone custom methods). Built-in methods and lightweight
+    test fakes store the name in ``method``.
+    """
+    if speculative_config is None:
+        return None
+    method = getattr(speculative_config, "custom_method", None) or getattr(
+        speculative_config, "method", None
+    )
+    return None if method is None else str(method)
+
 
 # Methods the runner can actually propose drafts for. The requirements table
 # below says what a method needs *of the model*; this says what the plugin has
@@ -151,8 +209,8 @@ def resolve_speculative_plan(
             "speculative_config. Drop the speculative flags"
         )
 
-    method = str(speculative_config.method)
-    required = method_requirements(method)
+    method = resolve_speculative_method(speculative_config)
+    required = method_requirements(str(method))
     declared = normalize_declared_values(
         capabilities.get("spec_requirements"),
         SPEC_REQUIREMENTS,
@@ -389,6 +447,8 @@ __all__ = [
     "SUPPORTS_PREFILL_OVER_PENDING_SPEC",
     "SUPPORTS_SPEC_DEVICE_MASK",
     "method_requirements",
+    "register_tt_speculative_methods",
+    "resolve_speculative_method",
     "resolve_speculative_plan",
     "validate_chained_spec_verify",
     "validate_prefill_over_pending_spec",
