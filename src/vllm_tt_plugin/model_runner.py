@@ -3868,23 +3868,38 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         row finished by the preceding queued result may be absent from the new
         grammar output; it stays unrestricted here and late-output suppression
         discards its sampled token.
+
+        A token-masked verify is sampled here instead
+        (``AsyncTTSpecDecodeOutput.sample_deferred``). Its forward has run, so
+        any failure from the reorder to the sample poisons the runner
+        (docs/SPEC_DECODE_CONTRACT.md, section 4j).
         """
-        bitmask = self._reorder_grammar_bitmask(
-            grammar_output,
-            model_input,
-            lane_total=lane_total,
-            require_complete=False,
+        deferred = (
+            model_input.spec_mode is not None and model_input.defer_device_sampling
         )
-        if model_input.spec_mode is not None and model_input.defer_device_sampling:
-            wrapper.sample_deferred(
-                compose_token_mask(model_input.spec_token_mask, bitmask),
-                (
-                    model_input.num_valid_drafts
-                    if bitmask is None
-                    else self._grammar_validated_drafts(model_input, grammar_output)
-                ),
+        try:
+            bitmask = self._reorder_grammar_bitmask(
+                grammar_output,
+                model_input,
+                lane_total=lane_total,
+                require_complete=False,
             )
-            return wrapper
+            if deferred:
+                wrapper.sample_deferred(
+                    compose_token_mask(
+                        model_input.spec_token_mask, bitmask, vocab_size=self.vocab_size
+                    ),
+                    (
+                        model_input.num_valid_drafts
+                        if bitmask is None
+                        else self._grammar_validated_drafts(model_input, grammar_output)
+                    ),
+                )
+                return wrapper
+        except Exception:
+            if deferred:
+                self._poison_device_grammar()
+            raise
         if bitmask is None:
             return wrapper
         if model_input.spec_mode is None:
@@ -3913,7 +3928,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             fwd.decode_submission,
             model_input,
             compose_token_mask(
-                model_input.spec_token_mask, model_input.grammar_bitmask[0]
+                model_input.spec_token_mask,
+                model_input.grammar_bitmask[0],
+                vocab_size=self.vocab_size,
             ),
             model_input.num_valid_drafts,
             async_read=False,

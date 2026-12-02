@@ -37,6 +37,7 @@ from vllm_tt_plugin.spec_decode import (
     PLACEHOLDER_TOKEN_ID,
     VerifyOutput,
 )
+from vllm_tt_plugin.spec_token_mask import mask_words
 from vllm_tt_plugin.structured_output import grammar_mask_stride
 
 from . import sampled_sync_harness as sync_harness
@@ -53,7 +54,7 @@ class MaskedTarget(SampledTarget):
     logits as the payload; ``sample_deferred_decode`` masks them with the token
     mask and answers each column with the masked argmax for a greedy row and a
     draw from the masked distribution for a sampled one. It records every mask
-    it was handed.
+    it was handed, and refuses one that is not ``ceil(V/32)`` words wide.
     """
 
     model_capabilities = {
@@ -88,6 +89,11 @@ class MaskedTarget(SampledTarget):
         if payload is not self.payload:
             raise ValueError("a stale payload")
         self.payload = None
+        words = mask_words(SAMPLED_VOCAB_SIZE)
+        if grammar_bitmask is not None and grammar_bitmask.shape[-1] != words:
+            raise ValueError(
+                f"a token mask of {grammar_bitmask.shape[-1]} words, not {words}"
+            )
         self.masks.append(None if grammar_bitmask is None else grammar_bitmask.clone())
         self.num_valid.append(num_valid_drafts.tolist())
         logits = payload
@@ -125,8 +131,11 @@ def _validated(history: list[int], drafts: list[int]) -> list[int]:
     return valid
 
 
-def _grammar_output(runner, scheduled: dict[str, list[int]]) -> GrammarOutput | None:
-    """``StructuredOutputManager.grammar_bitmask`` for the step's structured rows."""
+def _grammar_output(
+    runner, scheduled: dict[str, list[int]], vocab: int = SAMPLED_VOCAB_SIZE
+) -> GrammarOutput | None:
+    """``StructuredOutputManager.grammar_bitmask`` for the step's structured rows,
+    over the ``vocab`` ids of the structured-output backend's vocabulary."""
     structured = [
         req_id
         for req_id in runner.input_batch.req_ids[: runner.input_batch.num_reqs]
@@ -140,14 +149,10 @@ def _grammar_output(runner, scheduled: dict[str, list[int]]) -> GrammarOutput | 
         state = list(runner.requests[req_id].output_token_ids)
         rows = []
         for token in [*scheduled.get(req_id, []), None]:
-            rows.append(
-                torch.tensor(
-                    [_grammar_allows(state, t) for t in range(SAMPLED_VOCAB_SIZE)]
-                )
-            )
+            rows.append(torch.tensor([_grammar_allows(state, t) for t in range(vocab)]))
             if token is not None:
                 state.append(token)
-        rows.extend(torch.zeros(SAMPLED_VOCAB_SIZE) for _ in range(stride - len(rows)))
+        rows.extend(torch.zeros(vocab) for _ in range(stride - len(rows)))
         blocks.append(_pack(torch.stack(rows).bool()))
     return GrammarOutput(structured, torch.cat(blocks).numpy())
 
@@ -207,8 +212,14 @@ def _schedule_new(runner, req_id: str, params: SamplingParams) -> None:
     runner._update_states(output)
 
 
-def _step(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
-    """One synchronous step with its grammar; the scheduler validated the drafts."""
+def _step(
+    runner,
+    *req_ids: str,
+    drafts: dict[str, list[int]] | None = None,
+    grammar_vocab: int = SAMPLED_VOCAB_SIZE,
+):
+    """One synchronous step with its grammar over ``grammar_vocab`` ids; the
+    scheduler validated the drafts."""
     drafts = dict(drafts or {})
     for req_id in list(drafts):
         if runner.requests[req_id].sampling_params.structured_outputs is not None:
@@ -217,7 +228,7 @@ def _step(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
             )
     runner.input_batch.refresh_logitsprocs()
     model_input = sync_harness._build(runner, *req_ids, drafts=drafts)
-    grammar = _grammar_output(runner, drafts)
+    grammar = _grammar_output(runner, drafts, grammar_vocab)
     submission = runner.async_decode.submit_decode(
         model_input, read_from_device=not model_input.defer_device_sampling
     )
@@ -409,6 +420,32 @@ def test_the_mask_holds_each_column_s_grammar_and_static_controls():
     ]
     # min_tokens 2 bans 9 at columns 0 and 1; draft 0 is the bad word's prefix.
     assert banned == [[9], [9, 13], [], []]
+
+
+def test_a_grammar_narrower_than_the_vocabulary_rules_out_the_ids_it_cannot_name():
+    """vLLM sizes the grammar bitmask by the structured-output backend's
+    vocabulary, which can be narrower than the model's (``len(tokenizer.vocab)``
+    for a Mistral tokenizer). With no other control in the step the model
+    still gets ``ceil(V/32)`` words, and the grammar row allows none of the
+    ids past the backend's, as the ``logits`` walk pads it."""
+    model = MaskedTarget()
+    runner = _runner(model)
+    grammar = StructuredOutputsParams(regex="[a-z]+")
+    sync_harness._add_request(
+        runner, "j", SamplingParams(temperature=0.0, structured_outputs=grammar)
+    )
+    sync_harness._add_request(runner, "g", SamplingParams(temperature=0.0), 21)
+    _step(runner, "j", "g", drafts={"j": [4, 5, 7], "g": [1, 2, 3]}, grammar_vocab=32)
+    assert model.verify_modes == [ACCEPT_MODE_ARGMAX_IDS]
+    allowed = _allowed(model.masks[-1])
+    rows = runner.input_batch.req_id_to_index
+    valid = _validated([], [4, 5, 7])
+    for column in range(len(valid) + 1):
+        want = torch.tensor(
+            [t < 32 and _grammar_allows(valid[:column], t) for t in range(64)]
+        )
+        assert torch.equal(allowed[rows["j"], column], want), column
+    assert bool(allowed[rows["g"]].all())
 
 
 def test_a_row_the_mask_cannot_certify_keeps_its_verify_in_logits_mode():
