@@ -4885,6 +4885,14 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 if logitsprocs is None:
                     logitsprocs = LogitsProcessors()
 
+                # The output drops the tokens of intermediate prefill chunks.
+                committed_rows = list(range(sz))
+                if not is_decode and model_input.intermediate_prefill_mask is not None:
+                    intermediate = model_input.intermediate_prefill_mask[rows].tolist()
+                    committed_rows = [
+                        row for row, skip in enumerate(intermediate) if not skip
+                    ]
+
                 # Create SamplingMetadata for this DP rank
                 sampling_metadata = SamplingMetadata(
                     temperature=temperature if not all_greedy else None,
@@ -4904,6 +4912,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                     allowed_token_ids_mask=allowed_token_ids_mask,
                     bad_words_token_ids=bad_words_token_ids,
                     logitsprocs=logitsprocs,
+                    committed_rows=committed_rows,
                 )
 
                 sampler_output = self.host_sampler(

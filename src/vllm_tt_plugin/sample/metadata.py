@@ -49,3 +49,9 @@ class SamplingMetadata:
     # req_index -> the token ids whose logprobs the row returns, in place of
     # the top max_num_logprobs tokens. None or empty when no row names ids.
     logprob_token_ids: dict[int, list[int]] | None = None
+
+    # The rows whose sampled token the runner keeps this step, in ascending
+    # order: not gap rows, rows of requests the step leaves out, or rows of
+    # intermediate prefill chunks. Custom logits processors run on these rows
+    # only, so a batch that loads them must set it.
+    committed_rows: list[int] | None = None

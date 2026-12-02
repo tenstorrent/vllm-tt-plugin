@@ -20,6 +20,14 @@ request) and adds it back later, and ``InputBatch.condense`` moves requests
 between rows. So ``CustomLogitsProcessors`` keys slots by request id, binds
 each request's current row to its slot through each ``BatchUpdate``, and frees
 a slot only through ``release_requests``.
+
+vLLM's V2 runner gives each scheduled request one logits row and runs the
+processors on every such row, intermediate prefill chunks included. The TT
+runner does not sample a step whose rows are all intermediate prefill chunks,
+and in lane DP it samples the whole slot batch, rows of requests the step
+leaves out included. So ``CustomLogitsProcessors.apply`` runs the processors
+only on the rows whose sampled token the runner keeps. Each such token follows
+its request's committed history, where vLLM's V2 runner also places it.
 """
 
 from collections.abc import Iterable, Sequence
@@ -76,10 +84,9 @@ class _HostRequestStates:
 class CustomLogitsProcessors:
     """Runs V2-interface processors on logits whose row ``i`` is batch row ``i``.
 
-    A row that holds no request (a lane slot gap) is not shown to the
-    processors. A row that is mid-prompt this step is shown at the request's
-    last committed position, not at the end of its scheduled chunk; its token
-    is discarded.
+    The processors see only the rows whose sampled token the runner keeps: not
+    lane slot gaps, rows of requests the step leaves out, or intermediate
+    prefill chunks.
     """
 
     def __init__(
@@ -223,10 +230,38 @@ class CustomLogitsProcessors:
             self._num_synced[slot] = len(output)
             states.total_len.np[slot] = offset + len(output)
 
-    def apply(self, logits: torch.Tensor) -> torch.Tensor:
-        rows = [row for row in range(logits.shape[0]) if row in self._row_slot]
+    def apply(self, logits: torch.Tensor, rows: Sequence[int]) -> torch.Tensor:
+        """Run the processors on ``rows`` of ``logits``.
+
+        Parameters
+        ----------
+        logits : torch.Tensor
+            Shape (batch rows, vocab size), float32. Row ``i`` is batch row
+            ``i``. The processors change the listed rows in place.
+        rows : Sequence[int]
+            The rows whose sampled token the runner keeps this step, in
+            ascending order. Each token follows its request's committed
+            history, so the processors see it at position ``total_len - 1``.
+
+        Returns
+        -------
+        torch.Tensor
+            The processed logits.
+
+        Raises
+        ------
+        RuntimeError
+            If a listed row holds no request's slot.
+        """
         if not rows:
             return logits
+        unbound = [row for row in rows if row not in self._row_slot]
+        if unbound:
+            raise RuntimeError(
+                f"Batch rows {unbound} keep a sampled token this step but hold "
+                f"no custom logits processor slot; rows with a slot: "
+                f"{sorted(self._row_slot)}"
+            )
         slots = np.array([self._row_slot[row] for row in rows], dtype=np.int32)
         if not self._needs_processing[slots].any():
             return logits
@@ -243,7 +278,7 @@ class CustomLogitsProcessors:
             pos=torch.from_numpy(pos),
             seq_lens_upper_bound_np=total_len,
         )
-        if len(rows) == logits.shape[0]:
+        if list(rows) == list(range(logits.shape[0])):
             for processor in self.processors:
                 logits = processor.apply(logits, ctx)
             return logits

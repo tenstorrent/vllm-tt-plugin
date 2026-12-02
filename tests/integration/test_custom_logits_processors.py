@@ -30,6 +30,7 @@ from tests.support.front_packed import (
 from tests.support.lane import new_req, plan, step_output
 from tests.support.platform import LOCAL_MODEL_CONFIG, stub_model_resolution
 from tests.support.sampling_routing import routing_runner
+from vllm_tt_plugin.host_sampler import create_host_sampler
 from vllm_tt_plugin.input_batch import InputBatch, TTLaneInputBatch
 from vllm_tt_plugin.request_state import CachedRequestState
 from vllm_tt_plugin.sample.logits_processor import build_logitsprocs
@@ -61,11 +62,16 @@ class BoostFromParams(LogitsProcessor):
 
 
 class Recorder(LogitsProcessor):
-    """Records each call's context, history and logits."""
+    """Records each admitted slot, and each call's context, history and logits."""
 
     def __init__(self, vllm_config, req_states):
         self.req_states = req_states
+        self.admitted = []
         self.calls = []
+
+    def add_request(self, req_idx, sampling_params):
+        self.admitted.append(req_idx)
+        return True
 
     def apply(self, logits, ctx):
         slots = ctx.idx_mapping_np
@@ -136,7 +142,7 @@ def test_processor_state_follows_its_request_when_condense_moves_it():
     batch.add_request(_request("b", [3], boost=7))
     batch.refresh_logitsprocs()
     _, recorder = _processors(batch)
-    batch.sampling.logitsprocs.custom.apply(torch.zeros(2, VOCAB))
+    batch.sampling.logitsprocs.custom.apply(torch.zeros(2, VOCAB), [0, 1])
     slot_b = recorder.calls[-1].slots[1]
 
     freed = batch.remove_request("a")
@@ -144,7 +150,7 @@ def test_processor_state_follows_its_request_when_condense_moves_it():
     batch.refresh_logitsprocs()
     assert batch.req_ids == ["b"]
 
-    logits = batch.sampling.logitsprocs.custom.apply(torch.zeros(1, VOCAB))
+    logits = batch.sampling.logitsprocs.custom.apply(torch.zeros(1, VOCAB), [0])
 
     assert recorder.calls[-1].slots == [slot_b]
     assert int(logits[0].argmax()) == 7
@@ -159,7 +165,7 @@ def test_reused_row_gets_a_fresh_slot_without_the_previous_requests_state():
     batch.add_request(_request("new", [2]), freed)
     batch.refresh_logitsprocs()
 
-    logits = batch.sampling.logitsprocs.custom.apply(torch.zeros(1, VOCAB))
+    logits = batch.sampling.logitsprocs.custom.apply(torch.zeros(1, VOCAB), [0])
 
     assert torch.count_nonzero(logits) == 0
 
@@ -174,7 +180,7 @@ def test_processor_reads_prompt_and_committed_output_history():
 
     # The runner commits tokens by extending the request's output list.
     request.output_token_ids.extend([10, 11])
-    batch.sampling.logitsprocs.custom.apply(torch.zeros(1, VOCAB))
+    batch.sampling.logitsprocs.custom.apply(torch.zeros(1, VOCAB), [0])
 
     call = recorder.calls[-1]
     assert call.history == [[1, 2, 3, 9, 10, 11]]
@@ -201,8 +207,11 @@ def test_lane_gap_rows_are_not_shown_to_the_processors():
     batch.add_request_to_row(_request("a", [1], boost=5), 6)
     batch.refresh_logitsprocs()
     _, recorder = _processors(batch)
+    metadata = batch.build_merged_sampling_metadata()
 
-    logits = batch.sampling.logitsprocs.custom.apply(torch.zeros(8, VOCAB))
+    logits = batch.sampling.logitsprocs.custom.apply(
+        torch.zeros(8, VOCAB), metadata.committed_rows
+    )
 
     assert len(recorder.calls[-1].slots) == 1
     assert float(logits[6, 5]) == BOOST
@@ -245,6 +254,7 @@ def test_sampler_applies_custom_processors_after_penalties_before_temperature():
         allowed_token_ids_mask=None,
         bad_words_token_ids={},
         logitsprocs=batch.sampling.logitsprocs,
+        committed_rows=[0],
     )
 
     Sampler()(torch.zeros(1, VOCAB), metadata)
@@ -260,9 +270,43 @@ def test_processor_not_needed_by_any_row_is_not_applied():
     calls = []
     custom.processors[0].apply = lambda logits, ctx: calls.append(ctx) or logits
 
-    custom.apply(torch.zeros(1, VOCAB))
+    custom.apply(torch.zeros(1, VOCAB), [0])
 
     assert calls == []
+
+
+def test_a_kept_row_without_a_request_is_refused():
+    batch = _batch(processors=(Recorder,))
+
+    with pytest.raises(RuntimeError, match=r"Batch rows \[0\]"):
+        batch.sampling.logitsprocs.custom.apply(torch.zeros(1, VOCAB), [0])
+
+
+def test_sampler_refuses_custom_processors_without_committed_rows():
+    batch = _batch(processors=(Recorder,))
+    batch.add_request(_request("a", [1]))
+    batch.refresh_logitsprocs()
+    metadata = SamplingMetadata(
+        temperature=None,
+        all_greedy=True,
+        all_random=False,
+        top_p=None,
+        top_k=None,
+        generators={},
+        max_num_logprobs=None,
+        no_penalties=True,
+        prompt_token_ids=None,
+        frequency_penalties=torch.tensor([0.0]),
+        presence_penalties=torch.tensor([0.0]),
+        repetition_penalties=torch.tensor([1.0]),
+        output_token_ids=[[]],
+        allowed_token_ids_mask=None,
+        bad_words_token_ids={},
+        logitsprocs=batch.sampling.logitsprocs,
+    )
+
+    with pytest.raises(ValueError, match="committed_rows"):
+        Sampler()(torch.zeros(1, VOCAB), metadata)
 
 
 def test_non_v2_processor_class_is_rejected_when_the_runner_builds_processors():
@@ -394,10 +438,10 @@ def test_a_request_left_out_of_a_step_keeps_its_slot_and_processor_state():
     (counter,) = custom.processors
 
     runner._update_states(step(new=[new_request("a")], scheduled={"a": PROMPT_LEN}))
-    custom.apply(torch.zeros(1, VOCAB))
+    custom.apply(torch.zeros(1, VOCAB), [0])
     runner.requests["a"].output_token_ids.append(5)
     runner._update_states(_decode_step(runner, "a"))
-    custom.apply(torch.zeros(1, VOCAB))
+    custom.apply(torch.zeros(1, VOCAB), [0])
     runner.requests["a"].output_token_ids.append(6)
     (slot_a, _) = counter.adds[0]
 
@@ -406,7 +450,7 @@ def test_a_request_left_out_of_a_step_keeps_its_slot_and_processor_state():
 
     runner._update_states(_decode_step(runner, "a", "b"))
     assert set(runner.input_batch.req_ids) == {"a", "b"}
-    custom.apply(torch.zeros(2, VOCAB))
+    custom.apply(torch.zeros(2, VOCAB), [0, 1])
 
     assert [slot for slot, _ in counter.adds].count(slot_a) == 1
     assert counter.adds[0] == (slot_a, PROMPT_LEN)
@@ -473,6 +517,75 @@ def test_lane_requests_keep_their_slot_until_finish_or_preemption():
     )
 
     assert len(counter.adds) == 4
+
+
+@pytest.mark.parametrize(
+    ("scheduled_rows", "intermediate_rows"),
+    [
+        pytest.param([0], [], id="left-out-of-the-step"),
+        pytest.param([0, 1], [1], id="intermediate-prefill-chunk"),
+    ],
+)
+def test_lane_processors_see_only_the_rows_whose_token_is_kept(
+    scheduled_rows, intermediate_rows
+):
+    """With custom processors loaded, a lane step samples the whole slot batch,
+    so request b on row 1 has a logits row in both cases. Left out of the step
+    (a decoding request during a prefill step), or prefilling a chunk that ends
+    before its prompt does, b gets no token. ``CountsSteps`` counts tokens, as
+    a processor that ends a request after N tokens would, so b's count stays."""
+    batch = TTLaneInputBatch(
+        num_lanes=1,
+        per_lane=2,
+        max_model_len=MAX_MODEL_LEN,
+        vocab_size=VOCAB,
+        block_sizes=[BLOCK],
+        logitsprocs=build_logitsprocs(_config(2), custom_logitsprocs=[CountsSteps]),
+    )
+    batch.add_request_to_row(_request("a", [1]), 0)
+    batch.add_request_to_row(_request("b", [2]), 1)
+    batch.refresh_logitsprocs()
+    (counter,) = batch.sampling.logitsprocs.custom.processors
+    [(slot_a, _), (slot_b, _)] = counter.adds
+
+    metadata = batch.build_merged_sampling_metadata(
+        scheduled_rows, non_sampling_rows=intermediate_rows
+    )
+    Sampler()(torch.zeros(2, VOCAB), metadata)
+
+    assert int(counter.count[slot_a]) == 1
+    assert int(counter.count[slot_b]) == 0
+
+
+def test_front_packed_processors_skip_an_intermediate_prefill_chunk():
+    """Request a's prefill chunk ends at position 2 of its 4-token prompt, and
+    b's prefill completes. The runner samples both rows and discards a's
+    token, so the processors see only b, at its last prompt position."""
+    runner = _front_packed_runner(Recorder)
+    runner.vocab_size = VOCAB_SIZE
+    runner.host_sampler = create_host_sampler()
+    (recorder,) = runner.input_batch.sampling.logitsprocs.custom.processors
+    output = step(
+        new=[new_request("a"), new_request("b")],
+        scheduled={"a": 2, "b": PROMPT_LEN},
+    )
+    runner._update_states(output)
+    model_input = runner._prepare_model_inputs(output, None)
+
+    runner._get_output_tokens(
+        torch.zeros(2, 1, VOCAB_SIZE),
+        None,
+        model_input.tt_sampling_params,
+        model_input,
+        batch_size_per_dp=[2],
+        perform_device_sampling=False,
+        is_decode=False,
+    )
+
+    (call,) = recorder.calls
+    assert call.slots == [recorder.admitted[1]]
+    assert call.pos == [PROMPT_LEN - 1]
+    assert call.seq_lens == [PROMPT_LEN]
 
 
 def test_a_rebuilt_request_whose_lifetime_was_not_released_is_refused():

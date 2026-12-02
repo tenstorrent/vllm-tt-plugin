@@ -1307,6 +1307,10 @@ class TTLaneInputBatch(InputBatch):
         occupy a row in the fixed slot layout the sampler runs over, but their
         token is discarded, so they are handed a generator clone and the
         request's real RNG state stays put.
+
+        ``committed_rows`` of the result are the scheduled rows (all live rows
+        when ``scheduled_rows`` is None) less ``non_sampling_rows``, as indices
+        into the sampled logits. Custom logits processors run on them only.
         """
         if compact and scheduled_rows is None:
             raise ValueError("Compacted sampling requires scheduled_rows")
@@ -1371,6 +1375,9 @@ class TTLaneInputBatch(InputBatch):
                 for row, gen in sampling.generators.items()
                 if row in scheduled
             }
+        kept = set(self.occupied_rows() if scheduled_rows is None else scheduled_rows)
+        kept -= set(non_sampling_rows or ())
+        committed_rows = [i for i, row in enumerate(rows) if row in kept]
         top_p = sampling.top_p[rows]
         top_k = sampling.top_k[rows]
         if compact:
@@ -1395,6 +1402,7 @@ class TTLaneInputBatch(InputBatch):
             allowed_token_ids_mask=allowed_token_ids_mask,
             bad_words_token_ids=bad_words_token_ids,
             logitsprocs=LogitsProcessors() if compact else sampling.logitsprocs,
+            committed_rows=committed_rows,
         )
 
     # ------------------------------------------------------------------

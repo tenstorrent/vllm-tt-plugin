@@ -1112,7 +1112,9 @@ Sampling batches preserve signed 64-bit request seeds, including through slot co
 
 Classes named by `--logits-processors`, and processors installed under the `vllm.logits_processors` entry-point group, must implement vLLM's V2 interface, `vllm.v1.worker.gpu.sample.logits_processor.LogitsProcessor`. `TTModelRunner` refuses any other class when it starts. While custom processors are loaded, every step samples on the host. The host sampler applies them after the penalties and before temperature, `min_p`, top-k and top-p.
 
-A request keeps its processor slot, and the processors' per-request state, from its admission until it finishes, is preempted, or comes back in a `scheduled_new_reqs` entry, as in vLLM's V2 runner. `add_request` runs once per such lifetime; a step that does not schedule the request does not call it again. The `req_states` buffers are host tensors: `.gpu`, `.cpu` and `.np` name the same storage. A row whose token is discarded, such as an intermediate prefill chunk, is presented at the request's last committed position.
+A request keeps its processor slot, and the processors' per-request state, from its admission until it finishes, is preempted, or comes back in a `scheduled_new_reqs` entry, as in vLLM's V2 runner. `add_request` runs once per such lifetime; a step that does not schedule the request does not call it again. The `req_states` buffers are host tensors: `.gpu`, `.cpu` and `.np` name the same storage.
+
+The processors see only the rows whose sampled token the runner keeps, each at its request's last committed position. A request that a step does not schedule is not shown, as in vLLM's V2 runner. A request whose step prefills an intermediate chunk of its prompt is not shown either, but vLLM's V2 runner shows it. The TT runner does not sample a step in which every row is an intermediate chunk, so if it showed intermediate chunks, the number of `apply` calls for a request would depend on the other requests in its steps.
 
 Custom processors from either source are refused with speculative decoding and with block-output models.
 

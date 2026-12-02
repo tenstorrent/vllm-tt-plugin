@@ -661,6 +661,7 @@ def _ref_sampling_metadata(batch, n):
         allowed_token_ids_mask=allowed,
         bad_words_token_ids=dict(s.bad_words_token_ids),
         logitsprocs=s.logitsprocs,
+        committed_rows=list(range(n)),
     )
 
 

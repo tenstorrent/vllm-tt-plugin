@@ -36,7 +36,7 @@ class Sampler(nn.Module):
     5. Apply the built-in processors that can change greedy sampling
        (min_tokens, logit_bias).
     6. Apply repetition, frequency and presence penalties.
-    7. Apply the custom logits processors.
+    7. Apply the custom logits processors to ``committed_rows``.
     8. Sample. Greedy rows take the argmax. Other rows get temperature, the
        built-in processors that cannot change greedy sampling (min_p), top-k
        and top-p, then a random draw.
@@ -286,7 +286,12 @@ class Sampler(nn.Module):
 
         custom = sampling_metadata.logitsprocs.custom
         if custom is not None:
-            logits = custom.apply(logits)
+            if sampling_metadata.committed_rows is None:
+                raise ValueError(
+                    "Custom logits processors are loaded, but "
+                    "SamplingMetadata.committed_rows is None"
+                )
+            logits = custom.apply(logits, sampling_metadata.committed_rows)
         return logits
 
     @staticmethod
