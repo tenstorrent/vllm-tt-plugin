@@ -33,6 +33,16 @@ launch setting: `HY4_VLLM_POOL_FRAMES`. `get_max_tokens_all_users` returns
 `(frames - max_num_seqs) * 8192`, which with the plugin's one-block headroom per
 sequence makes the block ids exactly the pool's frames.
 
+One conversation holds 1,048,576 positions (128 frames, what a decode row's
+frame table addresses): `--max-model-len 1048576`. The model's `max_positions`
+defaults to `--max-model-len` rounded up to frames; it sizes the workbench (one
+conversation) and, with the pool, the store of index keys. At 78 layers and
+1,048,576 positions the serving form of record (the second launch below, whose
+engine sizes its own pool) logged `pool allocated: 314 frames`: 2,572,288
+positions for all conversations together. The first launch below asks for that
+many; its own argument set was last built at 786,432 positions, with 325
+frames.
+
 ## Launch
 
 Run from the paired tt-metal checkout (the adapter's kernels resolve against the
@@ -43,10 +53,10 @@ the Galaxy lock and a clean stop around it:
 export VLLM_PLUGINS=tt,tt_model_registry MESH_DEVICE="(8,4)"
 export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 VLLM_ENGINE_READY_TIMEOUT_S=3600
 export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=900   # the engine releases the model and closes the mesh
-export HY4_ROPE_PAIRING=interleaved HY4_VLLM_POOL_FRAMES=325
+export HY4_ROPE_PAIRING=interleaved HY4_VLLM_POOL_FRAMES=314
 export HY4_VLLM_MODEL_ARGS='{"layers": 78, "check_every": 512, "shared_layers": [1, 2, ..., 56]}'
 vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
-  --max-num-seqs 8 --max-model-len 786432 --block-size 8192 \
+  --max-num-seqs 8 --max-model-len 1048576 --block-size 8192 \
   --enable-chunked-prefill --max-num-batched-tokens 4096 --enable-prefix-caching \
   --reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice \
   --override-generation-config '{"temperature": 0.0, "max_new_tokens": null}' \
@@ -126,7 +136,7 @@ export HY4_VLLM_SERVE='{"policy": "guard", "policy_k": 256, "max_wait_s": 7, "qu
 export HY4_VLLM_ADMIN_PORT=8001 HY4_VLLM_OUT=/path/to/records
 # HY4_VLLM_MODEL_ARGS is the engine's (read in tt-metal); the other three are the loop's (read here).
 vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
-  --max-num-seqs 64 --max-model-len 786432 --no-async-scheduling \
+  --max-num-seqs 64 --max-model-len 1048576 --no-async-scheduling \
   --tokenizer-mode hy4_incremental \
   --override-generation-config '{"temperature": 0.0, "max_new_tokens": null}' \
   --additional-config '{"tt": {"trace_mode": "decode_only", "trace_region_size": 268435456,
@@ -146,11 +156,15 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
 - `HY4_VLLM_ADMIN_PORT` serves the loop's `/stats`, `/health` and `/admin/*`
   (policy, block width, park rule, store) from the engine process;
   `prompt_tokens_details.cached_tokens` is what the loop's store reused.
-- The limits below do not apply to this adapter, except
-  `--data-parallel-size 1`.
+- The limits below do not apply to this adapter, except the length of a
+  conversation and `--data-parallel-size 1`.
 
 ## Limits
 
+- A request's prompt and output together hold at most 1,048,576 positions
+  (`--max-model-len`; a launch may set less, and the workbench shrinks with it).
+  The pool holds every conversation, stored ones included: 314 frames are
+  2,572,288 positions, about two and a half conversations of full length.
 - `--data-parallel-size 1` only; at most 8 running requests (`--max-num-seqs`).
 - Two running requests that share a full frame decode in separate passes of a
   step (the decode step takes a frame in one row's table only).
