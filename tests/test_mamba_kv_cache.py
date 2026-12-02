@@ -1238,7 +1238,7 @@ def test_speculative_block_table_rows_hold_the_window(mode, mamba_columns, width
     """A MambaSpec group's block-table row holds the K speculative blocks
     vLLM allocates past the running one, as upstream
     ``MambaSpec.max_num_blocks_per_req`` sizes it."""
-    from vllm.v1.worker.block_table import get_block_table_width
+    from vllm_tt_plugin.block_table import get_block_table_width
 
     cfg = _vllm_config(mode)
     cfg.speculative_config = SimpleNamespace(
