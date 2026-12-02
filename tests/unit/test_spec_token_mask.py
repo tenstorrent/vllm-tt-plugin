@@ -114,37 +114,47 @@ def _random_case(seed: int):
     return logits, drafts, valid, histories, controls, disallowed, bad_words, min_tokens
 
 
-def _random_grammar(seed: int, narrow: bool) -> torch.Tensor:
-    """Scheduler rows: rows 0 and 2 constrained at some columns, the others all ones."""
+def _random_grammar(seed: int, words: str) -> torch.Tensor:
+    """Scheduler rows: rows 0 and 2 constrained at some columns, the others all
+    ones. ``words`` is the backend vocabulary's width: the model's (``full``),
+    one word short (``narrow``) or one word past it (``wide``)."""
     gen = torch.Generator().manual_seed(1000 + seed)
     packed = _pack(torch.rand(4, WIDTH, V, generator=gen) < 0.6)
     packed[1] = -1
     packed[3] = -1
     packed[2, 1:] = -1  # only column 0 constrained
-    if narrow:
+    if words == "narrow":
         packed = packed[..., : W - 1].contiguous()  # the last word's ids are out
+    if words == "wide":
+        extra = torch.full((4, WIDTH, 1), -1, dtype=torch.int32)
+        extra[0] = extra[2, 0] = 0b1011
+        packed = torch.cat([packed, extra], dim=-1)
     return packed
 
 
-@pytest.mark.parametrize("narrow", [False, True], ids=["full", "narrow"])
+@pytest.mark.parametrize("statics", [True, False], ids=["controls", "grammar-only"])
+@pytest.mark.parametrize("words", ["full", "narrow", "wide"])
 @pytest.mark.parametrize("seed", range(10))
-def test_the_composed_mask_rules_out_what_the_logits_walk_rules_out(seed, narrow):
+def test_the_composed_mask_rules_out_what_the_logits_walk_rules_out(
+    seed, words, statics
+):
     logits, drafts, valid, histories, controls, disallowed, bad_words, min_tokens = (
         _random_case(seed)
     )
-    grammar = _random_grammar(seed, narrow)
+    grammar = _random_grammar(seed, words)
     filters = SpecTokenFilters(
         allowed_token_ids_mask=disallowed,
         bad_words_token_ids=bad_words,
         output_token_ids=histories,
         min_tokens=min_tokens,
     )
-    reference = apply_speculative_token_filters(
-        _apply_grammar_bitmask(logits, grammar), drafts, valid, filters
-    )
+    reference = _apply_grammar_bitmask(logits, grammar)
+    static = None
+    if statics:
+        reference = apply_speculative_token_filters(reference, drafts, valid, filters)
+        static = static_token_mask(controls, SpecMaskCache(), width=WIDTH, vocab_size=V)
 
-    static = static_token_mask(controls, SpecMaskCache(), width=WIDTH, vocab_size=V)
-    mask = compose_token_mask(static, grammar)
+    mask = compose_token_mask(static, grammar, vocab_size=V)
     ours = logits.masked_fill(~_unpack(mask), float("-inf"))
 
     assert mask.dtype == torch.int32 and tuple(mask.shape) == (4, WIDTH, W)
@@ -165,8 +175,8 @@ def test_rows_without_a_control_stay_unconstrained():
         static_token_mask([None, controls[0]], SpecMaskCache(), width=2, vocab_size=V)
         is None
     )
-    assert compose_token_mask(None, None) is None
-    assert compose_token_mask(mask, None) is mask
+    assert compose_token_mask(None, None, vocab_size=V) is None
+    assert compose_token_mask(mask, None, vocab_size=V) is mask
 
 
 @pytest.mark.parametrize("token", [0, 31, 32, 33, V - 1])
@@ -184,19 +194,25 @@ def test_the_bit_of_a_token_is_bit_v_mod_32_of_word_v_div_32(token):
     assert int(_unpack(pack_allowed_ids([1, V + 5, -2], V)).sum()) == 1
 
 
-def test_a_narrow_grammar_rules_out_the_ids_it_cannot_name_in_its_rows_only():
+@pytest.mark.parametrize("statics", [True, False], ids=["controls", "grammar-only"])
+def test_a_grammar_is_fitted_to_the_model_vocabulary(statics):
+    """The scheduler's bitmask is as wide as the structured-output backend's
+    vocabulary. A narrower one rules out the ids it cannot name in the rows it
+    constrains only, and a wider one loses the words past the model's ids, with
+    or without other controls in the step."""
+    static = unconstrained_mask(2, WIDTH, words=W) if statics else None
     grammar = torch.full((2, WIDTH, W - 2), -1, dtype=torch.int32)
     grammar[0, 0, 0] = 0b101
-    static = unconstrained_mask(2, WIDTH, words=W)
-    mask = compose_token_mask(static, grammar)
+    mask = compose_token_mask(static, grammar, vocab_size=V)
     tail = list(range(32, (W - 2) * 32))
+    assert tuple(mask.shape) == (2, WIDTH, W)
     assert _unpack(mask[0, 0]).nonzero().reshape(-1).tolist() == [0, 2, *tail]
     assert _unpack(mask[0, 1]).nonzero().reshape(-1).tolist() == list(
         range((W - 2) * 32)
     )
     assert bool((mask[1] == -1).all()), "an unconstrained row stays unconstrained"
-    with pytest.raises(ValueError, match="wider"):
-        compose_token_mask(static[..., :2], grammar)
+    wide = torch.cat([mask, torch.zeros((2, WIDTH, 1), dtype=torch.int32)], dim=-1)
+    assert torch.equal(compose_token_mask(static, wide, vocab_size=V), mask)
 
 
 def test_the_static_row_of_a_request_is_cached_while_its_controls_hold():

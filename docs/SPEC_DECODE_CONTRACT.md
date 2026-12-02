@@ -62,7 +62,7 @@ serve speculative decoding within the following execution limits:
   per request: the greedy walk cannot apply those, so a verify would answer the
   request without them. In both modes `logit_bias` is refused. vLLM's own
   request validation refuses `logit_bias`, and a `min_p` above 1e-5, whenever
-  speculation is configured, before the plugin sees the request. vLLM's
+  speculation is configured, before the plugin sees the request. The plugin's
   `build_logitsprocs` builds no min_p processor for a speculating launch, so a
   smaller `min_p` has no effect, and it refuses custom logits processors
   (`--logits-processors`) when `TTModelRunner` is constructed.
@@ -1063,8 +1063,8 @@ host tensors from `read_decode_output` for a verify. The readback is
 temporaries.
 
 **What the host computes.** `vllm_tt_plugin.spec_accept.accept_sampled_drafts`
-builds the distribution vLLM's ordinary sampler would use, in its order: the
-grammar bitmask, which the runner applies to the logits before vLLM's sampler
+builds the distribution the ordinary host sampler would use, in its order: the
+grammar bitmask, which the runner applies to the logits before that sampler
 on an ordinary step; then `allowed_token_ids`, `bad_words` and `min_tokens`;
 then presence, frequency and repetition penalties; then temperature, then
 top-k and top-p. Each control reads column `j`'s own state, which is the row's
@@ -1316,9 +1316,12 @@ The model validates before it changes state (a stale payload, another shape,
 a column a row can commit that allows no token, more drafts than submitted),
 draws every column of a constrained row from the masked target, and returns
 the verify's unread `VerifyOutput`, as `decode_forward(...,
-read_from_device=False)` returns it. Any exception after the forward is
-terminal: the runner poisons itself as for device grammar
-(`TTAsyncDecodeController.complete_deferred_spec_sampling`).
+read_from_device=False)` returns it. Any exception after the forward, the
+runner's own grammar reorder and mask composition included, is terminal: the
+runner poisons itself as for device grammar
+(`TTAsyncDecodeController.complete_deferred_spec_sampling`, and
+`TTModelRunner._finish_async_decode` or `_finish_front_packed_sync` around the
+composition).
 
 **The mask.** `spec_token_mask.step_static_token_mask` builds every control
 but the grammar at build time, because the controls read the committed output
@@ -1326,7 +1329,10 @@ but the grammar at build time, because the controls read the committed output
 from a per-request cache, a longer bad word at a column whose history
 (committed output plus the first `j` drafts) ends with its prefix, and the
 stop ids at a column `j` below the remaining `min_tokens`. `sample_tokens`
-ANDs the scheduler's grammar bitmask into it (`compose_token_mask`). The
+ANDs the scheduler's grammar bitmask into it (`compose_token_mask`), first
+fitted to `ceil(V/32)` words: the bitmask covers the structured-output
+backend's vocabulary, which can be narrower or wider than the model's, and an
+id the grammar cannot name is disallowed in a row it constrains. The
 rules are the `logits` walk's (`spec_accept.apply_speculative_token_filters`
 and `_apply_grammar_bitmask`), so the mask rules out exactly what the host
 walk rules out.
