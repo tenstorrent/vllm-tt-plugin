@@ -19,6 +19,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_tt_plugin import lane_scheduler
 from vllm_tt_plugin.lane_scheduler import (
+    GATHER_FRONTEND_IDLE_S,
     GATHER_FRONTEND_MAX_S,
     GATHER_MAX_S,
     GATHER_QUIET_S,
@@ -28,6 +29,8 @@ from vllm_tt_plugin.lane_scheduler import (
     _LaneStepState,
     _set_tt_step_state,
     common_prefix_length,
+    frontend_load_reader,
+    gather_frontend_idle_s,
     gather_frontend_max_s,
     get_tt_step_plan,
     is_row_split_prefill,
@@ -198,7 +201,12 @@ def _make_coordinator(lanes, *, per_lane_max=32, log_stats=False):
     # The API server's count of requests in flight: none unless a test gives one.
     coordinator._frontend = None
     coordinator._gather_frontend_max_s = GATHER_FRONTEND_MAX_S
+    coordinator._gather_frontend_idle_s = GATHER_FRONTEND_IDLE_S
     coordinator._frontend_wait_since = None
+    coordinator._arrivals_total = 0
+    coordinator._last_arrival = 0.0
+    coordinator._frontend_missing = 0
+    coordinator._frontend_offset = 0
     return coordinator
 
 
@@ -1900,10 +1908,18 @@ def _frontend_coordinator(arrivals, in_flight, clock_at, running=0, per_lane_max
     coordinator, lane, clock = _gather_coordinator(arrivals, running=running, clock=[clock_at])
     coordinator._per_lane_max = per_lane_max
     coordinator._frontend = FakeFrontend(in_flight)
-    # The waiting and the running requests all reached the coordinator.
+    # The waiting and the running requests all reached the coordinator; the
+    # rest of the API server's were missing when the last of them arrived.
     coordinator._arrivals_total = len(arrivals) + running
-    coordinator._frontend_offset = 0
+    coordinator._last_arrival = max(arrivals)
+    coordinator._frontend_missing = max(0, (in_flight or 0) - coordinator._arrivals_total)
     return coordinator, lane, clock
+
+
+def _arrive(coordinator, lane, req_id, at):
+    """``req_id`` reaches the coordinator at ``at`` and waits on ``lane``."""
+    lane.waiting.append(SimpleNamespace(request_id=req_id))
+    coordinator._note_arrival(req_id, at)
 
 
 @uses_gather
@@ -1923,9 +1939,7 @@ def test_a_prefill_waits_for_requests_the_api_server_still_holds():
         start=1,
     ):
         clock[0] = at
-        lane.waiting.append(SimpleNamespace(request_id=f"r{i}"))
-        coordinator._arrived[f"r{i}"] = at
-        coordinator._arrivals_total += 1
+        _arrive(coordinator, lane, f"r{i}", at)
         assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == want
 
 
@@ -1961,10 +1975,9 @@ def test_a_refused_request_is_not_waited_for():
 
 @uses_gather
 def test_a_drifted_count_is_corrected_when_the_api_server_is_idle():
-    """A request that never arrived and was not counted as refused (its client
-    vanished in a way the middleware could not see) would be waited for on
-    every prefill. Once the API server holds no request the count starts
-    afresh: the next lone request does not wait."""
+    """A request that never arrived and was not counted as refused would be
+    waited for. Once the API server holds no request the count starts afresh:
+    the next lone request does not wait."""
     coordinator, lane, clock = _frontend_coordinator([0.0], in_flight=2, clock_at=1.0)
     assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
     # Both HTTP requests end; nothing is open.
@@ -1974,9 +1987,7 @@ def test_a_drifted_count_is_corrected_when_the_api_server_is_idle():
     assert coordinator._frontend_offset == 1
     # A new lone request: accepted, arrived, and not held back by the old one.
     coordinator._frontend.started = 3
-    lane.waiting = [SimpleNamespace(request_id="next")]
-    coordinator._arrived = {"next": 5.0}
-    coordinator._arrivals_total += 1
+    _arrive(coordinator, lane, "next", 5.0)
     clock[0] = 5.0 + GATHER_QUIET_S
     assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
 
@@ -2016,12 +2027,168 @@ def test_no_wait_when_the_waiting_requests_fill_every_free_slot():
 
 @uses_gather
 def test_the_wait_for_the_api_server_is_bounded():
-    """A request that never arrives (a stalled client) holds the prefill no
-    longer than GATHER_FRONTEND_MAX_S from the oldest waiting request."""
-    coordinator, _, clock = _frontend_coordinator([0.0], in_flight=2, clock_at=GATHER_FRONTEND_MAX_S - 1)
+    """Requests keep arriving (on a full lane) but two never do: the prefill
+    waits no longer than GATHER_FRONTEND_MAX_S from the oldest waiting request,
+    and then stops counting the two."""
+    coordinator, _, clock = _frontend_coordinator([0.0], in_flight=3, clock_at=1.0)
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    coordinator._last_arrival = GATHER_FRONTEND_MAX_S - 1
+    clock[0] = GATHER_FRONTEND_MAX_S - 0.5
     assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
     clock[0] = GATHER_FRONTEND_MAX_S
     assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._frontend_offset == 2
+
+
+@uses_gather
+def test_the_wait_for_the_api_server_ends_when_arrivals_stop():
+    """The count says one more is on its way, but nothing has reached the
+    engine for GATHER_FRONTEND_IDLE_S while other requests stay open: the
+    prefill runs instead of waiting for the bound."""
+    coordinator, _, clock = _frontend_coordinator([0.0], in_flight=2, clock_at=1.0)
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    clock[0] = GATHER_FRONTEND_IDLE_S - 0.01
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    clock[0] = GATHER_FRONTEND_IDLE_S
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._frontend_wait_since is None
+
+
+@uses_gather
+def test_the_idle_window_comes_from_the_coordinator():
+    coordinator, _, clock = _frontend_coordinator([0.0], in_flight=2, clock_at=1.0)
+    coordinator._gather_frontend_idle_s = 30.0
+    clock[0] = 29.0
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    clock[0] = 30.0
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_request_the_wait_gave_up_on_is_not_waited_for_again():
+    """A count that runs one ahead under steady load, where the API server is
+    never idle: the first prefill pays the idle window, then the request is
+    written off and the next lone request does not wait."""
+    coordinator, lane, clock = _frontend_coordinator([0.0], in_flight=2, clock_at=1.0)
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    clock[0] = GATHER_FRONTEND_IDLE_S
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._frontend_offset == 1
+    # The next request: accepted and arrived, the old one still open.
+    coordinator._frontend.started = 3
+    lane.waiting = []
+    _arrive(coordinator, lane, "next", 20.0)
+    clock[0] = 21.0  # past the quiet window, far inside the idle window
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+
+
+@uses_gather
+def test_a_burst_accepted_before_the_wait_gives_up_stays_counted():
+    """The wait gives up on a request that made no progress. A burst the API
+    server accepted just before that is not written off with it: its first
+    arrival waits for the rest."""
+    coordinator, lane, clock = _frontend_coordinator([0.0], in_flight=2, clock_at=1.0)
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    coordinator._frontend.started = 10  # 8 long prompts posted at 9.5 s
+    clock[0] = GATHER_FRONTEND_IDLE_S
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._frontend_offset == 1
+    lane.waiting = []
+    _arrive(coordinator, lane, "b0", 12.0)
+    clock[0] = 12.5
+    assert coordinator._frontend_coming(1) == 7
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+
+
+@uses_gather
+def test_a_written_off_request_that_arrives_is_counted_back():
+    """The wait gave up on a slow request that then arrives after all: the
+    count is not left one short, and the next burst is waited for in full."""
+    coordinator, lane, clock = _frontend_coordinator([0.0], in_flight=2, clock_at=1.0)
+    coordinator._gather(TTSchedulingMode.PREFILL_ONLY)
+    clock[0] = GATHER_FRONTEND_IDLE_S
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+    # The slow one arrives: nothing more is on its way.
+    _arrive(coordinator, lane, "slow", 15.0)
+    clock[0] = 15.0 + GATHER_QUIET_S
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._frontend_offset == 0
+    # Two more accepted, one here: the prefill waits for the other.
+    coordinator._frontend.started = 4
+    lane.waiting = []
+    _arrive(coordinator, lane, "b0", 30.0)
+    clock[0] = 31.0
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+
+
+@uses_gather
+def test_a_wait_that_ends_with_full_slots_writes_nothing_off():
+    """The waiting requests filled every free slot before the rest arrived:
+    not a timeout, the ones still on their way stay counted."""
+    coordinator, lane, clock = _frontend_coordinator([0.0], in_flight=10, clock_at=1.0)
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    for i in range(1, 8):
+        _arrive(coordinator, lane, f"r{i}", 2.0)
+    clock[0] = 2.0 + GATHER_QUIET_S
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._frontend_offset == 0
+
+
+@uses_gather
+def test_a_wait_that_was_dropped_writes_nothing_off_later():
+    """The step stops wanting a prefill while a wait runs (the waiting request
+    was aborted): the wait is over, and a later prefill that does not wait
+    writes nothing off."""
+    coordinator, lane, clock = _frontend_coordinator([0.0], in_flight=2, clock_at=1.0)
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    assert coordinator._gather(TTSchedulingMode.DECODE_ONLY) == TTSchedulingMode.DECODE_ONLY
+    assert coordinator._frontend_wait_since is None
+    clock[0] = 50.0
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._frontend_offset == 0
+
+
+@uses_gather
+def test_a_burst_of_32_prompts_of_1m_tokens_shares_one_prefill():
+    """32 prompts tokenized in turn reach the engine 2.6 s apart (~81 s for the
+    last): the prefill waits for every one of them and runs with the 32nd."""
+    gap = 2.6
+    coordinator, lane, clock = _frontend_coordinator([0.0], in_flight=32, clock_at=0.0, per_lane_max=16)
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    for i in range(1, 32):
+        clock[0] = i * gap - 0.01  # just before the next one: still waiting
+        assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+        clock[0] = i * gap
+        _arrive(coordinator, lane, f"r{i}", clock[0])
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
+    assert coordinator._frontend_offset == 0
+
+
+@uses_gather
+def test_an_arrival_restarts_the_api_server_idle_window():
+    """A burst tokenized slowly keeps the wait alive past GATHER_FRONTEND_IDLE_S
+    as long as each request comes within it of the previous one."""
+    coordinator, lane, clock = _frontend_coordinator([0.0], in_flight=3, clock_at=1.0)
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+    at = GATHER_FRONTEND_IDLE_S - 1
+    _arrive(coordinator, lane, "r1", at)
+    clock[0] = at + GATHER_FRONTEND_IDLE_S - 1
+    assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.DECODE_ONLY
+
+
+def test_add_request_notes_the_arrival_and_what_the_api_server_still_misses():
+    lanes = [FakeLane(), FakeLane()]
+    for lane in lanes:
+        lane.add_request = lambda request, lane=lane: lane.waiting.append(request)
+    coordinator = _row_local_coordinator(lanes, per_lane_max=4)
+    coordinator._now = lambda: 7.0
+    coordinator._frontend = FakeFrontend(3)
+
+    coordinator.add_request(_request("r", PREFIX + [1]))
+
+    assert coordinator._arrived == {"r": 7.0}
+    assert (coordinator._arrivals_total, coordinator._last_arrival) == (1, 7.0)
+    assert coordinator._frontend_missing == 2
 
 
 @uses_gather
@@ -2039,17 +2206,40 @@ def test_the_wait_for_the_api_server_can_be_turned_off():
     assert coordinator._gather(TTSchedulingMode.PREFILL_ONLY) == TTSchedulingMode.PREFILL_ONLY
 
 
-@pytest.mark.parametrize("tt, want", [({}, GATHER_FRONTEND_MAX_S), ({"gather_frontend_max_ms": 1500}, 1.5)])
-def test_the_api_server_wait_comes_from_the_tt_config(tt, want):
-    config = SimpleNamespace(additional_config={"tt": tt})
-    assert gather_frontend_max_s(config) == want
+@pytest.mark.parametrize("api_servers, counted", [(1, True), (2, False)])
+def test_several_api_servers_turn_the_api_server_wait_off(tmp_path, monkeypatch, api_servers, counted):
+    """With --api-server-count above 1 every API server process writes the
+    same counters, so the coordinator does not read them."""
+    from vllm_tt_plugin.frontend_load import FRONTEND_LOAD_FILE_ENV
+
+    monkeypatch.setenv(FRONTEND_LOAD_FILE_ENV, str(tmp_path / "load.bin"))
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(_api_process_count=api_servers),
+        additional_config={"tt": {}},
+    )
+    assert (frontend_load_reader(config) is not None) == counted
 
 
+@pytest.mark.parametrize(
+    "reader, key, default",
+    [
+        (gather_frontend_max_s, "gather_frontend_max_ms", GATHER_FRONTEND_MAX_S),
+        (gather_frontend_idle_s, "gather_frontend_idle_ms", GATHER_FRONTEND_IDLE_S),
+    ],
+)
+def test_the_api_server_wait_comes_from_the_tt_config(reader, key, default):
+    assert reader(SimpleNamespace(additional_config={"tt": {}})) == default
+    assert reader(SimpleNamespace(additional_config={"tt": {key: 1500}})) == 1.5
+
+
+@pytest.mark.parametrize("key", ["gather_frontend_max_ms", "gather_frontend_idle_ms"])
 @pytest.mark.parametrize("value", [-1, 3_600_001, "5", True])
-def test_a_bad_api_server_wait_is_refused(value):
-    config = SimpleNamespace(additional_config={"tt": {"gather_frontend_max_ms": value}})
-    with pytest.raises(ValueError, match="gather_frontend_max_ms"):
-        gather_frontend_max_s(config)
+def test_a_bad_api_server_wait_is_refused(key, value):
+    config = SimpleNamespace(additional_config={"tt": {key: value}})
+    reader = gather_frontend_max_s if key.endswith("max_ms") else gather_frontend_idle_s
+    with pytest.raises(ValueError, match=key):
+        reader(config)
+
 
 
 def _successor(arrived_at, last_busy, clock_at, last_wave_singleton=True):

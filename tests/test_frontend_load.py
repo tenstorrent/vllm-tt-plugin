@@ -107,22 +107,79 @@ def test_a_failed_request_is_counted_out(path):
     middleware.writer.close()
 
 
-@pytest.mark.parametrize("status, rejected", [(200, 0), (400, 1), (503, 1)])
-def test_only_a_successful_response_counts_as_served(path, status, rejected):
+def _served(path, messages, disconnect_first=False):
+    """Run one generation request whose app sends ``messages`` (after the
+    client disconnected, with ``disconnect_first``) -> the counts."""
     sent = []
 
     async def send(message):
         sent.append(message)
 
+    async def receive():
+        return {"type": "http.disconnect"}
+
     async def app(scope, receive, send):
-        await send({"type": "http.response.start", "status": status})
-        await send({"type": "http.response.body", "body": b""})
+        if disconnect_first:
+            await receive()
+        for message in messages:
+            await send(message)
 
     middleware, reader = _middleware(path, app)
-    asyncio.run(middleware(_scope(), None, send))
-    assert reader.counts() == (1, 1, rejected)
-    assert [m["type"] for m in sent] == ["http.response.start", "http.response.body"]
+    asyncio.run(middleware(_scope(), receive, send))
+    counts = reader.counts()
     middleware.writer.close()
+    assert sent == messages  # passed through untouched
+    return counts
+
+
+def _start(status=200):
+    return {"type": "http.response.start", "status": status}
+
+
+def _body(body):
+    return {"type": "http.response.body", "body": body}
+
+
+@pytest.mark.parametrize("status, rejected", [(200, 0), (400, 1), (503, 1)])
+def test_only_a_successful_response_counts_as_served(path, status, rejected):
+    assert _served(path, [_start(status), _body(b'{"id": "x"}')]) == (1, 1, rejected)
+
+
+def test_a_stream_that_sent_tokens_counts_as_served(path):
+    messages = [_start(), _body(b'data: {"id": "x"}\n\n'), _body(b"data: [DONE]\n\n")]
+    assert _served(path, messages) == (1, 1, 0)
+
+
+def test_a_stream_dropped_after_its_headers_was_not_served(path):
+    """vLLM sends a stream's 200 headers before the request reaches the engine:
+    a client that drops then never gets a body, and the request never arrives."""
+    assert _served(path, [_start()]) == (1, 1, 1)
+    assert _served(path, [_start(), _body(b"")]) == (1, 1, 1)
+
+
+def test_a_stream_that_only_carries_an_error_was_not_served(path):
+    """The engine's intake refused the request after the 200 headers."""
+    error = b'data: {"error": {"message": "too long", "code": 400}}\n\n'
+    assert _served(path, [_start(), _body(error), _body(b"data: [DONE]\n\n")]) == (
+        1,
+        1,
+        1,
+    )
+
+
+def test_an_error_after_tokens_does_not_undo_a_served_stream(path):
+    messages = [
+        _start(),
+        _body(b'data: {"id": "x"}\n\n'),
+        _body(b'data: {"error": {}}\n\n'),
+    ]
+    assert _served(path, messages) == (1, 1, 0)
+
+
+def test_a_response_sent_after_the_client_left_was_not_served(path):
+    """A non-streaming request whose client drops is cancelled and answered
+    with an empty 200 nobody reads."""
+    assert _served(path, [_start(), _body(b"null")], disconnect_first=True) == (1, 1, 1)
 
 
 @pytest.mark.parametrize(

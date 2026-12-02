@@ -336,26 +336,38 @@ def gather_singleton_s(vllm_config: VllmConfig) -> float:
 # prefill of its own and the rest pay another. While the API server has
 # accepted more generation requests than have reached the engine (not counting
 # the ones it refused), and slots are free for them, a wanted prefill waits for
-# them, at most GATHER_FRONTEND_MAX_S from the oldest waiting request
-# (additional_config tt.gather_frontend_max_ms; 0: off). Requests are compared
-# by count, so one whose response a slow client is still reading (it reached
-# the engine long ago) is not waited for; a count that drifted (a request that
-# made several engine requests, or ended in a way the API server could not
-# classify) is corrected whenever the API server holds no request. The bound
-# only guards against a request that never arrives (a client stalled in its
-# upload). Off without the API server's middleware (no count).
+# them while they keep coming: the wait ends once no request has reached the
+# engine for GATHER_FRONTEND_IDLE_S (additional_config
+# tt.gather_frontend_idle_ms), and at most GATHER_FRONTEND_MAX_S from the oldest
+# waiting request (tt.gather_frontend_max_ms; 0: off). Requests are compared by
+# count, so one whose response a slow client is still reading (it reached the
+# engine long ago) is not waited for.
+# The API server counts a request as on its way until it has served part of a
+# response or refused it, so the count should not run ahead of the arrivals.
+# Should it still do so (a request that ended in a way the API server could not
+# classify), it corrects itself only when the API server holds no request, which
+# never happens under steady load. A wait that gives up therefore writes off the
+# requests that were already missing when the last request arrived: they have
+# made no progress since. Requests accepted after that arrival stay counted (a
+# burst that has just come in). A written-off request that arrives after all is
+# counted back (more arrivals than accepted requests, ``_frontend_coming``).
+# Off without the API server's middleware (no count), and with more than one API
+# server process (--api-server-count): each would overwrite the others' counts.
+# The bound leaves room for the longest burst (32 prompts of 1M tokens take
+# ~83 s to tokenize alone, and the ones a prefill leaves behind wait for a whole
+# further pass); the idle window is what ends a wait for requests that are not
+# coming.
 GATHER_FRONTEND_MAX_S = 300.0
+# Longer than the gap between two arrivals of a burst the API server prepares
+# in turn (upload, parsing, ~2.6 s of tokenization per 1M-token prompt).
+GATHER_FRONTEND_IDLE_S = 10.0
 GATHER_FRONTEND_MAX_MS_KEY = "gather_frontend_max_ms"
+GATHER_FRONTEND_IDLE_MS_KEY = "gather_frontend_idle_ms"
 GATHER_FRONTEND_MAX_MS_BOUND = 3_600_000
 
 
-def gather_frontend_max_s(vllm_config: VllmConfig) -> float:
-    """The longest a prefill waits for requests the API server holds (seconds):
-    the additional_config tt.gather_frontend_max_ms override, else
-    GATHER_FRONTEND_MAX_S. 0 turns the wait off."""
-    value = get_tt_config(vllm_config).get(
-        GATHER_FRONTEND_MAX_MS_KEY, GATHER_FRONTEND_MAX_S * 1000
-    )
+def _gather_frontend_s(vllm_config: VllmConfig, key: str, default_s: float) -> float:
+    value = get_tt_config(vllm_config).get(key, default_s * 1000)
     bad = (
         not isinstance(value, (int, float))
         or isinstance(value, bool)
@@ -363,10 +375,44 @@ def gather_frontend_max_s(vllm_config: VllmConfig) -> float:
     )
     if bad:
         raise ValueError(
-            f"additional_config tt.{GATHER_FRONTEND_MAX_MS_KEY} must be a number of "
+            f"additional_config tt.{key} must be a number of "
             f"ms between 0 and {GATHER_FRONTEND_MAX_MS_BOUND}, got {value!r}"
         )
     return value / 1000
+
+
+def gather_frontend_max_s(vllm_config: VllmConfig) -> float:
+    """The longest a prefill waits for requests the API server holds (seconds):
+    the additional_config tt.gather_frontend_max_ms override, else
+    GATHER_FRONTEND_MAX_S. 0 turns the wait off."""
+    return _gather_frontend_s(
+        vllm_config, GATHER_FRONTEND_MAX_MS_KEY, GATHER_FRONTEND_MAX_S
+    )
+
+
+def gather_frontend_idle_s(vllm_config: VllmConfig) -> float:
+    """How long a prefill keeps waiting for the API server's requests after
+    the last one arrived (seconds): the additional_config
+    tt.gather_frontend_idle_ms override, else GATHER_FRONTEND_IDLE_S."""
+    return _gather_frontend_s(
+        vllm_config, GATHER_FRONTEND_IDLE_MS_KEY, GATHER_FRONTEND_IDLE_S
+    )
+
+
+def frontend_load_reader(vllm_config: VllmConfig) -> FrontendLoadReader | None:
+    """The API server's request count, or None with more than one API server
+    process (--api-server-count): each would overwrite the others' counters."""
+    api_servers = getattr(vllm_config.parallel_config, "_api_process_count", 1)
+    if api_servers > 1:
+        if gather_frontend_max_s(vllm_config):
+            logger.info(
+                "Gather: with %d API server processes a prefill does not wait"
+                " for the API server's requests (their counts would overwrite"
+                " each other); --api-server-count 1 keeps the wait",
+                api_servers,
+            )
+        return None
+    return FrontendLoadReader.from_env()
 
 
 def sum_prefix_cache_stats(
@@ -545,12 +591,16 @@ class TTLaneCoordinator(SchedulerInterface):
         self._last_wave_singleton = False
         # The requests the API server holds (GATHER_FRONTEND_MAX_S), and since
         # when a prefill has waited for them (None: not waiting).
-        self._frontend = FrontendLoadReader.from_env()
+        self._frontend = frontend_load_reader(vllm_config)
         self._gather_frontend_max_s = gather_frontend_max_s(vllm_config)
+        self._gather_frontend_idle_s = gather_frontend_idle_s(vllm_config)
         self._frontend_wait_since: float | None = None
-        # Requests that reached the coordinator, and the correction of the
-        # API server's count against it (``_frontend_coming``).
+        # Requests that reached the coordinator, when the last one did, how many
+        # the API server's count still missed at that moment, and the correction
+        # of that count (``_frontend_coming``).
         self._arrivals_total = 0
+        self._last_arrival = 0.0
+        self._frontend_missing = 0
         self._frontend_offset = 0
         # When each row's KV was last prefilled or reused (a counter): a
         # request without a hit is placed on an empty row first, then on the
@@ -1008,6 +1058,7 @@ class TTLaneCoordinator(SchedulerInterface):
         if busy:
             self._last_busy = now
         if forced_mode != TTSchedulingMode.PREFILL_ONLY:
+            self._frontend_wait_since = None
             return forced_mode
 
         def partial(request) -> bool:
@@ -1026,6 +1077,7 @@ class TTLaneCoordinator(SchedulerInterface):
 
         if any(partial(r) for sched in self.lanes for r in sched.running):
             self._gathering = False
+            self._frontend_wait_since = None
             return forced_mode
         # Every waiting request keeps its arrival time while it waits (a held
         # request, or one on a full lane, is timed from when it arrived once it
@@ -1048,28 +1100,36 @@ class TTLaneCoordinator(SchedulerInterface):
         # Also after a refill gather released the wave: its short window ends
         # before the successors of long prompts are all tokenized.
         coming = self._frontend_coming(len(admissible))
-        if (
-            times
-            and coming
-            and now - min(times) < self._gather_frontend_max_s
-        ):
+        idle = now - self._last_arrival >= self._gather_frontend_idle_s
+        expired = bool(times) and now - min(times) >= self._gather_frontend_max_s
+        if times and coming and not idle and not expired:
             if self._frontend_wait_since is None:
                 logger.debug(
                     "Gather: %d waiting request(s), %d more in the API server:"
-                    " the prefill waits for them (at most %.0f s)",
+                    " the prefill waits for them (until none arrives for %.0f s,"
+                    " at most %.0f s)",
                     len(times),
                     coming,
+                    self._gather_frontend_idle_s,
                     self._gather_frontend_max_s,
                 )
                 self._frontend_wait_since = now
             return TTSchedulingMode.DECODE_ONLY
         if self._frontend_wait_since is not None:
+            gave_up = ""
+            if times and coming:
+                # The wait gave up on requests the count still says are coming.
+                reason = "the bound" if expired else "no arrival"
+                gave_up = (
+                    f", {coming} still not here ({reason}),"
+                    f" {self._frontend_write_off()} written off"
+                )
             logger.debug(
                 "Gather: waited %.0f ms for the API server's requests, %d waiting"
                 " now%s",
                 1e3 * (now - self._frontend_wait_since),
                 len(times),
-                f", {coming} still not here (timeout)" if coming else "",
+                gave_up,
             )
             self._frontend_wait_since = None
         quiet = GATHER_QUIET_S
@@ -1107,24 +1167,52 @@ class TTLaneCoordinator(SchedulerInterface):
         """Generation requests the API server accepted that have not reached
         the engine yet and that a prefill of the ``admissible`` waiting ones
         would leave a free slot for; 0 without the API server's count."""
-        reader = getattr(self, "_frontend", None)
-        if reader is None or not getattr(self, "_gather_frontend_max_s", 0):
+        reader = self._frontend
+        if reader is None or not self._gather_frontend_max_s:
             return 0
         counts = reader.counts()
         if counts is None:
             return 0
-        started, ended, rejected = counts
-        arrived = getattr(self, "_arrivals_total", 0)
-        offset = getattr(self, "_frontend_offset", 0)
-        on_the_way = started - rejected - arrived - offset
-        open_requests = started - ended
+        on_the_way = self._frontend_on_the_way(counts)
+        open_requests = counts[0] - counts[1]
         if open_requests <= 0 or on_the_way < 0:
             # Nothing can be on its way (the API server holds no request), or
             # more arrived than it accepted: the counts drifted, start afresh.
-            self._frontend_offset = offset + on_the_way
+            self._frontend_offset += on_the_way
+            self._frontend_missing = 0
             return 0
         free = sum(self._per_lane_max - len(sched.running) for sched in self.lanes)
         return max(0, min(on_the_way, open_requests, free - admissible))
+
+    def _frontend_on_the_way(self, counts: tuple[int, int, int]) -> int:
+        """Requests the API server accepted and did not refuse that have not
+        reached the engine, by its ``counts``."""
+        started, _, rejected = counts
+        return started - rejected - self._arrivals_total - self._frontend_offset
+
+    def _frontend_write_off(self) -> int:
+        """Stop counting as on their way the requests that were already
+        missing when the last request arrived -> how many. The ones accepted
+        since then stay counted. One that arrives after all makes the arrivals
+        exceed the count, which ``_frontend_coming`` corrects."""
+        counts = self._frontend.counts()
+        if counts is None:
+            return 0
+        stale = max(0, min(self._frontend_missing, self._frontend_on_the_way(counts)))
+        self._frontend_offset += stale
+        self._frontend_missing -= stale
+        return stale
+
+    def _note_arrival(self, request_id: str, now: float) -> None:
+        """A request reached the engine: when, and how many the API server's
+        count still misses at this moment (``_frontend_write_off``)."""
+        self._arrived[request_id] = now
+        self._arrivals_total += 1
+        self._last_arrival = now
+        counts = self._frontend.counts() if self._frontend is not None else None
+        self._frontend_missing = (
+            max(0, self._frontend_on_the_way(counts)) if counts is not None else 0
+        )
 
     def _schedule_all_lanes(
         self, forced_mode: TTSchedulingMode
@@ -1649,8 +1737,7 @@ class TTLaneCoordinator(SchedulerInterface):
 
     def add_request(self, request: Request) -> None:
         now = self._now()
-        self._arrived[request.request_id] = now
-        self._arrivals_total = getattr(self, "_arrivals_total", 0) + 1
+        self._note_arrival(request.request_id, now)
         logger.debug("Arrival %s at %.3f s", request.request_id, now)
         # Bind the request before handing it to a lane scheduler. The binding is
         # coordinator-owned state; the shared vLLM Request object stays generic.

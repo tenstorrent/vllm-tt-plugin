@@ -13,13 +13,23 @@ its hands.
 ``InFlightMiddleware`` (vLLM ``--middleware
 vllm_tt_plugin.frontend_load.InFlightMiddleware``) counts, in a small
 memory-mapped file, the generation requests the API server has accepted, the
-ones it has finished, and the ones that ended without a successful response
-(refused, failed, or dropped by the client before one started).
+ones it has finished, and the ones that ended without serving a response
+(refused, failed, or dropped by the client before any of it was sent).
 ``FrontendLoadReader`` reads the three counters in the engine process. The
 scheduler compares the accepted requests that were not refused with the
 requests that reached it: the difference is still being prepared. A request
 whose response a slow client is still reading has reached the engine, so it
 does not count as on its way.
+
+A request counts as served only once part of a successful response's body has
+gone out. The status alone is not enough: vLLM sends a streaming response's 200
+headers before the request reaches the engine, so a client that drops in that
+gap, or an error the engine's intake raises (streamed as an event under the
+200), would count as served and never arrive; and a non-streaming request whose
+client drops is answered with an empty 200. Counting those as served would leave
+the scheduler waiting for requests that never come. The other way round (a
+request that reached the engine and then failed or lost its client) only makes
+the scheduler wait for one request fewer, until its count is corrected.
 
 The file's path travels in the environment (``FRONTEND_LOAD_FILE_ENV``).
 ``announce`` sets it in the API server before the engine process starts, so
@@ -51,8 +61,10 @@ GENERATE_PATHS = frozenset(
     }
 )
 # started, ended, rejected: requests accepted, requests finished, and requests
-# that ended without a successful response, since the server began.
+# that ended without serving a response, since the server began.
 _COUNTERS = struct.Struct("<QQQ")
+# How vLLM's streaming responses start when they only carry an error.
+_STREAM_ERROR = b'data: {"error"'
 
 
 def announce() -> str:
@@ -90,7 +102,8 @@ class FrontendLoadWriter:
         struct.pack_into("<Q", self._map, 0, self._started)
 
     def ended(self, served: bool = True) -> None:
-        """A request is finished; ``served``: a successful response started."""
+        """A request is finished; ``served``: it sent part of a successful
+        response."""
         if not served:
             self._rejected += 1
             struct.pack_into("<Q", self._map, 16, self._rejected)
@@ -170,16 +183,36 @@ class InFlightMiddleware:
         if not counted:
             await self.app(scope, receive, send)
             return
-        served = False
+        ok = gone = served = decided = False
+
+        async def listen():
+            nonlocal gone
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                gone = True
+            return message
 
         async def watch(message):
-            nonlocal served
+            nonlocal ok, served, decided
             if message["type"] == "http.response.start":
-                served = 200 <= message.get("status", 500) < 300
+                ok = 200 <= message.get("status", 500) < 300
+            elif (
+                message["type"] == "http.response.body"
+                and not decided
+                and message.get("body")
+            ):
+                # The first part of the body decides: nothing was served if the
+                # client was gone before it, or if it is only an error event.
+                decided = True
+                served = (
+                    ok
+                    and not gone
+                    and not message["body"].lstrip().startswith(_STREAM_ERROR)
+                )
             await send(message)
 
         self.writer.started()
         try:
-            await self.app(scope, receive, watch)
+            await self.app(scope, listen, watch)
         finally:
             self.writer.ended(served)
