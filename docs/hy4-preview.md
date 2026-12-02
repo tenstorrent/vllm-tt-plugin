@@ -228,7 +228,7 @@ for its length. Three rules decide which pass runs (`hy4/policy.py`):
 - The cap: at most `prefill_cap` (8) prefill passes in a row **while any row
   can decode**, that is while a request is bound to a decode row or prefilled
   and waiting for one. When nothing can decode there is nobody to stall and
-  no cap: a prompt of 511K tokens then runs its 125 passes back to back.
+  no cap: a prompt of 500K tokens then runs its 123 passes back to back.
 - The park rule: while an answer of at most `park_short` (256) tokens decodes
   and more than `park_rows` (5) requests are in decode, the longest answers
   beyond 5 that have had their first token get no row of the pass, for at most

@@ -162,7 +162,7 @@ class Capped(Policy):
     for one. The cap bounds how long THEY wait for their next pass: ``cap`` prefill passes, then one decode pass,
     then up to ``cap`` prefill passes again for as long as the inner policy asks for prefill. When nothing can
     decode there is nobody to stall and no cap: prefill passes then run back to back as long as the queue has work
-    (a prompt of 511K tokens is 125 passes in a row). docs/hy4-preview.md, "What to expect from the scheduler",
+    (a prompt of 500K tokens is 123 passes in a row). docs/hy4-preview.md, "What to expect from the scheduler",
     states the waits that follow."""
 
     def __init__(self, inner: Policy, cap: int = 0):
