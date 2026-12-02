@@ -26,6 +26,9 @@ from vllm.v1.core.sched.output import GrammarOutput
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
+from tests.support.lane import new_req as _new_req
+from tests.support.lane import plan as _plan
+from tests.support.lane import step_output as _step_output
 from vllm_tt_plugin import input_batch as input_batch_module
 from vllm_tt_plugin.input_batch import InputBatch, TTLaneInputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner
@@ -181,51 +184,6 @@ def test_condense_is_noop():
 # --------------------------------------------------------------------------
 # State update via apply_step_plan (moved here from the lane executor)
 # --------------------------------------------------------------------------
-
-
-def _new_req(req_id, prompt):
-    """A scheduled_new_reqs entry (the fields build_cached_request_state reads)."""
-    return SimpleNamespace(
-        req_id=req_id,
-        sampling_params=SamplingParams(temperature=0.0),
-        prompt_token_ids=list(prompt),
-        mm_features=None,
-        num_computed_tokens=len(prompt),
-        block_ids=([0],),
-        lora_request=None,
-        prompt_embeds=None,
-        prefill_token_ids=list(prompt),
-    )
-
-
-def _step_output(new_reqs=(), finished=(), plan_rows=None, preempted=None):
-    from vllm.v1.core.sched.output import SchedulerOutput
-
-    out = SchedulerOutput.make_empty()
-    out.scheduled_new_reqs = list(new_reqs)
-    out.finished_req_ids = set(finished)
-    out.preempted_req_ids = None if preempted is None else set(preempted)
-    return out
-
-
-def _plan(req_id_to_row, *, is_decode=False, capacity=4, num_lanes=1):
-    from vllm_tt_plugin.lane_scheduler import TTStepPlan
-
-    rows = tuple(sorted(req_id_to_row.values()))
-    per_lane = capacity // num_lanes
-    per_lane_counts = [0] * num_lanes
-    for row in rows:
-        per_lane_counts[row // per_lane] += 1
-    return TTStepPlan(
-        is_decode=is_decode,
-        capacity=capacity,
-        scheduled_req_ids=tuple(sorted(req_id_to_row, key=req_id_to_row.get)),
-        scheduled_rows=rows,
-        input_rows=tuple(range(capacity)) if is_decode else rows,
-        req_id_to_row=dict(req_id_to_row),
-        batch_size_per_dp=tuple(per_lane_counts),
-        prefill_empty_slots=None if is_decode else rows,
-    )
 
 
 def test_apply_step_plan_places_new_requests_and_reports_layout_change():

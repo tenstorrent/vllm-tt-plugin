@@ -7,31 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.sampling_routing import routing_runner as _runner
 from vllm_tt_plugin import config as tt_config
-from vllm_tt_plugin.input_batch import SEED_NONE_SENTINEL, SamplingInputBatch
+from vllm_tt_plugin.input_batch import SEED_NONE_SENTINEL
 from vllm_tt_plugin.model_runner import TTModelRunner
-
-
-def _runner(policy, *, cap=32):
-    sampling = SamplingInputBatch(4)
-    sampling.temperature[:] = 1.0
-    sampling.top_k[:] = 5
-    return SimpleNamespace(
-        sample_on_device_mode="all",
-        seeded_sampling_policy=policy,
-        num_devices=4,
-        tt_data_parallel_size=1,
-        model=SimpleNamespace(
-            model_capabilities={} if cap is None else {"max_device_top_k": cap}
-        ),
-        input_batch=SimpleNamespace(
-            sampling=sampling,
-            req_id_to_index={"target": 0, "companion": 3},
-            no_penalties=True,
-            no_allowed_token_ids=True,
-            max_num_logprobs=None,
-        ),
-    )
 
 
 @pytest.mark.parametrize("seed", [0, 42, -2, 2**40])

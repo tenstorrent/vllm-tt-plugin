@@ -2,10 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
 import time
-from contextlib import contextmanager
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -35,6 +32,8 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.support.platform import LOCAL_MODEL_CONFIG
+from tests.support.platform import stub_model_resolution as _stub_model_resolution
 from vllm_tt_plugin.config import (
     resolve_tt_supports_stage_outputs,
     store_tt_adaptive_block_output,
@@ -55,38 +54,6 @@ from vllm_tt_plugin.scheduler import (
 BLOCK_SIZE = 128
 CANVAS = 16
 MAX_MODEL_LEN = 256
-LOCAL_MODEL_CONFIG = Path(__file__).parent / "model_configs" / "qwen2"
-
-
-class _StubModel:
-    """No model_capabilities: the platform hook resolves
-    output_tokens_per_step=1; tests inject the block width afterwards."""
-
-
-@contextmanager
-def _stub_model_resolution():
-    """Resolve the stub instead of tt-metal's TTQwen2ForCausalLM while the
-    platform hook runs inside VllmConfig.__post_init__ (mirrors
-    test_block_request_validation._patch_model_resolution)."""
-    with (
-        # Fresh-process semantics: don't leave this file's configs as the
-        # platform's process-level admission handle across tests.
-        patch("vllm_tt_plugin.platform.TTPlatform._tt_vllm_config", None),
-        patch("vllm_tt_plugin.platform.register_tt_models"),
-        patch(
-            "vllm_tt_plugin.platform._resolve_standard_dp_visible_device_groups",
-            return_value=None,
-        ),
-        patch(
-            "vllm.model_executor.models.registry.ModelRegistry.get_supported_archs",
-            return_value=["TTQwen2ForCausalLM"],
-        ),
-        patch(
-            "vllm.model_executor.model_loader.utils.get_model_architecture",
-            return_value=(_StubModel, None),
-        ),
-    ):
-        yield
 
 
 def _scheduler(
