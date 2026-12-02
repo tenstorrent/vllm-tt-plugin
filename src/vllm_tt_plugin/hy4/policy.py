@@ -194,11 +194,24 @@ def make(name: str, k: int = 12, max_wait_s: float = 2.0, cap: int = 0) -> Polic
 JOB_PASS_TOKENS = 37  # a prefill pass in output tokens of a request's time (0.96 s over 26 ms a token)
 
 
-def pick_prefill(queue, order: str):
+def pick_prefill(queue, order: str, now=None, max_wait_s: float = 0.0):
     """The request of the prefill queue that gets the next pass. ``queue``: objects with ``passes_left`` and
-    ``admit_seq`` (``sjf``: and ``max_new``); ``fifo``: the oldest; ``srpt``: the fewest passes left (the oldest
-    among equals); ``sjf``: the least work left to its last token, prefill passes and answer together (the client's
-    E2E figure is tokens over the whole latency: a short answer gains most from an early first token)."""
+    ``admit_seq`` (``sjf``: and ``max_new``; with aging: and ``t_admit``); ``fifo``: the oldest; ``srpt``: the
+    fewest passes left (the oldest among equals); ``sjf``: the least work left to its last token, prefill passes
+    and answer together (the client's E2E figure is tokens over the whole latency: a short answer gains most from
+    an early first token).
+
+    Aging (``now`` given and ``max_wait_s`` > 0): a request that has been in the queue for ``max_wait_s`` since its
+    admission (``now - t_admit``) goes before every younger one, the oldest of them first, whatever the order.
+    Without it ``srpt`` and ``sjf`` give a long prompt no pass for as long as shorter jobs keep arriving: a policy's
+    "or after max_wait_s" clause (Guard, DecodeFirst, FewRows) only decides THAT a prefill pass runs, with the same
+    clock, and this decides that the request it ran for gets it. ``max_new`` is the limit the request is served
+    with (a request that names none: the server's default, not what the context leaves), so a missing limit does
+    not make a request the longest job."""
+    if now is not None and max_wait_s > 0:
+        aged = [q for q in queue if now - q.t_admit >= max_wait_s]
+        if aged:
+            return min(aged, key=lambda q: q.admit_seq)
     if order == "fifo":
         return min(queue, key=lambda q: q.admit_seq)
     if order == "srpt":

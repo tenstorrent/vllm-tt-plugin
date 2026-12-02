@@ -197,6 +197,24 @@ answer (and then a rule for which request waits or ends), a table write at
 every frame a row crosses, the pass queued ahead held back at a frame's end,
 and on the model's side a row's table that can be extended after admission.
 
+### The prefill queue: who gets the next pass
+
+One request is prefilled at a time, one pass of up to 4,096 tokens per turn of
+the loop. `queue` orders the requests that still need passes: `sjf` gives the
+next pass to the request with the least work left to its last token, its
+passes left and its output limit together (a pass counts as 37 output tokens).
+The limit in that sum is the one the request is served with, so a request
+without `max_tokens` counts with `default_max_new`, not with the rest of the
+context.
+
+A request that has been in the queue for `max_wait_s` (7 s) since its
+admission goes before every younger request, the oldest first, whatever the
+order. Without this, `sjf` and `srpt` give a long prompt no pass for as long as
+shorter jobs keep arriving. With it the queue is shortest-job-first for 7 s and
+first-come-first-served from then on: a long prompt that has come of age keeps
+the workbench until it is prefilled, and the short prompts that arrive
+meanwhile wait behind it.
+
 ## Limits
 
 - `--data-parallel-size 1` only; at most 8 running requests (`--max-num-seqs`).

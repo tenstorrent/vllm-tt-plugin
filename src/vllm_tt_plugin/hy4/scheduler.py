@@ -133,7 +133,8 @@ class Scheduler:
         self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s, cfg.prefill_cap)
         self.queue = cfg.queue  # the prefill queue's order (set_policy(queue=) changes it while serving)
         # The wait in force (set_policy(max_wait_s=) changes it with the policy's): a request that has waited this
-        # long for room in the store has nothing admitted past it (_admit)
+        # long for room in the store has nothing admitted past it (_admit), and one that has waited this long in the
+        # prefill queue goes before every younger one (_pick_prefill)
         self.max_wait_s = float(cfg.max_wait_s)
         assert (engine.rows, engine.chunk) == (cfg.rows, cfg.chunk), (engine.rows, engine.chunk, cfg.rows, cfg.chunk)
         # an engine on the device says how many frames its pool has and how long a conversation may be (its key
@@ -205,7 +206,7 @@ class Scheduler:
             "prefill_tokens": 0, "prefill_passes": 0, "decode_passes": 0, "rows_served": 0, "table_writes": 0,
             "swaps": 0, "forks": 0, "new": 0, "continued": 0, "after_eviction": 0, "kv_waits": 0, "rebinds": 0,
             "idle_s": 0.0, "draft_rows": 0, "drafts_accepted": 0, "layouts": 0, "stale_rows": 0,
-            "parks": 0, "park_changes": 0, "parked_s": 0.0, "kv_passed": 0,
+            "parks": 0, "park_changes": 0, "parked_s": 0.0, "kv_passed": 0, "prefill_aged": 0,
         }  # fmt: skip
         self.thread = threading.Thread(target=self._run, name="device-owner", daemon=True)
 
@@ -456,7 +457,7 @@ class Scheduler:
             rows_free=self.cfg.rows - active,
             ready=want - active,
             decode_since_prefill=self._decode_since_prefill,
-            next_prefill_passes=pol.pick_prefill(self.pfq, self.queue).passes_left if self.pfq else 0,
+            next_prefill_passes=self._pick_prefill(now).passes_left if self.pfq else 0,
             prefill_since_decode=self._prefill_since_decode,
             unbound=min(len(self.ready), self.cfg.rows - bound),
             decoding=tuple((r.max_new, r.generated) for r in self.rows if r is not None),
@@ -614,8 +615,16 @@ class Scheduler:
             f"rows decoding {sum(r is not None for r in self.rows)}\n"
         )
 
+    def _pick_prefill(self, now: float) -> Request:
+        """The request of the prefill queue that gets the next pass: the queue's order, behind the requests that
+        have waited ``max_wait_s`` since their admission (policy.pick_prefill)."""
+        return pol.pick_prefill(self.pfq, self.queue, now, self.max_wait_s)
+
     def _prefill_pass(self) -> None:
-        req = pol.pick_prefill(self.pfq, self.queue)
+        now = time.perf_counter()
+        req = self._pick_prefill(now)
+        if now - req.t_admit >= self.max_wait_s > 0 and req is not pol.pick_prefill(self.pfq, self.queue):
+            self.c["prefill_aged"] += 1  # (passes the queue's order would have given to a younger request)
         e = self.engine
         if self.bench is not req:
             other = self.bench
