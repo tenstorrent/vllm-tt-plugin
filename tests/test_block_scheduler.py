@@ -2,10 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
 import time
-from contextlib import contextmanager
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -33,10 +30,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
-from vllm.v1.sample.logits_processor import build_logitsprocs
 from vllm.v1.structured_output import StructuredOutputManager
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+from tests.support.platform import LOCAL_MODEL_CONFIG
+from tests.support.platform import stub_model_resolution as _stub_model_resolution
 from vllm_tt_plugin.config import (
     resolve_tt_supports_stage_outputs,
     store_tt_adaptive_block_output,
@@ -45,6 +42,8 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.input_batch import InputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner
+from vllm_tt_plugin.request_state import CachedRequestState
+from vllm_tt_plugin.sample.logits_processor import build_logitsprocs
 from vllm_tt_plugin.scheduler import (
     TTScheduler,
     _require_kv_for_every_sequence,
@@ -55,38 +54,6 @@ from vllm_tt_plugin.scheduler import (
 BLOCK_SIZE = 128
 CANVAS = 16
 MAX_MODEL_LEN = 256
-LOCAL_MODEL_CONFIG = Path(__file__).parent / "model_configs" / "qwen2"
-
-
-class _StubModel:
-    """No model_capabilities: the platform hook resolves
-    output_tokens_per_step=1; tests inject the block width afterwards."""
-
-
-@contextmanager
-def _stub_model_resolution():
-    """Resolve the stub instead of tt-metal's TTQwen2ForCausalLM while the
-    platform hook runs inside VllmConfig.__post_init__ (mirrors
-    test_block_request_validation._patch_model_resolution)."""
-    with (
-        # Fresh-process semantics: don't leave this file's configs as the
-        # platform's process-level admission handle across tests.
-        patch("vllm_tt_plugin.platform.TTPlatform._tt_vllm_config", None),
-        patch("vllm_tt_plugin.platform.register_tt_models"),
-        patch(
-            "vllm_tt_plugin.platform._resolve_standard_dp_visible_device_groups",
-            return_value=None,
-        ),
-        patch(
-            "vllm.model_executor.models.registry.ModelRegistry.get_supported_archs",
-            return_value=["TTQwen2ForCausalLM"],
-        ),
-        patch(
-            "vllm.model_executor.model_loader.utils.get_model_architecture",
-            return_value=(_StubModel, None),
-        ),
-    ):
-        yield
 
 
 def _scheduler(
@@ -259,7 +226,6 @@ def test_prefill_fallback_releases_finished_runner_state(async_scheduling):
     runner.input_batch = InputBatch(
         max_num_reqs=2,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=64,
         block_sizes=[BLOCK_SIZE],
     )
@@ -459,7 +425,6 @@ def test_repaired_bypassed_request_keeps_block_step_on_device_sampling(repaired)
     batch = InputBatch(
         max_num_reqs=1,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=64,
         block_sizes=[BLOCK_SIZE],
         logitsprocs=build_logitsprocs(
@@ -467,9 +432,6 @@ def test_repaired_bypassed_request_keeps_block_step_on_device_sampling(repaired)
                 speculative_config=None,
                 scheduler_config=SimpleNamespace(max_num_seqs=1),
             ),
-            torch.device("cpu"),
-            is_pin_memory=False,
-            is_pooling_model=False,
         ),
         disable_logprobs=True,
         output_tokens_per_step=CANVAS,
@@ -494,7 +456,6 @@ def test_repaired_bypassed_request_keeps_block_step_on_device_sampling(repaired)
         tt_data_parallel_size=1,
         input_batch=batch,
         seeded_sampling_policy="auto",
-        model_config=SimpleNamespace(logits_processors=[]),
         supports_device_grammar=False,
         scheduler_config=SimpleNamespace(async_scheduling=False),
         supports_topk_logprobs=False,
@@ -1130,7 +1091,14 @@ def test_ordinary_async_preemption_keeps_inflight_token_for_resume():
     assert request.num_output_placeholders == 0
 
     resumed = scheduler.schedule()
-    assert request.request_id in resumed.scheduled_cached_reqs.resumed_req_ids
+    assert _resumed_history(resumed, request) == [*request.prompt_token_ids, 7]
+
+
+def _resumed_history(output, request):
+    """The V2 scheduler output delivers a resume as a new request whose
+    ``prefill_token_ids`` holds the prompt and every delivered token."""
+    (record,) = [r for r in output.scheduled_new_reqs if r.req_id == request.request_id]
+    return list(record.prefill_token_ids)
 
 
 def test_preempted_request_waits_for_inflight_output_before_resume():
@@ -1149,7 +1117,7 @@ def test_preempted_request_waits_for_inflight_output_before_resume():
     assert request.num_output_placeholders == 0
 
     resumed = scheduler.schedule()
-    assert request.request_id in resumed.scheduled_cached_reqs.resumed_req_ids
+    assert _resumed_history(resumed, request) == [*request.prompt_token_ids, 7]
     assert request.num_output_placeholders == 1
 
     following = scheduler.update_from_output(resumed, _runner_output(resumed, [8]))

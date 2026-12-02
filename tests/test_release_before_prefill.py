@@ -72,7 +72,6 @@ def _runner(max_num_reqs: int) -> TTModelRunner:
     runner.input_batch = InputBatch(
         max_num_reqs=max_num_reqs,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=64,
         block_sizes=[BLOCK_SIZE],
     )
@@ -106,6 +105,8 @@ class _SynchronousExecutor:
         self.applied: Counter[str] = Counter()
         self._executed: tuple[str, ...] = ()
         self._intermediate: np.ndarray | None = None
+        # Every request id an earlier step scheduled.
+        self._scheduled_before: set[str] = set()
         apply = self.runner._apply_sampled_tokens_to_state
 
         def count_applied(sampled_token_ids, req_ids=None, skip_req_ids=None):
@@ -126,15 +127,21 @@ class _SynchronousExecutor:
         # What TTModelRunner.build_model_input does before it builds inputs.
         runner._update_states(scheduler_output)
         runner.async_decode.apply_completed_decode_steps_before_build(scheduler_output)
-        for req_id, computed in zip(cached.req_ids, cached.num_computed_tokens):
-            if req_id in cached.resumed_req_ids:
-                self.log.append(("resume", (req_id,)))
-                scheduled = scheduler_output.num_scheduled_tokens[req_id]
-                assert runner.requests[req_id].num_tokens == computed + scheduled, (
-                    f"the runner holds {runner.requests[req_id].num_tokens} tokens "
-                    f"of {req_id}; the scheduler resumes it with "
-                    f"{computed + scheduled}"
-                )
+        # Under vLLM's V2 model runner a resumed request arrives in
+        # scheduled_new_reqs, under an id that an earlier step scheduled.
+        for new in scheduler_output.scheduled_new_reqs:
+            req_id = new.req_id
+            if req_id not in self._scheduled_before:
+                continue
+            self.log.append(("resume", (req_id,)))
+            resumed_len = (
+                new.num_computed_tokens + scheduler_output.num_scheduled_tokens[req_id]
+            )
+            assert runner.requests[req_id].num_tokens == resumed_len, (
+                f"the runner holds {runner.requests[req_id].num_tokens} tokens "
+                f"of {req_id}; the scheduler resumes it with {resumed_len}"
+            )
+        self._scheduled_before.update(scheduler_output.num_scheduled_tokens)
         req_ids = tuple(scheduler_output.num_scheduled_tokens)
         if not req_ids:
             self.log.append(("empty", ()))

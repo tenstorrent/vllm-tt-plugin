@@ -162,6 +162,7 @@ if TYPE_CHECKING:
 
     from vllm_tt_plugin.model_input import TTDecodeReloadPlan, TTModelInput
     from vllm_tt_plugin.model_runner import TTModelRunner
+    from vllm_tt_plugin.spec_chain import ChainPlan
 
 logger = init_tt_logger(__name__)
 
@@ -194,6 +195,9 @@ class TTDecodeSubmission:
     readback_rows: tuple[int, ...] | None = None
     # A stage model's stage frames from this forward, popped right after it.
     stage_outputs: dict[str, TTStageFrame] | None = None
+    # The verify's ``VerifyOutput`` as the model returned it, which a chained
+    # verify submitted over this one hands back as ``spec_predecessor``.
+    verify_output: VerifyOutput | None = None
     # Whether a speculating model answered this ordinary decode from the host
     # rather than from its decode trace (SPEC_DECODE_CONTRACT.md section 4d):
     # host ids with nothing to read. The trace fed none of the step's tokens
@@ -302,6 +306,9 @@ class CompletedSpecDecodeStep:
     runner_output: ModelRunnerOutput | None = None
     # The published prefixes' logprobs, when the step's rows asked for them.
     logprobs: LogprobsLists | None = None
+    # The ``AsyncTTSpecDecodeOutput`` this step resolved from, whose
+    # ``chain_successor`` is the chained verify submitted over it, if any.
+    source: Any | None = None
 
 
 class DeferredDecodeOutput(AsyncModelRunnerOutput):
@@ -450,7 +457,56 @@ class AsyncTTSpecDecodeOutput(DeferredDecodeOutput):
         self._model_input = model_input
         self._completion_event = completion_event
         self._context = context
+        # The chained verify submitted over this one, whose rows this step's
+        # commit fills (``vllm_tt_plugin.spec_chain``).
+        self.chain_successor: AsyncTTSpecDecodeOutput | None = None
+        # A chained verify's rows are placeholders until its predecessor's
+        # commit fills them; its walk must not run before.
+        self.chain_filled = getattr(model_input, "spec_predecessor", None) is None
         self._init_deferred()
+
+    @property
+    def model_input(self) -> TTModelInput:
+        return self._model_input
+
+    @property
+    def verify_output(self) -> VerifyOutput | None:
+        return self._submission.verify_output
+
+    def fill_chained(self, model_input: TTModelInput) -> None:
+        """Take the rows the chained verify ran, once its predecessor committed.
+
+        The predecessor's ``VerifyOutput`` is dropped: nothing reads it after
+        the submission, and holding it would keep each read verify alive for
+        as long as the step after it.
+        """
+        self._model_input = replace(model_input, spec_predecessor=None)
+        self.chain_filled = True
+
+    @property
+    def sampling_deferred(self) -> bool:
+        """Whether this token-masked verify still waits for ``sample_deferred``."""
+        return self._submission.deferred_device_sampling
+
+    def sample_deferred(
+        self, token_mask: torch.Tensor | None, num_valid_drafts: torch.Tensor
+    ) -> None:
+        """Sample this token-masked verify under ``token_mask`` and start its read.
+
+        Called once, at ``sample_tokens`` on the engine thread, before anything
+        resolves the step (``TTAsyncDecodeController.complete_deferred_spec_sampling``).
+        ``num_valid_drafts`` replaces the submitted counts for the walk.
+        """
+        self._submission = self._controller.complete_deferred_spec_sampling(
+            self._submission,
+            self._model_input,
+            token_mask,
+            num_valid_drafts,
+            async_read=True,
+        )
+        self._model_input = replace(
+            self._model_input, num_valid_drafts=num_valid_drafts
+        )
 
     def set_grammar_bitmask(
         self, bitmask: torch.Tensor, *, num_valid_drafts: torch.Tensor
@@ -478,11 +534,23 @@ class AsyncTTSpecDecodeOutput(DeferredDecodeOutput):
         )
 
     def _get_output_impl(self) -> ModelRunnerOutput:
+        if self.sampling_deferred:
+            raise RuntimeError(
+                "a token-masked verify was read before sample_tokens sampled it; "
+                "vLLM calls sample_tokens for a step before it reads the step"
+            )
+        if not self.chain_filled:
+            raise RuntimeError(
+                "a chained verify was read before its predecessor's commit "
+                "filled its rows; the runner commits the predecessor right "
+                "after it submits the chained verify"
+            )
         completed = self._controller.complete_spec_decode_step(
             submission=self._submission,
             model_input=self._model_input,
             context=self._context,
         )
+        completed.source = self
         runner_output = self._controller.runner.build_spec_runner_output(
             self._model_input.row_req_ids, completed.prefixes, completed.logprobs
         )
@@ -518,12 +586,37 @@ class TTAsyncDecodeController:
         # count the scheduler's lookahead reservation rather than a verify.
         self._ordinary_decode_submissions = 0
         self._verify_submissions = 0
+        # Verifies submitted over an unread verify (``spec_chain``), and why
+        # each other build drained instead, by ``plan_chain`` reason.
+        self._chained_verify_submissions = 0
+        self._chain_drains: Counter[str] = Counter()
+        # Prefills submitted behind an unread verify
+        # (``spec_chain.prefill_over_pending``).
+        self._prefills_over_pending = 0
+        # Verifies by the accept mode they asked for, and the ``argmax_ids``
+        # verifies whose draws a device token mask constrained
+        # (``supports_spec_device_mask``).
+        self._verify_submissions_by_mode: Counter[str] = Counter()
+        self._token_masked_verify_submissions = 0
 
     @staticmethod
-    def _clone_page_tables(model_input: TTModelInput) -> tuple[torch.Tensor, ...]:
-        return tuple(
-            table.detach().clone() for table in model_input.block_tables_per_group
-        )
+    def _page_table_inputs(model_input: TTModelInput) -> tuple[torch.Tensor, ...]:
+        """The page-table inputs of a decode, compared across decodes.
+
+        ``mamba_state`` counts as a page-table input: in mamba_cache_mode
+        ``align`` a row's start block moves to its new block-table column on
+        the step after the one that crossed into it, while the block tables
+        stay the same.
+        """
+        tables = list(model_input.block_tables_per_group)
+        if model_input.mamba_state is not None:
+            for group in model_input.mamba_state.groups:
+                tables += [group.windows, group.start_blocks]
+        return tuple(tables)
+
+    @classmethod
+    def _clone_page_tables(cls, model_input: TTModelInput) -> tuple[torch.Tensor, ...]:
+        return tuple(t.detach().clone() for t in cls._page_table_inputs(model_input))
 
     def note_prefill_submitted(self) -> None:
         """Invalidate decode-resident token/position state after prefill."""
@@ -534,7 +627,7 @@ class TTAsyncDecodeController:
         return int(getattr(self.runner.model, "decode_input_update_contract", 0))
 
     def _page_tables_changed(self, model_input: TTModelInput) -> bool:
-        current = model_input.block_tables_per_group
+        current = self._page_table_inputs(model_input)
         previous = self._submitted_page_tables
         return (
             previous is None
@@ -701,10 +794,7 @@ class TTAsyncDecodeController:
         """
         runner = self.runner
         input_batch = runner.input_batch
-        cached_reqs = scheduler_output.scheduled_cached_reqs
-        legacy_prompt = bool(
-            scheduler_output.scheduled_new_reqs or cached_reqs.resumed_req_ids
-        )
+        legacy_prompt = bool(scheduler_output.scheduled_new_reqs)
         if legacy_prompt or runner._decode_layout_changed_since_last_decode:
             return False
         if self.decode_input_update_contract_version() >= 1:
@@ -746,8 +836,6 @@ class TTAsyncDecodeController:
         if max_num_logprobs is not None:
             return False
         if input_batch.sampling.has_active_logitsprocs():
-            return False
-        if runner.model_config.logits_processors:
             return False
         return runner.check_perform_device_sampling(
             is_decode=True,
@@ -897,6 +985,13 @@ class TTAsyncDecodeController:
             self._ordinary_decode_submissions += 1
         else:
             self._verify_submissions += 1
+            self._chained_verify_submissions += (
+                getattr(model_input, "spec_predecessor", None) is not None
+            )
+            self._verify_submissions_by_mode[model_input.spec_mode] += 1
+            self._token_masked_verify_submissions += bool(
+                getattr(model_input, "defer_device_sampling", False)
+            )
         total = self._ordinary_decode_submissions + self._verify_submissions
         if total % _SUBMISSION_LOG_INTERVAL == 0:
             logger.info(
@@ -906,6 +1001,23 @@ class TTAsyncDecodeController:
                 self._verify_submissions,
                 self._overlapped_submissions,
             )
+            if self._verify_submissions:
+                logger.info(
+                    "TT verifies by accept mode: %s; %d of them sampled under a "
+                    "device token mask",
+                    dict(sorted(self._verify_submissions_by_mode.items())),
+                    self._token_masked_verify_submissions,
+                )
+            if self._chained_verify_submissions or self._chain_drains:
+                logger.info(
+                    "TT chained verifies: %d of %d verifies; builds that "
+                    "drained instead, by reason: %s; prefills behind an "
+                    "unread verify: %d",
+                    self._chained_verify_submissions,
+                    self._verify_submissions,
+                    dict(sorted(self._chain_drains.items())),
+                    self._prefills_over_pending,
+                )
 
     def _log_overlap_counters(self, *, force: bool = False) -> None:
         """Report the overlap counters, rarely enough to be readable.
@@ -1300,6 +1412,7 @@ class TTAsyncDecodeController:
                 completed.counts,
                 completed.spec_hidden,
                 skip_req_ids=skipped_state,
+                chain_successor=getattr(completed.source, "chain_successor", None),
             )
             return
         self.runner._apply_sampled_tokens_to_state(
@@ -1328,7 +1441,11 @@ class TTAsyncDecodeController:
     ) -> DeferredDecodeOutput:
         context = self.capture_submitted_step_context()
         if model_input.spec_mode is not None:
-            return self._submit_async_spec_step(model_input, context)
+            return self._submit_async_spec_step(
+                model_input,
+                context,
+                chained=getattr(model_input, "spec_predecessor", None) is not None,
+            )
         event = threading.Event()
         submission = self.submit_decode(
             model_input,
@@ -1360,7 +1477,11 @@ class TTAsyncDecodeController:
         return step
 
     def _submit_async_spec_step(
-        self, model_input: TTModelInput, context: SubmittedStepContext
+        self,
+        model_input: TTModelInput,
+        context: SubmittedStepContext,
+        *,
+        chained: bool = False,
     ) -> AsyncTTSpecDecodeOutput:
         """Submit a verify whose readback and accept walk are deferred.
 
@@ -1374,12 +1495,19 @@ class TTAsyncDecodeController:
         on a launch that samples on device a verify reaches
         ``can_use_steady_decode_fast_path`` with every condition met and comes
         back eligible.
+
+        A ``chained`` verify (``spec_chain``) is the one built to be
+        submitted over an outstanding step: the unread verify it continues.
+
+        A token-masked verify (``defer_device_sampling``) submits its forward
+        only; ``AsyncTTSpecDecodeOutput.sample_deferred`` samples it and starts
+        its read at ``sample_tokens``, before anything can resolve it.
         """
         event = threading.Event()
         submission = self.submit_decode(
             model_input,
             read_from_device=False,
-            async_read=True,
+            async_read=not model_input.defer_device_sampling,
         )
         if submission.tt_out is None:
             event.set()
@@ -1390,8 +1518,35 @@ class TTAsyncDecodeController:
             completion_event=event,
             context=context,
         )
-        self.register_pending_async_step(step, steady=False, overlap_ok=False)
+        self.register_pending_async_step(step, steady=chained, overlap_ok=False)
         return step
+
+    def complete_chain(
+        self,
+        chain: ChainPlan,
+        successor: AsyncTTSpecDecodeOutput,
+        scheduler_output: SchedulerOutput,
+    ) -> None:
+        """Read, walk and commit the verify a chained verify continues.
+
+        Runs right after the chained submission, on the engine thread, so the
+        device runs the chained verify while the host reads its predecessor.
+        The predecessor's commit proposes for it, and the drafts it returns
+        are the ones the chained verify ran: ``commit_spec_acceptance`` fills
+        them into the successor instead of publishing them. The lifecycle sets
+        are the ones the build would have applied the predecessor with.
+        """
+        predecessor = chain.predecessor
+        predecessor.chain_successor = successor
+        predecessor.ensure_finalized()
+        self.apply_ready_completed_decode_steps(
+            suppress_output_req_ids=self.suppressed_output_req_ids(scheduler_output)
+        )
+        if not successor.chain_filled:
+            raise RuntimeError(
+                "the predecessor of a chained verify was committed without "
+                "filling the chained verify's rows"
+            )
 
     def submit_async_lane_decode(
         self,
@@ -1499,6 +1654,8 @@ class TTAsyncDecodeController:
         # kwarg.
         if model_input.block_tables_per_layer is not None:
             kwargs["page_tables_per_layer"] = model_input.block_tables_per_layer
+        if model_input.mamba_state is not None:
+            kwargs["mamba_state"] = model_input.mamba_state
         device_sampling_params = None
         # Speculative side tensors, sent only on a speculating decode step so a
         # model that never speculates keeps its present call shape. A verify
@@ -1512,6 +1669,9 @@ class TTAsyncDecodeController:
             kwargs["spec_mode"] = model_input.spec_mode
         if model_input.accepted_counts is not None:
             kwargs["accepted_counts"] = model_input.accepted_counts
+        spec_predecessor = getattr(model_input, "spec_predecessor", None)
+        if spec_predecessor is not None:
+            kwargs["spec_predecessor"] = spec_predecessor
         if perform_device_sampling:
             sampling_param_dict = {
                 field.name: (
@@ -1593,8 +1753,14 @@ class TTAsyncDecodeController:
             read_from_device=read_from_device,
         )
         spec_hidden = None
+        verify_output = None
         requested_spec_mode = kwargs.get("spec_mode")
-        if requested_spec_mode is not None:
+        if requested_spec_mode is not None and deferred_device_sampling:
+            # A token-masked verify returns the model's opaque payload, which
+            # ``complete_deferred_spec_sampling`` hands back at sample time for
+            # the VerifyOutput.
+            pass
+        elif requested_spec_mode is not None:
             # A verify returns its mode's tensor inside a VerifyOutput, which
             # the read path below and every consumer above expect as a plain
             # host tensor. Unwrapped here, at the one boundary the model
@@ -1605,6 +1771,7 @@ class TTAsyncDecodeController:
             )
             # Safe after the unwrap, which refuses anything but a VerifyOutput.
             spec_hidden = verify.hidden
+            verify_output = verify
         elif isinstance(tt_out, VerifyOutput):
             raise TypeError(
                 f"TT model {type(runner.model).__name__} returned a "
@@ -1697,6 +1864,7 @@ class TTAsyncDecodeController:
             readback_rows=readback_rows,
             stage_outputs=stage_outputs,
             host_answered=host_answered,
+            verify_output=verify_output,
         )
 
     def fail_deferred_device_sampling(self) -> None:
@@ -1704,6 +1872,73 @@ class TTAsyncDecodeController:
         self._decode_chain_valid = False
         self._submitted_page_tables = None
         self.runner._poison_device_grammar()
+
+    def complete_deferred_spec_sampling(
+        self,
+        submission: TTDecodeSubmission,
+        model_input: TTModelInput,
+        token_mask: torch.Tensor | None,
+        num_valid_drafts: torch.Tensor,
+        *,
+        async_read: bool,
+    ) -> TTDecodeSubmission:
+        """Sample a token-masked verify and, with ``async_read``, start its read.
+
+        Calls the model's ``sample_deferred_decode`` with the submission's
+        payload and device sampling parameters, the step's ``token_mask``
+        (``[rows, 1+K, W]`` int32, or ``None`` when no row is constrained) and
+        ``num_valid_drafts`` (``[rows]``, at most the submitted counts). Returns
+        the submission with the verify's unwrapped ids handle, its
+        ``VerifyOutput`` and hidden handle, and no sampling left. Any failure
+        is terminal: the forward ran and the model's sampler state may be
+        partly advanced, so the runner is poisoned
+        (``fail_deferred_device_sampling``) and the exception propagates.
+        """
+        model = self.runner.model
+        if not submission.deferred_device_sampling or model_input.spec_mode is None:
+            raise ValueError(
+                "complete_deferred_spec_sampling takes a verify submitted with "
+                f"deferred sampling; deferred={submission.deferred_device_sampling}, "
+                f"spec_mode={model_input.spec_mode!r}"
+            )
+        sample = getattr(model, "sample_deferred_decode", None)
+        try:
+            if not callable(sample):
+                raise AttributeError(
+                    f"TT model {type(model).__name__} declares "
+                    "supports_spec_device_mask but has no sample_deferred_decode()"
+                )
+            verify = sample(
+                submission.tt_out,
+                sampling_params=submission.device_sampling_params,
+                grammar_bitmask=token_mask,
+                num_valid_drafts=num_valid_drafts,
+            )
+            tt_out = _verify_output_tensor(
+                verify, type(model).__name__, model_input.spec_mode
+            )
+            read_events = None
+            if async_read:
+                if hasattr(model, "read_decode_output"):
+                    tt_out, read_events = model.read_decode_output(
+                        tt_out, async_read=True
+                    )
+                elif not _is_host_decode_output(tt_out):
+                    raise AttributeError(
+                        "TT model must implement read_decode_output() "
+                        "unless sample_deferred_decode() returns host tensors"
+                    )
+        except Exception:
+            self.fail_deferred_device_sampling()
+            raise
+        return replace(
+            submission,
+            tt_out=tt_out,
+            read_events=read_events,
+            deferred_device_sampling=False,
+            verify_output=verify,
+            spec_hidden=verify.hidden,
+        )
 
     def complete_deferred_device_sampling(
         self,
