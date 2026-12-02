@@ -218,7 +218,12 @@ to `None` and pads decode sampling rows with neutral defaults.
 force device sampling. `TTModelRunner.check_perform_device_sampling` selects
 one sampling path for the submitted batch. Ordinary adapters must return
 logits when the plugin selects host sampling, including for unsupported
-device controls. The [capability reference](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)
+device controls. An adapter that has no logits declares `greedy_tokens_only`
+and returns one-hot logits of its greedy token on such a step: the request
+parameters that need real logits are then refused at admission, and a
+temperature is answered with the greedy token
+([requests of a model without logits](MODEL_CAPABILITIES.md#requests-of-a-model-without-logits)).
+The [capability reference](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)
 lists admission and fallback rules. Block-output requests have separate
 restrictions because host sampling cannot construct a multi-token block.
 

@@ -89,6 +89,7 @@ Sources: [platform.py](../src/vllm_tt_plugin/platform.py),
 | `supports_sample_on_device` | `False` | Permits the requested `sample_on_device_mode`. The platform rejects any non-`None` sampling mode when this declaration is false. Runtime sampling requirements can still select host sampling. |
 | `max_device_top_k` | `None` | Bounds stochastic device sampling. `TTModelRunner.check_perform_device_sampling` selects host sampling when any selected sampling row has nonzero temperature and `top_k < 1` or `top_k > max_device_top_k`. Greedy rows do not trigger this restriction. The platform rejects any non-`None` value on a block-output model. The plugin does not otherwise validate the numeric type or range of `max_device_top_k`; model authors must supply the actual supported bound. |
 | `supports_device_penalties` | `True` | Permits device sampling with active penalties. When this declaration is false and `InputBatch.no_penalties` is false, `TTModelRunner.check_perform_device_sampling` selects host sampling. The default preserves the existing behavior of model implementations that predate this declaration. |
+| `greedy_tokens_only` | `False` | Declares that the model has its own greedy token of a step and no logits. On a step the plugin samples on the host it returns one-hot logits of that token, so nothing on the host can report the model's distribution or change its choice. `TTPlatform.validate_request` refuses, with a 400 that names them, the request parameters that would need it: `logprobs` (including `logprobs=0` and a chat request's `top_logprobs`), `logprob_token_ids`, structured output, `logit_bias`, `bad_words`, `allowed_token_ids`, a non-zero `min_tokens`, `presence_penalty`, `frequency_penalty`, `repetition_penalty` and `n` other than 1. `temperature`, `top_p`, `top_k`, `min_p` and `seed` are accepted and not applied: the request is answered with the model's greedy tokens. The platform rejects a non-boolean value, and rejects a declaring model with `--logits-processors` or with the Rust frontend, which bypasses request validation. See [requests of a model without logits](#requests-of-a-model-without-logits). |
 | `supports_device_grammar` | `False` | Declares that decode sampling accepts vLLM's packed grammar bitmask after forward. The platform rejects a non-boolean value, a `True` value without `supports_sample_on_device`, and a `True` value on a block-output model. `TTModelRunner` keeps host grammar sampling without a `sample_on_device_mode`, when tracing without model warmup, or when the loaded model has no compatible sampler. Structured prefill remains host-sampled. The [device grammar contract](DEVICE_GRAMMAR_CONTRACT.md) lists what the model must implement. |
 | `supports_async_decode` | `False` | Declares split decode submission/readback and the resident-input behavior specified by `DECODE_RELOAD_CONTRACT.md`. The platform warns and disables requested async scheduling when this declaration is false. `TTAsyncDecodeController.plan_decode_reload` also reads this declaration when deciding whether ordinary device-sampled traced decode may reuse resident inputs. |
 | `spec_ids_are_sampled` | `False` | Declares that an `argmax_ids` verify of a device-sampled step returns the device sampler's draws (one per candidate column for a drafted row, the plain decode's draw for an undrafted one), so `TTModelRunner._request_is_argmax_certifiable` certifies sampled requests on such steps and the proposer offers them drafts (a penalised request stays uncertifiable: the draws carry no penalty history). On a model that also serves `logits`, the device draws take precedence over the host `logits` walk on a device-sampled step. Validated at config time as a boolean; `True` requires `supports_sample_on_device`. See [SPEC_DECODE_CONTRACT.md](SPEC_DECODE_CONTRACT.md) sections 1 and 4d. |
@@ -133,6 +134,50 @@ Sources: [platform.py](../src/vllm_tt_plugin/platform.py),
 [model_runner.py](../src/vllm_tt_plugin/model_runner.py),
 [async_decode.py](../src/vllm_tt_plugin/async_decode.py), and
 [DECODE_RELOAD_CONTRACT.md](DECODE_RELOAD_CONTRACT.md).
+
+### Requests of a model without logits
+
+A model that declares `greedy_tokens_only` computes its choice on the device
+and has nothing else to hand the host. The plugin still samples some steps on
+the host: a prefill step that carries an intermediate chunk, and any step with
+a request `TTModelRunner.check_perform_device_sampling` keeps off the device
+sampler, which for a model that also declares `max_device_top_k=1` is every
+request with a non-zero temperature and a `top_k` other than 1. On those steps
+the model returns logits that are a one-hot of its greedy token. What the host
+would do with them, in the order of vLLM's sampler
+(`vllm/v1/sample/sampler.py`), which the plugin's host sampler runs:
+
+| Request parameter | On one-hot logits | At admission |
+|---|---|---|
+| `logprobs`, `top_logprobs`, `logprob_token_ids` | Reports 0 for the token and one floor value for every other token: numbers that read as log probabilities and are not the model's. | Refused |
+| structured output, `allowed_token_ids`, `bad_words`, `min_tokens`, `logit_bias` | Applied to the logits before the greedy choice. A mask that excludes the model's token leaves a tie between all the others, and a bias cannot move the choice. | Refused |
+| `presence_penalty`, `frequency_penalty`, `repetition_penalty` | Applied before the greedy choice too: a penalty changes the token of a greedy request, and cannot change a one-hot. | Refused |
+| `n` other than 1 | Every copy is the same greedy answer. | Refused |
+| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Shape the random draw. The greedy token is never excluded and holds all the probability, so the draw returns it. | Accepted; the answer is the model's greedy tokens |
+
+The refusal is a `VLLMValidationError` (HTTP 400) for that request alone; it
+names every refused parameter the request carries, and the server keeps
+serving. The defaults a launch gives its requests count as the request's own:
+a `generation_config.json` that sets a penalty has to be overridden with
+`--override-generation-config`. A request with a temperature is not told that
+it was answered greedily, so the model's guide has to say it. A
+model-scheduled launch answers a temperature the same way
+([model-scheduled serving](MODEL_EXECUTION.md#model-scheduled-serving)). It
+refuses `logprobs`, structured output, `logit_bias`, `bad_words`,
+`allowed_token_ids` and `n` other than 1 on its own; it is handed each
+request's `SamplingParams`, so the penalties and `min_tokens` are that model's
+to honour or to document, and its refusal does not list them.
+
+A speculating launch of a model that serves no `logits` accept mode already
+refuses `logprobs`, structured output, `allowed_token_ids`, `bad_words`,
+`min_tokens` and `logit_bias`; `greedy_tokens_only` gives the same answer on a
+launch without speculation and adds the penalties and `n`.
+
+Sources: `_reject_unsupported_greedy_only_request` in
+[platform.py](../src/vllm_tt_plugin/platform.py),
+`build_merged_sampling_metadata` in
+[input_batch.py](../src/vllm_tt_plugin/input_batch.py), and
+[host_sampler.py](../src/vllm_tt_plugin/host_sampler.py).
 
 ## Device setup capability
 

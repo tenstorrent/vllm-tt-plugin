@@ -84,6 +84,7 @@ _SUPPORTS_STAGE_INPUTS_KEY = "_tt_supports_stage_inputs"
 _SUPPORTS_STAGE_OUTPUTS_KEY = "_tt_supports_stage_outputs"
 _SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY = "_tt_supports_prefill_next_token_ids"
 _DECODE_OUTPUT_BUDGETS_KEY = "_tt_decode_output_budgets"
+_GREEDY_TOKENS_ONLY_KEY = "_tt_greedy_tokens_only"
 _SCHEDULES_DEVICE_STEPS_KEY = "_tt_schedules_device_steps"
 
 
@@ -432,6 +433,44 @@ def validate_and_store_tt_decode_output_budgets(
         additional = {}
         vllm_config.additional_config = additional
     additional[_DECODE_OUTPUT_BUDGETS_KEY] = declared
+
+
+def get_tt_greedy_tokens_only(vllm_config: "VllmConfig") -> bool:
+    """Return whether the launch's model has its greedy tokens and no logits."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_GREEDY_TOKENS_ONLY_KEY, False))
+
+
+def validate_and_store_tt_greedy_tokens_only(
+    vllm_config: "VllmConfig",
+    model_capabilities: dict | None,
+    model_class: type,
+) -> bool:
+    """Validate ``greedy_tokens_only`` and store it on the vLLM config.
+
+    Returns
+    -------
+    bool
+        The declaration, for the launch checks ``TTPlatform`` hangs on it.
+
+    Raises
+    ------
+    ValueError
+        If the declaration is not a boolean.
+    """
+    declared = (model_capabilities or {}).get("greedy_tokens_only", False)
+    if not isinstance(declared, bool):
+        raise ValueError(
+            f"Model {model_class.__module__}.{model_class.__name__} must declare "
+            "model_capabilities['greedy_tokens_only'] as a boolean, got "
+            f"{declared!r}"
+        )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_GREEDY_TOKENS_ONLY_KEY] = declared
+    return declared
 
 
 def get_tt_schedules_device_steps(vllm_config: "VllmConfig") -> bool:

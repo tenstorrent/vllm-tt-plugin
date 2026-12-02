@@ -25,7 +25,8 @@ The adapter declares `supports_chunked_prefill`, `supports_prefix_caching`,
 `prefill_next_token_ids`, `supports_sample_on_device` with `max_device_top_k=1`
 (the device's choice is argmax), `supports_spec_decode` with `device_propose`,
 `decode_output_budgets`, and no `supports_async_decode`: scheduling is
-synchronous.
+synchronous. Built without `"keep_logits": true` it also declares
+`greedy_tokens_only`: the model then has its argmax and no logits.
 
 The block pool is sized before the model exists, so the pool's frame count is a
 launch setting: `HY4_VLLM_POOL_FRAMES`. `get_max_tokens_all_users` returns
@@ -56,9 +57,18 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
 ```
 
 - The checkpoint's `generation_config.json` samples at temperature 0.9. The
-  device returns argmax ids; a request that is not greedy is host-sampled from the
-  pass's logits when the model is built with `"keep_logits": true` (one logits
-  read per step), and answered greedily otherwise.
+  device returns argmax ids. Built with `"keep_logits": true`, the model serves
+  a request that is not greedy, or that asks for logprobs, penalties or a token
+  filter, from the pass's logits on the host (one logits read per step). Built
+  without it (the default), every request is answered with the model's greedy
+  tokens: a `temperature`, `top_p`, `top_k`, `min_p` or `seed` is accepted and
+  not applied, and a request with `logprobs` / `top_logprobs`,
+  `logprob_token_ids`, structured output, `logit_bias`, `bad_words`,
+  `allowed_token_ids`, `min_tokens`, a penalty or `n > 1` gets a 400 that names
+  the parameter (`greedy_tokens_only`,
+  [MODEL_CAPABILITIES.md](MODEL_CAPABILITIES.md#requests-of-a-model-without-logits)).
+  A step that carries a request with a temperature is sampled on the host from
+  one-hot logits and verifies no drafts.
 - The template's reasoning switch is `chat_template_kwargs: {"reasoning_effort":
   "no_think"}`; vLLM's own `reasoning_effort` field does not accept that value.
 - Verify blocks: build the model with `"draft_steps": 0` (blocks of 2) to `2`

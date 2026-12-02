@@ -21,6 +21,7 @@ from vllm_tt_plugin.config import (
     get_tt_config,
     get_tt_data_parallel_size,
     get_tt_decode_interleave_config,
+    get_tt_greedy_tokens_only,
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
     get_tt_schedules_device_steps,
@@ -42,6 +43,7 @@ from vllm_tt_plugin.config import (
     tt_requests_cannot_resume,
     uses_tt_lane_coordinator,
     validate_and_store_tt_decode_output_budgets,
+    validate_and_store_tt_greedy_tokens_only,
     validate_and_store_tt_supports_prefill_next_token_ids,
     validate_and_store_tt_supports_stage_inputs,
     validate_tt_kv_transfer_config,
@@ -2375,6 +2377,25 @@ class TTPlatform(Platform):
         validate_and_store_tt_decode_output_budgets(
             vllm_config, model_capabilities, model_class
         )
+        if validate_and_store_tt_greedy_tokens_only(
+            vllm_config, model_capabilities, model_class
+        ):
+            # What validate_request refuses per request has two ways around
+            # it; both are closed at launch, as for a speculating launch.
+            what = (
+                f"Model {model_class.__module__}.{model_class.__name__} "
+                "declares model_capabilities['greedy_tokens_only']"
+            )
+            if getattr(model_config, "logits_processors", None):
+                raise ValueError(
+                    f"{what}: it returns no logits for --logits-processors to work on"
+                )
+            if bool(int(os.environ.get("VLLM_USE_RUST_FRONTEND", "0"))):
+                raise ValueError(
+                    f"{what} and requires the Python frontend: the Rust "
+                    "frontend bypasses the TT request validation; unset "
+                    "VLLM_USE_RUST_FRONTEND"
+                )
         if is_diffusion_gemma and not is_block_output_model:
             raise ValueError(
                 "DiffusionGemma must declare output_tokens_per_step > 1 "
@@ -2952,6 +2973,71 @@ class TTPlatform(Platform):
             )
 
     @classmethod
+    def _reject_unsupported_greedy_only_request(cls, params) -> None:
+        """Refuse what a model without logits cannot serve.
+
+        A model declaring ``greedy_tokens_only`` answers a step the plugin
+        samples on the host with one-hot logits of its own greedy token. Two
+        kinds of request need more than that token and are refused:
+
+        - what reports the distribution: ``logprobs`` (``logprobs=0`` and a
+          chat request's ``top_logprobs`` included) and ``logprob_token_ids``;
+        - what the host sampler applies to the logits before the greedy
+          choice, so that it can change the token of a greedy request too:
+          structured output (the grammar mask), ``allowed_token_ids``,
+          ``bad_words``, ``min_tokens``, ``logit_bias`` and the three
+          penalties.
+
+        ``n`` above 1 is refused as well: every copy would be the same greedy
+        answer. ``temperature``, ``top_p``, ``top_k``, ``min_p`` and ``seed``
+        are not refused. They shape the random draw around the greedy token
+        and never exclude it, so the request is answered with the model's
+        greedy tokens (docs/MODEL_CAPABILITIES.md).
+
+        Raises
+        ------
+        VLLMValidationError
+            Naming every refused parameter of the request (HTTP 400).
+        """
+        from vllm.exceptions import VLLMValidationError
+
+        vllm_config = _tt_request_vllm_config.get()
+        if vllm_config is None:
+            vllm_config = cls._resolve_tt_admission_handle()
+        if vllm_config is None or not get_tt_greedy_tokens_only(vllm_config):
+            return
+        unsupported = []
+        if params.logprobs is not None:
+            unsupported.append(f"logprobs={params.logprobs!r}")
+        if getattr(params, "logprob_token_ids", None) is not None:
+            unsupported.append("logprob_token_ids")
+        if getattr(params, "structured_outputs", None) is not None:
+            unsupported.append("structured_outputs")
+        if params.logit_bias:
+            unsupported.append("logit_bias")
+        if params.bad_words:
+            unsupported.append("bad_words")
+        if params.allowed_token_ids:
+            unsupported.append("allowed_token_ids")
+        if params.min_tokens:
+            unsupported.append(f"min_tokens={params.min_tokens!r}")
+        for name, neutral in (
+            ("presence_penalty", 0.0),
+            ("frequency_penalty", 0.0),
+            ("repetition_penalty", 1.0),
+        ):
+            if getattr(params, name) != neutral:
+                unsupported.append(f"{name}={getattr(params, name)!r}")
+        if params.n != 1:
+            unsupported.append(f"n={params.n!r}")
+        if unsupported:
+            raise VLLMValidationError(
+                f"Not supported on {cls.device_name} by a model that returns "
+                "its greedy tokens and no logits: "
+                f"{', '.join(unsupported)}"
+            )
+
+    @classmethod
     def _reject_unsupported_speculative_request(cls, params) -> None:
         """Refuse a request this launch cannot serve faithfully at all.
 
@@ -3084,6 +3170,7 @@ class TTPlatform(Platform):
         if isinstance(params, SamplingParams):
             cls._reject_unsupported_speculative_request(params)
             cls._reject_unsupported_model_scheduled_request(params)
+            cls._reject_unsupported_greedy_only_request(params)
 
         block_contract = cls._get_block_output_contract()
         if not isinstance(params, SamplingParams) or block_contract is None:
