@@ -162,7 +162,7 @@ class BlockSim(PolicySim):
         for q in self.pfq:
             q.passes_left = 1 if getattr(q, "pf_short", False) else -(-q.pf_left // cfg.chunk)
             q.max_new = q.req.osl
-        run = pol.pick_prefill(self.pfq, cfg.queue)
+        run = self._pick_prefill()
         if not getattr(run, "pf_short", False):
             return super()._chunk_pass()
         # one short pass: the cached prefix copied in, the delta's frames copied out

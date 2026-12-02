@@ -1,15 +1,27 @@
 # Hy4-preview on a Blackhole Galaxy
 
-`tencent/Hy4-preview` (architecture `HYV4ForCausalLM`) is served by the tt-metal adapter
-`models.experimental.hy4_preview.fused.serve.generator_vllm_engine:HYV4EngineForCausalLM`
-on the 32 chips of one Blackhole Galaxy: a prefill stack that writes up to 4,096
-prompt tokens of one request per pass, a pool of KV frames of 8,192 positions, and
-a fused decode step of 8 rows that reads and appends pool frames through per-row
-frame tables. The adapter runs without prefill-decode disaggregation: both paths
-are resident on the one mesh, and a step is either prefill or decode.
+`tencent/Hy4-preview` (architecture `HYV4ForCausalLM`) is served by tt-metal's
+`models.experimental.hy4_preview` on the 32 chips of one Blackhole Galaxy: a
+prefill stack that writes up to 4,096 prompt tokens of one request per pass, a
+pool of KV frames of 8,192 positions, and a fused decode step of 8 rows that
+reads and appends pool frames through per-row frame tables. It runs without
+prefill-decode disaggregation: both paths are resident on the one mesh, and a
+step is either prefill or decode.
 
 vLLM 0.33 carries the checkpoint's `hy_v4` config, its reasoning parser and its
-tool-call parser; the plugin registers the adapter under `TTHYV4ForCausalLM`.
+tool-call parser. Two tt-metal classes serve the model, and the plugin registers
+the first under `TTHYV4ForCausalLM`:
+
+| Class (`models.experimental.hy4_preview.fused.serve.`) | Who schedules the device | Selected by |
+|---|---|---|
+| `generator_vllm_board:HYV4BoardEngine` | the plugin's serving loop ([below](#the-serving-loop-as-the-scheduler)): the form the published figures were measured in | default: a launch that sets no `TT_MODEL_CLASS_OVERRIDES` |
+| `generator_vllm_engine:HYV4EngineForCausalLM` | vLLM's scheduler, with vLLM's KV blocks as the pool frames (the next two sections and [Limits](#limits)) | `TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm_engine:HYV4EngineForCausalLM"` |
+
+The two take different launch arguments; each section below gives its own. The
+first launch below is the older adapter's and needs its override in the
+environment. tt-metal's `fused/serve/serve_vllm.sh` sets an override for every
+value of its `HY4_VLLM_CLASS` (`sched`: the board engine; `engine`, that
+script's own default: the older adapter).
 
 ## What the adapter takes from vLLM
 
@@ -125,9 +137,10 @@ here: the standalone server
 the simulators and `vllm serve` run the same `Scheduler` and the same `policy`
 functions, and tt-metal's old module names re-export them.
 
-Select it with `TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm_board:HYV4BoardEngine"`
-(tt-metal's `serve_vllm.sh` with `HY4_VLLM_CLASS=sched`) and launch without
-the KV, prefix-cache, chunking, sampling and speculative settings:
+It is the class the plugin registers for `TTHYV4ForCausalLM`, so a launch needs
+no `TT_MODEL_CLASS_OVERRIDES` for it (tt-metal's `serve_vllm.sh` with
+`HY4_VLLM_CLASS=sched` sets the same class explicitly). Launch without the KV,
+prefix-cache, chunking, sampling and speculative settings:
 
 ```bash
 export HY4_VLLM_MODEL_ARGS='{"layers": 78, "check_every": 512, "draft_steps": 2, "shard_tables": true,
@@ -166,6 +179,201 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
   `prompt_tokens_details.cached_tokens` is what the loop's store reused.
 - The limits below do not apply to this adapter, except the length of a
   conversation and `--data-parallel-size 1`.
+
+## What to expect from the scheduler
+
+What the serving loop does to a request's waits, as bounds read off
+`hy4/scheduler.py` and `hy4/policy.py`. The settings are the serving form's
+(`HY4_VLLM_SERVE` above); every name in `code` is a `ServeConfig` field that
+`HY4_VLLM_SERVE` sets.
+
+### Room in the store, and a request without `max_tokens`
+
+A request is admitted when the store has frames for its prompt and its output
+limit together, `ceil((prompt + limit) / 8192)` frames, and it holds them until
+it ends. The frames are not grown while it decodes.
+
+- **A request that names no limit.** vLLM gives a chat completion without
+  `max_tokens` what the context leaves, `--max-model-len` minus the prompt
+  (a `/v1/completions` request without it gets vLLM's own default of 16
+  tokens). That would reserve a whole conversation
+  (128 frames of the pool's 314 at 1,048,576 positions) whatever the prompt.
+  The loop serves such a request with `default_max_new` output tokens instead:
+  65,536, which is 8 frames. The client sees the answer end with
+  `finish_reason: "length"` after 65,536 completion tokens, unless the model's
+  end token or a stop condition ends it earlier. A request that wants more names
+  its `max_tokens` (or `max_completion_tokens`); a named limit below what the
+  context leaves is served as it is. A named limit at or above what the context
+  leaves reaches the loop as the same number as no limit (vLLM cuts it to that)
+  and gets the default too. `"default_max_new": 0` turns the default off. The
+  standalone server has its own default for a request without `max_tokens`,
+  1,024 tokens, and does not read this field.
+- **A request that does not fit now** waits, and the requests behind it are
+  tried: one that fits is admitted past it. Idle stored conversations are
+  evicted for a request, least recently used first; conversations of requests
+  in flight are not. Once a waiting request has waited `max_wait_s` (7 s),
+  nothing is admitted past it, so the frames that requests in flight give back
+  go to it. Its wait is then bounded by the requests that were in flight when
+  it came of age: it is admitted when enough of them have ended.
+- **A request that can never fit**, more frames than the pool has or more than
+  the 128 of one conversation, is refused with an error when it arrives.
+- `--override-generation-config '{"max_new_tokens": N}'` is not the way to set
+  the default: vLLM 0.33 applies that number as a ceiling to every request,
+  also to one that names a larger `max_tokens`.
+
+Reserving a small number of frames and growing a conversation while it decodes
+is not built. It needs a frame allocation that can fail in the middle of an
+answer (and then a rule for which request waits or ends), a table write at
+every frame a row crosses, the pass queued ahead held back at a frame's end,
+and on the model's side a row's table that can be extended after admission.
+
+### The prefill queue: who gets the next pass
+
+One request is prefilled at a time, one pass of up to 4,096 tokens per turn of
+the loop. `queue` orders the requests that still need passes: `sjf` gives the
+next pass to the request with the least work left to its last token, its
+passes left and its output limit together (a pass counts as 37 output tokens).
+The limit in that sum is the one the request is served with, so a request
+without `max_tokens` counts with `default_max_new`, not with the rest of the
+context.
+
+A request that has been in the queue for `max_wait_s` (7 s) since its
+admission goes before every younger request, the oldest first, whatever the
+order. Without this, `sjf` and `srpt` give a long prompt no pass for as long as
+shorter jobs keep arriving. With it the queue is shortest-job-first for 7 s and
+first-come-first-served from then on: a long prompt that has come of age keeps
+the workbench until it is prefilled, and the short prompts that arrive
+meanwhile wait behind it.
+
+### Prefill against decode: the worst cases
+
+Every pass uses the whole device, so a prefill pass stalls every decoding row
+for its length. Three rules decide which pass runs (`hy4/policy.py`):
+
+- `guard`: a prefill pass runs whenever a request waits for one, unless an
+  answer with an output limit of at most `policy_k` (256) tokens is decoding;
+  it runs anyway once the oldest waiting request has waited `max_wait_s` (7 s).
+- The cap: at most `prefill_cap` (8) prefill passes in a row **while any row
+  can decode**, that is while a request is bound to a decode row or prefilled
+  and waiting for one. When nothing can decode there is nobody to stall and
+  no cap: a prompt of 500K tokens then runs its 123 passes back to back.
+- The park rule: while an answer of at most `park_short` (256) tokens decodes
+  and more than `park_rows` (5) requests are in decode, the longest answers
+  beyond 5 that have had their first token get no row of the pass, for at most
+  `park_max_s` (2 s) at a time.
+
+The bounds below follow from those rules. `P` is the time of one prefill pass
+with its store copies, `D` the time of one decode pass; the last column is for
+`P` = 0.9 s (a full pass of 4,096 tokens at 78 layers) and `D` = 0.03 s.
+
+| What waits | Bound | Serving form |
+|---|---|---|
+| A decoding row, for its next pass, while requests are prefilled | `prefill_cap * P` | 7.2 s |
+| ... and again after ONE decode pass, for as long as the guard lets prefill run (no short answer decodes, or a waiting request is 7 s old) and the queue has work: one decode pass per `prefill_cap * P + D` | rate, not a single gap | 1 pass per 7.2 s |
+| The oldest request of the prefill queue, for its first pass, while a short answer decodes | `max_wait_s + max(P, D) + D` | 7.9 s |
+| Any request of the prefill queue, for its first pass | the line above, plus the passes still owed to the requests admitted before it: `passes * (P + D / prefill_cap)` | |
+| A parked answer, between two tokens | `park_max_s + 2 * D`; with prefill passes before the decode pass that brings it back, up to `park_max_s + prefill_cap * P + 2 * D` | 2.1 s; 9.3 s |
+| A parked answer, between two such stretches | it keeps a row for at least `park_max_s` | 2 s |
+
+- The stall at the cap is not a one-off. A fresh prompt of 500K tokens that
+  arrives while only long answers decode is 123 passes: those answers get one
+  decode pass per 7.2 s for about 110 s. The guard protects answers of up to
+  256 tokens, and those for 7 s.
+- The 7 s of the guard are counted from the admission of the oldest request in
+  the prefill queue, and the pass that then runs goes to that request (the
+  queue's aging above), so the bound is on the request that waited.
+- A parked answer is in decode and bound: it is not prefilled again, and it has
+  its row back in the first decode pass the loop lays out after 2 s, or as soon
+  as no short answer decodes. With short answers arriving all the time, a long
+  answer in a crowded pass alternates stretches of up to 2 s without tokens
+  and at least 2 s with them.
+- `"park_rows": 0` turns the park rule off; a smaller `prefill_cap` or a
+  larger `max_wait_s` trades prefill waits for decode stalls. On the admin
+  port, `POST /admin/policy` changes the policy, its `k`, `max_wait_s` and the
+  queue's order while serving, and `POST /admin/model` the park rule;
+  `prefill_cap` is the launch's.
+
+### Waiting for a decode row
+
+A pass has 8 rows and the loop binds at most 8 requests to them. A prefilled
+request is bound in the next decode pass when one of the 8 places is free
+(before any further prefill pass). When all 8 are taken it waits, first come
+first served, until a bound request **ends**: at its limit, on a stop, or by a
+cancel. In the serving form a request keeps its place to the end of its answer
+(`row_quantum` 0, `first_burst` 0), and a parked request keeps its place while
+it is parked. So with more than 8 requests prefilled at once:
+
+| What waits | Bound |
+|---|---|
+| A prefilled request, for a row, while 8 requests are bound | the shortest answer still to come among the 8: its remaining tokens (at most its limit) at one or more tokens a pass, `remaining * D`, plus the stalls of the section above. Seconds behind short answers; minutes behind eight long ones |
+| The same, while fewer than 8 are bound | one pass: `max(P, D)` |
+
+With at most 8 requests in flight, as with 8 users who each wait for their
+answer, nobody waits for a row. Two switches trade the wait, both off in the
+serving form because every hand-over is a table write, the loop queues no
+decode pass ahead while a request waits for a hand-over, and more answers are
+part-way through at any moment:
+
+- `row_quantum` = q > 0: when all rows are taken and a request waits, the
+  requests that held a row longest hand theirs over every q passes (one table
+  write a round) and wait in turn.
+- `first_burst` = b > 0: a new request gets its first b tokens at once, then
+  the rows stay with the oldest requests; `short_first` = n puts requests with
+  at most n tokens left before the long ones.
+
+A waiting request does not take the place of a parked one. A parked request
+holds one of the 8 places, not a row of the pass, so that would mean more
+places than rows: when the short answers end, every parked request has its row
+back in the same pass, and with nine requests and eight rows one of them would
+be in decode without a row and without the park rule's 2 s limit. That needs a
+hand-over rule of its own and is not built.
+
+### What vLLM's metrics show
+
+vLLM hands every request to the loop when it arrives (up to `--max-num-seqs`)
+and lists it as running from then on. The plugin's scheduler reports the
+loop's state to vLLM's `/metrics` instead:
+
+- `vllm:num_requests_waiting` counts the requests that have not had their
+  first device pass: they wait for room in the store or for their first
+  prefill pass. `vllm:num_requests_running` counts the others that have not
+  ended; it can exceed the 8 rows, because a request between two prefill
+  passes, waiting for a row, or parked is among them.
+- `vllm:request_queue_time_seconds` is the time from a request's arrival to
+  its first device pass, and `vllm:request_prefill_time_seconds` the time from
+  there to its first token.
+- `vllm:prefix_cache_queries` and `vllm:prefix_cache_hits` count, per admitted
+  request, its prompt tokens and the tokens the loop's store reused: the same
+  number as `prompt_tokens_details.cached_tokens` in the response.
+- `vllm:kv_cache_usage_perc` stays 0. The store's frames, the three queues
+  (`hy4_serve_requests_waiting_kv`, `_waiting_prefill`, `_waiting_row`), the
+  rows bound and the evictions are on the admin port's `/metrics` and `/stats`.
+
+### When the loop fails
+
+If a pass raises (a device call that does not come back within
+`TT_METAL_OPERATION_TIMEOUT_SECONDS`, or a pass the loop cannot explain and
+stops itself on), nothing is served from that state. The loop ends the
+requests in flight with an error, and the engine ends:
+
+1. the engine process releases the model and closes the mesh, on the thread
+   that owns the device (the same steps as after a SIGTERM; `stats_final.json`
+   is written);
+2. only then vLLM is told. Its API server answers the requests in flight with
+   HTTP 500, `/health` stops answering 200 (503, then the port closes), and
+   both processes exit by themselves within seconds.
+
+A supervisor that restarts the launch on exit gets a fresh server; nothing has
+to be killed. The order in step 1 and 2 is deliberate: vLLM's API server sends
+its engine process a SIGTERM about a second after it learns of the death, and a
+process that still had the mesh open then would leave the board wedged. During
+step 1 (the time the model's release and the mesh's close take) the launch
+still answers `/health` with 200 and serves nothing.
+
+If the release itself fails, the mesh may still be open and the engine is not
+ended: every request is answered with an error, the log says so, and one
+SIGTERM stops the launch the ordinary way. The standalone server keeps its own
+behaviour in every case: errors and `/health` 503 until it is stopped.
 
 ## Limits
 

@@ -625,11 +625,14 @@ implementations. Current families:
 - DeepSeek V3 (`TTDeepseekV3ForCausalLM`)
 - GPT-OSS 20B / 120B (`TTGptOssForCausalLM`)
 - Hy4-preview on a Blackhole Galaxy (`TTHYV4ForCausalLM`); see
-  [Hy4-preview serving](docs/hy4-preview.md) for the launch settings its
-  adapter needs (`--block-size 8192`, `tt.prefill_chunk_alignment 4096`). Its
+  [Hy4-preview serving](docs/hy4-preview.md) for its launch settings. Its
   serving loop (scheduler, policy, KV-store books, standalone server) is this
-  repository's `vllm_tt_plugin.hy4`; the model in tt-metal is a device engine
-  behind [the Hy4 serving interface](docs/HY4_SERVING_INTERFACE.md)
+  repository's `vllm_tt_plugin.hy4`; the registered model class in tt-metal is
+  a device engine behind
+  [the Hy4 serving interface](docs/HY4_SERVING_INTERFACE.md). The older
+  adapter, which vLLM schedules (`--block-size 8192`,
+  `tt.prefill_chunk_alignment 4096`), is selected with
+  `TT_MODEL_CLASS_OVERRIDES`
 
 Model availability, supported device shapes, max sequence limits, and required
 environment variables are documented in the corresponding tt-metal model demos.

@@ -143,7 +143,7 @@ class PolicySim(base.Sim):
             q.passes_left = -(-q.pf_left // self.cfg.chunk)
             q.max_new = q.req.osl
         return pol.View(
-            next_prefill_passes=pol.pick_prefill(self.pfq, self.cfg.queue).passes_left if self.pfq else 0,
+            next_prefill_passes=self._pick_prefill().passes_left if self.pfq else 0,
             prefill_waiting=len(self.pfq),
             oldest_wait_s=max((self.now - q.t_admit for q in self.pfq), default=0.0),
             rows_active=active, rows_free=self.cfg.rows - active, ready=want - active,
@@ -151,6 +151,11 @@ class PolicySim(base.Sim):
             unbound=0 if self.round_robin else min(len(self.ready), self.cfg.rows - sum(b is not None for b in self.bound)),
             decoding=() if self.round_robin else tuple((b.req.osl, b.out) for b in self.bound if b is not None),
         )  # fmt: skip
+
+    def _pick_prefill(self):
+        """The loop's choice (Scheduler._pick_prefill): the queue's order behind the requests that have waited
+        ``max_wait_s`` since their admission."""
+        return pol.pick_prefill(self.pfq, self.cfg.queue, self.now, self.cfg.max_wait_s)
 
     def _kick(self):
         if self.busy:
@@ -166,7 +171,7 @@ class PolicySim(base.Sim):
         for q in self.pfq:
             q.passes_left = -(-q.pf_left // cfg.chunk)
             q.max_new = q.req.osl
-        run = pol.pick_prefill(self.pfq, cfg.queue)
+        run = self._pick_prefill()
         extra = 0.0
         if self.bench is not run:
             other = self.bench

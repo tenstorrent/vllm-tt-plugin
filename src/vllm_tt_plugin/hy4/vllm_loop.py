@@ -21,6 +21,12 @@ What differs from ``server.py`` and why.
     - A request's END is vLLM's. The loop still ends a request at its limit and at the model's end token (it then
       hands vLLM that token, which vLLM stops on); a stop vLLM alone knows (another stop token, a stop string, an
       abort) reaches the loop as a cancel at the next step: one pass late, as a client's cancel is in server.py.
+    - A turn that raises ends the ENGINE, where server.py answers errors and /health 503 until it is stopped: vLLM's
+      /health knows only whether its engine process lives. ``serve_step`` raises, and the plugin's worker closes the
+      device before vLLM hears of it (model_scheduled.TTModelScheduledWorker.execute_model says why in that order).
+    - A request that names no output limit reaches the loop with what the context leaves (vLLM's default). The loop
+      serves it with ``ServeConfig.default_max_new`` at most and says so in the step's ``limits``; the plugin's
+      scheduler lowers vLLM's limit of the request to it, so vLLM ends it there with finish reason "length".
     - What arrives while a pass runs waits in vLLM's input queue until the step returns; the runner hands the loop
       a probe of that queue (``set_pending_input_probe``) and the loop does not queue a pass ahead past it
       (``Scheduler.pending``, asked where ``_incoming`` is).
@@ -31,8 +37,9 @@ What differs from ``server.py`` and why.
 
 Environment (the launch's):
     HY4_VLLM_SERVE        JSON: ServeConfig fields (policy, policy_k, max_wait_s, prefill_cap, queue, block_max,
-                          block_rule, park_rows, park_short, park_max_s, ...). Defaults here: policy guard 256 / 7 s,
-                          queue sjf (server.py's own default policy, prefill_first, is refused off the mock).
+                          block_rule, park_rows, park_short, park_max_s, default_max_new, ...). Defaults here: policy
+                          guard 256 / 7 s, queue sjf, at most 8 prefill passes in a row while any row can decode
+                          (server.py's own default policy, prefill_first, is refused off the mock).
     HY4_VLLM_ADMIN_PORT   a second HTTP port in the engine's process with server.py's own handlers: GET /stats
                           (?work_area=1), /health, /metrics; POST /admin/policy, /admin/block_max, /admin/clear_store,
                           /admin/model (park_rows, prefill_grid, and the engine's own switches). The drivers of the
@@ -84,12 +91,17 @@ class StepResult(NamedTuple):
     """What ``serve_step`` answers (docs/MODEL_EXECUTION.md). tokens: request id -> the tokens the step
     committed for it, in order (several with verify blocks; no entry: none). cached_tokens: request id -> prompt
     tokens the store already held, once a request, when it is admitted. errors: request id -> why the loop ended it.
-    idle: no device pass ran."""
+    idle: no device pass ran. limits: request id -> the output limit the loop serves the request with where that is
+    below its max_tokens (``ServeConfig.default_max_new``), in the step the request arrived. started: ids of the
+    requests whose FIRST device pass ran in this step (a prefill pass, or the decode pass that bound a request whose
+    whole prompt the store held): until then a request waits in the loop, and vLLM's statistics count it so."""
 
     tokens: dict
     cached_tokens: dict
     errors: dict
     idle: bool
+    limits: dict = {}
+    started: tuple = ()
 
 
 def on_mock() -> bool:
@@ -125,18 +137,22 @@ class ServingLoop:
         assert max_seq_len is None or int(max_seq_len) <= self.sched.max_context, (
             f"--max-model-len {max_seq_len}: a conversation holds {self.sched.max_context} positions"
         )
+        # vLLM's --max-model-len (None: not under vLLM): what vLLM measures a request without a limit against
+        self.max_seq_len = None if max_seq_len is None else int(max_seq_len)
         # (what the plugin reads of a model object: the engine's declaration)
         self.model_capabilities = dict(getattr(engine, "model_capabilities", None) or {})
         self._live = {}  # vLLM's request id -> the loop's Request, until it ends on either side
-        self._tokens, self._errors, self._cached = {}, {}, {}
+        self._tokens, self._errors, self._cached, self._limits = {}, {}, {}, {}
         self._new = []  # requests whose admission has not been reported (cached_tokens)
+        self._waiting = {}  # vLLM's request id -> the loop's Request, until its first device pass (StepResult.started)
         # the steps: how many of each kind, the seconds inside serve_step beside the engine's calls, and the seconds
         # OUTSIDE it behind a step of each kind (vLLM and the plugin between two steps: what a pass waits for when
         # it is not queued ahead)
         self.steps = {"prefill": 0, "decode": 0, "idle": 0}
         self.outside_s = {"prefill": 0.0, "decode": 0.0, "idle": 0.0}
         self.inside_s = 0.0
-        self.c = {"arrivals": 0, "departures": 0, "cancels": 0, "ended_by_loop": 0, "errors": 0, "prompt_tokens": 0}
+        self.c = {"arrivals": 0, "departures": 0, "cancels": 0, "ended_by_loop": 0, "errors": 0, "prompt_tokens": 0,
+                  "default_limits": 0}  # fmt: skip
         self._last = None  # (kind of the last step, when it returned)
         self._t0 = time.time()
         self._closed = False
@@ -164,7 +180,8 @@ class ServingLoop:
         logger.info(
             f"HY4_VLLM loop: {self.sched.policy.describe()}; queue {self.sched.queue}; blocks up to "
             f"{self.sched.block_max}, rule {cfg.block_rule}; park {self.sched.park}; prefill grid {self.sched.grid}; the "
-            f"longest context {self.sched.max_context}; requests at once {max_batch_size}; end token {self.eos_id}"
+            f"longest context {self.sched.max_context}; requests at once {max_batch_size}; end token {self.eos_id}; "
+            f"a request without an output limit gets {cfg.default_max_new or 'what the context leaves'}"
         )
         return self
 
@@ -204,18 +221,28 @@ class ServingLoop:
             host = {"vllm_id": a.request_id, "arrived": t_wall}
             ids = np.asarray(a.prompt_token_ids, dtype=np.int32)
             host["submitted"] = round(time.time(), 6)
-            req = Request(ids, int(a.max_tokens), self._emitter(a.request_id, host), ignore_eos=not own_eos, host=host)
+            limit = self._limit(a.request_id, int(a.max_tokens), len(ids))
+            req = Request(ids, limit, self._emitter(a.request_id, host), ignore_eos=not own_eos, host=host)
             self._live[a.request_id] = req
             self._new.append((a.request_id, req))
+            self._waiting[a.request_id] = req
             self.c["arrivals"] += 1
             self.c["prompt_tokens"] += len(ids)
             sched.submit(req)
         busy0 = sum(self.engine.busy_s.values())
         try:
             what = sched.turn()
-        except Exception:  # (the loop said why and ended its requests with an error: server.py's "fatal")
-            logger.exception("HY4_VLLM loop: the device loop ended by itself; serving errors until SIGTERM")
-            what = pol.IDLE
+        except Exception:
+            # The loop said why (Scheduler.fatal, printed) and ended its requests with an error: server.py's "fatal".
+            # Nothing is served from this state, so the step fails: the plugin's worker releases the model and closes
+            # the mesh on this thread and only then lets vLLM see its engine end
+            # (model_scheduled.TTModelScheduledWorker.execute_model). A step after it (the release failed and the
+            # engine stays up) answers every request with an error: Scheduler.submit and turn do, with ``fatal`` set.
+            logger.error(
+                "HY4_VLLM loop: the device loop ended by itself; the engine ends once the model is released and the "
+                "mesh is closed"
+            )
+            raise
         if self._new:  # (admitted: what the store held of the prompt)
             still = []
             for rid, req in self._new:
@@ -227,12 +254,29 @@ class ServingLoop:
         tokens, self._tokens = self._tokens, {}
         cached, self._cached = self._cached, {}
         errors, self._errors = self._errors, {}
+        limits, self._limits = self._limits, {}
+        # (the turn ran at most one pass: whoever has a first prefill pass or a row now got it in this step)
+        started = tuple(rid for rid, req in self._waiting.items() if req.t_pf_start is not None or req.t_bound is not None)
+        self._waiting = {rid: req for rid, req in self._waiting.items() if rid not in started and req.state != "done"}
         kind = what if what in self.steps else "idle"
         self.steps[kind] += 1
         t_out = time.perf_counter()
         self.inside_s += (t_out - t_in) - (sum(self.engine.busy_s.values()) - busy0)
         self._last = (kind, t_out)
-        return StepResult(tokens, cached, errors, what == pol.IDLE)
+        return StepResult(tokens, cached, errors, what == pol.IDLE, limits, started)
+
+    def _limit(self, rid, asked: int, prompt: int) -> int:
+        """The output limit a request of ``prompt`` tokens is served with; ``asked``: vLLM's max_tokens for it.
+        vLLM gives a request that names no limit what the context leaves (max_model_len - prompt) and cuts a larger
+        limit to the same number, so the two cannot be told apart here: a request whose limit is all the context
+        leaves is served with ``ServeConfig.default_max_new`` at most (0: off), and the step reports that limit
+        (``StepResult.limits``) so that vLLM ends the request there."""
+        default = self.cfg.default_max_new
+        if default <= 0 or self.max_seq_len is None or asked <= default or asked < self.max_seq_len - prompt:
+            return asked
+        self._limits[rid] = default
+        self.c["default_limits"] += 1
+        return default
 
     def _emitter(self, rid, host):
         def emit(tok, finish):
@@ -262,7 +306,7 @@ class ServingLoop:
         s = self.sched.stats()
         n = {k: max(1, v) for k, v in self.steps.items()}
         s["vllm"] = dict(
-            self.c, steps=dict(self.steps), live=len(self._live),
+            self.c, steps=dict(self.steps), live=len(self._live), waiting_first_pass=len(self._waiting),
             outside_s={k: round(v, 6) for k, v in self.outside_s.items()},
             # ms a step that vLLM and the plugin's runner take between two steps, behind a step of each kind
             outside_ms_a_step={k: round(1e3 * self.outside_s[k] / n[k], 4) for k in self.steps},

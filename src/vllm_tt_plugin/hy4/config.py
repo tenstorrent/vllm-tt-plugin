@@ -153,16 +153,28 @@ class ServeConfig:
     # ---- the scheduler -------------------------------------------------------------------------------------------
     policy: str = "prefill_first"  # prefill_first | decode_first | ratio | fill_rows
     policy_k: int = 12  # ratio / fill_rows: decode passes between two prefill passes while rows are active
-    max_wait_s: float = 2.0  # decode_first: a request waits at most this long for its prefill to start
+    # decode_first / few_rows / guard: a prefill pass runs once a request has waited this long for one, whatever
+    # decodes. The same wait bounds the two queues: a request that has been in the prefill queue this long goes
+    # before every younger one (policy.pick_prefill), and nothing is admitted past a request that has waited this
+    # long for room in the store (Scheduler._admit).
+    max_wait_s: float = 2.0
     prefill_cap: int = 8  # at most this many prefill passes in a row while anything can decode (0: no cap)
     queue: str = "fifo"  # order of the prefill queue: fifo | srpt (fewest remaining passes first) | sjf (the least
-    #                      work left to the last token: passes and answer; policy.pick_prefill)
+    #                      work left to the last token: passes and answer; policy.pick_prefill), behind the requests
+    #                      that have waited max_wait_s
     row_quantum: int = 0  # passes between two rounds of row hand-overs (0: a row is kept to the end)
     first_burst: int = 0  # > 0: a request gets this many tokens as soon as it is prefilled, then rows go to the
     #                       OLDEST requests until they end (no round robin); hand-overs every row_quantum passes
     short_first: int = 0  # with first_burst: a request with at most this many tokens left to generate goes before
     #                       the long ones (shortest first); 0: off. The length is known: max_tokens with ignore_eos
     trim: bool = True  # give back the frames of the generated tokens when a request ends
+    # The output limit of a request that names none, under ``vllm serve`` (vllm_loop.ServingLoop). vLLM hands such a
+    # request over with what the context leaves (max_model_len - prompt; a larger limit is cut to the same number),
+    # and admission reserves frames for prompt + limit: 128 frames of a pool of 314 at 1,048,576 positions, whatever
+    # the prompt. With this, a request whose limit is all the context leaves is served with at most this many output
+    # tokens (65,536: 8 frames) and ends there with finish reason "length". 0: off (the limit vLLM gives). The
+    # standalone server has its own default for a request without max_tokens (1,024) and does not read this.
+    default_max_new: int = 65536
     # Rows for the SHORT answers when the pass is crowded (policy.park_rows; verify blocks only). An answer of at most
     # park_short tokens makes 2.7 .. 2.9 tokens a pass with block rows and 1.0 .. 1.5 on a single row, and it is on a
     # single row when 6 or more other requests decode, because every request in decode keeps a row of the pass. With

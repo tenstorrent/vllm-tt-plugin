@@ -24,8 +24,11 @@ One engine step is one call of the model's ``serve_step``:
   arrived (``StepArrival``) and the ids of the requests vLLM ended since the
   previous step, and returns the tokens the model committed, per request.
 - ``TTModelScheduledScheduler.update_from_output`` appends those tokens through
-  vLLM's own stop checks, records the prompt tokens the model reused, and ends
-  the requests the model failed.
+  vLLM's own stop checks, records the prompt tokens the model reused, lowers a
+  request's output limit to the one the model serves it with, records when the
+  model started a request, and ends the requests the model failed.
+  ``make_stats`` gives vLLM's metrics the model's waiting count and the reuse
+  of its store.
 
 ``TTModelScheduledWorker`` pairs the three; ``TTPlatform`` selects it for a
 declaring model. The contract is in docs/MODEL_EXECUTION.md.
@@ -44,6 +47,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -59,7 +63,7 @@ if TYPE_CHECKING:
 
 logger = init_tt_logger(__name__)
 
-# What a step returns beside its tokens. The runner sets both on the step's
+# What a step returns beside its tokens. The runner sets them on the step's
 # ``SchedulerOutput`` after the model ran, and the scheduler reads them when it
 # commits that step: the pair shares one process (the uniproc executor) and the
 # engine hands the same object to both. They are results, not scheduling
@@ -67,6 +71,8 @@ logger = init_tt_logger(__name__)
 # in ``TT_SCHEDULER_OUTPUT_FIELDS``.
 _STEP_CACHED_TOKENS_ATTR = "_tt_model_step_cached_tokens"
 _STEP_ERRORS_ATTR = "_tt_model_step_errors"
+_STEP_LIMITS_ATTR = "_tt_model_step_limits"
+_STEP_STARTED_ATTR = "_tt_model_step_started"
 
 # How long a step that ran nothing on the device waits before the engine asks
 # again. The engine reads its input queue only between steps.
@@ -149,7 +155,31 @@ class TTModelScheduledScheduler(TTScheduler):
     Owns no KV block and no prefix cache. A request moves from ``waiting`` to
     ``running`` at the first ``schedule`` after it arrived and stays there
     until vLLM's stop checks, an abort or the model's error end it.
+
+    vLLM's statistics follow the model, not that list. A model that reports
+    ``started`` in its step outcomes (docs/MODEL_EXECUTION.md) holds a request
+    without running it until the request's first device pass: until then the
+    request counts as waiting in ``make_stats`` and has no ``SCHEDULED``
+    event, so the queue time vLLM derives is the wait inside the model. A
+    model that reports nothing of the kind keeps the request's arrival as its
+    start. The prompt tokens a model reports as served from its own store are
+    the hits of vLLM's prefix-cache statistics.
+
+    Attributes
+    ----------
+    _awaiting_first_pass : dict[str, float]
+        Request id to arrival time (``time.monotonic``) for the requests the
+        model holds that have not started. Filled by ``schedule``, emptied by
+        ``update_from_output`` and pruned of ended requests by ``make_stats``.
+    _store_prefix_stats : PrefixCacheStats
+        Prompt tokens and the model's reused tokens of the requests admitted
+        since the last ``make_stats``, which hands them to vLLM and resets them.
     """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._awaiting_first_pass: dict[str, float] = {}
+        self._store_prefix_stats = PrefixCacheStats()
 
     @classmethod
     def validate_tt_config(cls, vllm_config) -> None:
@@ -168,8 +198,9 @@ class TTModelScheduledScheduler(TTScheduler):
                 request = self.waiting.pop_request()
                 request.status = RequestStatus.RUNNING
                 self.running.append(request)
-                if self.log_stats:
-                    request.record_event(EngineCoreEventType.SCHEDULED, now)
+                # SCHEDULED is recorded when the model starts the request
+                # (``update_from_output``): at once unless it says otherwise.
+                self._awaiting_first_pass[request.request_id] = now
                 arrived.append(request)
         if self._pause_state == PauseState.PAUSED_ALL:
             scheduled: dict[str, int] = {}
@@ -201,23 +232,63 @@ class TTModelScheduledScheduler(TTScheduler):
         """Also true while the model asked for a step (``request_step``)."""
         return super().has_requests() or _step_requested.is_set()
 
+    def make_stats(self, *args, **kwargs) -> SchedulerStats | None:
+        """vLLM's scheduler statistics with the model's own queue and store.
+
+        A request the model has not started counts as waiting, not running,
+        and the prefix-cache statistics are the model's reports since the last
+        call (prompt tokens as queries, reused tokens as hits). vLLM's KV usage
+        stays 0: the model's store is not vLLM's block pool.
+        """
+        stats = super().make_stats(*args, **kwargs)
+        if stats is None:
+            return None
+        self._awaiting_first_pass = {
+            req_id: arrived
+            for req_id, arrived in self._awaiting_first_pass.items()
+            if req_id in self.requests
+        }
+        waiting = len(self._awaiting_first_pass)
+        stats.num_running_reqs -= waiting
+        stats.num_waiting_reqs += waiting
+        stats.prefix_cache_stats = self._store_prefix_stats
+        self._store_prefix_stats = PrefixCacheStats()
+        return stats
+
     def update_from_output(
         self,
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        self._record_started(scheduler_output, model_runner_output)
         cached = getattr(scheduler_output, _STEP_CACHED_TOKENS_ATTR, None) or {}
         for req_id, num_cached in cached.items():
             request = self.requests.get(req_id)
             if request is None or request.prefill_stats is None:
                 continue
             num_prompt = request.num_prompt_tokens
-            request.prefill_stats.set(
-                num_prompt, max(0, min(int(num_cached), num_prompt)), 0
-            )
+            num_cached = max(0, min(int(num_cached), num_prompt))
+            request.prefill_stats.set(num_prompt, num_cached, 0)
+            if self.log_stats:
+                self._store_prefix_stats.record(
+                    num_tokens=num_prompt, num_hits=num_cached, preempted=False
+                )
+        limits = getattr(scheduler_output, _STEP_LIMITS_ATTR, None) or {}
+        for req_id, limit in limits.items():
+            request = self.requests.get(req_id)
+            if request is not None:
+                # Before this step's tokens are appended: vLLM's own stop
+                # check then ends the request at the model's limit.
+                request.max_tokens = max(1, min(request.max_tokens, int(limit)))
         outputs = super().update_from_output(scheduler_output, model_runner_output)
         errors = getattr(scheduler_output, _STEP_ERRORS_ATTR, None) or {}
         if errors:
+            # A request the model fails before it started still gets its
+            # SCHEDULED event, now: vLLM derives a queue time for every
+            # finished request.
+            now = time.monotonic()
+            for req_id in errors:
+                self._start(req_id, now)
             failed = self.finish_requests(errors, RequestStatus.FINISHED_ERROR)
             for request in failed:
                 logger.error(
@@ -242,6 +313,42 @@ class TTModelScheduledScheduler(TTScheduler):
     ) -> bool:
         """The model owns the prefix store; vLLM holds nothing to reset."""
         return False
+
+    def _record_started(
+        self,
+        scheduler_output: SchedulerOutput,
+        model_runner_output: ModelRunnerOutput,
+    ) -> None:
+        """Record ``SCHEDULED`` for the requests the model started in this step.
+
+        A model that reports ``started`` names them, and the event carries the
+        time the step began. A request with tokens has started whatever was
+        reported. A model that reports nothing starts a request when it
+        arrives, and the event carries the arrival time ``schedule`` noted.
+        """
+        report = getattr(scheduler_output, _STEP_STARTED_ATTR, None)
+        if report is None:
+            for new in scheduler_output.scheduled_new_reqs:
+                self._start(new.req_id, None)
+            return
+        step_began, started = report
+        for req_id in started:
+            self._start(req_id, step_began)
+        for req_id, tokens in zip(
+            model_runner_output.req_ids, model_runner_output.sampled_token_ids
+        ):
+            if tokens:
+                self._start(req_id, step_began)
+
+    def _start(self, req_id: str, timestamp: float | None) -> None:
+        """End a request's wait for its first pass; ``None``: at its arrival."""
+        arrived = self._awaiting_first_pass.pop(req_id, None)
+        request = self.requests.get(req_id)
+        if arrived is None or request is None or not self.log_stats:
+            return
+        request.record_event(
+            EngineCoreEventType.SCHEDULED, arrived if timestamp is None else timestamp
+        )
 
 
 class TTModelScheduledRunner(TTModelRunner):
@@ -311,6 +418,7 @@ class TTModelScheduledRunner(TTModelRunner):
         departures = tuple(scheduler_output.finished_req_ids)
         # Before the call: a request made while it runs asks for another step.
         _step_requested.clear()
+        step_began = time.monotonic()
         outcome = self.model.serve_step(arrivals, departures)
         tokens: Mapping[str, Sequence[int]] = getattr(outcome, "tokens", None) or {}
         cached = getattr(outcome, "cached_tokens", None)
@@ -319,6 +427,12 @@ class TTModelScheduledRunner(TTModelRunner):
         errors = getattr(outcome, "errors", None)
         if errors:
             setattr(scheduler_output, _STEP_ERRORS_ATTR, dict(errors))
+        limits = getattr(outcome, "limits", None)
+        if limits:
+            setattr(scheduler_output, _STEP_LIMITS_ATTR, dict(limits))
+        started = getattr(outcome, "started", None)
+        if started is not None:
+            setattr(scheduler_output, _STEP_STARTED_ATTR, (step_began, tuple(started)))
         if getattr(outcome, "idle", False) and scheduler_output.num_scheduled_tokens:
             # Nothing ran on the device although requests are live (they wait
             # for room in the model's store): do not spin on the engine loop.
@@ -344,12 +458,103 @@ class TTModelScheduledRunner(TTModelRunner):
 
 
 class TTModelScheduledWorker(TTWorker):
-    """The TT worker of a model that schedules its own device steps."""
+    """The TT worker of a model that schedules its own device steps.
+
+    Attributes
+    ----------
+    _unreleased_failure : str | None
+        Why a step failed, kept only when the release that followed failed
+        too. While set, the device may be open and the engine stays up: every
+        step answers its requests with this error.
+    """
 
     model_runner_cls = TTModelScheduledRunner
     tt_scheduler_cls = TT_MODEL_SCHEDULED_SCHEDULER_CLS
     # The model owns its KV store: vLLM plans no KV block for it.
     uses_token_kv_cache = False
+    _unreleased_failure: str | None = None
+
+    def execute_model(
+        self, scheduler_output: SchedulerOutput
+    ) -> ModelRunnerOutput | None:
+        """Run one ``serve_step``; a step that raises ends the engine, device first.
+
+        A model whose step raises serves nothing any more, and vLLM's
+        ``/health`` only knows whether the engine process lives. So the failure
+        ends the engine: the API server then reports unhealthy and exits, and
+        whoever supervises the launch restarts it.
+
+        The order is what matters. vLLM answers an exception out of a step by
+        telling the API server that the engine is dead and only then tearing
+        the worker down, with the default SIGTERM action already restored. The
+        API server, told so, stops within seconds and sends the engine process
+        a SIGTERM. A mesh still open at that moment is killed open, which
+        wedges the board until it is reset. So the model is released and the
+        mesh closed here first, on the stepping thread, through ``shutdown``
+        (the hook an orderly stop takes; it is idempotent, so vLLM's later
+        teardown finds nothing to close), and the exception goes to vLLM
+        afterwards.
+
+        Raises
+        ------
+        Exception
+            The step's own exception, once the model is released and the mesh
+            is closed.
+
+        Notes
+        -----
+        If the release fails, the mesh may still be open, and a process with
+        an open mesh must not be ended from here. The engine then stays up:
+        this and every later step answer all their requests with an error, and
+        one SIGTERM stops the launch the ordinary way.
+        """
+        if self._unreleased_failure is not None:
+            return self._fail_step(scheduler_output)
+        try:
+            return super().execute_model(scheduler_output)
+        except Exception as error:
+            logger.exception(
+                "A step of the model failed. Releasing the model and closing "
+                "the mesh before the engine ends."
+            )
+            try:
+                self.shutdown()
+            except Exception:
+                logger.exception(
+                    "The release after a failed step failed too: the mesh may "
+                    "still be open, so the engine is NOT ended. Every request "
+                    "is answered with an error; stop the launch with one "
+                    "SIGTERM."
+                )
+                self._unreleased_failure = (
+                    f"error: a step of the model failed ({error!r}) and the "
+                    "device could not be released"
+                )
+                return self._fail_step(scheduler_output)
+            logger.error(
+                "The model is released and the mesh is closed; the engine ends "
+                "with the step's error."
+            )
+            raise
+
+    def _fail_step(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput:
+        """Answer every request of a step with ``_unreleased_failure``."""
+        req_ids = list(scheduler_output.num_scheduled_tokens)
+        if req_ids:
+            setattr(
+                scheduler_output,
+                _STEP_ERRORS_ATTR,
+                dict.fromkeys(req_ids, self._unreleased_failure),
+            )
+        time.sleep(_IDLE_STEP_WAIT_S)
+        return ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
+            sampled_token_ids=[[] for _ in req_ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        )
 
 
 def _max_tokens(sampling_params: "SamplingParams | None") -> int:
