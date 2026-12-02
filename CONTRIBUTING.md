@@ -267,8 +267,7 @@ Existing debt is not permission to repeat it.
    only when they own the relevant mechanism.
 7. Avoid tests that merely repeat implementation steps or freeze an incidental
    call shape or full error string.
-8. Group related guarantees in focused test files, and explain non-obvious
-   intent.
+8. Group related guarantees in focused test files.
 9. Keep setup compact, and fixtures and helpers close to the cases they serve.
 10. Parameterize equivalent cases with meaningful IDs; keep distinct behaviors
     readable.
@@ -276,22 +275,30 @@ Existing debt is not permission to repeat it.
     Prefer them for local fixtures and specific, focused scenarios or helpers.
 12. Give reused or non-obvious fixture and case structures typed, named fields,
     so readers can identify each value without tracing tuple positions.
-13. Keep inputs deterministic unless randomness is under test. Restore mutable
+13. Give every test module, class, function, and fixture a docstring: a
+    one-liner stating the guarantee or setup it provides, then details only
+    for non-obvious intent.
+14. Add an assertion message only when the assertion alone does not show what
+    failed, such as a bare truth check; include the offending values.
+15. Follow the reference tests in
+    [design direction and reference examples](#design-direction-and-reference-examples)
+    for layout, fixtures, and docstrings.
+16. Keep inputs deterministic unless randomness is under test. Restore mutable
     global state.
-14. Share builders through test support modules or fixtures, never imports
+17. Share builders through test support modules or fixtures, never imports
     from neighboring test files.
-15. Unit setup avoids unrelated engine, platform, or device initialization;
+18. Unit setup avoids unrelated engine, platform, or device initialization;
     inspect inherited fixtures as well. Keep engine-reset fixtures scoped to
     the integration tests that need them; see the
     [unit fixture override](tests/unit/conftest.py).
-16. Verify isolation both when running unit tests alone and through normal
+19. Verify isolation both when running unit tests alone and through normal
     host collection.
-17. Make fakes and stubs cover every attribute the code under test reads.
+20. Make fakes and stubs cover every attribute the code under test reads.
     Prefer copies of real objects, such as vLLM registries, over partial
     stand-ins.
-18. Review findings must identify a concrete violated requirement or reachable
+21. Review findings must identify a concrete violated requirement or reachable
     incorrect behavior, with evidence from the affected code or documentation.
-19. Separate optional suggestions from defects; a review with no findings is
+22. Separate optional suggestions from defects; a review with no findings is
     valid. Do not demand speculative guards, configuration, or abstractions.
 
 ### State and fixture isolation

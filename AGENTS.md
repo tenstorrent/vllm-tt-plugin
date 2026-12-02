@@ -54,7 +54,7 @@ Check each item. The linked section holds the rule.
 - [ ] `pre-commit run` passes ([linting](CONTRIBUTING.md#linting-formatting-and-pre-commit)).
 - [ ] Relevant host tests pass, and the command is recorded ([test commands](tests/README.md#run-tests)).
 - [ ] Bug fixes and new behavior have tests written first ([test design](CONTRIBUTING.md#test-design-and-review-evidence)).
-- [ ] New and changed code has types and numpydoc docstrings ([docstrings](CONTRIBUTING.md#types-docstrings-and-examples)).
+- [ ] New and changed code, including tests, has types and numpydoc docstrings ([docstrings](CONTRIBUTING.md#types-docstrings-and-examples), [test design](CONTRIBUTING.md#test-design-and-review-evidence)).
 - [ ] New runtime invariants raise with the offending values, not `assert` ([validation](CONTRIBUTING.md#validation-exceptions-and-diagnostics)).
 - [ ] Every hunk serves the stated change; no unrelated edits ([responsibilities](CONTRIBUTING.md#responsibilities-state-and-dependencies)).
 - [ ] No new capability, environment variable, or config option without approval ([section 3](#3-model-capabilities-and-plugin-configuration-require-human-authorization)).
