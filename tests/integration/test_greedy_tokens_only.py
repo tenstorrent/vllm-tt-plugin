@@ -1,14 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
-"""``greedy_tokens_only``: a model that has its greedy tokens and no logits.
+"""Requests of a model that hands the host no logits: admission.
 
-The platform stores the declaration at config time and refuses the launches
-that would bypass request validation; ``TTPlatform.validate_request`` refuses
-each request parameter that needs the model's logits on the host and lets the
-controls of the random draw through, which the host sampler answers with the
-greedy token of the model's one-hot logits.
+Two launches answer with the model's greedy tokens: a model that declares
+``greedy_tokens_only`` (one-hot logits on a host-sampled step) and a model
+that schedules its own device steps (token ids only). For both,
+``TTPlatform.validate_request`` refuses each request parameter that needs the
+model's logits on the host, by the path's own wording, and accepts the
+controls of the random draw, saying once a parameter in the log that they are
+not applied. The ``greedy_tokens_only`` declaration itself is held here too:
+stored at config time, and refused on launches that bypass request validation.
 """
 
+import logging
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -30,6 +35,7 @@ from vllm.v1.sample.metadata import SamplingMetadata
 
 from vllm_tt_plugin.config import get_tt_greedy_tokens_only
 from vllm_tt_plugin.host_sampler import create_host_sampler
+from vllm_tt_plugin.logger import _log_once
 from vllm_tt_plugin.platform import TTPlatform
 
 MAX_MODEL_LEN = 256
@@ -42,8 +48,32 @@ class _GreedyModel:
     model_capabilities = {"greedy_tokens_only": True}
 
 
+class _ScheduledModel:
+    """Schedules its own device steps; a step returns nothing here."""
+
+    model_capabilities = {"schedules_device_steps": True}
+
+    def serve_step(self, arrivals, departures):
+        raise NotImplementedError
+
+
 class _PlainModel:
     """Declares nothing."""
+
+
+# The two launches that answer with greedy tokens, and how each names itself.
+GREEDY_PATHS = [
+    pytest.param(
+        _GreedyModel,
+        "by a model that returns its greedy tokens and no logits",
+        id="greedy_tokens_only",
+    ),
+    pytest.param(
+        _ScheduledModel,
+        "by a model that schedules its own device steps",
+        id="model-scheduled",
+    ),
+]
 
 
 @contextmanager
@@ -195,32 +225,142 @@ class TestDeclaration:
             _config()
 
 
+@pytest.mark.parametrize(("model_class", "named_as"), GREEDY_PATHS)
 class TestRequestValidation:
     @pytest.mark.parametrize(("params", "named"), REFUSED)
-    def test_what_needs_the_models_logits_is_refused_by_name(self, params, named):
-        with pytest.raises(VLLMValidationError, match="no logits: .*" + named):
-            _validate(_config(), **params)
+    def test_what_needs_the_models_logits_is_refused_by_name(
+        self, model_class, named_as, params, named
+    ):
+        with pytest.raises(VLLMValidationError, match=f"{named_as}: .*{named}"):
+            _validate(_config(model_class), **params)
 
-    def test_every_refused_parameter_of_a_request_is_named(self):
+    def test_every_refused_parameter_of_a_request_is_named(self, model_class, named_as):
         with pytest.raises(VLLMValidationError) as refusal:
-            _validate(_config(), logprobs=1, min_tokens=3, repetition_penalty=1.2)
+            _validate(
+                _config(model_class), logprobs=1, min_tokens=3, repetition_penalty=1.2
+            )
 
         message = str(refusal.value)
+        assert message.startswith(f"Not supported on tt {named_as}: ")
         assert "logprobs=1, min_tokens=3, repetition_penalty=1.2" in message
 
     @pytest.mark.parametrize("params", SERVED_GREEDILY)
-    def test_the_controls_of_the_random_draw_are_accepted(self, params):
-        _validate(_config(), **params)
+    def test_the_controls_of_the_random_draw_are_accepted(
+        self, model_class, named_as, params
+    ):
+        _validate(_config(model_class), **params)
 
-    @pytest.mark.parametrize(("params", "named"), REFUSED)
-    def test_a_model_that_does_not_declare_it_is_not_touched(self, params, named):
-        config = _config(_PlainModel)
+    def test_prompt_logprobs_are_refused_as_for_every_model(
+        self, model_class, named_as
+    ):
+        for config in (_config(model_class), _config(_PlainModel)):
+            with pytest.raises(VLLMValidationError, match="prompt_logprobs on tt"):
+                _validate(config, prompt_logprobs=1)
 
-        _validate(config, **params)
-        with _admitting(config):
-            TTPlatform._reject_unsupported_greedy_only_request(
-                SamplingParams(max_tokens=4, **params)
+
+@pytest.mark.parametrize(("params", "named"), REFUSED)
+def test_a_model_that_declares_neither_is_not_touched(params, named):
+    config = _config(_PlainModel)
+
+    _validate(config, **params)
+    with _admitting(config):
+        request = SamplingParams(max_tokens=4, **params)
+        TTPlatform._reject_unsupported_greedy_only_request(request)
+        TTPlatform._reject_unsupported_model_scheduled_request(request)
+
+
+@pytest.fixture
+def warnings() -> Iterator[list[str]]:
+    """The platform logger's warnings of one test, from an empty once-cache."""
+    said: list[str] = []
+    handler = logging.Handler(level=logging.WARNING)
+    handler.emit = lambda record: said.append(record.getMessage())
+    platform_logger = logging.getLogger("vllm.tt.platform")
+    platform_logger.addHandler(handler)
+    _log_once.cache_clear()
+    try:
+        yield said
+    finally:
+        platform_logger.removeHandler(handler)
+        _log_once.cache_clear()
+
+
+# A sampled request's controls, and the parameters the log then names.
+NOT_APPLIED = [
+    pytest.param({"temperature": 0.8}, ["temperature"], id="temperature"),
+    pytest.param(
+        {"temperature": 0.8, "top_p": 0.9}, ["temperature", "top_p"], id="top_p"
+    ),
+    pytest.param(
+        {"temperature": 0.8, "top_k": 40}, ["temperature", "top_k"], id="top_k"
+    ),
+    pytest.param(
+        {"temperature": 0.8, "min_p": 0.1}, ["temperature", "min_p"], id="min_p"
+    ),
+    pytest.param({"temperature": 0.8, "seed": 3}, ["temperature", "seed"], id="seed"),
+]
+
+
+@pytest.mark.parametrize(("model_class", "named_as"), GREEDY_PATHS)
+class TestTheLogSaysWhatIsNotApplied:
+    @pytest.mark.parametrize(("params", "names"), NOT_APPLIED)
+    def test_each_control_of_a_sampled_request_is_named(
+        self, warnings, model_class, named_as, params, names
+    ):
+        _validate(_config(model_class), **params)
+
+        assert len(warnings) == len(names)
+        for line, name in zip(warnings, names, strict=True):
+            assert line.startswith(
+                f"A request's {name} is not applied on tt {named_as}"
             )
+            assert "greedy tokens" in line
+
+    def test_a_parameter_is_said_once_a_process_not_once_a_request(
+        self, warnings, model_class, named_as
+    ):
+        config = _config(model_class)
+        for temperature in (0.8, 0.9, 0.8, 1.3):
+            _validate(config, temperature=temperature)
+        _validate(config, temperature=0.7, top_p=0.5)
+        _validate(config, temperature=0.7, top_p=0.6)
+
+        assert [line.split(" is not applied")[0] for line in warnings] == [
+            "A request's temperature",
+            "A request's top_p",
+        ]
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            pytest.param({"temperature": 0.0}, id="greedy"),
+            pytest.param({"temperature": 0.0, "seed": 3}, id="greedy-with-a-seed"),
+            pytest.param(
+                {"temperature": 0.0, "top_p": 0.5, "top_k": 5},
+                id="greedy-with-filters",
+            ),
+        ],
+    )
+    def test_a_greedy_request_says_nothing(
+        self, warnings, model_class, named_as, params
+    ):
+        _validate(_config(model_class), **params)
+
+        assert warnings == []
+
+    def test_a_refused_request_says_nothing(self, warnings, model_class, named_as):
+        with pytest.raises(VLLMValidationError):
+            _validate(_config(model_class), temperature=0.8, logprobs=1)
+
+        assert warnings == []
+
+
+def test_a_model_that_declares_neither_applies_a_temperature_and_says_nothing(
+    warnings,
+):
+    _validate(_config(_PlainModel), temperature=0.8, top_p=0.9, seed=3)
+
+    assert warnings == []
 
 
 @pytest.mark.parametrize(

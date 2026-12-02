@@ -275,6 +275,16 @@ next, which requests decode in a pass and on which rows, and its own drafts.
 vLLM keeps the HTTP side, the chat template and tokenizer, the parsers,
 streaming, a request's stop conditions and its life cycle.
 
+The path answers with the model's greedy tokens. No logits reach the host and
+the plugin applies none of a request's sampling settings, so
+`TTPlatform.validate_request` refuses, with a 400 that names the parameter,
+what only logits on the host could serve: `logprobs`, `logprob_token_ids`,
+structured output, `logit_bias`, `bad_words`, `allowed_token_ids`, a non-zero
+`min_tokens`, the penalties and `n` other than 1. `temperature`, `top_p`,
+`top_k`, `min_p` and `seed` are accepted and not applied; the server's log
+names each such parameter the first time a sampled request carries it
+([requests of a model without logits](MODEL_CAPABILITIES.md#requests-of-a-model-without-logits)).
+
 Each engine step is one call:
 
 ```python

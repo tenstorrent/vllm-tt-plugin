@@ -72,7 +72,8 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
   filter, from the pass's logits on the host (one logits read per step). Built
   without it (the default), every request is answered with the model's greedy
   tokens: a `temperature`, `top_p`, `top_k`, `min_p` or `seed` is accepted and
-  not applied, and a request with `logprobs` / `top_logprobs`,
+  not applied (the server's log names each once), and a request with
+  `logprobs` / `top_logprobs`,
   `logprob_token_ids`, structured output, `logit_bias`, `bad_words`,
   `allowed_token_ids`, `min_tokens`, a penalty or `n > 1` gets a 400 that names
   the parameter (`greedy_tokens_only`,
@@ -145,9 +146,16 @@ vllm serve /path/to/Hy4-preview --served-model-name tencent/Hy4-preview \
 
 - `--max-num-seqs` is the number of requests the loop holds at once, not the
   rows of a pass: the loop queues, prefills and binds them itself.
-- Every request is answered with the model's own greedy tokens. A request's
-  temperature and penalties are not applied; logprobs, structured output,
-  `logit_bias`, `bad_words`, `allowed_token_ids` and `n > 1` are refused.
+- Every request is answered with the model's own greedy tokens: the loop reads
+  a request's tokens, its output limit and its end token, and none of its
+  sampling settings. A request with `logprobs` / `top_logprobs`,
+  `logprob_token_ids`, `prompt_logprobs`, structured output, `logit_bias`,
+  `bad_words`, `allowed_token_ids`, `min_tokens`, a penalty or `n > 1` gets a
+  400 that names the parameter. A `temperature`, `top_p`, `top_k`, `min_p` or
+  `seed` is accepted and not applied, because clients commonly send a
+  temperature; the response does not say so, and the server's log names each such
+  parameter once, the first time a sampled request carries it
+  ([MODEL_CAPABILITIES.md](MODEL_CAPABILITIES.md#requests-of-a-model-without-logits)).
 - `--tokenizer-mode hy4_incremental` is registered by the plugin's entry point
   (`hy4/vllm_renderer.py`):
   vLLM's renderer with the tokenising of a rendered chat taken from the stored

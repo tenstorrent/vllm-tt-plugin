@@ -1167,6 +1167,81 @@ def _pin_v1_model_runner() -> None:
     os.environ[_V2_MODEL_RUNNER_ENV] = "0"
 
 
+def _parameters_needing_host_logits(params: "SamplingParams") -> list[str]:
+    """Name the request parameters only the model's logits on the host can serve.
+
+    Two kinds, in the order of vLLM's sampler (``vllm/v1/sample/sampler.py``),
+    which the plugin's host sampler runs: what reports the distribution
+    (``logprobs``, with ``logprobs=0`` and a chat request's ``top_logprobs``,
+    and ``logprob_token_ids``), and what is applied to the logits before the
+    greedy choice, so that it changes the token of a greedy request too
+    (structured output, ``logit_bias``, ``bad_words``, ``allowed_token_ids``,
+    ``min_tokens`` and the three penalties). ``n`` other than 1 is named as
+    well: every copy of a greedy answer is the same.
+
+    Returns
+    -------
+    list[str]
+        One entry per such parameter the request carries, with its value
+        where the value is short; empty for a request a greedy answer serves.
+    """
+    named = []
+    if params.logprobs is not None:
+        named.append(f"logprobs={params.logprobs!r}")
+    if getattr(params, "logprob_token_ids", None) is not None:
+        named.append("logprob_token_ids")
+    if getattr(params, "structured_outputs", None) is not None:
+        named.append("structured_outputs")
+    if params.logit_bias:
+        named.append("logit_bias")
+    if params.bad_words:
+        named.append("bad_words")
+    if params.allowed_token_ids:
+        named.append("allowed_token_ids")
+    if params.min_tokens:
+        named.append(f"min_tokens={params.min_tokens!r}")
+    for name, neutral in (
+        ("presence_penalty", 0.0),
+        ("frequency_penalty", 0.0),
+        ("repetition_penalty", 1.0),
+    ):
+        if getattr(params, name) != neutral:
+            named.append(f"{name}={getattr(params, name)!r}")
+    if params.n != 1:
+        named.append(f"n={params.n!r}")
+    return named
+
+
+def _sampling_controls_not_applied(params: "SamplingParams") -> list[str]:
+    """Name the controls of the random draw a greedy answer leaves unapplied.
+
+    ``temperature`` when the request samples, and with it a ``top_p``,
+    ``top_k`` or ``min_p`` that filters the draw and a ``seed`` that would
+    select it. A request at temperature 0 names nothing: vLLM resets its
+    filters, and a seed changes nothing about a greedy answer.
+
+    Returns
+    -------
+    list[str]
+        The parameter names, without values, so that a warning keyed on a name
+        is said once whatever the values are.
+    """
+    from vllm.sampling_params import SamplingType
+
+    if params.sampling_type == SamplingType.GREEDY:
+        return []
+    named = ["temperature"]
+    if params.top_p != 1.0:
+        named.append("top_p")
+    if params.top_k not in (0, -1):
+        named.append("top_k")
+    if params.min_p != 0.0:
+        named.append("min_p")
+    if params.seed is not None:
+        named.append("seed")
+    return named
+
+
 def _neutralize_model_owned_sampling(params) -> list[str]:
     """Reset HTTP sampling controls on the cloned per-request SamplingParams.
 
@@ -2942,57 +3017,58 @@ class TTPlatform(Platform):
         """Refuse what a model that schedules its own device steps cannot serve.
 
         Such a model returns token ids and nothing else: no logits reach the
-        host, so the host cannot give logprobs or apply a grammar, a logit
-        bias or a token filter. The model's own sampling answers every request;
-        a request's temperature and penalties are the model's to honour.
+        host, and the plugin applies none of a request's sampling settings.
+        The plugin's own serving loop (``hy4.vllm_loop.ServingLoop``, a
+        ``device_step_engine``) takes a request's tokens, its output limit and
+        its end token, and decodes greedily. The path therefore answers with
+        the model's greedy tokens (``_admit_greedy_answer``): what needs
+        logits on the host is refused, and a temperature is accepted, not
+        applied, and said in the log.
         """
-        from vllm.exceptions import VLLMValidationError
-
         vllm_config = _tt_request_vllm_config.get()
         if vllm_config is None:
             vllm_config = cls._resolve_tt_admission_handle()
         if vllm_config is None or not get_tt_schedules_device_steps(vllm_config):
             return
-        unsupported = []
-        if params.logprobs is not None:
-            unsupported.append(f"logprobs={params.logprobs!r}")
-        if getattr(params, "structured_outputs", None) is not None:
-            unsupported.append("structured_outputs")
-        if params.logit_bias:
-            unsupported.append("logit_bias")
-        if params.bad_words:
-            unsupported.append("bad_words")
-        if params.allowed_token_ids:
-            unsupported.append("allowed_token_ids")
-        if params.n != 1:
-            unsupported.append(f"n={params.n!r}")
-        if unsupported:
-            raise VLLMValidationError(
-                f"Not supported on {cls.device_name} by a model that schedules "
-                f"its own device steps: {', '.join(unsupported)}"
-            )
+        cls._admit_greedy_answer(params, "schedules its own device steps")
 
     @classmethod
     def _reject_unsupported_greedy_only_request(cls, params) -> None:
         """Refuse what a model without logits cannot serve.
 
         A model declaring ``greedy_tokens_only`` answers a step the plugin
-        samples on the host with one-hot logits of its own greedy token. Two
-        kinds of request need more than that token and are refused:
+        samples on the host with one-hot logits of its own greedy token, so
+        the request is answered with the model's greedy tokens
+        (``_admit_greedy_answer``; docs/MODEL_CAPABILITIES.md).
+        """
+        vllm_config = _tt_request_vllm_config.get()
+        if vllm_config is None:
+            vllm_config = cls._resolve_tt_admission_handle()
+        if vllm_config is None or not get_tt_greedy_tokens_only(vllm_config):
+            return
+        cls._admit_greedy_answer(params, "returns its greedy tokens and no logits")
 
-        - what reports the distribution: ``logprobs`` (``logprobs=0`` and a
-          chat request's ``top_logprobs`` included) and ``logprob_token_ids``;
-        - what the host sampler applies to the logits before the greedy
-          choice, so that it can change the token of a greedy request too:
-          structured output (the grammar mask), ``allowed_token_ids``,
-          ``bad_words``, ``min_tokens``, ``logit_bias`` and the three
-          penalties.
+    @classmethod
+    def _admit_greedy_answer(cls, params, model: str) -> None:
+        """Admit a request that the model's greedy tokens answer, or refuse it.
 
-        ``n`` above 1 is refused as well: every copy would be the same greedy
-        answer. ``temperature``, ``top_p``, ``top_k``, ``min_p`` and ``seed``
-        are not refused. They shape the random draw around the greedy token
-        and never exclude it, so the request is answered with the model's
-        greedy tokens (docs/MODEL_CAPABILITIES.md).
+        Shared by the two launches whose model hands the host no logits.
+        Refused: ``_parameters_needing_host_logits``, which a greedy answer
+        would leave out without saying so. Accepted and not applied:
+        ``_sampling_controls_not_applied``. Clients commonly send a
+        temperature, and a request without one takes the launch's default, so
+        refusing it would turn away ordinary requests; the greedy token is a
+        draw every such setting allows. The server's log
+        says it the first time each such parameter is seen, once a process
+        and parameter (``warning_once``), not once a request.
+
+        Parameters
+        ----------
+        params : SamplingParams
+            The request's own parameters, launch defaults included.
+        model : str
+            What the model is, as the refusal and the warning name it: the
+            words after "by a model that".
 
         Raises
         ------
@@ -3001,40 +3077,20 @@ class TTPlatform(Platform):
         """
         from vllm.exceptions import VLLMValidationError
 
-        vllm_config = _tt_request_vllm_config.get()
-        if vllm_config is None:
-            vllm_config = cls._resolve_tt_admission_handle()
-        if vllm_config is None or not get_tt_greedy_tokens_only(vllm_config):
-            return
-        unsupported = []
-        if params.logprobs is not None:
-            unsupported.append(f"logprobs={params.logprobs!r}")
-        if getattr(params, "logprob_token_ids", None) is not None:
-            unsupported.append("logprob_token_ids")
-        if getattr(params, "structured_outputs", None) is not None:
-            unsupported.append("structured_outputs")
-        if params.logit_bias:
-            unsupported.append("logit_bias")
-        if params.bad_words:
-            unsupported.append("bad_words")
-        if params.allowed_token_ids:
-            unsupported.append("allowed_token_ids")
-        if params.min_tokens:
-            unsupported.append(f"min_tokens={params.min_tokens!r}")
-        for name, neutral in (
-            ("presence_penalty", 0.0),
-            ("frequency_penalty", 0.0),
-            ("repetition_penalty", 1.0),
-        ):
-            if getattr(params, name) != neutral:
-                unsupported.append(f"{name}={getattr(params, name)!r}")
-        if params.n != 1:
-            unsupported.append(f"n={params.n!r}")
+        unsupported = _parameters_needing_host_logits(params)
         if unsupported:
             raise VLLMValidationError(
-                f"Not supported on {cls.device_name} by a model that returns "
-                "its greedy tokens and no logits: "
+                f"Not supported on {cls.device_name} by a model that {model}: "
                 f"{', '.join(unsupported)}"
+            )
+        for name in _sampling_controls_not_applied(params):
+            logger.warning_once(
+                "A request's %s is not applied on %s by a model that %s: such "
+                "requests are answered with the model's greedy tokens. Said "
+                "once for this parameter.",
+                name,
+                cls.device_name,
+                model,
             )
 
     @classmethod
