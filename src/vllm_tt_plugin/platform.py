@@ -896,6 +896,33 @@ def _install_tt_nixl_dmabuf_backend_patch() -> None:
     base_worker.NixlWrapper = nixl_wrapper
 
 
+def _install_tt_nixl_chunked_push_patch() -> None:
+    """Make ``NixlPushConnector`` list the blocks each prefill chunk fills.
+
+    Upstream's push connector writes a request's KV to the decode server in
+    one transfer when the prefill ends. ``vllm_tt_plugin.kv_push`` extends its
+    scheduler to list the blocks each engine step fills, so that they can be
+    sent while the prefill continues. ``NixlPushConnector`` builds its
+    scheduler from a name in its module, which this points at that class.
+
+    Raises
+    ------
+    RuntimeError
+        When vLLM's NIXL ``connector`` module no longer has the name.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
+
+    from vllm_tt_plugin.kv_push import ChunkedPushScheduler
+
+    if not hasattr(connector, "NixlPushConnectorScheduler"):
+        raise RuntimeError(
+            "vLLM's NIXL connector module no longer has "
+            "NixlPushConnectorScheduler; update "
+            "_install_tt_nixl_chunked_push_patch for this vLLM version."
+        )
+    connector.NixlPushConnectorScheduler = ChunkedPushScheduler
+
+
 def _install_tt_nixl_dram_registration_patch() -> None:
     """Let the NIXL connector worker register KV that is in card DRAM.
 
@@ -2898,6 +2925,8 @@ class TTPlatform(Platform):
                 _install_tt_nixl_single_rank_patch()
                 _install_tt_nixl_dmabuf_backend_patch()
                 _install_tt_nixl_dram_registration_patch()
+            if vllm_config.kv_transfer_config.kv_connector == "NixlPushConnector":
+                _install_tt_nixl_chunked_push_patch()
         if is_block_output_model:
             _install_block_output_streaming_input_patch()
 

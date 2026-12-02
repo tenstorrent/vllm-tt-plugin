@@ -53,6 +53,7 @@ from vllm_tt_plugin.kv_layout import KVLayout, KVPart
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.platform import (
     TTPlatform,
+    _install_tt_nixl_chunked_push_patch,
     _install_tt_nixl_dmabuf_backend_patch,
     _install_tt_nixl_dram_registration_patch,
     _install_tt_nixl_single_rank_patch,
@@ -607,12 +608,13 @@ def _nixl_connector(
     kv_role: str = "kv_producer",
     block_size: int = BLOCK_SIZE,
     name: str = "NixlConnector",
+    role: KVConnectorRole = KVConnectorRole.WORKER,
 ):
-    """A worker-side NIXL connector for one attention layer, as a server builds it.
+    """One side of a NIXL connector for one attention layer, as a server builds it.
 
     ``name`` is the ``kv_connector`` of the launch: ``NixlConnector`` pulls,
-    ``NixlPushConnector`` pushes. Each call has its own ``VllmConfig``, so its
-    own engine ID.
+    ``NixlPushConnector`` pushes. ``role`` picks the worker side or the
+    scheduler side. Each call has its own ``VllmConfig``, so its own engine ID.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
 
@@ -638,7 +640,7 @@ def _nixl_connector(
     _install_tt_nixl_dmabuf_backend_patch()
     _install_tt_nixl_dram_registration_patch()
     connector_cls = getattr(connector, name)
-    return connector_cls(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    return connector_cls(vllm_config, role, kv_cache_config)
 
 
 def _dram_layout(
@@ -1132,3 +1134,111 @@ def test_a_push_writes_the_finished_request_into_the_registered_blocks(push_pair
             notif=b"cmpl-A-0-0000000d:1",
         )
     ]
+
+
+def _chunked_push_scheduler():
+    """The scheduler side of a prefill server's push connector, as the plugin
+    builds it for a ``NixlPushConnector`` launch."""
+    _install_tt_nixl_chunked_push_patch()
+    connector = _nixl_connector(
+        name="NixlPushConnector", role=KVConnectorRole.SCHEDULER
+    )
+    return connector.connector_scheduler
+
+
+def _prefill_request(request_id: str, blocks: int, remote_decode: bool = True):
+    """What the push scheduler reads of a request whose prompt takes ``blocks``
+    blocks, the last one not full."""
+    return SimpleNamespace(
+        request_id=request_id,
+        kv_transfer_params={"do_remote_decode": remote_decode},
+        num_prompt_tokens=blocks * BLOCK_SIZE - 3,
+        num_computed_tokens=0,
+    )
+
+
+def _prefill_step(scheduler, request, blocks: list[int], *, first_step: bool):
+    """One engine step that fills ``blocks`` for ``request``; returns the
+    connector metadata of the step.
+
+    As in vLLM's scheduler output, a request's first step (also its first
+    after a preemption) carries its block list as a new request's, and a
+    later step as a cached request's new blocks.
+    """
+    tokens = min(
+        len(blocks) * BLOCK_SIZE,
+        request.num_prompt_tokens - request.num_computed_tokens,
+    )
+    new, cached = [], SimpleNamespace(req_ids=[], new_block_ids=[], resumed_req_ids=[])
+    if first_step:
+        scheduler.update_state_after_alloc(request, None, 0)
+        new = [SimpleNamespace(req_id=request.request_id, block_ids=(blocks,))]
+    else:
+        cached.req_ids, cached.new_block_ids = [request.request_id], [(blocks,)]
+    meta = scheduler.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=new,
+            scheduled_cached_reqs=cached,
+            num_scheduled_tokens={request.request_id: tokens},
+        )
+    )
+    request.num_computed_tokens += tokens
+    return meta
+
+
+class TestChunkedPushScheduler:
+    """The prefill scheduler lists the blocks each step fills."""
+
+    def test_each_step_lists_its_blocks_and_where_they_are_in_the_prompt(self):
+        from vllm_tt_plugin.kv_push import PushChunk
+
+        scheduler = _chunked_push_scheduler()
+        request = _prefill_request("A", blocks=5)
+
+        first = _prefill_step(scheduler, request, [7, 2], first_step=True)
+        second = _prefill_step(scheduler, request, [9, 4], first_step=False)
+        last = _prefill_step(scheduler, request, [1], first_step=False)
+
+        assert first.push_chunks == {"A": PushChunk(0, [7, 2], total=5)}
+        assert second.push_chunks == {"A": PushChunk(2, [9, 4], total=5)}
+        assert last.push_chunks == {"A": PushChunk(4, [1], total=5)}
+        # With its last chunk listed, the scheduler keeps nothing of the request.
+        assert scheduler._reqs_need_save == {}
+        assert scheduler._blocks_listed == {}
+
+    def test_a_preempted_request_is_listed_from_its_start_again(self):
+        from vllm_tt_plugin.kv_push import PushChunk
+
+        scheduler = _chunked_push_scheduler()
+        request = _prefill_request("A", blocks=5)
+        _prefill_step(scheduler, request, [7, 2], first_step=True)
+
+        # Preempted: its blocks are freed and it prefills again, into others.
+        request.num_computed_tokens = 0
+        again = _prefill_step(scheduler, request, [3, 8], first_step=True)
+
+        assert again.push_chunks == {"A": PushChunk(0, [3, 8], total=5)}
+
+    def test_a_request_that_is_decoded_here_lists_nothing(self):
+        scheduler = _chunked_push_scheduler()
+        request = _prefill_request("A", blocks=5, remote_decode=False)
+
+        step = _prefill_step(scheduler, request, [7, 2], first_step=True)
+
+        assert step.push_chunks == {}
+
+    def test_a_launch_with_an_obstacle_lists_nothing(self, monkeypatch):
+        from vllm_tt_plugin import kv_push
+
+        monkeypatch.setattr(
+            kv_push, "chunked_push_obstacle", lambda *_: "chunks split blocks"
+        )
+        scheduler = _chunked_push_scheduler()
+        request = _prefill_request("A", blocks=5)
+
+        step = _prefill_step(scheduler, request, [7, 2], first_step=True)
+
+        # Upstream's behavior: nothing is sent before the prefill ends.
+        assert scheduler.push_chunks_obstacle == "chunks split blocks"
+        assert step.push_chunks == {}
+        assert scheduler._reqs_need_save == {}

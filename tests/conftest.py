@@ -135,6 +135,15 @@ def reset_tt_platform_class_state():
         ):
             method = getattr(worker_cls, name)
             setattr(worker_cls, name, getattr(method, "upstream", method))
+    nixl_connector = sys.modules.get(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector"
+    )
+    if nixl_connector is not None:
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import push_scheduler
+
+        nixl_connector.NixlPushConnectorScheduler = (
+            push_scheduler.NixlPushConnectorScheduler
+        )
 
     engine_core.EngineCore.reset_prefix_cache = saved_reset_prefix_cache
     engine_core.EngineCore.pause_scheduler = saved_pause_scheduler
