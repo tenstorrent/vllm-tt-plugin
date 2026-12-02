@@ -80,6 +80,10 @@ with `dmabuf_memory=true`, and lets it register the DRAM regions: each DRAM
 bank once, through a dma-buf that ttnn exports, and one strided descriptor per
 region. While a server runs, the driver refuses to reset its cards.
 
+`NixlPushConnector` (push mode: the prefill server writes the decode server's
+cards) takes the same configuration under its own name, and gets the same
+launch check and worker setup.
+
 Restrictions: both servers must use the same KV block size, or the handshake
 refuses the peer (vLLM would cut a larger block into contiguous byte ranges,
 which do not hold whole token blocks in TT's tiled layout). The registration

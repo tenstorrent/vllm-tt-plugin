@@ -79,7 +79,11 @@ def _kv_transfer_launch(kv_transfer_config: KVTransferConfig) -> VllmConfig:
 
 @pytest.mark.parametrize(
     ("connector", "patched"),
-    [("NixlConnector", True), ("ExampleConnector", False)],
+    [
+        ("NixlConnector", True),
+        ("NixlPushConnector", True),
+        ("ExampleConnector", False),
+    ],
 )
 def test_only_a_nixl_launch_patches_the_nixl_worker(connector, patched, monkeypatch):
     """The worker is rank 0 of 1, creates its UCX backend for dma-buf memory

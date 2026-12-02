@@ -237,19 +237,20 @@ def test_kv_transfer_config_needs_a_model_that_resumes_a_prefill():
     tt_config.validate_tt_kv_transfer_config(cfg, supports_prefix_caching=False)
 
 
-def test_nixl_connector_needs_the_kv_in_card_dram():
+@pytest.mark.parametrize("connector", ["NixlConnector", "NixlPushConnector"])
+def test_nixl_connector_needs_the_kv_in_card_dram(connector):
     # NIXL transfers TT KV in card DRAM; nothing stages it through a CPU
     # buffer. vLLM's own check would fail only after the model has loaded, with
     # "tt with cpu kv_buffer is not supported."; the launch check names the
     # reason first.
     cfg = _vllm_config()
     cfg.kv_transfer_config = SimpleNamespace(
-        kv_connector="NixlConnector",
+        kv_connector=connector,
         kv_buffer_device="cpu",
         kv_connector_extra_config={},
     )
 
-    with pytest.raises(ValueError, match="NixlConnector.*kv_buffer_device='cpu'"):
+    with pytest.raises(ValueError, match=f"{connector} .*kv_buffer_device='cpu'"):
         tt_config.validate_tt_kv_transfer_config(cfg, supports_prefix_caching=True)
 
     cfg.kv_transfer_config.kv_buffer_device = "tt"

@@ -489,6 +489,9 @@ class FakeNixlAgent:
     def release_xfer_handle(self, handle) -> None:
         pass
 
+    def get_new_notifs(self) -> dict[str, list[bytes]]:
+        return {}
+
 
 @pytest.fixture
 def fake_nixl(monkeypatch) -> None:
@@ -499,18 +502,22 @@ def fake_nixl(monkeypatch) -> None:
     monkeypatch.setattr(base_worker, "nixl_agent_config", FakeNixlConfig)
 
 
-def _nixl_connector(kv_role: str = "kv_producer", block_size: int = BLOCK_SIZE):
-    """A worker-side NixlConnector for one attention layer, as a server builds it.
+def _nixl_connector(
+    kv_role: str = "kv_producer",
+    block_size: int = BLOCK_SIZE,
+    name: str = "NixlConnector",
+):
+    """A worker-side NIXL connector for one attention layer, as a server builds it.
 
-    Each call has its own ``VllmConfig``, so its own engine ID.
+    ``name`` is the ``kv_connector`` of the launch: ``NixlConnector`` pulls,
+    ``NixlPushConnector`` pushes. Each call has its own ``VllmConfig``, so its
+    own engine ID.
     """
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
-        NixlConnector,
-    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
 
     vllm_config = _real_scheduler(output_width=1).vllm_config
     vllm_config.kv_transfer_config = KVTransferConfig(
-        kv_connector="NixlConnector", kv_role=kv_role, kv_buffer_device="tt"
+        kv_connector=name, kv_role=kv_role, kv_buffer_device="tt"
     )
     vllm_config.cache_config.block_size = block_size
     model_config = vllm_config.model_config
@@ -529,7 +536,8 @@ def _nixl_connector(kv_role: str = "kv_producer", block_size: int = BLOCK_SIZE):
     _install_tt_nixl_single_rank_patch()
     _install_tt_nixl_dmabuf_backend_patch()
     _install_tt_nixl_dram_registration_patch()
-    return NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    connector_cls = getattr(connector, name)
+    return connector_cls(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
 
 
 def _dram_layout(
@@ -643,10 +651,11 @@ class TestNixlConnectorOnTT:
         finally:
             connector.shutdown()
 
+    @pytest.mark.parametrize("name", ["NixlConnector", "NixlPushConnector"])
     def test_the_nixl_worker_registers_banks_and_describes_regions(
-        self, fake_nixl, cluster
+        self, fake_nixl, cluster, name
     ):
-        connector = _nixl_connector()
+        connector = _nixl_connector(name=name)
         # Mesh index 0 is device 2 (card 12), index 1 is device 1 (card 11).
         layout = _dram_layout([2, 1])
         try:

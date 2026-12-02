@@ -17,6 +17,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 
 from vllm_tt_plugin.config import (
+    NIXL_CONNECTORS,
     TT_WORKER_CLS,
     get_tt_config,
     get_tt_data_parallel_size,
@@ -2893,7 +2894,7 @@ class TTPlatform(Platform):
         _install_tt_dp_prefix_cache_routing_patch()
         if vllm_config.kv_transfer_config is not None:
             _install_tt_kv_engine_id_sync_patch()
-            if vllm_config.kv_transfer_config.kv_connector == "NixlConnector":
+            if vllm_config.kv_transfer_config.kv_connector in NIXL_CONNECTORS:
                 _install_tt_nixl_single_rank_patch()
                 _install_tt_nixl_dmabuf_backend_patch()
                 _install_tt_nixl_dram_registration_patch()
