@@ -924,9 +924,14 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # tables push their content into those buffers. Padding rows with
         # zeros is harmless — the kernel only reads up to each layer's
         # active block count.
+        # The layers of one kv_cache_group get one padded tensor, as they
+        # share ``bt`` when no padding is needed: the model keys its host-side
+        # page-table caches (pad, compare, upload) on the tensor object, so a
+        # copy per layer makes every layer of a group miss them.
         max_batch = self.tt_max_batch_size
         target_shape = (max_batch, self.max_num_blocks_per_req)
         padded = []
+        padded_by_group: dict[int, torch.Tensor] = {}
         for bt in result:
             if bt is None:
                 padded.append(None)
@@ -934,10 +939,13 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             if bt.shape == target_shape:
                 padded.append(bt)
                 continue
-            full = torch.zeros(target_shape, dtype=bt.dtype)
-            rows = min(bt.shape[0], target_shape[0])
-            cols = min(bt.shape[1], target_shape[1])
-            full[:rows, :cols] = bt[:rows, :cols]
+            full = padded_by_group.get(id(bt))
+            if full is None:
+                full = torch.zeros(target_shape, dtype=bt.dtype)
+                rows = min(bt.shape[0], target_shape[0])
+                cols = min(bt.shape[1], target_shape[1])
+                full[:rows, :cols] = bt[:rows, :cols]
+                padded_by_group[id(bt)] = full
             padded.append(full)
         return padded
 
