@@ -15,9 +15,9 @@ prefix to checkpoint architecture names before resolving the TT adapter.
 The adapter module must be importable in each vLLM process that resolves it.
 
 Registration precedence is `TT_MODEL_CLASS_OVERRIDES`, then `EXTRA_MODELS_DIR`,
-then built-in registrations. Use the README examples for
-[bundle registration](../README.md#registering-models-dynamically-extra_models_dir)
-and [class selection](../README.md#selecting-a-serving-class-tt_model_class_overrides).
+then built-in registrations. Use the examples for
+[bundle registration](MODELS.md#registering-models-dynamically-extra_models_dir)
+and [class selection](MODELS.md#selecting-a-serving-class-tt_model_class_overrides).
 `TT_VLLM_BUILTIN_MODELS=0` disables ordinary built-in registrations;
 DiffusionGemma aliases remain registered.
 
@@ -28,7 +28,8 @@ read `model_capabilities`. See [Model capabilities](MODEL_CAPABILITIES.md) for
 every supported key, default, and validation rule. Operators request supported
 behavior through vLLM arguments and `additional_config["tt"]`.
 
-Sources: `register_tt_models`, `_register_models_from_extra_dir`, and
+Sources: `register_tt_models` and `_register_bundles` in
+[model_registry.py](../src/vllm_tt_plugin/model_registry.py), and
 `TTPlatform.check_and_update_config` in [platform.py](../src/vllm_tt_plugin/platform.py).
 
 ## Construction and mesh ownership
@@ -107,6 +108,9 @@ For per-layer specifications, use names containing `layers.<index>`, such as
 groups, and `MambaSpec` groups next to attention groups.
 `UniformTypeKVCacheSpecs` can carry different per-layer shapes within one
 group. The worker advertises only the vLLM `LBNHC` cache layout.
+Model-specific device and DP support for hybrid attention must be validated
+for the selected adapter and mesh; the interface alone does not establish
+support.
 
 A stage with no token KV cache, such as an audio decoder, uses a `TTWorker`
 subclass that sets `uses_token_kv_cache = False`. That worker sizes no KV pool

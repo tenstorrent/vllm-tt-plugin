@@ -18,11 +18,11 @@ import pytest
 import torch
 from vllm.logprobs import append_logprobs_for_next_position
 from vllm.sampling_params import SamplingParams
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 from vllm_tt_plugin.host_sampler import create_host_sampler
 from vllm_tt_plugin.input_batch import InputBatch, SamplingInputBatch, TTLaneInputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner
+from vllm_tt_plugin.request_state import CachedRequestState
 
 VOCAB = 64
 BLOCK = 16
@@ -48,7 +48,6 @@ def _lane_batch():
         num_lanes=2,
         per_lane=4,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN * 8,
         vocab_size=VOCAB,
         block_sizes=[BLOCK],
     )
@@ -189,7 +188,6 @@ def test_condense_moves_ids_with_their_request():
     batch = InputBatch(
         max_num_reqs=3,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=VOCAB,
         block_sizes=[BLOCK],
     )
@@ -206,7 +204,6 @@ def test_block_output_batch_ignores_ids():
     batch = InputBatch(
         max_num_reqs=1,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=VOCAB,
         block_sizes=[BLOCK],
         disable_logprobs=True,

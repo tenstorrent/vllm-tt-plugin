@@ -1,8 +1,8 @@
 # Device grammar sampling: what a model adapter must implement
 
 > This page specifies what a model adapter must implement for device grammar
-> sampling. The operator view is in the README section
-> [Structured Output Sampling](../README.md#structured-output-sampling),
+> sampling. The operator view is in
+> [Structured Output Sampling](CONFIGURATION.md#structured-output-sampling),
 > capability keys are in the [capability reference](MODEL_CAPABILITIES.md),
 > and decode input commands are in the
 > [decode reload contract](DECODE_RELOAD_CONTRACT.md).
@@ -62,14 +62,14 @@ plugin never submits another decode before consuming it.
 
 ## When the plugin uses the contract
 
-The startup gates and per-step routing are in the README section
-[Structured Output Sampling](../README.md#structured-output-sampling), the
+The startup gates and per-step routing are in
+[Structured Output Sampling](CONFIGURATION.md#structured-output-sampling), the
 [capability reference](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)
 and [scheduling](SCHEDULING.md#when-steady-async-decode-is-allowed). In
 short: decode steps only, and one ineligible request
 moves the whole step to host sampling. Random-sampling requests without
 `top_k` stay on device only with a server
-[default top-k](../README.md#default-top-k-for-device-sampling).
+[default top-k](CONFIGURATION.md#default-top-k-for-device-sampling).
 
 ## 1. Capability declaration
 
@@ -206,12 +206,22 @@ device:
 - structured prefill;
 - logprobs, including `logprobs=0`;
 - row-sharded sampling (`sampling_dp > 1`);
-- speculative decoding: a `logits` verify applies the grammar on the host, and
-  a launch whose model serves only `argmax_ids` rejects structured requests at
-  admission;
+- speculative verify steps: a `logits` verify applies the grammar on the host,
+  and a model declaring `supports_spec_device_mask` takes the grammar on its
+  `argmax_ids` verifies (also on a plan that offers `fused_sample`) through
+  its own deferred call instead
+  ([SPEC_DECODE_CONTRACT.md, section 4j](SPEC_DECODE_CONTRACT.md#4j-token-masked-verifies-supports_spec_device_mask));
 - block-output models;
 - host-only options (`min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`,
   `min_tokens`, custom logits processors).
+
+A speculating launch whose SpecPlan has no `logits` accept mode (`argmax_ids`
+or `fused_sample` only) refuses structured requests at admission unless the
+plan keeps `supports_narrow_decode`. Such a launch verifies a structured
+request only under a device token mask (`supports_spec_device_mask`); every
+other step it shares is an ordinary decode, which follows sections 2-4. The
+plugin's tests do not cover narrow decode together with
+`supports_device_grammar`.
 
 ## 6. Reusing the ttt_compat implementation
 

@@ -8,7 +8,7 @@ below. The plugin side that reads it is
 
 The design this implements is
 https://github.com/tenstorrent/vllm-tt-plugin/issues/110. For launch settings and
-current model adapters, see [Speculative Decoding](../README.md#speculative-decoding).
+current model adapters, see [Speculative decoding](SPECULATIVE_DECODING.md).
 For every `model_capabilities` key consumed by the plugin, see
 [MODEL_CAPABILITIES.md](MODEL_CAPABILITIES.md).
 For common model construction, KV allocation, execution, and lifecycle hooks,
@@ -57,15 +57,21 @@ serve speculative decoding within the following execution limits:
   is a verify, so such a request is refused per request. `min_p`, `top_p` and
   `top_k` alone do not change the argmax, so they do not stop a request
   speculating. Section 4d.
-- on a model serving only `argmax_ids`, a request carrying logprobs, structured
-  output, `bad_words`, `allowed_token_ids` or a nonzero `min_tokens` is refused
-  per request: the greedy walk cannot apply those, so a verify would answer the
-  request without them. In both modes `logit_bias` is refused. vLLM's own
-  request validation refuses `logit_bias`, and a `min_p` above 1e-5, whenever
-  speculation is configured, before the plugin sees the request. vLLM's
+- on a plan without the `logits` accept mode (`argmax_ids` or `fused_sample`
+  only), a request carrying logprobs, structured output, `bad_words`,
+  `allowed_token_ids` or a nonzero `min_tokens` is refused per request: such a
+  verify cannot apply those, so it would answer the request without them.
+  Structured output is the exception on a launch whose SpecPlan keeps
+  `supports_narrow_decode`: such a request is admitted and decoded without
+  speculation like a sampled one, and its ordinary decode applies the
+  grammar (section 4d, rule 2). In both modes `logit_bias` is refused. vLLM's
+  own request validation refuses `logit_bias`, and a `min_p` above 1e-5, whenever
+  speculation is configured, before the plugin sees the request. The plugin's
   `build_logitsprocs` builds no min_p processor for a speculating launch, so a
   smaller `min_p` has no effect, and it refuses custom logits processors
-  (`--logits-processors`) when `TTModelRunner` is constructed.
+  (`--logits-processors`) when `TTModelRunner` is constructed. A launch
+  whose `argmax_ids` verifies can carry a device token mask admits structured
+  output, `bad_words`, `allowed_token_ids` and `min_tokens` (section 4j).
 - **ordinary decode steps inside a speculating launch**, for a model
   declaring `supports_narrow_decode`: a step with nothing to verify is sent as
   that model's own decode call and can overlap, so configuring speculation does
@@ -119,6 +125,7 @@ launches without `speculative_config`.
 | `spec_hidden_handoff` | `[]` | How the target hidden state reaches a device drafter: `on_device`, `roundtrip`. Required when `speculative_config.method` needs `hidden_feed`. |
 | `output_tokens_per_step` | `1` | Must stay `1`. A value above 1 selects the block-output rail, which cannot be combined with speculation. |
 | `spec_ids_are_sampled` | `False` | On a device-sampled step an `argmax_ids` verify returns the device sampler's draws: for a drafted row one draw per candidate column under the row's own temperature, top-k, top-p and seed, for an undrafted row the plain decode's own draw. The id walk is then exact rejection sampling against the drafts, so a sampled request is speculable on such a step (a penalised one stays plain: the draws carry no penalty history). On a model that serves both modes the device draws take precedence over the host `logits` walk on a device-sampled step: `_spec_mode_for_step` picks `argmax_ids` where it picked `logits` before (section 4d, rule 2). Greedy rows stay the target argmax; a host-sampled step certifies nothing it did not before. |
+| `supports_spec_device_mask` | `False` | An `argmax_ids` verify of a device-sampled step may defer its sampling to `sample_tokens` and draw every column of a row from the target masked by a packed token mask: the grammar bitmask with `allowed_token_ids`, `bad_words` and a pending `min_tokens`. Such rows are then certifiable by the id walk, on a plan offering `argmax_ids` (also beside `fused_sample`). Section 4j. |
 | `supports_async_decode` | `False` | Ordinary decode supports split submission/readback and the applicable decode reload contract. The platform disables async scheduling when this capability is absent. |
 | `supports_async_spec_decode` | `False` | Verification output and any hidden handle remain valid through deferred readback and proposal: see section 4c. Required when speculation is configured and async scheduling remains enabled after the ordinary capability check. |
 
@@ -636,19 +643,24 @@ order, and the first one that holds decides.
    including a step whose `num_valid_drafts` is 0 on every row.
 2. **A live row's request is not speculable: ordinary decode.**
    `TTModelRunner._request_is_speculable` is false for a request with a
-   non-zero temperature or a penalty on a model that does not serve `logits`;
-   on a model that does, every admitted request is speculable (section 4h). A
-   verify in `argmax_ids` mode returns the target argmax for every row, so that
-   row would commit the argmax, not a token drawn with its request's
-   temperature and penalties. The step is an ordinary decode instead, whatever
-   the other rows carry. On a model declaring `spec_ids_are_sampled` a request whose only
-   such control is its temperature (a penalty keeps it plain) is
-   speculable on a step that samples on the device
+   non-zero temperature, a penalty or structured output on a model that does
+   not serve `logits`; on a model that does, every admitted request is
+   speculable (section 4h). An id-mode verify (`argmax_ids` or `fused_sample`)
+   answers such a row with the target's own pick, which ignores its
+   penalties and grammar, and its temperature unless the model declares
+   `spec_ids_are_sampled`. The step is an ordinary decode instead, whatever
+   the other rows carry. On a model declaring `spec_ids_are_sampled` a
+   request whose only such control is its temperature (a penalty keeps it
+   plain) is speculable on a step that samples on the device
    (`TTModelRunner._decode_device_sampled`, read before the block is built):
    that model's `argmax_ids` verify of such a step returns the device
    sampler's draws, which the id walk accepts as exact rejection sampling, and
    its proposal publishes drafts for the request only after a device-sampled
-   step. A host-sampled step keeps the rule as written.
+   step. A host-sampled step keeps the rule as written. Without `logits`, a
+   request with structured output, `allowed_token_ids`, `bad_words` or a
+   pending `min_tokens` is admitted only on a launch whose verifies can carry
+   a device token mask (section 4j): it is speculable on a step whose verify
+   carries the mask, and any other step it shares is an ordinary decode.
 3. **Some row carries a draft: verify.** `num_valid_drafts` is nonzero
    somewhere, so there is something to verify. One row is enough: a batch in
    which one row offers five drafts and every other row offers none is still
@@ -673,12 +685,24 @@ step commits one token per row and the ordinary commit path records no count.
 
 **A sampled or penalized request is never answered by an `argmax_ids`
 verify.** On a model serving `logits`, a verify carrying such a row asks for
-`logits` and samples it (section 4h). On a model serving only `argmax_ids`
-with narrow decode, rule 2 keeps such a request out of every verify. The cost
+`logits` and samples it (section 4h). On a plan without `logits`, with narrow
+decode, rule 2 keeps such a request out of every verify. The cost
 falls on the other rows of its steps: their drafts are dropped, which the
 scheduler counts as rejected, so no request speculates on a step that such a
-request shares. On a launch with neither narrow decode nor `logits`, every
-step is an `argmax_ids` verify, so
+request shares. A structured-output request admitted under narrow decode
+costs the same, for its whole lifetime: rule 2 reads the request's
+parameters, so it also covers a reasoning model's thinking tokens, before the
+grammar constrains anything. vLLM turns `response_format`, `tool_choice`
+`required` and named tools into such a request, and also every request with
+tools whose call format the server constrains: `--tool-strict-level function`
+or `parameter`, or a tool parser whose default level is one of those (vLLM
+0.33's `glm47`), while `VLLM_ENFORCE_STRICT_TOOL_CALLING` is on. Under
+`--tool-strict-level auto`, a `tool_choice` `auto` request whose tools are not
+`strict`, and which does not set `parallel_tool_calls: false`, carries no
+grammar and keeps speculating.
+
+On a launch with neither narrow decode nor `logits`, every step is an
+`argmax_ids` verify, so
 `TTPlatform._reject_unsupported_speculative_request` refuses a request with a
 non-zero temperature or a penalty when it arrives, using the same conditions
 under which vLLM's `InputBatch.add_request` files the request into
@@ -1038,6 +1062,11 @@ target argmax even with no draft of its own. Padding rows do not decide the
 mode. On a model declaring `spec_ids_are_sampled`, a non-zero temperature
 no longer rules a row out on a device-sampled step (section 4d, rule 2; a
 penalty still does): the `argmax_ids` answer carries the device sampler's draws for it.
+On a model declaring `supports_spec_device_mask`, structured output,
+`allowed_token_ids`, `bad_words` and a pending `min_tokens` no longer rule a
+row out on a device-sampled step either: the verify carries a token mask, and
+the step asks for `argmax_ids` also where the plan offers `fused_sample`
+(section 4j).
 
 **What the model returns.** `VerifyOutput(spec_mode="logits", logits=...)`,
 with `logits` a floating point `[B, 1+K, V]` tensor: every submitted row,
@@ -1058,8 +1087,8 @@ host tensors from `read_decode_output` for a verify. The readback is
 temporaries.
 
 **What the host computes.** `vllm_tt_plugin.spec_accept.accept_sampled_drafts`
-builds the distribution vLLM's ordinary sampler would use, in its order: the
-grammar bitmask, which the runner applies to the logits before vLLM's sampler
+builds the distribution the ordinary host sampler would use, in its order: the
+grammar bitmask, which the runner applies to the logits before that sampler
 on an ordinary step; then `allowed_token_ids`, `bad_words` and `min_tokens`;
 then presence, frequency and repetition penalties; then temperature, then
 top-k and top-p. Each control reads column `j`'s own state, which is the row's
@@ -1220,10 +1249,11 @@ with `supports_sample_on_device`.
 **Boundaries.** Only the temperature rule is lifted. A request with a
 presence, frequency or repetition penalty stays plain (the draws carry no
 penalty history, and `TTModelRunner._request_is_argmax_certifiable` keeps the
-penalty sets out). The token controls of section 4d are unchanged: on a model
-serving only `argmax_ids`, logprobs, structured output, `allowed_token_ids`,
-`bad_words` and a nonzero `min_tokens` are still refused per request, and
-`logit_bias` on every speculative launch. `min_p`, `top_p` and `top_k` never
+penalty sets out). The token controls of section 4d are unchanged: on a plan
+without the `logits` accept mode, logprobs, structured output (on a launch
+without narrow decode), `allowed_token_ids`, `bad_words` and a nonzero
+`min_tokens` are still refused per request, and `logit_bias` on every
+speculative launch. `min_p`, `top_p` and `top_k` never
 ruled a request out and still do not; a `top_k` the device sampler cannot
 serve makes the step host-sampled, which is the next rule.
 
@@ -1262,6 +1292,106 @@ a host-sampled step that verify would commit the target argmax, and the
 runner cannot promise every step samples on the device. The capability lifts
 the temperature rule for draft publication and the per-step mode, not for
 admission.
+
+## 4j. Token-masked verifies: `supports_spec_device_mask`
+
+**What it lifts.** Section 4h sends a row with structured output,
+`allowed_token_ids`, `bad_words` or a pending `min_tokens` to a `logits`
+verify: an `argmax_ids` answer cannot carry a control that rules tokens out,
+and the step reads back `[B, 1+K, V]` logits for every row. A model declaring
+`supports_spec_device_mask` (and `spec_ids_are_sampled`, which the platform
+requires) applies those controls on the device instead: it draws each column
+of a constrained row from the target masked by one packed token mask, a greedy
+row the masked argmax. A masked draw never equals a draft the mask forbids, so
+the unchanged id walk stays exact rejection sampling of the masked target, and
+the step reads back `[B, 1+K]` ids.
+
+**When the runner sends one.** `TTModelRunner._decode_mask_sampled` decides
+before the block is built: the model declares the capability, the launch
+offers `argmax_ids` (with or without `fused_sample`), the step is front-packed (a
+lane-DP step keeps these controls on the host), a live row has one of the four
+controls, and `check_perform_device_sampling(..., token_masks=True)` keeps the
+step on the device once those controls leave the host (`min_p`, `logit_bias`,
+custom logits processors and an unservable `top_k` still keep it there). The
+block is then built as a device-sampled step, and `_spec_mode_for_step` asks
+for `argmax_ids` where every live row is certifiable under the mask, also on a
+plan that offers `fused_sample`: a `fused_sample` verify accepts inside the
+forward, before `sample_tokens` brings the mask. A row stays uncertifiable,
+and the step verifies in `logits` mode (on a plan without `logits`, runs as
+the ordinary decode: section 4d, rule 2), when it
+asks for logprobs, carries a penalty, or its mask can allow no token at some
+column (`spec_token_mask.mask_may_allow_nothing`, at the worst case: every bad
+word fires; a structured row with any other control; an allowlist that the
+bad words and a pending `min_tokens` empty). An ordinary decode never carries
+a mask, so a step that does not verify keeps these rows on the host.
+
+**Admission.** A plan with `logits` admits every control (section 4h). On a
+plan without it, `TTPlatform._reject_unsupported_speculative_request` admits
+structured output, `allowed_token_ids`, `bad_words` and `min_tokens` where the
+launch's verifies can carry the mask: the model declares the capability, the
+plan offers `argmax_ids` and keeps `supports_narrow_decode`, a
+`sample_on_device_mode` is set, and the launch runs no TT lanes. A step that
+cannot carry the mask (a host-sampled step, a row the mask cannot certify)
+then runs as the ordinary decode, which applies the controls on the host.
+Without narrow decode that step would be a verify that answers without them,
+so such a launch refuses them. Logprobs stay refused.
+
+**The call.** `execute_model` submits `decode_forward(..., spec_mode=
+"argmax_ids", num_valid_drafts=..., accepted_counts=...,
+defer_device_sampling=True, read_from_device=False)` with no
+`sampling_params`. The model enqueues the verify forward and returns an
+opaque payload; it holds at most one, and another verify or a prefill before
+the payload is sampled must raise. At `sample_tokens` the runner calls
+`sample_deferred_decode(payload, sampling_params=..., grammar_bitmask=...,
+num_valid_drafts=...)`:
+
+| Argument | Meaning |
+|---|---|
+| `sampling_params` | The step's device sampling parameters, as on any device-sampled verify. |
+| `grammar_bitmask` | The token mask, `int32 [rows, 1+K, ceil(V/32)]` over every row of the block, xgrammar's packing (bit `v % 32` of word `v // 32` allows token `v`), a row of -1 words constraining nothing; `None` when no row is constrained. Column `j` of a row is the mask after the row's committed output and its first `j` drafts. |
+| `num_valid_drafts` | `[rows]`, at most the submitted counts: a structured row whose drafts the scheduler did not validate walks with none (`_grammar_validated_drafts`), as in section 4h. |
+
+The model validates before it changes state (a stale payload, another shape,
+a column a row can commit that allows no token, more drafts than submitted),
+draws every column of a constrained row from the masked target, and returns
+the verify's unread `VerifyOutput`, as `decode_forward(...,
+read_from_device=False)` returns it. Any exception after the forward, the
+runner's own grammar reorder and mask composition included, is terminal: the
+runner poisons itself as for device grammar
+(`TTAsyncDecodeController.complete_deferred_spec_sampling`, and
+`TTModelRunner._finish_async_decode` or `_finish_front_packed_sync` around the
+composition).
+
+**The mask.** `spec_token_mask.step_static_token_mask` builds every control
+but the grammar at build time, because the controls read the committed output
+(`TTModelInput.spec_token_mask`): `allowed_token_ids` and one-token bad words
+from a per-request cache, a longer bad word at a column whose history
+(committed output plus the first `j` drafts) ends with its prefix, and the
+stop ids at a column `j` below the remaining `min_tokens`. `sample_tokens`
+ANDs the scheduler's grammar bitmask into it (`compose_token_mask`), first
+fitted to `ceil(V/32)` words: the bitmask covers the structured-output
+backend's vocabulary, which can be narrower or wider than the model's, and an
+id the grammar cannot name is disallowed in a row it constrains. The
+rules are the `logits` walk's (`spec_accept.apply_speculative_token_filters`
+and `_apply_grammar_bitmask`), so the mask rules out exactly what the host
+walk rules out.
+
+**Paths.** Under asynchronous scheduling the verify is registered as a
+pending step at `execute_model` and sampled, with its read started, at
+`sample_tokens` (`AsyncTTSpecDecodeOutput.sample_deferred`), before anything
+resolves it. `plan_chain` drains a step with these rows as before
+(`"grammar"`, or `"sampling"` for the three other controls), and a chained
+step never defers its sampling. Synchronously the step is sampled and read at
+`sample_tokens` (`TTModelRunner._sample_token_masked_verify`). The runner
+counts verifies by accept mode, and the token-masked ones, on the
+`TT submissions` cadence (`TT verifies by accept mode`).
+
+**On a plan offering `fused_sample`.** A masked step is an unchained
+`argmax_ids` verify like any other: the host walks its ids and commits at most
+`1 + num_valid_drafts` tokens per row, the drafter proposes from it, and the
+next step's `accepted_counts` come from that walk. `fused_sample` serves the
+steps without a mask. Such a plan is served with synchronous scheduling only
+(section 4c), so its masked verifies take the synchronous path.
 
 ## 5. One request, from prefill to release
 
@@ -1376,8 +1506,11 @@ checks report the offending values. On a model that does not serve `logits`, a
 non-zero temperature or a penalty is admitted without draft publication on a
 launch with narrow decode, and refused per request on a launch without it
 (section 4d; a model declaring `spec_ids_are_sampled` publishes drafts for a
-sampled request on a device-sampled step, section 4d rule 2), and logprobs, structured output, `bad_words`,
-`allowed_token_ids` and `min_tokens` are refused; a model that serves `logits`
+sampled request on a device-sampled step, section 4d rule 2). Structured
+output follows the same narrow-decode rule. Logprobs, `bad_words`,
+`allowed_token_ids` and `min_tokens` are refused, except the last three where
+the verifies can carry a device token mask, which also speculates structured
+output (section 4j); a model that serves `logits`
 speculates for all of them (section 4h). The ordinary async capability check
 separately permits
 synchronous fallback with a warning, as specified in section 4c.
