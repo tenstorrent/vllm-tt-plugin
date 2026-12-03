@@ -1182,17 +1182,33 @@ def test_speculative_blocks_vllm_left_behind_are_not_written():
 
 
 def test_speculative_windows_are_recorded_per_request_and_forgotten():
-    """The runner records each request's window and drops it for finished,
-    preempted and resumed requests, whose next step starts from vLLM's
-    placement. A count above 1 without a recorded window, a count outside
-    ``[1, 1 + K]``, and a recorded request at position 0 fail."""
+    """The runner records each request's window and drops it for finished and
+    preempted requests, whose next step starts from vLLM's placement. A
+    streaming-input continuation arriving in ``scheduled_new_reqs`` without
+    preemption keeps its recorded window so the next step reads its start state
+    from that window and tolerates its held blocks. A count above 1 without a
+    recorded window, a count outside ``[1, 1 + K]``, and a recorded request at
+    position 0 fail."""
     groups = _spec_groups("align", 3)
     table = _table([10, 11, 12, 13, 14])
     groups.step_state([table], ["a"], [1022], [4], num_rows=1)
     assert groups.windows["a"] == (1, 4)
 
+    # A streaming-input continuation reappears in scheduled_new_reqs while
+    # holding its blocks (not finished, not preempted); forget must keep its
+    # window so step_state reads from column 1 (block 11), not column 0.
+    continuation = _step({})
+    continuation.scheduled_new_reqs = [SimpleNamespace(req_id="a")]
+    groups.forget(continuation)
+    assert groups.windows["a"] == (1, 4)
+    continued = groups.step_state([table], ["a"], [1023], [1], num_rows=1)
+    assert continued.groups[0].start_blocks.tolist() == [11]
+
+    # Preemption (even when the request resumes in scheduled_new_reqs in the
+    # same step) drops the window.
     output = _step({})
     output.preempted_req_ids = {"a"}
+    output.scheduled_new_reqs = [SimpleNamespace(req_id="a")]
     groups.forget(output)
     assert groups.windows == {}
     with pytest.raises(RuntimeError, match="has no earlier window"):
