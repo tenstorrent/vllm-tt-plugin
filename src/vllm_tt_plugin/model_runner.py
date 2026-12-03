@@ -3627,7 +3627,17 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         """
         TTModelRunner._raise_if_device_grammar_poisoned(self)
         if getattr(self, "runs_pooling", False):
-            return execute_pooling_step(self.model, scheduler_output)
+            converted = getattr(
+                getattr(self, "model_config", None), "convert_type", None
+            ) == "embed" and not getattr(self.model, "is_pooling_model", False)
+            return execute_pooling_step(
+                self.model,
+                scheduler_output,
+                last_token_only=converted,
+                kv_cache=getattr(self, "kv_caches", None),
+                max_num_blocks=getattr(self, "max_num_blocks_per_req", 0),
+                enable_trace=getattr(self, "trace_mode", "all") == "all",
+            )
 
         # Single-process lane-DP: the lane scheduler attaches a per-step plan to
         # the scheduler output. When present, the step runs over the merged lane

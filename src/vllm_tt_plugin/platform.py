@@ -253,6 +253,9 @@ def _apply_chunked_prefill_policy(
     """Restrict token-chunked prefill to the models that declare support for it."""
     scheduler_config = vllm_config.scheduler_config
     model_desc = f"TT model {model_class.__name__} ({model_class.__module__})"
+    if getattr(vllm_config.model_config, "runner_type", None) == "pooling":
+        _disable_chunked_prefill(vllm_config, "TT pooling requires whole prompts")
+        return
 
     supports_chunked_prefill = (
         model_capabilities.get("supports_chunked_prefill", False)
@@ -1822,9 +1825,9 @@ class TTPlatform(Platform):
                 "but block-output models (output_tokens_per_step > 1) bypass "
                 "the vLLM prefix cache; fix the model's capability declaration"
             )
-        if (
-            vllm_config.cache_config.enable_prefix_caching
-            and not supports_prefix_caching
+        if vllm_config.cache_config.enable_prefix_caching and (
+            not supports_prefix_caching
+            or getattr(model_config, "runner_type", None) == "pooling"
         ):
             vllm_config.cache_config.enable_prefix_caching = False
             logger.warning(
