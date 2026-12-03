@@ -23,6 +23,16 @@ class StubModel:
     """
 
 
+class ResumingStubModel(StubModel):
+    """A ``StubModel`` that declares prefix caching.
+
+    A launch with a KV connector needs it: the decode server resumes a prefill
+    from the KV that another server sent.
+    """
+
+    model_capabilities = {"supports_prefix_caching": True}
+
+
 @contextmanager
 def stub_model_resolution(model: type = StubModel) -> Iterator[None]:
     """Resolve ``model`` in place of tt-metal's ``TTQwen2ForCausalLM``.
