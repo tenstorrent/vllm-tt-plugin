@@ -55,6 +55,8 @@ from vllm_tt_plugin.config import (
     store_tt_prefill_chunking,
     store_tt_prefill_first_step_tokens,
     store_tt_prefill_lookahead,
+    store_tt_prefill_request_ids,
+    store_tt_prefill_step_unit,
     store_tt_prefix_hit_policy,
     store_tt_spec_plan,
     store_tt_supports_device_grammar,
@@ -335,6 +337,13 @@ def _store_prefill_chunking(
     store_tt_prefix_hit_policy(
         vllm_config, capabilities.get("prefix_cache_hit_policy", "") if alignment else ""
     )
+    # one model prefill unit per prefill step (``prefill_step_tokens``, default 0 = off) and request ids on every prefill call (``prefill_request_ids``): DeepSeek-V4.1's P-only prefill
+    store_tt_prefill_step_unit(
+        vllm_config,
+        int(capabilities.get("prefill_step_tokens", 0) or 0) if alignment else 0,
+        int(capabilities.get("prefill_step_requests", 1) or 1),
+    )
+    store_tt_prefill_request_ids(vllm_config, bool(capabilities.get("prefill_request_ids", False)))
     if alignment:
         budget = int(vllm_config.scheduler_config.max_num_batched_tokens)
         if budget < alignment:

@@ -1,0 +1,349 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+"""One model prefill unit per prefill step (model capability ``prefill_step_tokens``, default off): DeepSeek-V4.1's P-only prefill runs one P chunk per prefill step, the decode
+interleave keeps its 2 prefill : 1 decode cadence in units, and every pending prefill gets its turn (``rr``). Real vLLM scheduler, stub model, no device.
+
+Also the request lifecycle around it (pone I4): an abort hands the model's reservation back (refcounts to 0), a preempted request resumes from its own cached blocks through the model's
+prefix hook, and nothing waits for a remote KV hand-off (no connector).
+"""
+
+import time
+from contextlib import contextmanager
+from unittest.mock import patch
+
+import pytest
+import torch
+from vllm.config import CacheConfig, DeviceConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.structured_output import StructuredOutputManager
+
+from vllm_tt_plugin import prefix_hooks
+from vllm_tt_plugin.config import get_tt_prefill_request_ids, get_tt_prefill_step_unit
+from vllm_tt_plugin.scheduler import TTScheduler
+
+from .test_block_scheduler import BLOCK_SIZE, LOCAL_MODEL_CONFIG
+
+UNIT = 2048
+ALIGN = 512
+
+
+def _stub(**caps):
+    base = {
+        "supports_chunked_prefill": True,
+        "prefill_chunk_alignment": ALIGN,
+        "max_partial_prefills": 0,
+        "prefill_lookahead": True,
+    }
+    base.update(caps)
+    return type("_StepUnitStub", (), {"model_capabilities": base})
+
+
+@contextmanager
+def _resolve(model_cls):
+    with (
+        patch("vllm_tt_plugin.platform.TTPlatform._tt_vllm_config", None),
+        patch("vllm_tt_plugin.platform.register_tt_models"),
+        patch("vllm_tt_plugin.platform._resolve_standard_dp_visible_device_groups", return_value=None),
+        patch("vllm.model_executor.models.registry.ModelRegistry.get_supported_archs", return_value=["TTQwen2ForCausalLM"]),
+        patch("vllm.model_executor.model_loader.utils.get_model_architecture", return_value=(model_cls, None)),
+    ):
+        yield
+
+
+def _sched(*, max_num_seqs=4, max_model_len=32768, budget=8192, threshold=0, caching=False, **caps) -> TTScheduler:
+    if caching:
+        caps.setdefault("supports_prefix_caching", True)
+    model_config = ModelConfig(model=str(LOCAL_MODEL_CONFIG), dtype="float16", seed=42, skip_tokenizer_init=True)
+    model_config.max_model_len = max_model_len
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=budget,
+        max_model_len=max_model_len,
+        enable_chunked_prefill=True,
+        long_prefill_token_threshold=threshold,
+        async_scheduling=False,
+        is_encoder_decoder=False,
+    )
+    cache_config = CacheConfig(block_size=BLOCK_SIZE, gpu_memory_utilization=0.9, cache_dtype="auto", enable_prefix_caching=caching)
+    with _resolve(_stub(**caps)):
+        config = VllmConfig(
+            scheduler_config=scheduler_config,
+            model_config=model_config,
+            cache_config=cache_config,
+            parallel_config=ParallelConfig(),
+            device_config=DeviceConfig(device="cpu"),
+        )
+    num_blocks = max_num_seqs * (max_model_len // BLOCK_SIZE) + 2
+    cache_config.num_gpu_blocks = num_blocks
+    kv = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer"], FullAttentionSpec(block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32))],
+    )
+    return TTScheduler(vllm_config=config, kv_cache_config=kv, block_size=BLOCK_SIZE, log_stats=True, structured_output_manager=StructuredOutputManager(config))
+
+
+def _req(rid, n, max_tokens=4, tok=None):
+    init_none_hash(sha256)
+    sp = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
+    sp.update_from_generation_config({}, eos_token_id=2)
+    t = tok if tok is not None else (sum(map(ord, rid)) % 5000) + 10
+    return Request(request_id=rid, prompt_token_ids=[t] * n, sampling_params=sp, pooling_params=None, block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256))
+
+
+def _step(s):
+    """one engine step: schedule, a model output (one token for every row that finished its prompt or decodes, none for a partial piece), commit. -> (phase, {rid: tokens})"""
+    out = s.schedule()
+    sched = dict(out.num_scheduled_tokens)
+    ids = list(sched)
+    prefill = any(s.requests[r].num_computed_tokens - sched[r] < s.requests[r].num_prompt_tokens for r in ids)
+    toks = [[] if s.requests[r].num_computed_tokens < s.requests[r].num_tokens else [7] for r in ids]
+    mro = ModelRunnerOutput(req_ids=ids, req_id_to_index={r: i for i, r in enumerate(ids)}, sampled_token_ids=toks, logprobs=None, prompt_logprobs_dict={}, pooler_output=[])
+    s.update_from_output(out, mro)
+    return ("P" if prefill else ("D" if ids else "-")), sched
+
+
+def _run_until_decoding(s, rid, limit=200):
+    for _ in range(limit):
+        _step(s)
+        r = s.requests.get(rid)
+        if r is not None and r.num_computed_tokens >= r.num_prompt_tokens:
+            return
+    raise AssertionError(f"{rid} never finished its prefill")
+
+
+# ---- capability plumbing -------------------------------------------------------------------------------------------------------------------------------------------
+
+
+def test_capabilities_reach_the_scheduler():
+    s = _sched(prefill_step_tokens=UNIT, prefill_request_ids=True)
+    assert (s._step_tokens, s._step_requests, s._step_pick) == (UNIT, 1, "rr")
+    assert get_tt_prefill_step_unit(s.vllm_config) == (UNIT, 1, "rr")
+    assert get_tt_prefill_request_ids(s.vllm_config) is True
+
+
+def test_off_by_default_and_unchanged():
+    s = _sched()
+    assert s._step_tokens == 0 and get_tt_prefill_request_ids(s.vllm_config) is False
+    s.add_request(_req("A", 3000))
+    s.add_request(_req("B", 3000))
+    phase, sched = _step(s)
+    assert phase == "P" and len(sched) == 2  # both prompts share the 8192 budget, as before
+
+
+def test_env_overrides_the_capability(monkeypatch):
+    monkeypatch.setenv("TT_PREFILL_STEP_TOKENS", "4096")
+    monkeypatch.setenv("TT_PREFILL_STEP_PICK", "fifo")
+    s = _sched(prefill_step_tokens=UNIT)
+    assert (s._step_tokens, s._step_pick) == (4096, "fifo")
+
+
+def test_unit_off_the_alignment_grid_is_refused():
+    with pytest.raises(ValueError, match="resume grid"):
+        _sched(prefill_step_tokens=UNIT + 256)
+
+
+def test_budget_below_the_unit_warns_and_caps_the_piece(caplog):
+    s = _sched(prefill_step_tokens=UNIT, budget=1024)
+    s.add_request(_req("A", 5000))
+    _, sched = _step(s)
+    assert sched == {"A": 1024}
+
+
+# ---- one unit per prefill step under 2:1 ---------------------------------------------------------------------------------------------------------------------------
+
+
+def _with_decoder(s, rid="D"):
+    s.add_request(_req(rid, 200, max_tokens=10_000))
+    _run_until_decoding(s, rid)
+
+
+def test_one_unit_per_prefill_step_under_the_2_to_1_cadence():
+    s = _sched(prefill_step_tokens=UNIT)
+    _with_decoder(s)
+    s.add_request(_req("A", 9000))
+    s.add_request(_req("B", 5000))
+    phases, pieces = [], []
+    for _ in range(40):
+        phase, sched = _step(s)
+        phases.append(phase)
+        if phase == "P":
+            assert len(sched) == 1, sched  # one request ...
+            (rid, n), = sched.items()
+            assert n <= UNIT  # ... and one unit per prefill step
+            r = s.requests[rid]
+            if r.num_computed_tokens < r.num_prompt_tokens:
+                assert n == UNIT  # a non-final piece is a whole unit (on the resume grid)
+            pieces.append((rid, n))
+        if all(s.requests[x].num_computed_tokens >= s.requests[x].num_prompt_tokens for x in ("A", "B")):
+            break
+    run = "".join(phases)
+    assert "PPP" not in run and "D" in run  # 2 prefill : 1 decode while D decodes
+    assert sum(n for r, n in pieces if r == "A") == 9000 and sum(n for r, n in pieces if r == "B") == 5000
+    order = [r for r, _ in pieces]
+    assert order[:4] == ["A", "B", "A", "B"]  # rr: neither prompt waits for the other to finish
+    assert s._step_unit_stats["max_requests"] == 1 and s._step_unit_stats["max_tokens"] <= UNIT
+
+
+def test_rr_serves_a_short_prompt_behind_a_long_one():
+    s = _sched(prefill_step_tokens=UNIT)
+    s.add_request(_req("L", 30000))
+    _step(s)
+    _step(s)
+    s.add_request(_req("S", 700))
+    seen = []
+    for _ in range(4):
+        _, sched = _step(s)
+        seen.append(set(sched))
+    assert any("S" in x for x in seen[:2])  # at most one unit of L before S
+    assert s.requests["S"].num_computed_tokens >= 700  # (its prefill is done; it may have decoded since)
+
+
+def test_fifo_finishes_the_prompt_in_progress_first(monkeypatch):
+    monkeypatch.setenv("TT_PREFILL_STEP_PICK", "fifo")
+    s = _sched(prefill_step_tokens=UNIT)
+    s.add_request(_req("L", 9000))
+    _step(s)
+    s.add_request(_req("S", 700))
+    order = []
+    for _ in range(10):
+        phase, sched = _step(s)
+        if phase == "P":
+            order += list(sched)
+        if "S" in sched:
+            break
+    assert order == ["L", "L", "L", "L", "S"]  # L's four remaining units, then S
+
+
+def test_a_waiting_request_without_a_free_slot_does_not_cost_the_partials_their_step():
+    s = _sched(prefill_step_tokens=UNIT, max_num_seqs=2)
+    _with_decoder(s)
+    s.add_request(_req("A", 9000))
+    _step(s)  # A admitted: both slots are taken now
+    s.add_request(_req("W", 300))
+    for _ in range(9):
+        phase, sched = _step(s)
+        assert "W" not in sched
+        if phase == "P":
+            assert set(sched) == {"A"}
+        if s.requests["A"].num_computed_tokens >= 9000:
+            break
+    assert s.requests["A"].num_computed_tokens == 9000
+
+
+def test_a_waiting_head_that_cannot_start_yields_to_the_partials(monkeypatch):
+    """the waiting queue's turn admits nothing (here: the head is held, as the home-row hold does): the prompt in progress gets the step instead, in the same step (no empty
+    prefill step), and the waiting queue goes to the back of the round"""
+    s = _sched(prefill_step_tokens=UNIT)
+    s.add_request(_req("A", 9000))
+    _step(s)
+    s.add_request(_req("H", 300))
+
+    def hold_all(now=None):
+        held = []
+        while s.waiting:
+            held.append(s.waiting.pop_request())
+        return held
+
+    monkeypatch.setattr(s, "_hold_for_home_row", hold_all)
+    got = [_step(s)[1] for _ in range(4)]
+    assert got == [{"A": UNIT}] * 3 + [{"A": 9000 - 4 * UNIT}]  # A's units, back to back (9000 = 4 x 2048 + 808)
+    assert s._step_unit_stats["empty"] == 0
+    monkeypatch.undo()
+    for _ in range(4):
+        _, sched = _step(s)
+        if "H" in sched:
+            break
+    assert s.requests["H"].num_computed_tokens == 300  # released: admitted at its next turn
+
+
+# ---- abort / preempt (pone I4) --------------------------------------------------------------------------------------------------------------------------------------
+
+
+class _Hook:
+    """the model's prefix hook (``prefix_hooks``) with reference counts: ``plan_hit`` pins the published blocks of the hit and reserves a user; ``cancel`` drops an unbound reservation;
+    ``bind`` (the model's prefill call) turns it into a binding; ``release`` (release_request) drops a binding. ``published``: prompt -> tokens of its blocks the model committed."""
+
+    def __init__(self, grid=ALIGN):
+        self.grid, self.published, self.refs, self.planned, self.bound, self.cancels = grid, {}, 0, {}, set(), []
+
+    def plan_hit(self, rid, tokens, n, max_hit=None, **kw):
+        if rid in self.planned:
+            self.refs -= 1
+            del self.planned[rid]
+        hit = min(self.published.get(rid, 0), int(max_hit or 0), int(n) - 128) // self.grid * self.grid
+        if hit <= 0:
+            return 0, -1
+        self.planned[rid] = hit
+        self.refs += 1
+        return hit, 0
+
+    def cancel(self, rid):
+        self.cancels.append(rid)
+        if rid in self.planned:
+            del self.planned[rid]
+            self.refs -= 1
+
+    def bind(self, rid):
+        if rid in self.planned:
+            del self.planned[rid]
+            self.bound.add(rid)
+
+    def release(self, rid):
+        if rid in self.bound:
+            self.bound.discard(rid)
+            self.refs -= 1
+
+
+@pytest.fixture
+def hooked():
+    h = _Hook()
+    prefix_hooks.set_prefix_hook(h)
+    yield h
+    prefix_hooks.set_prefix_hook(None)
+
+
+def test_abort_hands_reservations_back_and_refcounts_return_to_zero(hooked):
+    s = _sched(prefill_step_tokens=UNIT, caching=True, prefix_cache_hit_policy="model")
+    # P (an earlier turn) published its first 4096 tokens: a request with the same prompt hits them
+    s.add_request(_req("P", 5000, tok=11))
+    _run_until_decoding(s, "P")
+    hooked.published.update({"W": 4096, "R": 4096})
+    s.add_request(_req("W", 5000, tok=11))
+    s.add_request(_req("R", 5000, tok=11))
+    for _ in range(3):  # (a decode step of P may come first: 2 prefill : 1 decode)
+        _, sched = _step(s)
+        if sched.get("W"):
+            break
+    # W was planned (its hit pinned, a user reserved) and admitted at its hit with the rest of its prompt; R waits (one request per step)
+    assert sched == {"W": 5000 - 4096} and hooked.refs == 1 and set(hooked.planned) == {"W"}
+    s.finish_requests(["W", "R", "P"], RequestStatus.FINISHED_ABORTED)
+    assert set(hooked.cancels) >= {"W", "R"}
+    hooked.release("W"), hooked.release("R")  # (the model's release_request of whichever was bound)
+    assert hooked.refs == 0 and not hooked.planned
+    assert not s.running and not s.waiting
+
+
+def test_preempted_prompt_resumes_from_its_own_blocks_and_never_waits_for_remote_kv(hooked):
+    s = _sched(prefill_step_tokens=UNIT, caching=True, prefix_cache_hit_policy="model")
+    s.add_request(_req("A", 9000, tok=23))
+    _step(s)
+    _step(s)
+    a = s.requests["A"]
+    assert a.num_computed_tokens == 2 * UNIT
+    hooked.published["A"] = 2 * UNIT  # the model committed A's blocks as its chunks were enqueued
+    s.running.remove(a)
+    s._preempt_request(a, time.monotonic())
+    assert a.status == RequestStatus.PREEMPTED and a.num_computed_tokens == 0
+    phase, sched = _step(s)
+    assert s.connector is None
+    assert a.status == RequestStatus.RUNNING  # (never WAITING_FOR_REMOTE_KVS: no connector in the P-only path)
+    assert sched == {"A": UNIT}, sched
+    assert a.num_computed_tokens == 3 * UNIT, (a.num_computed_tokens, hooked.planned, hooked.bound)  # resumed at its own 4096, one unit
+    _run_until_decoding(s, "A")
+    assert a.num_computed_tokens >= 9000

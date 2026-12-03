@@ -49,6 +49,7 @@ from vllm_tt_plugin.config import (
     get_tt_output_tokens_per_step,
     get_tt_per_lane_max_num_seqs,
     get_tt_prefill_lookahead,
+    get_tt_prefill_request_ids,
     get_tt_prefill_row_aware,
     get_tt_prefix_hit_policy,
     get_tt_seeded_sampling_policy,
@@ -2686,7 +2687,11 @@ class TTModelRunner:
             prefill_empty_slots=prefill_empty_slots,
             prefill_req_ids=(
                 list(row_req_ids)
-                if is_prompt and get_prefix_hook() is not None and get_tt_prefix_hit_policy(self.vllm_config) == "model"
+                if is_prompt
+                and (
+                    (get_prefix_hook() is not None and get_tt_prefix_hit_policy(self.vllm_config) == "model")
+                    or get_tt_prefill_request_ids(getattr(self, "vllm_config", None))  # (model capability prefill_request_ids)
+                )
                 else None
             ),
             intermediate_prefill_mask=intermediate_prefill_mask,

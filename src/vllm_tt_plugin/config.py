@@ -783,6 +783,65 @@ def store_tt_prefill_lookahead(vllm_config: "VllmConfig", enabled: bool) -> None
     additional[_PREFILL_LOOKAHEAD_KEY] = bool(enabled)
 
 
+_PREFILL_STEP_TOKENS_KEY = "_tt_prefill_step_tokens"
+_PREFILL_STEP_REQUESTS_KEY = "_tt_prefill_step_requests"
+_PREFILL_REQUEST_IDS_KEY = "_tt_prefill_request_ids"
+PREFILL_STEP_PICKS = ("rr", "fifo")
+
+
+def get_tt_prefill_step_unit(vllm_config: "VllmConfig") -> tuple[int, int, str]:
+    """``(tokens, requests, pick)`` of the prefill step unit (``tokens`` 0 = off, the default).
+
+    A model whose prefill runs in fixed units (model capability ``prefill_step_tokens``: DeepSeek-V4.1's P-only prefill, one P chunk) gets one unit per prefill step: the step's token
+    budget is capped at ``tokens`` and at most ``requests`` (capability ``prefill_step_requests``, default 1) requests are scheduled in it. The decode interleave then counts units, so the
+    2 prefill : 1 decode cadence bounds a decode stall to two units. ``pick`` chooses which pending prefill gets the step when several wait: ``rr`` (default) the one served least
+    recently (a new request counts from the step it was first seen), ``fifo`` the in-progress prompts first. ``TT_PREFILL_STEP_TOKENS`` / ``TT_PREFILL_STEP_REQUESTS`` /
+    ``TT_PREFILL_STEP_PICK`` (environment of the server) win over the capabilities. See ``TTScheduler._pick_step_unit``."""
+    import os
+
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    tokens = int(additional.get(_PREFILL_STEP_TOKENS_KEY, 0) or 0)
+    requests = int(additional.get(_PREFILL_STEP_REQUESTS_KEY, 1) or 1)
+    env = os.environ.get("TT_PREFILL_STEP_TOKENS")
+    if env is not None and env.strip() != "":
+        tokens = int(env)
+    env = os.environ.get("TT_PREFILL_STEP_REQUESTS")
+    if env is not None and env.strip() != "":
+        requests = int(env)
+    pick = os.environ.get("TT_PREFILL_STEP_PICK", "rr").strip() or "rr"
+    if tokens < 0 or requests < 1 or pick not in PREFILL_STEP_PICKS:
+        raise ValueError(
+            f"prefill step unit: tokens {tokens} must be >= 0, requests {requests} >= 1, pick {pick!r} one of {PREFILL_STEP_PICKS}"
+        )
+    return tokens, requests, pick
+
+
+def store_tt_prefill_step_unit(vllm_config: "VllmConfig", tokens: int, requests: int) -> None:
+    for name, value, low in (("prefill_step_tokens", tokens, 0), ("prefill_step_requests", requests, 1)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < low:
+            raise ValueError(f"model_capabilities['{name}'] must be an integer >= {low}, got {value!r}")
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_PREFILL_STEP_TOKENS_KEY] = int(tokens)
+    additional[_PREFILL_STEP_REQUESTS_KEY] = int(requests)
+
+
+def get_tt_prefill_request_ids(vllm_config: "VllmConfig") -> bool:
+    """True when the model declared ``prefill_request_ids``: every prefill call carries ``request_ids`` (one per row), not only under ``prefix_cache_hit_policy = "model"``."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_PREFILL_REQUEST_IDS_KEY, False))
+
+
+def store_tt_prefill_request_ids(vllm_config: "VllmConfig", enabled: bool) -> None:
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_PREFILL_REQUEST_IDS_KEY] = bool(enabled)
+
+
 _PREFIX_HIT_POLICY_KEY = "_tt_prefix_hit_policy"
 
 

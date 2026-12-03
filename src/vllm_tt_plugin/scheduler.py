@@ -25,6 +25,7 @@ from vllm_tt_plugin.config import (
     get_tt_prefill_chunk_alignment,
     get_tt_prefill_first_step_tokens,
     get_tt_prefill_row_aware,
+    get_tt_prefill_step_unit,
     get_tt_prefix_hit_policy,
     round_tt_prefix_hit,
     get_tt_spec_plan,
@@ -384,6 +385,12 @@ class TTScheduler(AsyncScheduler):
         self._prefill_row_aware = get_tt_prefill_row_aware(self.vllm_config)
         self._prefix_hit_policy = get_tt_prefix_hit_policy(self.vllm_config)
         self._first_step_tokens = get_tt_prefill_first_step_tokens(self.vllm_config)
+        # One model prefill unit per prefill step (capability ``prefill_step_tokens``, default 0 = off): see ``_pick_step_unit``.
+        self._step_tokens, self._step_requests, self._step_pick = get_tt_prefill_step_unit(self.vllm_config)
+        self._step_seq = 0
+        self._step_stamp: dict[str, int] = {}
+        self._step_waiting_bump = 0
+        self._step_unit_stats = {"steps": 0, "empty": 0, "max_requests": 0, "max_tokens": 0}
         # Block-step decisions for the step currently being committed, read off
         # its SchedulerOutput in update_from_output so _update_request_with_output
         # sees the decision that produced THIS output (not a later schedule).
@@ -407,6 +414,8 @@ class TTScheduler(AsyncScheduler):
                 "TT scheduler: partial prefill chunks end on %d-token boundaries",
                 self._prefill_chunk_alignment,
             )
+        if self._step_tokens > 0:
+            self._validate_step_unit()
         self._output_tokens_per_step = get_tt_output_tokens_per_step(self.vllm_config)
         self._is_block_output_model = is_tt_block_output_model(self.vllm_config)
         self._requests_cannot_resume = tt_requests_cannot_resume(self.vllm_config)
@@ -936,6 +945,75 @@ class TTScheduler(AsyncScheduler):
             self._pending_forced_reset_discard_counts = {}
         return scheduler_output
 
+    def _validate_step_unit(self) -> None:
+        """Startup check of the prefill step unit (``prefill_step_tokens``): a non-final piece is ``min(unit, binding cap)`` tokens and must end on the alignment grid, or the
+        alignment would shorten every piece of a prompt to an odd length the model cannot run as one unit."""
+        align = getattr(self, "_prefill_chunk_alignment", 0)
+        limit, name = _effective_prefill_step_limit(self.scheduler_config)
+        piece = min(limit, self._step_tokens)
+        if align > 1 and (self._step_tokens % align or piece % align):
+            raise ValueError(
+                f"prefill step unit {self._step_tokens} tokens (piece cap {piece}, {name}={limit}) is not a multiple of "
+                f"prefill_chunk_alignment={align}: a prompt's pieces would not end on the model's resume grid"
+            )
+        if piece < self._step_tokens:
+            logger.warning(
+                "TT scheduler: %s=%d caps a prefill piece below the step unit of %d tokens: the model runs %d-token units",
+                name, limit, self._step_tokens, piece,
+            )  # fmt: skip
+        logger.info(
+            "TT scheduler: one prefill unit per prefill step: at most %d tokens and %d request(s) per step, pick %s, decode interleave %s",
+            piece, self._step_requests, self._step_pick, get_tt_decode_interleave_config(self.vllm_config),
+        )  # fmt: skip
+
+    def _pick_step_unit(self, partials: list[Request], n_decodes: int, waiting: bool = True) -> tuple[list[Request], int]:
+        """Which pending prefill gets this step when the step holds one prefill unit (``prefill_step_tokens``). -> (the partial prefills to continue, the number of new requests the
+        waiting queue may admit).
+
+        Candidates: every partial prefill (a running request part-way through its prompt), and the waiting queue as one candidate while a request slot is free (the hidden partials
+        hold their slots). ``rr`` (default): the candidate served least recently wins. Stamps count half steps: a request scheduled in step s is stamped 2s + 1, a new request first
+        seen in step s is stamped 2s (it waited during that step), and the waiting queue carries the oldest stamp of its requests (raised to 2s + 1 when its turn admitted nothing). A
+        short prompt that arrives behind a long one is served after at most one more unit of the long one, and a long prompt still advances one unit per round. ``fifo``: the partial
+        prefills first, in admission order; new requests only when none is part-way. Up to ``prefill_step_requests`` candidates are taken, in that order. ``waiting=False``: the
+        partial prefills only (the retry after an empty turn of the waiting queue).
+        """
+        self._step_seq += 1
+        seq = self._step_seq
+        stamp = self._step_stamp
+        for rid in [r for r in stamp if r not in self.requests]:
+            del stamp[rid]
+        free = (
+            min(int(self.max_num_running_reqs), int(getattr(self, "max_num_active_reqs", self.max_num_running_reqs)))
+            - n_decodes
+            - len(partials)
+        )
+        queues = [q for q in (self.waiting, getattr(self, "kv_holding_waiting", None)) if q]
+        cands = [(stamp.setdefault(r.request_id, 2 * seq), 0, i) for i, r in enumerate(partials)]
+        if waiting and queues and free > 0:
+            oldest = min(stamp.setdefault(r.request_id, 2 * seq) for q in queues for r in q)
+            cands.append((max(oldest, self._step_waiting_bump), 1, len(partials)))
+        cands.sort(key=(lambda c: (c[1], c[2])) if self._step_pick == "fifo" else None)
+        chosen: list[Request] = []
+        admit = 0
+        for _, kind, i in cands:
+            if len(chosen) + admit >= self._step_requests:
+                break
+            if kind == 0:
+                chosen.append(partials[i])
+            else:
+                admit = min(free, self._step_requests - len(chosen))
+        return chosen, admit
+
+    def _note_step_unit(self, result: SchedulerOutput, chosen: list[Request], admit: int) -> None:
+        """Stamp what this prefill pass served (``_pick_step_unit``); a chosen candidate that got nothing goes to the back of the round too."""
+        served = 2 * self._step_seq + 1
+        scheduled = result.num_scheduled_tokens
+        chosen_ids = {r.request_id for r in chosen}
+        for rid in set(scheduled) | chosen_ids:
+            self._step_stamp[rid] = served
+        if admit and not any(rid not in chosen_ids for rid in scheduled):
+            self._step_waiting_bump = served  # (the waiting queue's turn admitted nothing: the partials go first next time)
+
     def _schedule_prefill_only(self) -> SchedulerOutput:
         """Schedule prefill work: waiting requests and partial continuations.
 
@@ -943,9 +1021,43 @@ class TTScheduler(AsyncScheduler):
         running loop only advances partial prefills, and its waiting loop
         admits new ones.  Adjusts max_num_running_reqs so the waiting loop
         respects the true capacity with the decodes hidden.
+
+        With a prefill step unit (``prefill_step_tokens``) the step holds at
+        most one unit: the budget is capped at the unit and only the requests
+        ``_pick_step_unit`` chooses are visible (the other partial prefills are
+        hidden like the decodes and keep their request slots). A turn of the
+        waiting queue that admits nothing (a held or blocked head, KV pressure)
+        gives the step to the partial prefills in the same step.
         """
         pure_decodes = [r for r in self.running if not r.is_prefill_chunk]
         partial_prefills = [r for r in self.running if r.is_prefill_chunk]
+        if int(getattr(self, "_step_tokens", 0) or 0) <= 0:
+            return self._schedule_prefill_pass(pure_decodes, partial_prefills, partial_prefills, 0, False)
+        chosen, admit = self._pick_step_unit(partial_prefills, len(pure_decodes))
+        result = self._schedule_prefill_pass(pure_decodes, partial_prefills, chosen, admit, True)
+        self._note_step_unit(result, chosen, admit)
+        if result.total_num_scheduled_tokens == 0 and admit and not chosen and partial_prefills:
+            chosen, admit = self._pick_step_unit(partial_prefills, len(pure_decodes), waiting=False)
+            retry = self._schedule_prefill_pass(pure_decodes, partial_prefills, chosen, admit, True)
+            self._note_step_unit(retry, chosen, admit)
+            # (the empty pass drained upstream cleanup events: they ride on the step that runs)
+            retry.finished_req_ids |= result.finished_req_ids
+            retry.free_encoder_mm_hashes = result.free_encoder_mm_hashes + retry.free_encoder_mm_hashes
+            if result.preempted_req_ids:
+                retry.preempted_req_ids = (retry.preempted_req_ids or set()) | result.preempted_req_ids
+            result = retry
+        self._step_unit_stats["steps"] += 1
+        self._step_unit_stats["empty"] += int(result.total_num_scheduled_tokens == 0)
+        self._step_unit_stats["max_requests"] = max(self._step_unit_stats["max_requests"], len(result.num_scheduled_tokens))
+        self._step_unit_stats["max_tokens"] = max(self._step_unit_stats["max_tokens"], int(result.total_num_scheduled_tokens))
+        return result
+
+    def _schedule_prefill_pass(
+        self, pure_decodes: list[Request], partial_prefills: list[Request], chosen: list[Request], admit: int, step_unit: bool
+    ) -> SchedulerOutput:
+        """One base-scheduler pass over the prefill work: the running loop sees ``chosen`` (all partial prefills without a step unit), the waiting loop admits up to ``admit`` requests
+        with a step unit (without one: up to the free slots)."""
+        hidden = [r for r in partial_prefills if not any(r is c for c in chosen)]
 
         # First step of an IDLE engine: the step blocks the engine loop for its whole duration and requests that arrive meanwhile (a few ms apart) can only join the next one, so a lone request that
         # takes the whole budget as its first step delays the others by that step (4 concurrent 32k prompts: the first one's 8192-token step = 5 s head start). Cap that one step
@@ -954,21 +1066,29 @@ class TTScheduler(AsyncScheduler):
         saved_budget = getattr(self, "max_num_scheduled_tokens", None)
         if first > 0 and saved_budget is not None and not self.running and self.waiting:
             self.max_num_scheduled_tokens = min(saved_budget, first)
+        if step_unit and saved_budget is not None:
+            self.max_num_scheduled_tokens = min(self.max_num_scheduled_tokens, self._step_tokens)
 
         saved_max = self.max_num_running_reqs
         # vLLM >= 0.31 admits waiting requests against ``max_num_active_reqs`` (a copy of max_num_seqs made at construction), not ``max_num_running_reqs``: both have to shrink by the hidden
         # decodes, or a queue longer than max_num_seqs admits past the slot count and trips ``assert len(self.running) <= self.max_num_running_reqs`` (engine dead on the 5th concurrent
         # request of a B=4 server; the 0.31 port did not hit it because no test sent more concurrent requests than slots).
         saved_active = getattr(self, "max_num_active_reqs", None)
-        self.running = cast(list[Request], partial_prefills)
-        self.max_num_running_reqs = max(0, saved_max - len(pure_decodes))
-        if saved_active is not None:
-            self.max_num_active_reqs = max(0, saved_active - len(pure_decodes))
+        self.running = cast(list[Request], list(chosen))
+        if step_unit:
+            # the visible partials + the admissions of this step (hidden partials and decodes keep their slots)
+            self.max_num_running_reqs = len(chosen) + max(0, admit)
+            if saved_active is not None:
+                self.max_num_active_reqs = len(chosen) + max(0, admit)
+        else:
+            self.max_num_running_reqs = max(0, saved_max - len(pure_decodes))
+            if saved_active is not None:
+                self.max_num_active_reqs = max(0, saved_active - len(pure_decodes))
         held_back: list = []
         held_home: list = []
         try:
-            held_back = self._hold_back_partial_prefills(partial_prefills)
-            held_home = self._hold_for_home_row()
+            held_back = self._hold_back_partial_prefills(list(chosen))
+            held_home = self._hold_for_home_row() if (admit or not step_unit) else []
             self._match_waiting_to_free_rows()
             result = super().schedule()
         finally:
@@ -978,6 +1098,9 @@ class TTScheduler(AsyncScheduler):
                 self.max_num_scheduled_tokens = saved_budget
             for request in held_back:
                 self.waiting.add_request(request)
+            if hidden:
+                # (the step's own requests first, then the hidden partials, then the decodes)
+                self.running.extend(hidden)
             self.running.extend(pure_decodes)
             self.max_num_running_reqs = saved_max
             if saved_active is not None:
