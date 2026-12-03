@@ -489,13 +489,16 @@ class TTScheduler(AsyncScheduler):
       the next chunk until the prompt is fully computed. Those continuations
       count as prefill work here, never as decodes.
 
-    The base scheduler admits prefills from two queues: ``kv_holding_waiting``
-    (requests that still hold KV blocks, e.g. a streaming-input session waiting
-    for its next chunk), which it drains first, and ``waiting``. A temporarily
-    blocked request (e.g. while a structured-output grammar compiles) stays in
-    its queue, and the prefill loop skips it until its dependency is ready.
-    Decode-only scheduling must hide both queues so that the base scheduler
-    cannot admit a prefill into a decode step.
+    The base scheduler admits prefills from three queues:
+    ``kv_holding_waiting`` (requests that still hold KV blocks, e.g. a
+    streaming-input session waiting for its next chunk), ``waiting``, and
+    ``async_kv_waiting`` (requests whose KV connector may load remote KV
+    asynchronously when ``max_num_inflight_kv_loads`` is positive). A
+    temporarily blocked request (e.g. while a structured-output grammar
+    compiles) stays in its queue, and the prefill loop skips it until its
+    dependency is ready. Decode-only and release-step scheduling must hide all
+    three waiting queues so that the base scheduler cannot admit a prefill into
+    a decode or release step.
 
     Inherits from AsyncScheduler to get num_output_placeholders support.
     TT uses this scheduler in both sync and async execution modes:
@@ -1078,10 +1081,11 @@ class TTScheduler(AsyncScheduler):
     def _has_pending_prefill(self) -> bool:
         """Whether any request still needs prefill work.
 
-        A blocked request in ``waiting`` or ``kv_holding_waiting`` still needs
-        a future prefill pass: only the base scheduler's prefill loop checks
-        whether its dependency became ready. In decode-only mode this check also
-        ensures both waiting queues are hidden from the base scheduler.
+        A blocked request in ``waiting``, ``kv_holding_waiting``, or
+        ``async_kv_waiting`` still needs a future prefill pass: only the base
+        scheduler's prefill loop checks whether its dependency became ready.
+        In decode-only mode this check also ensures all three waiting queues
+        are hidden from the base scheduler.
 
         A running ``is_prefill_chunk`` request is a partial prefill whose next
         chunk can only be scheduled by a prefill step.
@@ -1089,6 +1093,7 @@ class TTScheduler(AsyncScheduler):
         return (
             bool(self.waiting)
             or bool(self.kv_holding_waiting)
+            or bool(self.async_kv_waiting)
             or any(request.is_prefill_chunk for request in self.running)
         )
 
@@ -1546,19 +1551,22 @@ class TTScheduler(AsyncScheduler):
     def _schedule_decode_only(self) -> SchedulerOutput:
         """Schedule only running decode requests.
 
-        Temporarily hides both the ``waiting`` and ``kv_holding_waiting``
-        queues so the base scheduler's waiting loop is a no-op and cannot admit
-        a prefill (for example a grammar-ready structured-output request) into
-        this decode step, and hides partial prefills so their next chunk is not
-        scheduled into it either.  Any requests that get preempted during
-        decode scheduling are merged back into the original queues afterwards.
+        Temporarily hides the ``waiting``, ``kv_holding_waiting``, and
+        ``async_kv_waiting`` queues so the base scheduler's waiting loop is a
+        no-op and cannot admit a prefill (for example a grammar-ready
+        structured-output request or a remote-prefill request) into this decode
+        step, and hides partial prefills so their next chunk is not scheduled
+        into it either.  Any requests that get preempted during decode
+        scheduling are merged back into the original queues afterwards.
         """
         partial_prefills = [r for r in self.running if r.is_prefill_chunk]
 
         saved_waiting = self.waiting
         saved_kv_holding = self.kv_holding_waiting
+        saved_async_kv = self.async_kv_waiting
         self.waiting = create_request_queue(self.policy)
         self.kv_holding_waiting = create_request_queue(self.policy)
+        self.async_kv_waiting = create_request_queue(self.policy)
         if partial_prefills:
             self.running = [r for r in self.running if not r.is_prefill_chunk]
         try:
@@ -1568,8 +1576,11 @@ class TTScheduler(AsyncScheduler):
                 saved_waiting.prepend_requests(self.waiting)
             if self.kv_holding_waiting:
                 saved_kv_holding.prepend_requests(self.kv_holding_waiting)
+            if self.async_kv_waiting:
+                saved_async_kv.prepend_requests(self.async_kv_waiting)
             self.waiting = saved_waiting
             self.kv_holding_waiting = saved_kv_holding
+            self.async_kv_waiting = saved_async_kv
             if partial_prefills:
                 self.running.extend(partial_prefills)
         return result
@@ -1655,15 +1666,24 @@ class TTScheduler(AsyncScheduler):
         """
         saved_waiting = self.waiting
         saved_kv_holding = self.kv_holding_waiting
+        saved_async_kv = self.async_kv_waiting
         saved_running = self.running
         self.waiting = create_request_queue(self.policy)
         self.kv_holding_waiting = create_request_queue(self.policy)
+        self.async_kv_waiting = create_request_queue(self.policy)
         self.running = []
         try:
             return super().schedule()
         finally:
+            if self.waiting:
+                saved_waiting.prepend_requests(self.waiting)
+            if self.kv_holding_waiting:
+                saved_kv_holding.prepend_requests(self.kv_holding_waiting)
+            if self.async_kv_waiting:
+                saved_async_kv.prepend_requests(self.async_kv_waiting)
             self.waiting = saved_waiting
             self.kv_holding_waiting = saved_kv_holding
+            self.async_kv_waiting = saved_async_kv
             self.running = saved_running
 
     def reset_prefix_cache(

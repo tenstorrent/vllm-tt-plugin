@@ -429,7 +429,11 @@ class TTLaneCoordinator(SchedulerInterface):
         sched = self.lanes[lane]
         waiting = sum(
             self._uncached_tokens.get(req.request_id, req.num_tokens)
-            for queue in (sched.kv_holding_waiting, sched.waiting)
+            for queue in (
+                sched.kv_holding_waiting,
+                sched.waiting,
+                sched.async_kv_waiting,
+            )
             for req in queue
             if self._waiting_request_is_ready(sched, req)
         )
