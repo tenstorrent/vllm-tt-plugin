@@ -22,7 +22,7 @@
 set -euo pipefail
 
 PD_NIXL_REPO=${PD_NIXL_REPO:-https://github.com/lingjunwenTT/nixl.git}
-PD_NIXL_REF=${PD_NIXL_REF:-27370351eeae2bcb48f7bafbd596f12d5adc02b2}
+PD_NIXL_REF=${PD_NIXL_REF:-252e5f4886ba4be404194c76cbb0d4c73fbab5ae}
 PD_BUILD_DIR=${PD_BUILD_DIR:-$HOME/.cache/vllm-tt-pd}
 PD_ROUTER_VENV=${PD_ROUTER_VENV:-$PD_BUILD_DIR/router-venv}
 PD_ROUTER_VERSION=${PD_ROUTER_VERSION:-0.1.17}
@@ -105,7 +105,7 @@ if [ $NIXL = 1 ]; then
     stage "check the host"
     bash "$HERE/pd-check-host.sh" || echo "pd-install: NIXL is installed; run docs/pd-check-host.sh again on each P and D host"
     cat <<EOF
-Optional self-test (about 1 minute). It overwrites a scratch range of DRAM
+Optional self-test (about 1 minute; see docs/PD_DISAGGREGATION.md, step 5). It overwrites a scratch range of DRAM
 bank 0 on cards 0 and 1, so nothing else may use those cards:
   eval "\$(bash $HERE/pd-check-host.sh --env)"
   python -m pytest $SRC/test/python/test_tt_dmabuf.py

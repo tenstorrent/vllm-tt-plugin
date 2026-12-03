@@ -12,6 +12,9 @@
 #
 # Environment:
 #   MODEL      model to serve (default: meta-llama/Llama-3.1-8B-Instruct)
+#   PD_MODE    push (default: P writes D's cards, chunk by chunk while it
+#              prefills) or pull (D reads P's cards after the prefill);
+#              P and D must use the same mode
 #   PD_NIC     RDMA device, if the host check picks the wrong one
 #
 # Arguments after SIDE_PORT go to examples/server_example_tt.py; they come
@@ -19,7 +22,7 @@
 
 set -euo pipefail
 
-if [ $# -lt 4 ]; then sed -n '2,20p' "$0"; exit 2; fi
+if [ $# -lt 4 ]; then sed -n '2,23p' "$0"; exit 2; fi
 ROLE=$1 CHIPS=$2 HTTP_PORT=$3 SIDE_PORT=$4
 shift 4
 
@@ -28,6 +31,12 @@ ROOT=$(cd "$HERE/../.." && pwd)
 MODEL=${MODEL:-meta-llama/Llama-3.1-8B-Instruct}
 # tt-metal's model code reads the model from HF_MODEL, not from --model.
 export HF_MODEL=${HF_MODEL:-$MODEL}
+
+case ${PD_MODE:-push} in
+    push) CONNECTOR=NixlPushConnector ;;
+    pull) CONNECTOR=NixlConnector ;;
+    *) echo "serve.sh: PD_MODE must be push or pull, not $PD_MODE" >&2; exit 2 ;;
+esac
 
 case $ROLE in
     prefill) KV_ROLE=kv_producer ;;
@@ -40,11 +49,14 @@ NIC_ARG=()
 eval "$(bash "$ROOT/docs/pd-check-host.sh" --env "${NIC_ARG[@]}")"
 export VLLM_NIXL_SIDE_CHANNEL_PORT=$SIDE_PORT
 
-# The network card reads card memory directly. Without PFC or ECN on the
-# switches, large RDMA reads overflow the receiving card's NIC buffers and
-# stall; smaller reads with fewer in flight avoid that.
-export UCX_RC_VERBS_TX_NUM_GET_BYTES=${UCX_RC_VERBS_TX_NUM_GET_BYTES:-512K}
-export UCX_RC_VERBS_MAX_GET_ZCOPY=${UCX_RC_VERBS_MAX_GET_ZCOPY:-64K}
+# In pull mode D's network card reads P's card memory. Without PFC or ECN on
+# the switches, large RDMA reads overflow D's network card and stall; smaller
+# reads with fewer in flight avoid that. These settings limit only reads: push
+# writes are not throttled by them.
+if [ "$CONNECTOR" = NixlConnector ]; then
+    export UCX_RC_VERBS_TX_NUM_GET_BYTES=${UCX_RC_VERBS_TX_NUM_GET_BYTES:-512K}
+    export UCX_RC_VERBS_MAX_GET_ZCOPY=${UCX_RC_VERBS_MAX_GET_ZCOPY:-64K}
+fi
 
 export TT_VISIBLE_DEVICES=$CHIPS
 TT_CONFIG='"trace_region_size": 76000000, "sample_on_device_mode": "all"'
@@ -67,9 +79,9 @@ FIRST_CHIP=${CHIPS%%,*}
 export TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS=localhost:$((50060 + FIRST_CHIP))
 export TT_METAL_LOGS_PATH=${TT_METAL_LOGS_PATH:-$PWD/tt-logs-$ROLE-$FIRST_CHIP}
 
-KV_CONFIG="{\"kv_connector\": \"NixlConnector\", \"kv_role\": \"$KV_ROLE\", \"kv_buffer_device\": \"tt\", \"kv_load_failure_policy\": \"fail\"}"
+KV_CONFIG="{\"kv_connector\": \"$CONNECTOR\", \"kv_role\": \"$KV_ROLE\", \"kv_buffer_device\": \"tt\", \"kv_load_failure_policy\": \"fail\"}"
 
-echo "serve.sh: $ROLE on chips $CHIPS, port $HTTP_PORT, NIXL side channel $VLLM_NIXL_SIDE_CHANNEL_HOST:$SIDE_PORT, $UCX_NET_DEVICES"
+echo "serve.sh: $ROLE ($CONNECTOR) on chips $CHIPS, port $HTTP_PORT, NIXL side channel $VLLM_NIXL_SIDE_CHANNEL_HOST:$SIDE_PORT, $UCX_NET_DEVICES"
 exec python "$ROOT/examples/server_example_tt.py" \
     --model "$MODEL" --port "$HTTP_PORT" \
     --max_num_seqs 32 --max-model-len 16384 --async-scheduling \

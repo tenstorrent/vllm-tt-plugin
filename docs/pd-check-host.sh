@@ -251,18 +251,19 @@ elif v.startswith("0.33."):
 else:
     say("FAIL", f"vLLM {v}: P/D is tested with vLLM 0.33.0 only")
 
-if find("vllm_tt_plugin.kv_dram") is None:
-    say("FAIL", "this vllm_tt_plugin has no P/D code (vllm_tt_plugin.kv_dram); install the P/D plugin commit")
+if find("vllm_tt_plugin.kv_push") is None:
+    say("FAIL", "this vllm_tt_plugin has no P/D code (vllm_tt_plugin.kv_push); install the P/D plugin commit")
 else:
     say("PASS", "vllm_tt_plugin has the P/D code")
 
 try:
     import ttnn
 
-    if hasattr(ttnn.cluster, "export_dram_bank_dmabuf") and hasattr(ttnn.cluster, "dram_barrier"):
-        say("PASS", "ttnn has export_dram_bank_dmabuf and dram_barrier")
+    api = getattr(ttnn, "experimental", None)
+    if all(hasattr(api, f) for f in ("export_dram_bank_dmabuf", "release_dram_bank_address_range")):
+        say("PASS", "ttnn.experimental has export_dram_bank_dmabuf and release_dram_bank_address_range")
     else:
-        say("FAIL", "ttnn lacks export_dram_bank_dmabuf or dram_barrier; build the P/D tt-metal commit")
+        say("FAIL", "ttnn.experimental lacks export_dram_bank_dmabuf; build a tt-metal that has tt-metal#68101")
 except Exception as e:  # any import failure means the environment is not usable
     say("FAIL", f"import ttnn failed: {type(e).__name__}: {e}")
 

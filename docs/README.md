@@ -15,7 +15,7 @@ Model contracts specify what a TT model adapter must implement.
 | [DiffusionGemma block serving](diffusion-gemma.md) | Launch command, request validation, and block metrics |
 | [Runtime architecture](ARCHITECTURE.md) | Runtime classes the plugin selects and the TT execution model |
 | [Scheduling](SCHEDULING.md) | Scheduling, queueing, and the execution flow of each data-parallel mode |
-| [Prefill/decode disaggregation](PD_DISAGGREGATION.md) | Experimental: requirements, install, P, D and router commands, limits |
+| [Prefill/decode disaggregation](PD_DISAGGREGATION.md) | Experimental: KV moved card to card over RDMA, chunked push; requirements, install, P, D and router commands, limits |
 
 ## Model contracts
 
