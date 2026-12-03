@@ -129,6 +129,42 @@ def reset_tt_platform_class_state():
                 module.lifespan = saved_lifespan
     torch.accelerator.empty_cache = saved_empty_cache
     kv_transfer_state._sync_engine_id_across_tp = saved_sync_engine_id
+    # Loaded only once a test has built a NIXL connector or installed the patch.
+    nixl_worker = sys.modules.get(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker"
+    )
+    if nixl_worker is not None:
+        from vllm.distributed import parallel_state
+
+        for name in (
+            "get_tensor_model_parallel_rank",
+            "get_tensor_model_parallel_world_size",
+        ):
+            setattr(nixl_worker, name, getattr(parallel_state, name))
+        nixl_worker.NixlWrapper = getattr(
+            nixl_worker.NixlWrapper, "upstream", nixl_worker.NixlWrapper
+        )
+        worker_cls = nixl_worker.NixlBaseConnectorWorker
+        for name in (
+            "register_kv_caches",
+            "add_remote_agent",
+            "shutdown",
+        ):
+            method = getattr(worker_cls, name)
+            setattr(worker_cls, name, getattr(method, "upstream", method))
+    nixl_connector = sys.modules.get(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector"
+    )
+    if nixl_connector is not None:
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            push_scheduler,
+            push_worker,
+        )
+
+        nixl_connector.NixlPushConnectorScheduler = (
+            push_scheduler.NixlPushConnectorScheduler
+        )
+        nixl_connector.NixlPushConnectorWorker = push_worker.NixlPushConnectorWorker
 
     engine_core.EngineCore.reset_prefix_cache = saved_reset_prefix_cache
     engine_core.EngineCore.pause_scheduler = saved_pause_scheduler
