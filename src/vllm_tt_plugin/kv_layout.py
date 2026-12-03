@@ -17,7 +17,9 @@ the layout of the common case: a ``[k, v]`` pair per attention layer, paged
 ``[blocks, heads, block_size, head_dim]`` in TILE layout, heads split evenly
 over the chips in row-major mesh order or copied to every chip.
 
-Principal entry points: ``kv_transfer_layout`` and ``KVLayout``.
+Principal entry points: ``kv_transfer_layout`` and ``KVLayout``. The model
+runner also uses ``parse_layer_index`` to map a vLLM layer name to the model's
+layer index.
 """
 
 import re
@@ -29,6 +31,8 @@ import ttnn
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 _TILE = 32
+# A ``layers.<index>`` component of a dotted layer name; group 1 is the index.
+_LAYER_NAME_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
 @dataclass(frozen=True)
@@ -69,6 +73,22 @@ class KVLayout:
     transferred block has the same bytes on both: same dtype, head size,
     block size and total heads. Their chip counts may differ when heads are
     split in chip order.
+
+    Attributes
+    ----------
+    layers
+        Per vLLM layer name, the parts that hold the layer's KV, in transfer
+        order.
+
+    Examples
+    --------
+    >>> from vllm_tt_plugin.kv_layout import KVLayout, KVPart
+    >>> k = KVPart(tensor=None, block_bytes=1088, shards=((0,), (1,)))
+    >>> v = KVPart(tensor=None, block_bytes=1088, shards=((0,), (1,)))
+    >>> KVLayout({"model.layers.0.self_attn": (k, v)}).block_bytes(
+    ...     "model.layers.0.self_attn"
+    ... )
+    4352
     """
 
     layers: Mapping[str, tuple[KVPart, ...]]
@@ -127,9 +147,10 @@ def default_kv_layout(kv_caches: Any, kv_cache_config: KVCacheConfig) -> KVLayou
 
     ``kv_caches`` is ``[k, v]`` per layer in layer-index order, or that list
     inside a one-entry list (one submesh). Layer ``model.layers.<i>...`` is
-    entry ``i``. Each cache is ``[num_blocks, heads, block_size, head_size]``
-    on every chip, with ``num_blocks`` from ``kv_cache_config`` and
-    ``block_size`` and ``head_size`` from the layer's spec.
+    entry ``i``, and each entry belongs to exactly one layer name. Each cache
+    is ``[num_blocks, heads, block_size, head_size]`` on every chip, with
+    ``num_blocks`` from ``kv_cache_config`` and ``block_size`` and
+    ``head_size`` from the layer's spec.
 
     Raises
     ------
@@ -147,11 +168,25 @@ def default_kv_layout(kv_caches: Any, kv_cache_config: KVCacheConfig) -> KVLayou
     ):
         (per_layer,) = per_layer
     layers = {}
+    # Layer name by entry index: each entry belongs to one name only.
+    names_by_index: dict[int, str] = {}
     for group in kv_cache_config.kv_cache_groups:
         specs = getattr(group.kv_cache_spec, "kv_cache_specs", None)
         for name in group.layer_names:
             spec = specs[name] if specs else group.kv_cache_spec
-            index = _layer_index(name)
+            try:
+                index = parse_layer_index(name)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{exc} The model can declare its layout with "
+                    "get_kv_transfer_layout."
+                ) from exc
+            if (other := names_by_index.setdefault(index, name)) != name:
+                raise ValueError(
+                    f"Layers {other} and {name} both name KV cache entry "
+                    f"{index}; the model can declare its layout with "
+                    "get_kv_transfer_layout."
+                )
             if not isinstance(per_layer, Sequence) or index >= len(per_layer):
                 raise ValueError(
                     f"No [k, v] KV cache entry for layer {name}; the model "
@@ -270,16 +305,32 @@ def _tile_bytes(dtype: Any) -> int | None:
 
 
 def _check_covers(layers: Mapping[str, Any], kv_cache_config: KVCacheConfig) -> None:
+    """Raise ``ValueError`` naming the ``kv_cache_config`` layers ``layers`` lacks."""
     names = {n for g in kv_cache_config.kv_cache_groups for n in g.layer_names}
     if missing := sorted(names - layers.keys()):
         raise ValueError(f"The KV layout does not describe layers {missing}.")
 
 
-def _layer_index(name: str) -> int:
-    match = re.search(r"layers\.(\d+)", name)
+def parse_layer_index(name: str) -> int:
+    """The model's layer index in vLLM layer name ``name``.
+
+    The index follows a whole ``layers`` component of the dotted name:
+    ``model.language_model.layers.5.self_attn`` and ``layers.5`` are layer 5,
+    and ``model.mtp_layers.0.self_attn`` and ``model.layers.5x`` have no index.
+
+    Raises
+    ------
+    ValueError
+        When ``name`` has no ``layers.<index>`` component.
+
+    Examples
+    --------
+    >>> parse_layer_index("model.layers.12.self_attn")
+    12
+    """
+    match = _LAYER_NAME_RE.search(name)
     if match is None:
         raise ValueError(
-            f"Layer name {name} has no layers.<index>; the model can declare "
-            "its layout with get_kv_transfer_layout."
+            f"Layer name {name!r} has no '...layers.<index>...' component."
         )
     return int(match.group(1))

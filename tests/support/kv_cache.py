@@ -39,7 +39,8 @@ class FakeKVCache:
         chips: int,
         block_size: int = TILE,
         head_dim: int = TILE,
-    ):
+    ) -> None:
+        """Zero-filled buffers of ``blocks`` blocks on each of ``chips`` chips."""
         self.shape = (blocks, heads, block_size, head_dim)
         self.block_bytes = (
             heads * (block_size // TILE) * (head_dim // TILE) * TILE_BYTES

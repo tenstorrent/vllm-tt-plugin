@@ -83,7 +83,7 @@ It must describe every layer name in `kv_cache_config` and may use any part
 structure: K and V, one MLA latent, heads split or copied over any mesh shape.
 Without the method, the plugin derives the layout of a `[k, v]` pair per
 attention layer (`kv_caches` in layer-index order, layer
-`model.layers.<idx>...` is entry `idx`), each cache
+`model.layers.<idx>...` is entry `idx`, and no two layer names share an entry), each cache
 `[num_blocks, heads, block_size, head_size]` per chip, with `num_blocks` from
 `kv_cache_config` and `block_size` and `head_size` from the layer's spec, in
 TILE layout of bfloat16, float32, bfloat8_b or bfloat4_b, with the heads either
