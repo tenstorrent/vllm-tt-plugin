@@ -1398,33 +1398,37 @@ class TTScheduler(AsyncScheduler):
                 result = self._schedule_decode_only()
                 return self._finalize_scheduler_output(result, is_decode=True)
             # A held step here is a decode or a verify. Building KV connector
-            # metadata drains the connector's recorded work, so a pass whose
-            # output may be dropped must not build it: the release pass builds
-            # only once it is known to be returned, and a prefill pass that
-            # schedules nothing beside running decodes leaves it to the decode
-            # pass.
+            # metadata drains the connector's recorded work and shows it the
+            # step's finished and preempted request IDs, so it is built only
+            # for an output that is returned, and after _carry_cleanup has
+            # added to that output what a dropped pass drained. With a release
+            # pass, neither base pass builds it; without one, a prefill pass
+            # that schedules nothing beside running decodes leaves it to the
+            # decode pass.
             release_step = None
             if held is not None and self.scheduler_config.async_scheduling:
                 with self._skip_kv_connector_meta(lambda _: True):
                     release_step = self._schedule_release_step()
             with self._skip_kv_connector_meta(
-                lambda out: out.total_num_scheduled_tokens == 0 and has_running_decode
+                lambda out: release_step is not None
+                or (out.total_num_scheduled_tokens == 0 and has_running_decode)
             ):
                 prefill_result = self._schedule_prefill_only()
             if release_step is not None and self._prefill_runs_behind_verify(
                 held, prefill_result
             ):
                 _carry_cleanup(release_step, prefill_result)
+                self._attach_kv_connector_meta(prefill_result)
                 self._decode_interleave.record_step(
                     is_decode=False, prefill_pending=True
                 )
                 return self._finalize_scheduler_output(prefill_result, is_decode=False)
             if release_step is not None:
                 if prefill_result.total_num_scheduled_tokens > 0:
-                    if self.connector is not None:
-                        release_step.kv_connector_metadata = (
-                            self._build_kv_connector_meta(self.connector, release_step)
-                        )
+                    # The prefill pass recorded its loads before the release
+                    # pass, so the prefill's metadata carries them.
+                    self._attach_kv_connector_meta(prefill_result)
+                    self._attach_kv_connector_meta(release_step)
                     self._decode_interleave.record_step(
                         is_decode=False, prefill_pending=True
                     )
@@ -1436,6 +1440,8 @@ class TTScheduler(AsyncScheduler):
                     )
                     return release_step
                 _carry_cleanup(release_step, prefill_result)
+                if not has_running_decode:
+                    self._attach_kv_connector_meta(prefill_result)
             # If prefill cannot make progress (e.g. KV pressure), do not stall
             # decode. Fall back to decode-only so running requests can advance
             # and free capacity for a later prefill admission.
@@ -1482,6 +1488,21 @@ class TTScheduler(AsyncScheduler):
             yield
         finally:
             self._build_kv_connector_meta = original
+
+    def _attach_kv_connector_meta(self, scheduler_output: SchedulerOutput) -> None:
+        """Build ``kv_connector_metadata`` for an output a base pass left unbuilt.
+
+        Parameters
+        ----------
+        scheduler_output
+            An output that ``schedule`` returns now or on its next call. Its
+            ``kv_connector_metadata`` is set; nothing changes without a
+            connector.
+        """
+        if self.connector is not None:
+            scheduler_output.kv_connector_metadata = self._build_kv_connector_meta(
+                self.connector, scheduler_output
+            )
 
     def _finalize_scheduler_output(
         self, scheduler_output: SchedulerOutput, *, is_decode: bool
