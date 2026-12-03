@@ -828,6 +828,44 @@ def store_tt_prefill_step_unit(vllm_config: "VllmConfig", tokens: int, requests:
     additional[_PREFILL_STEP_REQUESTS_KEY] = int(requests)
 
 
+_PREFILL_ZONE_CUT_KEY = "_tt_prefill_zone_cut"
+
+
+def get_tt_prefill_zone_cut(vllm_config: "VllmConfig") -> tuple[int, int, int] | None:
+    """``(rows, unit, grid)`` of the model's zone cut (capability ``prefill_zone_cut``), or None (off, the default).
+
+    DeepSeek-V4.1's P-only prefill runs the last ``rows`` tokens of a sequence (its tail zone) through more layers than the rest. That zone
+    costs one model unit instead of two when the piece before it ends at ``cut = floor(max(0, total - rows) / grid) * grid``. With the
+    capability, a partial prefill piece that starts before the cut and would end after it ends at the cut, whenever the rest of the sequence
+    does not fit one ``unit`` and ``[cut, total)`` does (``scheduler.zone_cut_piece_end``). The number of pieces is unchanged.
+    ``TT_PREFILL_ZONE_CUT=0`` (environment of the server) turns it off."""
+    import os
+
+    if os.environ.get("TT_PREFILL_ZONE_CUT", "").strip() == "0":
+        return None
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    got = additional.get(_PREFILL_ZONE_CUT_KEY)
+    return None if not got else tuple(int(x) for x in got)
+
+
+def store_tt_prefill_zone_cut(vllm_config: "VllmConfig", cut) -> None:
+    """``cut``: the capability's value, ``{"rows": R, "unit": U, "grid": G}`` (positive integers), or None / {} (off)."""
+    value = None
+    if cut:
+        if not isinstance(cut, dict) or set(cut) != {"rows", "unit", "grid"}:
+            raise ValueError(f"model_capabilities['prefill_zone_cut'] must be a dict with keys rows, unit, grid; got {cut!r}")
+        for name in ("rows", "unit", "grid"):
+            v = cut[name]
+            if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                raise ValueError(f"model_capabilities['prefill_zone_cut']['{name}'] must be a positive integer, got {v!r}")
+        value = (int(cut["rows"]), int(cut["unit"]), int(cut["grid"]))
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_PREFILL_ZONE_CUT_KEY] = value
+
+
 def get_tt_prefill_request_ids(vllm_config: "VllmConfig") -> bool:
     """True when the model declared ``prefill_request_ids``: every prefill call carries ``request_ids`` (one per row), not only under ``prefix_cache_hit_policy = "model"``."""
     additional = getattr(vllm_config, "additional_config", None) or {}

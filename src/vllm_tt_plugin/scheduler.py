@@ -26,6 +26,7 @@ from vllm_tt_plugin.config import (
     get_tt_prefill_first_step_tokens,
     get_tt_prefill_row_aware,
     get_tt_prefill_step_unit,
+    get_tt_prefill_zone_cut,
     get_tt_prefix_hit_policy,
     round_tt_prefix_hit,
     get_tt_spec_plan,
@@ -271,6 +272,21 @@ class TTDecodeInterleavePolicy:
             self._decode_run = 0
 
 
+def zone_cut_piece_end(start: int, end: int, total: int, rows: int, unit: int, grid: int) -> int:
+    """Where a prefill piece ``[start, end)`` of a sequence of ``total`` tokens must end under the model's zone cut
+    (capability ``prefill_zone_cut``: ``rows``, ``unit``, ``grid``). The model's tail zone is ``[total - rows, total)``;
+    ``cut = floor(max(0, total - rows) / grid) * grid``. When the rest of the sequence does not fit one ``unit``
+    (``total - start > unit``) and ``[cut, total)`` does, a piece that strictly contains the cut ends there, so the
+    next piece ``[cut, total)`` is the zone as ONE unit. Otherwise ``end``. Every cut lies on ``grid``.
+    (DeepSeek-V4.1 P-only prefill: tt-metal ``p_tail.piece_end`` with ``PONE_TAIL_STAIR=split``.)"""
+    if total - start <= unit:
+        return end
+    cut = max(0, total - rows) // grid * grid
+    if start < cut < end and total - cut <= unit:
+        return cut
+    return end
+
+
 def _effective_prefill_step_limit(scheduler_config) -> tuple[int, str]:
     """The most tokens one scheduling step can hand a single new request, named.
 
@@ -420,6 +436,20 @@ class TTScheduler(AsyncScheduler):
             )
         if self._step_tokens > 0:
             self._validate_step_unit()
+        # the model's zone cut (capability ``prefill_zone_cut``, default off): applied in ``_align_prefill_chunk_end``
+        self._zone_cut = get_tt_prefill_zone_cut(self.vllm_config) if self._prefill_chunk_alignment > 1 else None
+        self._zone_cuts = 0
+        if self._zone_cut is not None:
+            rows, unit, grid = self._zone_cut
+            if grid % self._prefill_chunk_alignment:
+                raise ValueError(
+                    f"prefill_zone_cut grid {grid} is not a multiple of prefill_chunk_alignment={self._prefill_chunk_alignment}: "
+                    "a cut piece would not end on the model's resume grid"
+                )
+            logger.info(
+                "TT scheduler: zone cut on: a partial prefill piece ends at floor((total - %d) / %d) * %d when that makes the last %d-token unit hold the zone",
+                rows, grid, grid, unit,
+            )  # fmt: skip
         self._output_tokens_per_step = get_tt_output_tokens_per_step(self.vllm_config)
         self._is_block_output_model = is_tt_block_output_model(self.vllm_config)
         self._requests_cannot_resume = tt_requests_cannot_resume(self.vllm_config)
@@ -826,6 +856,8 @@ class TTScheduler(AsyncScheduler):
         align = getattr(self, "_prefill_chunk_alignment", 0)
         if align <= 1 or num_new_tokens <= 0:
             return num_new_tokens
+        if getattr(self, "_zone_cut", None) is not None:
+            num_new_tokens = self._cut_at_zone(request, start, num_new_tokens)
         end = start + num_new_tokens
         if end >= request.num_prompt_tokens:
             return num_new_tokens
@@ -844,6 +876,22 @@ class TTScheduler(AsyncScheduler):
                 0 if num_new_tokens < self._full_step_prefill_cap() else num_new_tokens
             )
         return aligned_end - start
+
+    def _cut_at_zone(self, request: Request, start: int, num_new_tokens: int) -> int:
+        """The model's zone cut (capability ``prefill_zone_cut``; ``zone_cut_piece_end``) on a partial piece: it runs before the encoder caps and the
+        block allocation, for running and new requests alike (``start`` includes the prefix hit). A piece that ends the sequence is left alone (one
+        unit holds it under ``prefill_step_tokens``; a longer final piece is split at the same cut by the model). The sequence is ``num_tokens``
+        (what the runner passes as ``prefill_total``)."""
+        total = int(request.num_tokens)
+        end = start + num_new_tokens
+        if end >= total:
+            return num_new_tokens
+        rows, unit, grid = self._zone_cut
+        cut = zone_cut_piece_end(start, end, total, rows, unit, grid)
+        if cut < end:
+            self._zone_cuts += 1
+            return cut - start
+        return num_new_tokens
 
     def _full_step_prefill_cap(self) -> int:
         """Most prompt tokens one scheduling step can give a single new request."""
