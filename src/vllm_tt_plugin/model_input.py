@@ -16,7 +16,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from vllm.v1.sample.logits_processor import LogitsProcessors
+
+from vllm_tt_plugin.mamba_state import MambaStepState
+from vllm_tt_plugin.sample.logits_processor import LogitsProcessors
 
 
 @dataclass(frozen=True)
@@ -111,7 +113,8 @@ class TTModelInput:
     input_positions: torch.Tensor
     prompt_lens: list[int] | None
     # Group-0 block table, retained as a tensor for back-compat with the
-    # padding paths that read it as ``block_tables``.
+    # padding paths that read it as ``block_tables``. With MambaSpec groups it
+    # is the first attention group's table.
     # Hybrid models must additionally consult ``block_tables_per_group``
     # below; legacy single-group models can continue to use this field.
     block_tables: torch.Tensor
@@ -174,6 +177,10 @@ class TTModelInput:
     # Prefill-only: the device state slot each prefilling row writes to. Global for
     # single-process DP (supplied by the scheduler-owned step plan), local otherwise.
     prefill_empty_slots: list[int] | None = None
+
+    # MambaSpec groups only, else ``None``: the recurrent-state inputs, one
+    # ``MambaGroupState`` per group (``MambaCacheGroups.step_state``).
+    mamba_state: MambaStepState | None = None
 
     # Decode-only, speculation only. ``draft_token_ids`` is ``[B, K]``, the
     # drafts the block's columns 1..K carry, kept alongside the block because
@@ -255,6 +262,27 @@ class TTModelInput:
     # time, because the walk may run on the readback thread after the
     # request's output has grown.
     spec_min_tokens: dict[int, tuple[int, tuple[int, ...]]] | None = None
+
+    # Token-masked ``argmax_ids`` verify only (``supports_spec_device_mask``):
+    # every control of the block's rows but the grammar, ``[rows, 1+K, W]``
+    # int32 in xgrammar's packing over every row of the padded block, all ones
+    # where nothing applies; ``None`` when no row has such a control. Built at
+    # build time (``spec_token_mask.step_static_token_mask``) because the
+    # controls read the committed output; ``sample_tokens`` ANDs the grammar
+    # into it before the model samples.
+    spec_token_mask: torch.Tensor | None = None
+
+    # Chained verify only (``supports_chained_spec_verify``), else ``None``:
+    # the unread ``VerifyOutput`` of the verify submitted just before, which
+    # ``submit_decode`` passes to the model as ``spec_predecessor``. The live
+    # rows' tokens, drafts, positions and counts are placeholders until the
+    # predecessor's commit fills them (``vllm_tt_plugin.spec_chain``).
+    spec_predecessor: Any | None = None
+
+    # Host sampling only, one entry per rank like ``bad_words_token_ids_list``:
+    # req_index -> ``SamplingParams.logprob_token_ids``. ``None`` when the
+    # builder never fills it (lane mode reads the merged batch instead).
+    logprob_token_ids_list: list[dict[int, list[int]]] | None = None
 
 
 def live_row_index(

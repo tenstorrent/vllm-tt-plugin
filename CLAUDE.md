@@ -1,4 +1,6 @@
-Claude Code reads `CLAUDE.md`, not `AGENTS.md`, so this file imports it. Keep
-the instructions themselves in `AGENTS.md`; it serves every other agent.
+Claude Code reads `CLAUDE.md`, not `AGENTS.md`, so this file imports it and the
+shared rules in `CONTRIBUTING.md`. Keep the instructions themselves in those
+files; `AGENTS.md` serves every other agent.
 
 @AGENTS.md
+@CONTRIBUTING.md

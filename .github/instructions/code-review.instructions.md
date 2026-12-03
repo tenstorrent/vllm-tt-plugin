@@ -6,8 +6,10 @@ excludeAgent: "cloud-agent"
 
 # Code review instructions
 
-Read [AGENTS.md](../../AGENTS.md) and its applicable references before reviewing.
-It defines the repository's engineering, validation, and authorization rules.
+Read [CONTRIBUTING.md](../../CONTRIBUTING.md) and [AGENTS.md](../../AGENTS.md)
+before reviewing. CONTRIBUTING.md holds the rules for every contributor;
+AGENTS.md adds the hard rules and the authorization rules, and wins on
+conflict.
 During a review, edit files or publish comments only when explicitly requested.
 
 ## 1. Establish intent
@@ -18,18 +20,23 @@ required context is missing, say what remains unclear rather than guessing.
 
 ## 2. Trace impact and check evidence
 
+- Check the [hard rules](../../AGENTS.md#1-hard-rules).
+- Check the [pull request guidelines](../../CONTRIBUTING.md#pull-request-guidelines):
+  a filled Validation section, a device result for device-affecting changes
+  ([continuous integration](../../CONTRIBUTING.md#continuous-integration)), and
+  the [AI-assistance disclosure](../../CONTRIBUTING.md#ai-assisted-contributions).
 - Inspect affected callers, state transitions, and tests alongside the diff.
   Follow the relevant paths in each affected
   [execution mode](../../docs/SCHEDULING.md).
-- Apply the [engineering standards](../../AGENTS.md#7-engineering-standards)
-  and, where relevant, [state and fixture isolation](../../AGENTS.md#8-state-and-fixture-isolation).
+- Apply the [engineering standards](../../CONTRIBUTING.md#engineering-standards)
+  and, where relevant, [state and fixture isolation](../../CONTRIBUTING.md#state-and-fixture-isolation).
 - For interface additions, apply the
-  [authorization and necessity rules](../../AGENTS.md#model-capabilities-and-plugin-configuration-require-human-authorization).
+  [authorization and necessity rules](../../AGENTS.md#3-model-capabilities-and-plugin-configuration-require-human-authorization).
   Trace the supporting evidence and required documentation. Check measurements
   when an addition claims a performance benefit. Comment on a demonstrated
   violation; a compliant addition does not need a separate comment.
 - Assess validation under
-  [test design and review evidence](../../AGENTS.md#test-design-and-review-evidence).
+  [test design and review evidence](../../CONTRIBUTING.md#test-design-and-review-evidence).
   Distinguish fixes, features, refactors, and documentation changes when judging
   coverage. Identify the material behavior left untested, if any.
 

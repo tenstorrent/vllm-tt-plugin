@@ -20,7 +20,7 @@ separate from [generic speculative decoding](SPEC_DECODE_CONTRACT.md):
 
 ## Installation
 
-Follow [Environment Setup in the main README](../README.md#environment-setup):
+Follow [Environment Setup](INSTALLATION.md#environment-setup):
 activate the tt-metal environment, then run `source docs/install-vllm-tt.sh`
 to install the pinned vLLM 0.33.0 build and this plugin.
 

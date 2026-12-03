@@ -1,8 +1,8 @@
 # Device grammar sampling: what a model adapter must implement
 
 > This page specifies what a model adapter must implement for device grammar
-> sampling. The operator view is in the README section
-> [Structured Output Sampling](../README.md#structured-output-sampling),
+> sampling. The operator view is in
+> [Structured Output Sampling](CONFIGURATION.md#structured-output-sampling),
 > capability keys are in the [capability reference](MODEL_CAPABILITIES.md),
 > and decode input commands are in the
 > [decode reload contract](DECODE_RELOAD_CONTRACT.md).
@@ -16,7 +16,7 @@ higher. The gain is largest with random
 sampling (temperature, top-k, top-p), many concurrent requests and smaller
 models, where CPU sampling used to dominate each step. It is smaller with
 greedy decoding, few concurrent requests, or larger models and long contexts,
-where the model's own compute dominates. Models on the shared tt_transformers
+where the model's own compute dominates. Models on the shared ttt_compat
 code opt in with one flag; others implement a small "run the forward now,
 sample later" interface. It is opt-in and decode-only. Ineligible steps fall
 back to the CPU path before forward submission; unsupported launch combinations
@@ -27,7 +27,7 @@ may instead be rejected, and failures after deferred submission are terminal.
 | Side | State |
 | --- | --- |
 | Plugin | Merged in tenstorrent/vllm-tt-plugin#123. |
-| tt-metal reference implementation | Merged in tenstorrent/tt-metal#55892: tt_transformers `LlamaForCausalLM`, `QwenForCausalLM`, `MistralForCausalLM`. |
+| tt-metal reference implementation | Merged in tenstorrent/tt-metal#55892: ttt_compat `LlamaForCausalLM`, `QwenForCausalLM`, `MistralForCausalLM`. |
 | Scope | Decode only, one sampler per data-parallel replica, no logprobs. |
 | Follow-up work | tenstorrent/tt-metal#60370. |
 
@@ -62,14 +62,14 @@ plugin never submits another decode before consuming it.
 
 ## When the plugin uses the contract
 
-The startup gates and per-step routing are in the README section
-[Structured Output Sampling](../README.md#structured-output-sampling), the
+The startup gates and per-step routing are in
+[Structured Output Sampling](CONFIGURATION.md#structured-output-sampling), the
 [capability reference](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)
 and [scheduling](SCHEDULING.md#when-steady-async-decode-is-allowed). In
 short: decode steps only, and one ineligible request
 moves the whole step to host sampling. Random-sampling requests without
 `top_k` stay on device only with a server
-[default top-k](../README.md#default-top-k-for-device-sampling).
+[default top-k](CONFIGURATION.md#default-top-k-for-device-sampling).
 
 ## 1. Capability declaration
 
@@ -206,16 +206,26 @@ device:
 - structured prefill;
 - logprobs, including `logprobs=0`;
 - row-sharded sampling (`sampling_dp > 1`);
-- speculative decoding: a `logits` verify applies the grammar on the host, and
-  a launch whose model serves only `argmax_ids` rejects structured requests at
-  admission;
+- speculative verify steps: a `logits` verify applies the grammar on the host,
+  and a model declaring `supports_spec_device_mask` takes the grammar on its
+  `argmax_ids` verifies (also on a plan that offers `fused_sample`) through
+  its own deferred call instead
+  ([SPEC_DECODE_CONTRACT.md, section 4j](SPEC_DECODE_CONTRACT.md#4j-token-masked-verifies-supports_spec_device_mask));
 - block-output models;
 - host-only options (`min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`,
   `min_tokens`, custom logits processors).
 
-## 6. Reusing the tt_transformers implementation
+A speculating launch whose SpecPlan has no `logits` accept mode (`argmax_ids`
+or `fused_sample` only) refuses structured requests at admission unless the
+plan keeps `supports_narrow_decode`. Such a launch verifies a structured
+request only under a device token mask (`supports_spec_device_mask`); every
+other step it shares is an ordinary decode, which follows sections 2-4. The
+plugin's tests do not cover narrow decode together with
+`supports_device_grammar`.
 
-An adapter built on `models/tt_transformers/tt/generator.py` `Generator` and the
+## 6. Reusing the ttt_compat implementation
+
+An adapter built on `models/ttt_compat/tt/generator.py` `Generator` and the
 shared `models/common/sampling` sampler already implements sections 2–4. To
 opt in, check that:
 
@@ -226,7 +236,7 @@ opt in, check that:
 
 | Piece | Location (tt-metal#55892) |
 | --- | --- |
-| Payload, `enable_device_grammar`, `decode_forward` deferred branch, `sample_deferred_decode`, failure latch | `models/tt_transformers/tt/generator.py` |
+| Payload, `enable_device_grammar`, `decode_forward` deferred branch, `sample_deferred_decode`, failure latch | `models/ttt_compat/tt/generator.py` |
 | Grammar trace key, mask validation, `grammar_bitmask` on `sample`/`capture_trace`/`precompile` | `models/common/sampling/generator.py` |
 | `format_grammar_bitmask`, persistent buffers, on-device unpack and `-inf` mask | `models/common/sampling/tt_sampling.py` |
 | Grammar-on warmup sweep | `models/common/warmup/warmup_utils.py` |

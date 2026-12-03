@@ -24,10 +24,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.sampling_params import SamplingParams
-from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.sample.sampler import Sampler
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.v1.core.sched.output import CachedRequestData, GrammarOutput, SchedulerOutput
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
 from vllm_tt_plugin.async_decode import (
@@ -37,6 +35,8 @@ from vllm_tt_plugin.async_decode import (
 )
 from vllm_tt_plugin.input_batch import InputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner, _SyncForward
+from vllm_tt_plugin.request_state import CachedRequestState
+from vllm_tt_plugin.sample.sampler import Sampler
 from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_ARGMAX_IDS,
     ACCEPT_MODE_FUSED_SAMPLE,
@@ -46,6 +46,7 @@ from vllm_tt_plugin.spec_decode import (
     SpecPlan,
     VerifyOutput,
 )
+from vllm_tt_plugin.structured_output import grammar_mask_stride
 
 from .fake_spec_model import FAKE_VOCAB_SIZE, FakeSpecModel, make_fake_spec_model
 
@@ -79,7 +80,7 @@ _SHARED_PROPOSER: list = []
 def _proposer(num_speculative_tokens: int):
     """One proposer for the whole module: building it compiles numba kernels."""
     if not _SHARED_PROPOSER:
-        from vllm.v1.spec_decode.ngram_proposer import NgramProposer
+        from vllm_tt_plugin.ngram_proposer import NgramProposer
 
         _SHARED_PROPOSER.append(NgramProposer(_vllm_config(num_speculative_tokens)))
     return _SHARED_PROPOSER[0]
@@ -95,7 +96,6 @@ def _runner(
     batch = InputBatch(
         max_num_reqs=MAX_NUM_REQS,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=FAKE_VOCAB_SIZE,
         block_sizes=[BLOCK_SIZE],
     )
@@ -166,7 +166,11 @@ def _runner(
 
 
 def _add_request(
-    runner: SimpleNamespace, req_id: str, first_token: int = 1, temperature: float = 0.0
+    runner: SimpleNamespace,
+    req_id: str,
+    first_token: int = 1,
+    temperature: float = 0.0,
+    structured_outputs: StructuredOutputsParams | None = None,
 ) -> None:
     """Add a decoding request. ``first_token`` shifts its whole prompt.
 
@@ -177,7 +181,9 @@ def _add_request(
         req_id=req_id,
         prompt_token_ids=list(range(first_token, first_token + PROMPT_LEN)),
         mm_features=None,
-        sampling_params=SamplingParams(temperature=temperature),
+        sampling_params=SamplingParams(
+            temperature=temperature, structured_outputs=structured_outputs
+        ),
         generator=None,
         block_ids=([0],),
         # Fully prefilled, so the next step is a decode rather than prompt work.
@@ -212,9 +218,16 @@ def _scheduler_output_for(
 
 
 def _step(
-    runner: SimpleNamespace, *req_ids: str, drafts: dict[str, list[int]] | None = None
+    runner: SimpleNamespace,
+    *req_ids: str,
+    drafts: dict[str, list[int]] | None = None,
+    grammar: GrammarOutput | None = None,
 ):
-    """Run one whole decode step: build, verify, accept, commit, propose."""
+    """Run one whole decode step: build, verify, accept, commit, propose.
+
+    ``grammar`` is the scheduler's grammar output for the step's structured
+    requests, which the sampling tail applies.
+    """
     # Stands in for ``_update_states``, which the real step runs first: the
     # scheduler's computed-token count advances to cover whatever the previous
     # step committed. Without it the builder reads a request as still
@@ -244,7 +257,7 @@ def _step(
     )
     # Through the routing entry point, not straight into the speculative
     # finish: which of the two tails a step takes is itself part of the loop.
-    return runner._finish_front_packed_sync(None, fwd=fwd)
+    return runner._finish_front_packed_sync(grammar, fwd=fwd)
 
 
 # endregion Test helpers
@@ -497,22 +510,50 @@ def test_a_draftless_step_still_verifies_while_a_commit_is_unresolved():
     assert len(model.plain_calls) == 1
 
 
-def test_a_sampled_row_makes_a_drafted_step_an_ordinary_decode():
-    """The whole step, for a sampled request beside a drafted greedy one.
+@pytest.mark.parametrize(
+    "sampling",
+    [
+        {"temperature": 1.0},
+        {"structured_outputs": StructuredOutputsParams(regex="[a-z]+")},
+    ],
+    ids=["temperature", "structured_outputs"],
+)
+def test_a_non_speculable_row_makes_a_drafted_step_an_ordinary_decode(sampling):
+    """The whole step, for a non-speculable request beside a drafted greedy one.
 
     A verify would commit the target argmax for the sampled row. So the model
     is sent its ordinary decode call instead, carrying the greedy row's
     unresolved count and nothing else of the verify's. Every row commits one
     token through the sampling tail, and the greedy row's drafts are dropped.
+
+    A greedy request with a grammar is the same case: the target argmax
+    ignores the grammar, so the request is not speculable, and the ordinary
+    decode applies the grammar. Row 0 of its bitmask allows one token that is
+    not the argmax, so the committed token shows the grammar was applied.
     """
     model = FakeSpecModel()
     runner = _runner(model)
     runner._spec_supports_narrow_decode = True
     _add_request(runner, "greedy")
-    _add_request(runner, "sampled", first_token=40, temperature=1.0)
+    _add_request(runner, "plain", first_token=40, **sampling)
     runner._req_accepted_counts["greedy"] = 3
+    grammar = None
+    allowed = 7
+    if "structured_outputs" in sampling:
+        # Set in TTModelRunner.__init__; the host tail unpacks the bitmask with it.
+        runner.structured_output_arange = torch.arange(0, 32)
+        bitmask = torch.zeros(
+            grammar_mask_stride(DRAFT_LEN), FAKE_VOCAB_SIZE // 32, dtype=torch.int32
+        )
+        # The ordinary decode reads row 0 of the request's 1 + K rows; the
+        # draft rows allow a different token, so a wrong-row read fails.
+        bitmask[0, allowed // 32] = 1 << (allowed % 32)
+        bitmask[1:, (allowed + 2) // 32] = 1 << ((allowed + 2) % 32)
+        grammar = GrammarOutput(["plain"], bitmask.numpy())
 
-    output = _step(runner, "greedy", "sampled", drafts={"greedy": [5, 6, 7]})
+    output = _step(
+        runner, "greedy", "plain", drafts={"greedy": [5, 6, 7]}, grammar=grammar
+    )
 
     assert model.verify_calls == []
     assert len(model.plain_calls) == 1
@@ -521,6 +562,8 @@ def test_a_sampled_row_makes_a_drafted_step_an_ordinary_decode():
     # FakeSpecModel's ordinary decode puts the argmax one past the last token.
     assert output.sampled_token_ids[0] == [PROMPT_LEN + 1]
     assert "greedy" not in runner._req_accepted_counts
+    if grammar is not None:
+        assert output.sampled_token_ids[1] == [allowed]
 
 
 # endregion The loop
@@ -718,10 +761,25 @@ def test_a_verify_answering_in_another_mode_is_refused():
     assert TTModelRunner._spec_mode_for_step(chooser, ["r"]) == ACCEPT_MODE_FUSED_SAMPLE
     chooser = SimpleNamespace(
         _spec_accept_modes=(ACCEPT_MODE_FUSED_SAMPLE, ACCEPT_MODE_LOGITS),
-        _request_is_argmax_certifiable=lambda req_id, sampled: req_id == "g",
+        _request_is_argmax_certifiable=lambda req_id, sampled, masked: req_id == "g",
     )
     assert TTModelRunner._spec_mode_for_step(chooser, ["g"]) == ACCEPT_MODE_FUSED_SAMPLE
     assert TTModelRunner._spec_mode_for_step(chooser, ["g", "s"]) == ACCEPT_MODE_LOGITS
+    # A step whose verify carries a device token mask asks for argmax_ids where
+    # the plan offers it beside fused_sample: the mask reaches the model at
+    # sample_tokens, after the forward, and fused_sample accepts inside it.
+    chooser = SimpleNamespace(
+        _spec_accept_modes=(ACCEPT_MODE_ARGMAX_IDS, ACCEPT_MODE_FUSED_SAMPLE)
+    )
+    masked = TTModelRunner._spec_mode_for_step(chooser, ["r"], True, True)
+    assert masked == ACCEPT_MODE_ARGMAX_IDS
+    unmasked = TTModelRunner._spec_mode_for_step(chooser, ["r"], True)
+    assert unmasked == ACCEPT_MODE_FUSED_SAMPLE
+    # spec_masks_on_device requires argmax_ids, so a masked step on a plan
+    # without it is a defect, not a fused_sample verify.
+    chooser = SimpleNamespace(_spec_accept_modes=(ACCEPT_MODE_FUSED_SAMPLE,))
+    with pytest.raises(RuntimeError, match="argmax_ids"):
+        TTModelRunner._spec_mode_for_step(chooser, ["r"], True, True)
 
     pad = PLACEHOLDER_TOKEN_ID
     ids = torch.tensor([[5, 6, 7, 8, 9, pad], [4, pad, pad, pad, pad, pad]])

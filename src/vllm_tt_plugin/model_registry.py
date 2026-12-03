@@ -1,46 +1,511 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
+"""Registers TT model classes with vLLM's ``ModelRegistry``.
 
-from vllm_tt_plugin.platform import (
-    _install_diffusion_gemma_architecture_patch,
-    _install_torch_accelerator_cleanup_patch,
-    _install_tt_async_spec_method_patch,
-    _should_pre_register_tt_test_models_from_cli,
-    register_tt_models,
-    register_tt_test_models,
-)
+``register_tt_models`` registers ``TT_MODEL_CLASS_OVERRIDES`` entries,
+``EXTRA_MODELS_DIR`` bundles, and the built-in map, in that precedence.
+Entries are lazy ``module:Class`` strings. The platform, the worker, and
+``vllm_tt_plugin.entrypoints`` call it; this module imports none of them.
+"""
+
+import functools
+import json
+import os
+import sys
+from collections.abc import Iterator, Mapping
+from typing import TYPE_CHECKING, NamedTuple
+
+from vllm_tt_plugin.exceptions import VTTValueError
+from vllm_tt_plugin.logger import init_tt_logger
+
+if TYPE_CHECKING:
+    from vllm.model_executor.models.registry import _ModelRegistry
 
 __all__ = [
+    "DIFFUSION_GEMMA_TT_ARCHITECTURES",
+    "VTTModelRegistryError",
+    "cli_requests_test_models",
     "register_tt_models",
-    "register_tt_models_from_plugin",
-    "register_tt_test_models",
 ]
 
+logger = init_tt_logger(__name__)
 
-def register_tt_models_from_plugin() -> None:
-    """Entry point used by ``vllm.general_plugins``."""
-    # vLLM loads general plugins on EVERY platform; only act when this host
-    # can actually serve TT models (the same probe platform_plugin() uses).
-    # Upstream owns the bare DiffusionGemma architecture, and rewriting it on
-    # a CUDA box (or a TT box whose ttnn install is broken) would redirect
-    # upstream serving into an unimportable tt-metal target.
-    try:
-        import ttnn  # noqa: F401
-    except Exception:
-        return
-    register_tt_models(
-        register_test_models=_should_pre_register_tt_test_models_from_cli()
+
+class VTTModelRegistryError(VTTValueError):
+    """Reports an invalid TT model registration setting or a missing registration."""
+
+
+class _TextVersionSelector(NamedTuple):
+    """A deprecated ``TT_*_TEXT_VER`` selector.
+
+    Attributes
+    ----------
+    arch
+        TT architecture the selector controls.
+    targets
+        ``module:Class`` target per accepted value; ``ttt_compat`` is the default.
+    """
+
+    arch: str
+    targets: dict[str, str]
+
+
+_COMPAT_MODULE = "models.ttt_compat.tt.generator_vllm"
+_GALAXY_MODULE = "models.demos.llama3_70b_galaxy.tt.generator_vllm"
+_GEMMA4 = "models.demos.gemma4.tt.generator_vllm:Gemma4ForCausalLM"
+_GLM53 = "models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM"
+_KOLIBRI1 = (
+    "models.autoports.aleph_alpha_kolibri_1_bf16.tt.generator_vllm:KolibriForCausalLM"
+)
+
+DIFFUSION_GEMMA_TT_ARCHITECTURES = {
+    "DiffusionGemmaForBlockDiffusion": "TTDiffusionGemmaForBlockDiffusion",
+    "DiffusionGemmaForCausalLM": "TTDiffusionGemmaForCausalLM",
+}
+"""Checkpoint DiffusionGemma architectures mapped to their TT aliases."""
+
+_DIFFUSION_GEMMA_MODELS = dict.fromkeys(
+    ("DiffusionGemmaForCausalLM", *DIFFUSION_GEMMA_TT_ARCHITECTURES.values()),
+    "models.experimental.diffusion_gemma.tt.generator_vllm:DiffusionGemmaForCausalLM",
+)
+"""DiffusionGemma names; registered even with the built-in map disabled."""
+
+_TEXT_VERSION_SELECTORS = {
+    "TT_LLAMA_TEXT_VER": _TextVersionSelector(
+        "TTLlamaForCausalLM",
+        {
+            "ttt_compat": f"{_COMPAT_MODULE}:LlamaForCausalLM",
+            "llama3_70b_galaxy": f"{_GALAXY_MODULE}:LlamaForCausalLM",
+            "llama31_8b_qb2": (
+                "models.demos.llama31_8b_qb2.tt.generator_vllm:LlamaForCausalLM"
+            ),
+        },
+    ),
+    "TT_QWEN3_TEXT_VER": _TextVersionSelector(
+        "TTQwen3ForCausalLM",
+        {
+            "ttt_compat": f"{_COMPAT_MODULE}:QwenForCausalLM",
+            "qwen3_32b_galaxy": f"{_GALAXY_MODULE}:QwenForCausalLM",
+        },
+    ),
+}
+"""Deprecated ``TT_*_TEXT_VER`` selectors by env var name."""
+
+_BUILTIN_MODELS = {
+    "TTMllamaForConditionalGeneration": (
+        f"{_COMPAT_MODULE}:MllamaForConditionalGeneration"
+    ),
+    "TTQwen2ForCausalLM": f"{_COMPAT_MODULE}:QwenForCausalLM",
+    "TTQwen3_5ForConditionalGeneration": (
+        "models.demos.blackhole.qwen36.tt.qwen36_vllm:Qwen36ForCausalLM"
+    ),
+    "TTQwen2_5_VLForConditionalGeneration": (
+        "models.demos.qwen25_vl.tt.generator_vllm:Qwen2_5_VLForConditionalGeneration"
+    ),
+    "TTQwen3VLForConditionalGeneration": (
+        "models.demos.qwen3_vl.tt.generator_vllm:Qwen3VLForConditionalGeneration"
+    ),
+    "TTQwen3ASRForcedAlignerForTokenClassification": (
+        "models.demos.audio.qwen3_asr.tt.generator_vllm:"
+        "Qwen3ASRForcedAlignerForTokenClassification"
+    ),
+    "TTMistralForCausalLM": f"{_COMPAT_MODULE}:MistralForCausalLM",
+    "TTMistral3ForConditionalGeneration": (
+        f"{_COMPAT_MODULE}:Mistral3ForConditionalGeneration"
+    ),
+    "TTGemma3ForConditionalGeneration": (
+        f"{_COMPAT_MODULE}:Gemma3ForConditionalGeneration"
+    ),
+    "Gemma4ForCausalLM": _GEMMA4,
+    "Gemma4ForConditionalGeneration": _GEMMA4,
+    "Gemma4UnifiedForConditionalGeneration": _GEMMA4,
+    "TTGemma4ForCausalLM": _GEMMA4,
+    "TTGemma4ForConditionalGeneration": _GEMMA4,
+    "TTGemma4UnifiedForConditionalGeneration": _GEMMA4,
+    "TTKolibri1ForCausalLM": _KOLIBRI1,
+    "TTGlm5NextForConditionalGeneration": _GLM53,
+    "TTGlm5NextForCausalLM": _GLM53,
+    "TTDeepseekV3ForCausalLM": (
+        "models.demos.deepseek_v3.tt.generator_vllm:DeepseekV3ForCausalLM"
+    ),
+    "TTGptOssForCausalLM": f"{_COMPAT_MODULE}:GptOssForCausalLM",
+}
+"""Built-in architectures and targets, each registered only if missing."""
+
+_UPSTREAM_REPLACED_MODELS = {"Kolibri1ForCausalLM": _KOLIBRI1}
+"""Built-ins that replace upstream vLLM's entry; see ``register_tt_models``."""
+
+_TEST_MODELS = {
+    "TTDummyT3000MultiProcessModel": (
+        "models.vllm_test_utils.t3000_multiproc_test.test_model:"
+        "DummyT3000MultiProcessModel"
+    ),
+    "TTDummyNoOpModel": "models.vllm_test_utils.no_op_test.test_model:DummyNoOpModel",
+    "TTDummySpecDecodeModel": (
+        "models.vllm_test_utils.spec_test.test_model:DummySpecDecodeModel"
+    ),
+    "TTDummyDualGlxModel": (
+        "models.vllm_test_utils.dual_glx_ccl_test.test_model:DummyDualGlxModel"
+    ),
+}
+"""Non-production test models: multi-process, no-op, spec-decode, dual Galaxy."""
+
+
+def register_tt_models(register_test_models: bool = False) -> None:
+    """Registers TT model classes with vLLM's ``ModelRegistry``.
+
+    Order: ``TT_MODEL_CLASS_OVERRIDES``, ``EXTRA_MODELS_DIR`` bundles,
+    DiffusionGemma aliases, the built-in map (unless
+    ``TT_VLLM_BUILTIN_MODELS`` disables it), then test models. Overrides
+    replace existing entries; the rest register only if missing, so earlier
+    steps win and repeat calls are no-ops. The built-in map is
+    ``_TEXT_VERSION_SELECTORS``, ``_BUILTIN_MODELS``, and
+    ``_UPSTREAM_REPLACED_MODELS``.
+
+    Parameters
+    ----------
+    register_test_models
+        Also register the test models; its truth value is used.
+
+    Raises
+    ------
+    VTTModelRegistryError
+        A malformed override entry or an unknown ``TT_*_TEXT_VER`` value.
+
+    Notes
+    -----
+    vLLM resolves the bare checkpoint architecture before the platform adds
+    ``TT``, so some built-ins also take the bare name:
+
+    - Gemma4: vLLM 0.33 has its own Gemma4 classes, so only the ``TT``
+      names select the text-only TT class; the bare names apply only when
+      vLLM lacks them.
+    - Kolibri-1: the bare name replaces vLLM's entry; its HF config type is
+      registered first.
+    - GLM-5.3-Flash: vLLM keeps the bare names; only ``TT`` names select TT.
+    """
+    from vllm.model_executor.models.registry import ModelRegistry
+
+    for arch, target in _parse_overrides().items():
+        tt_arch = arch if arch.startswith("TT") else "TT" + arch
+        # Unconditional: the registry holds every upstream architecture.
+        changed = [
+            name
+            for name in dict.fromkeys((tt_arch, arch))
+            if _target_of(ModelRegistry, name) != target
+        ]
+        for name in changed:
+            ModelRegistry.register_model(name, target)
+        if changed:
+            logger.info("Applied TT_MODEL_CLASS_OVERRIDES: %s -> %s", tt_arch, target)
+
+    _register_bundles(ModelRegistry)
+    _register_missing(ModelRegistry, _DIFFUSION_GEMMA_MODELS)
+
+    if _builtin_models_enabled():
+        for env_var in _TEXT_VERSION_SELECTORS:
+            _register_text_version(ModelRegistry, env_var)
+
+        _register_kolibri1_hf_config()
+
+        _register_missing(ModelRegistry, _BUILTIN_MODELS)
+
+        for arch, target in _UPSTREAM_REPLACED_MODELS.items():
+            if _register_over_upstream(ModelRegistry, arch, target):
+                logger.debug("Registered TT model %s -> %s", arch, target)
+    else:
+        _log_builtin_models_disabled()
+
+    if register_test_models:
+        _register_test_models()
+
+
+def _register_test_models() -> None:
+    """Registers the non-production TT test models, each only if missing."""
+    from vllm.model_executor.models.registry import ModelRegistry
+
+    _register_missing(ModelRegistry, _TEST_MODELS)
+
+
+def cli_requests_test_models() -> bool:
+    """Whether ``--additional-config`` in ``sys.argv`` sets ``tt.register_test_models``.
+
+    Registration can run before ``VllmConfig`` exists, so the command line is read.
+    True only for the JSON value ``true``; the last parsable flag wins.
+    """
+    argv = list(sys.argv[1:])
+
+    def _parse_json_object(raw: str) -> dict | None:
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    cfg = None
+    for i, arg in enumerate(argv):
+        if "=" in arg:
+            flag, value = arg.split("=", 1)
+            if flag.replace("_", "-") == "--additional-config":
+                cfg = _parse_json_object(value) or cfg
+        elif arg.replace("_", "-") == "--additional-config" and i + 1 < len(argv):
+            cfg = _parse_json_object(argv[i + 1]) or cfg
+
+    tt_config = cfg.get("tt", {}) if cfg else {}
+    return bool(
+        isinstance(tt_config, dict) and tt_config.get("register_test_models") is True
     )
-    # The rewrite must travel with registration: every process that can build
-    # a ModelConfig (engine core, workers, the registry subprocess) also loads
-    # general plugins, and without the rewrite upstream's DiffusionGemma
-    # MODELS_CONFIG_MAP hook fires there before any platform hook runs.
-    _install_diffusion_gemma_architecture_patch()
-    # The engine core runs VllmConfig.__post_init__ again when its startup
-    # handshake completes, with asynchronous scheduling already on. Under data
-    # parallelism the mp executor runs the TT worker, and with it
-    # check_and_update_config, in another process, so no TT hook has patched
-    # the gate in the engine core by then. Without this, a model-owned drafter
-    # launch fails upstream's async gate there after KV cache allocation.
-    _install_tt_async_spec_method_patch()
-    _install_torch_accelerator_cleanup_patch()
+
+
+def _parse_overrides() -> dict[str, str]:
+    """Parses ``TT_MODEL_CLASS_OVERRIDES`` into an architecture-to-target map.
+
+    Entries are comma-separated ``Architecture=module.path:ClassName``; blank
+    entries are ignored. Each override covers only the alias it names.
+
+    Returns
+    -------
+    dict[str, str]
+        Architecture as written to target; empty if unset. Last repeat wins.
+
+    Raises
+    ------
+    VTTModelRegistryError
+        An entry lacks ``=``, an architecture, or a ``:`` in the target.
+    """
+    raw = os.getenv("TT_MODEL_CLASS_OVERRIDES", "").strip()
+    if not raw:
+        return {}
+
+    overrides: dict[str, str] = {}
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+
+        arch, sep, target = entry.partition("=")
+        arch = arch.strip()
+        target = target.strip()
+
+        if not sep or not arch or ":" not in target:
+            raise VTTModelRegistryError(
+                f"TT_MODEL_CLASS_OVERRIDES entry {entry!r} is not of the form "
+                "'Architecture=module.path:ClassName'"
+            )
+
+        overrides[arch] = target
+
+    return overrides
+
+
+def _iter_bundles() -> Iterator[tuple[str, str, str]]:
+    """Finds the model bundles under ``EXTRA_MODELS_DIR``.
+
+    A bundle is a subdirectory whose ``vllm_metadata.json`` has ``arch`` and
+    ``main_class``. Invalid paths and metadata are skipped with a warning.
+
+    Yields
+    ------
+    tuple[str, str, str]
+        ``(folder, arch, main_class)``, in folder-name order.
+    """
+    base = os.getenv("EXTRA_MODELS_DIR")
+    if not base:
+        return
+
+    if not os.path.isdir(base):
+        logger.warning_once("EXTRA_MODELS_DIR=%s is not a directory; ignoring.", base)
+        return
+
+    for name in sorted(os.listdir(base)):
+        folder = os.path.join(base, name)
+        if not os.path.isdir(folder):
+            continue
+
+        meta_path = os.path.join(folder, "vllm_metadata.json")
+        if not os.path.isfile(meta_path):
+            continue
+        try:
+            with open(meta_path) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            logger.warning_once(
+                "Skipping %s: cannot read vllm_metadata.json (%s)", folder, exc
+            )
+            continue
+
+        arch = data.get("arch")
+        main_class = data.get("main_class")
+        if not arch or not main_class:
+            logger.warning_once(
+                "Skipping %s: vllm_metadata.json needs 'arch' and 'main_class'.",
+                folder,
+            )
+            continue
+
+        yield folder, arch, main_class
+
+
+def _register_bundles(registry: "_ModelRegistry") -> int:
+    """Registers each ``EXTRA_MODELS_DIR`` bundle under its ``TT``-prefixed name.
+
+    Appends each bundle folder to ``sys.path`` so vLLM can import the adapter;
+    installed packages of the same name still win. Returns the bundle count,
+    including already-registered ones.
+    """
+    count = 0
+
+    for folder, arch, main_class in _iter_bundles():
+        if folder not in sys.path:
+            sys.path.append(folder)
+
+        tt_arch = arch if arch.startswith("TT") else "TT" + arch
+        if _register_if_missing(registry, tt_arch, main_class):
+            logger.info(
+                "Registered TT model %s -> %s (from EXTRA_MODELS_DIR/%s)",
+                tt_arch,
+                main_class,
+                os.path.basename(folder),
+            )
+
+        count += 1
+
+    return count
+
+
+def _builtin_models_enabled() -> bool:
+    """Whether to register the built-in map; ``TT_VLLM_BUILTIN_MODELS=0`` disables it.
+
+    ``false``, ``no``, and ``off`` also disable it, case-insensitively.
+    """
+    val = os.getenv("TT_VLLM_BUILTIN_MODELS")
+    if val is None:
+        return True
+    return val.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _register_text_version(registry: "_ModelRegistry", env_var: str) -> None:
+    """Registers the built-in class a deprecated ``TT_*_TEXT_VER`` selects.
+
+    Unset selects ``ttt_compat`` silently. ``ttt_compat`` or ``tt_transformers``
+    selects it and warns to unset; a demo value selects the demo class and
+    warns with the equivalent ``TT_MODEL_CLASS_OVERRIDES`` entry.
+
+    Parameters
+    ----------
+    env_var
+        A key of ``_TEXT_VERSION_SELECTORS``.
+
+    Raises
+    ------
+    VTTModelRegistryError
+        The value has no registered class.
+    """
+    arch, targets = _TEXT_VERSION_SELECTORS[env_var]
+
+    version = os.getenv(env_var)
+
+    if version is None:
+        target = targets["ttt_compat"]
+
+    elif version in ("ttt_compat", "tt_transformers"):
+        target = targets["ttt_compat"]
+
+        logger.warning_once(
+            "%s is deprecated and will be removed in a future release; %s=%s "
+            "selects the default ttt_compat class. Unset %s instead.",
+            env_var,
+            env_var,
+            version,
+            env_var,
+        )
+
+    elif version in targets:
+        target = targets[version]
+
+        logger.warning_once(
+            "%s is deprecated and will be removed in a future release. Replace "
+            "%s=%s with TT_MODEL_CLASS_OVERRIDES=%s=%s.",
+            env_var,
+            env_var,
+            version,
+            arch,
+            target,
+        )
+
+    else:
+        raise VTTModelRegistryError(
+            f"Unsupported {env_var}={version!r}; pick one of {sorted(targets)}, "
+            "or unset it and select a class with TT_MODEL_CLASS_OVERRIDES"
+        )
+
+    _register_missing(registry, {arch: target})
+
+
+def _register_kolibri1_hf_config() -> None:
+    """Makes ``model_type: kolibri1`` loadable by ``AutoConfig``.
+
+    Transformers has no Kolibri-1 config; the TT adapter reads every field
+    from ``config.json``, so a plain ``PretrainedConfig`` suffices.
+    """
+    from transformers import AutoConfig, PretrainedConfig
+
+    class Kolibri1Config(PretrainedConfig):
+        model_type = "kolibri1"
+
+    AutoConfig.register("kolibri1", Kolibri1Config, exist_ok=True)
+
+
+def _register_missing(registry: "_ModelRegistry", models: Mapping[str, str]) -> None:
+    """Registers each missing architecture of ``models`` and logs it at DEBUG."""
+    for arch, target in models.items():
+        if _register_if_missing(registry, arch, target):
+            logger.debug("Registered TT model %s -> %s", arch, target)
+
+
+def _register_if_missing(registry: "_ModelRegistry", arch: str, target: str) -> bool:
+    """Registers ``arch`` unless the registry already has it; returns whether it did.
+
+    Makes repeated registration a no-op and keeps earlier entries.
+    """
+    if arch in registry.get_supported_archs():
+        return False
+
+    registry.register_model(arch, target)
+
+    return True
+
+
+def _register_over_upstream(registry: "_ModelRegistry", arch: str, target: str) -> bool:
+    """Registers ``arch`` unless a non-vLLM entry holds it; returns whether it did.
+
+    Replaces upstream vLLM's entry but keeps an override or bundle entry.
+    """
+    entry = registry.models.get(arch)
+    if entry is not None and not getattr(entry, "module_name", "").startswith("vllm."):
+        return False
+
+    registry.register_model(arch, target)
+
+    return True
+
+
+def _target_of(registry: "_ModelRegistry", arch: str) -> str | None:
+    """Returns the ``module:Class`` registered for ``arch``.
+
+    None if ``arch`` is missing or registered as a class object, which has
+    no import path.
+    """
+    entry = registry.models.get(arch)
+    if not hasattr(entry, "module_name"):
+        return None
+    return f"{entry.module_name}:{entry.class_name}"
+
+
+@functools.cache
+def _log_builtin_models_disabled() -> None:
+    """Logs, once per process, that ``TT_VLLM_BUILTIN_MODELS`` disabled the map."""
+    logger.info(
+        "TT_VLLM_BUILTIN_MODELS=%s: built-in TT models are not registered.",
+        os.getenv("TT_VLLM_BUILTIN_MODELS"),
+    )

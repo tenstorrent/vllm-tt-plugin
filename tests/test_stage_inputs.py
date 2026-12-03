@@ -8,26 +8,18 @@ passes it to every prefill of that request as ``stage_inputs``, one entry per
 row, when the model declares ``supports_stage_inputs``.
 """
 
-import inspect
 from types import SimpleNamespace
 
 import pytest
-from vllm.sampling_params import SamplingParams
-from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
+from tests.support.front_packed import PROMPT_LEN, front_packed_runner, new_request
+from tests.support.front_packed import step as _step
 from vllm_tt_plugin.config import (
     get_tt_supports_stage_inputs,
     validate_and_store_tt_supports_stage_inputs,
 )
-from vllm_tt_plugin.input_batch import InputBatch, build_cached_request_state
-from vllm_tt_plugin.model_runner import TTModelRunner
-
-VOCAB_SIZE = 64
-BLOCK_SIZE = 16
-MAX_MODEL_LEN = 64
-MAX_NUM_REQS = 4
-PROMPT_LEN = 4
+from vllm_tt_plugin.input_batch import build_cached_request_state
 
 
 class _StageModel:
@@ -45,123 +37,21 @@ class _StageModel:
         self.released.append(slot)
 
 
-def _runner(*, supports_stage_inputs: bool) -> SimpleNamespace:
-    """A front-packed runner fake; its lifecycle and prefill methods are real."""
-    batch = InputBatch(
-        max_num_reqs=MAX_NUM_REQS,
-        max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
-        vocab_size=VOCAB_SIZE,
-        block_sizes=[BLOCK_SIZE],
+def _runner(*, supports_stage_inputs: bool):
+    """A front-packed runner fake around a ``_StageModel``."""
+    return front_packed_runner(
+        _StageModel(), supports_stage_inputs=supports_stage_inputs
     )
-    runner = SimpleNamespace(
-        model=_StageModel(),
-        input_batch=batch,
-        requests={},
-        encoder_cache={},
-        kv_caches=object(),
-        trace_mode="none",
-        request_specific_rope=False,
-        async_decode=SimpleNamespace(note_prefill_submitted=lambda: None),
-        _output_tokens_per_step=1,
-        _is_block_output_model=False,
-        _is_adaptive_block_output=False,
-        _num_speculative_tokens=0,
-        async_decode_scheduling=False,
-        _spec_method=None,
-        _spec_supports_narrow_decode=False,
-        _spec_drafts_from_model=False,
-        _req_accepted_counts={},
-        _proposed_draft_token_ids={},
-        _ngram_proposer=None,
-        _req_state_slot={},
-        vllm_config=SimpleNamespace(
-            speculative_config=None,
-            model_config=SimpleNamespace(max_model_len=MAX_MODEL_LEN),
-            scheduler_config=SimpleNamespace(max_num_seqs=MAX_NUM_REQS),
-        ),
-        tt_per_lane_max_num_seqs=MAX_NUM_REQS,
-        tt_data_parallel_size=1,
-        max_num_blocks_per_req=MAX_MODEL_LEN // BLOCK_SIZE,
-        supports_stage_inputs=supports_stage_inputs,
-        supports_stage_outputs=False,
-        supports_prefill_next_token_ids=False,
-        model_config=SimpleNamespace(
-            is_multimodal_model=False, max_model_len=MAX_MODEL_LEN
-        ),
-        check_perform_device_sampling=lambda **_: False,
-        _block_tables_per_layer=lambda _: None,
-        _decode_state_slot_remap=lambda row_req_ids: None,
-        _sampling_params_for_padded_decode=lambda params, req_indices, n: params,
-        _decode_layout_changed_since_last_decode=False,
-        note_decode_layout_consumed=lambda: None,
-        note_decode_state_slots_settled=lambda: None,
-    )
-    for name, member in vars(TTModelRunner).items():
-        if hasattr(runner, name):
-            continue
-        if isinstance(member, staticmethod):
-            setattr(runner, name, member.__func__)
-        elif isinstance(member, classmethod):
-            setattr(runner, name, member.__func__.__get__(TTModelRunner))
-        elif inspect.isfunction(member):
-            setattr(runner, name, member.__get__(runner))
-    return runner
 
 
-def _new_request(req_id: str, stage_inputs=None) -> NewRequestData:
+def _new_request(req_id: str, stage_inputs=None):
     """A request as the scheduler hands it to the runner, with
     ``additional_information`` when there is a payload. vLLM-Omni sends the payload
     serialized; a plain dict stands in here except where the decode is under test."""
-    data = NewRequestData(
-        req_id=req_id,
-        prompt_token_ids=[1] * PROMPT_LEN,
-        mm_features=[],
-        sampling_params=SamplingParams(temperature=0.0),
-        pooling_params=None,
-        block_ids=([0],),
-        num_computed_tokens=0,
-        lora_request=None,
-    )
+    data = new_request(req_id)
     if stage_inputs is not None:
         data.additional_information = stage_inputs
     return data
-
-
-def _empty_cached() -> CachedRequestData:
-    return CachedRequestData(
-        req_ids=[],
-        resumed_req_ids=set(),
-        new_token_ids=[],
-        all_token_ids={},
-        new_block_ids=[],
-        num_computed_tokens=[],
-        num_output_tokens=[],
-    )
-
-
-def _resumed(req_id: str) -> CachedRequestData:
-    """A preempted request coming back: fresh blocks, KV to rebuild from 0."""
-    return CachedRequestData(
-        req_ids=[req_id],
-        resumed_req_ids={req_id},
-        new_token_ids=[[]],
-        all_token_ids={},
-        new_block_ids=[([1],)],
-        num_computed_tokens=[0],
-        num_output_tokens=[0],
-    )
-
-
-def _step(*, new=(), cached=None, scheduled=None, finished=(), preempted=()):
-    output = SchedulerOutput.make_empty()
-    output.scheduled_new_reqs = list(new)
-    output.scheduled_cached_reqs = cached if cached is not None else _empty_cached()
-    output.num_scheduled_tokens = dict(scheduled or {})
-    output.total_num_scheduled_tokens = sum(output.num_scheduled_tokens.values())
-    output.finished_req_ids = set(finished)
-    output.preempted_req_ids = set(preempted)
-    return output
 
 
 def _run_prefill(runner, scheduler_output) -> dict:
@@ -195,8 +85,9 @@ def test_stage_inputs_follow_the_request_until_it_finishes():
     assert runner.model.released == [slot], "the model released the request's state"
     assert runner.requests["a"].stage_inputs is payload
 
+    # vLLM's V2 scheduler output delivers the resume as a new request.
     kwargs = _run_prefill(
-        runner, _step(cached=_resumed("a"), scheduled={"a": PROMPT_LEN})
+        runner, _step(new=[_new_request("a")], scheduled={"a": PROMPT_LEN})
     )
     assert kwargs["stage_inputs"] == [payload], "the resumed prefill gets it again"
     assert kwargs["stage_inputs"][0] is payload

@@ -78,6 +78,7 @@ def _decode_input(row_req_ids, tokens, positions, padded_rows=0):
         block_tables=page_table,
         block_tables_per_group=[page_table],
         block_tables_per_layer=None,
+        mamba_state=None,
         unpadded_batch_size=len(row_req_ids),
         row_req_ids=list(row_req_ids),
         tt_sampling_params=_sampling_params(rows),
@@ -189,6 +190,7 @@ def test_prefill_never_asks_for_stage_outputs():
         prompt_lens=[4],
         input_positions=torch.zeros((1,), dtype=torch.int32),
         block_tables_per_layer=None,
+        mamba_state=None,
         multi_modal_kwargs={},
         stage_inputs=None,
         perform_device_sampling=False,
@@ -253,7 +255,10 @@ def test_preempting_a_stage_request_fails_loudly():
         free_encoder_mm_hashes=[],
         preempted_req_ids={"a"},
     )
-    runner.input_batch = SimpleNamespace(remove_request=lambda req_id: None)
+    runner.input_batch = SimpleNamespace(
+        remove_request=lambda req_id: None,
+        release_custom_logitsproc_slots=lambda scheduler_output: None,
+    )
 
     with pytest.raises(RuntimeError, match="Request a was preempted"):
         TTModelRunner._update_states(runner, scheduler_output)

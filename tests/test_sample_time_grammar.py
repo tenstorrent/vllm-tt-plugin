@@ -23,7 +23,6 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import GrammarOutput
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 from vllm_tt_plugin.async_decode import (
     AsyncTTModelRunnerOutput,
@@ -32,6 +31,8 @@ from vllm_tt_plugin.async_decode import (
 )
 from vllm_tt_plugin.model_input import TTModelInput
 from vllm_tt_plugin.model_runner import TTModelRunner, _SyncForward
+from vllm_tt_plugin.request_state import CachedRequestState
+from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS
 
 VOCAB_WORDS = 2  # int32 words per grammar bitmask row
 
@@ -103,11 +104,11 @@ def _device_sampling_runner(*, supports_device_grammar: bool):
             no_penalties=True,
             sampling=SimpleNamespace(
                 bad_words_token_ids={},
+                logprob_token_ids={},
                 has_active_logitsprocs=lambda: False,
             ),
             max_num_logprobs=None,
         ),
-        model_config=SimpleNamespace(logits_processors=[]),
         model=SimpleNamespace(model_capabilities={}),
     )
 
@@ -812,6 +813,41 @@ def test_finish_async_decode_allows_all_structured_rows_to_be_stale():
 
     assert result is wrapper
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("defer_device_sampling", "poisoned"),
+    [(True, [True]), (False, [])],
+    ids=["token-masked", "not-deferred"],
+)
+def test_finish_async_decode_poisons_runner_when_a_token_masked_verify_fails(
+    defer_device_sampling, poisoned
+):
+    """A token-masked verify's forward has run when its grammar is reordered,
+    so a failure before the model samples it is as terminal as one in the
+    model's sampler. A verify that did not defer its sampling has no payload
+    waiting, and its failure does not poison."""
+    calls: list[bool] = []
+    runner = SimpleNamespace(
+        _reorder_grammar_bitmask=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("missing grammar row")
+        ),
+        _poison_device_grammar=lambda: calls.append(True),
+    )
+    model_input = _model_input(
+        spec_mode=ACCEPT_MODE_ARGMAX_IDS, defer_device_sampling=defer_device_sampling
+    )
+
+    with pytest.raises(RuntimeError, match="missing grammar row"):
+        TTModelRunner._finish_async_decode(
+            runner,
+            _grammar(1),
+            wrapper=SimpleNamespace(),
+            model_input=model_input,
+            lane_total=None,
+        )
+
+    assert calls == poisoned
 
 
 # --------------------------------------------------------------------------
