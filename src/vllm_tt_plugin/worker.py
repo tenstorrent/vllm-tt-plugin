@@ -1020,6 +1020,12 @@ def device_params_from_tt_config(tt_config, trace_mode):
     if tt_config and "l1_small_size" in tt_config:
         device_params["l1_small_size"] = tt_config["l1_small_size"]
 
+    # a second command queue (TT_NUM_COMMAND_QUEUES or additional_config tt.num_command_queues; default one queue as before): DeepSeek-V4.1's single-process D + P mesh
+    # (pone) opens 2 CQs (P's uploads beside D's trace replays). Ported from the p7serve plugin 96e0c52.
+    ncq = int(os.environ.get("TT_NUM_COMMAND_QUEUES", (tt_config or {}).get("num_command_queues", 1)))
+    if ncq != 1:
+        device_params["num_command_queues"] = ncq
+
     return device_params
 
 
