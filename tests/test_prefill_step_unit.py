@@ -400,3 +400,73 @@ def test_restart_hook_needs_a_request_id_and_is_idempotent():
     prefix_hooks.request_restart_from_zero("x")
     prefix_hooks.request_restart_from_zero("x")
     assert prefix_hooks.take_restarts() == {"x"} and prefix_hooks.take_restarts() == set()
+
+
+# ---- the rr quantum (capability prefill_step_quantum / TT_PREFILL_STEP_QUANTUM; pone D1: a model holding one request's state switches at most every q units) ----
+
+
+def _prefill_order(s, rids, steps=60):
+    order = []
+    for _ in range(steps):
+        phase, sched = _step(s)
+        if phase == "P":
+            order += [r for r in sched if r in rids]
+        if all(s.requests[x].num_computed_tokens >= s.requests[x].num_prompt_tokens for x in rids if x in s.requests):
+            break
+    return order
+
+
+def test_quantum_off_by_default_is_plain_rr():
+    s = _sched(prefill_step_tokens=UNIT)
+    assert s._step_quantum == 1
+    s.add_request(_req("A", 6 * UNIT))
+    s.add_request(_req("B", 6 * UNIT))
+    order = _prefill_order(s, {"A", "B"})
+    assert order[:6] == ["A", "B", "A", "B", "A", "B"]
+
+
+def test_quantum_keeps_the_request_for_q_units_then_switches():
+    s = _sched(prefill_step_tokens=UNIT, prefill_step_quantum=3, max_model_len=65536)
+    assert s._step_quantum == 3
+    s.add_request(_req("A", 7 * UNIT))
+    s.add_request(_req("B", 7 * UNIT))
+    order = _prefill_order(s, {"A", "B"})
+    assert order[:12] == ["A"] * 3 + ["B"] * 3 + ["A"] * 3 + ["B"] * 3, order
+    assert order.count("A") == order.count("B") == 7
+    runs = sum(1 for i in range(1, len(order)) if order[i] != order[i - 1])
+    assert s._step_unit_stats["switches"] == runs  # (every change of request between prefill steps is counted)
+
+
+def test_quantum_bounds_the_wait_of_a_short_prompt_behind_a_long_one():
+    s = _sched(prefill_step_tokens=UNIT, prefill_step_quantum=4, max_model_len=65536)
+    s.add_request(_req("L", 20 * UNIT))
+    _step(s)  # (L's first unit: L holds the step)
+    s.add_request(_req("S", 700))
+    order = _prefill_order(s, {"L", "S"}, steps=8)
+    assert order.index("S") == 3, order  # (L's remaining 3 units of its quantum, then S)
+
+
+def test_quantum_env_override(monkeypatch):
+    monkeypatch.setenv("TT_PREFILL_STEP_QUANTUM", "16")
+    s = _sched(prefill_step_tokens=UNIT)
+    assert s._step_quantum == 16
+    monkeypatch.setenv("TT_PREFILL_STEP_QUANTUM", "0")
+    with pytest.raises(ValueError):
+        _sched(prefill_step_tokens=UNIT)
+
+
+def test_quantum_under_the_2_to_1_cadence():
+    s = _sched(prefill_step_tokens=UNIT, prefill_step_quantum=4, max_model_len=65536)
+    _with_decoder(s)
+    s.add_request(_req("A", 9 * UNIT))
+    s.add_request(_req("B", 9 * UNIT))
+    phases = []
+    for _ in range(60):
+        phase, sched = _step(s)
+        phases.append(phase)
+        if phase == "P":
+            assert len([r for r in sched if r in ("A", "B")]) == 1
+        if all(s.requests[x].num_computed_tokens >= s.requests[x].num_prompt_tokens for x in ("A", "B")):
+            break
+    run = "".join(phases)
+    assert "PPP" not in run and "D" in run  # (the quantum counts units, the interleave still holds two prefill steps between decode steps)

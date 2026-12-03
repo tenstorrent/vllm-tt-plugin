@@ -25,6 +25,7 @@ from vllm_tt_plugin.config import (
     get_tt_prefill_chunk_alignment,
     get_tt_prefill_first_step_tokens,
     get_tt_prefill_row_aware,
+    get_tt_prefill_step_quantum,
     get_tt_prefill_step_unit,
     get_tt_prefill_zone_cut,
     get_tt_prefix_hit_policy,
@@ -406,7 +407,12 @@ class TTScheduler(AsyncScheduler):
         self._step_seq = 0
         self._step_stamp: dict[str, int] = {}
         self._step_waiting_bump = 0
-        self._step_unit_stats = {"steps": 0, "empty": 0, "max_requests": 0, "max_tokens": 0}
+        self._step_unit_stats = {"steps": 0, "empty": 0, "max_requests": 0, "max_tokens": 0, "switches": 0}
+        # the pick's quantum (capability ``prefill_step_quantum`` / TT_PREFILL_STEP_QUANTUM, default 1): the partial prefill served last keeps the step for up to
+        # ``quantum`` consecutive units (``_step_holder``, ``_step_run``) before rr may switch
+        self._step_quantum = get_tt_prefill_step_quantum(self.vllm_config)
+        self._step_holder: str | None = None
+        self._step_run = 0
         # restart from position 0 (``prefix_hooks.request_restart_from_zero``): requests to preempt at the next schedule(), and those whose next prefix lookup is a miss
         self._restart_pending: set[str] = set()
         self._no_hit_once: set[str] = set()
@@ -1036,8 +1042,8 @@ class TTScheduler(AsyncScheduler):
                 name, limit, self._step_tokens, piece,
             )  # fmt: skip
         logger.info(
-            "TT scheduler: one prefill unit per prefill step: at most %d tokens and %d request(s) per step, pick %s, decode interleave %s",
-            piece, self._step_requests, self._step_pick, get_tt_decode_interleave_config(self.vllm_config),
+            "TT scheduler: one prefill unit per prefill step: at most %d tokens and %d request(s) per step, pick %s (quantum %d), decode interleave %s",
+            piece, self._step_requests, self._step_pick, getattr(self, "_step_quantum", 1), get_tt_decode_interleave_config(self.vllm_config),
         )  # fmt: skip
 
     def _pick_step_unit(self, partials: list[Request], n_decodes: int, waiting: bool = True) -> tuple[list[Request], int]:
@@ -1062,6 +1068,16 @@ class TTScheduler(AsyncScheduler):
             - len(partials)
         )
         queues = [q for q in (self.waiting, getattr(self, "kv_holding_waiting", None)) if q]
+        quantum = getattr(self, "_step_quantum", 1)
+        if quantum > 1 and self._step_requests == 1 and self._step_run < quantum:
+            # the request served last keeps the step until it has had ``quantum`` consecutive units (a model that holds one request's state switches less);
+            # the waiting requests still get their first-seen stamps, so they rank by arrival when the quantum ends
+            held = next((r for r in partials if r.request_id == self._step_holder), None)
+            if held is not None:
+                for q in queues:
+                    for r in q:
+                        stamp.setdefault(r.request_id, 2 * seq)
+                return [held], 0
         cands = [(stamp.setdefault(r.request_id, 2 * seq), 0, i) for i, r in enumerate(partials)]
         if waiting and queues and free > 0:
             oldest = min(stamp.setdefault(r.request_id, 2 * seq) for q in queues for r in q)
@@ -1087,6 +1103,14 @@ class TTScheduler(AsyncScheduler):
             self._step_stamp[rid] = served
         if admit and not any(rid not in chosen_ids for rid in scheduled):
             self._step_waiting_bump = served  # (the waiting queue's turn admitted nothing: the partials go first next time)
+        if len(scheduled) == 1:  # (the quantum: consecutive units of one request; any other request served = a switch)
+            (rid,) = scheduled
+            if rid == getattr(self, "_step_holder", None):
+                self._step_run += 1
+            else:
+                if getattr(self, "_step_holder", None) is not None:
+                    self._step_unit_stats["switches"] += 1
+                self._step_holder, self._step_run = rid, 1
 
     def _schedule_prefill_only(self) -> SchedulerOutput:
         """Schedule prefill work: waiting requests and partial continuations.

@@ -56,6 +56,7 @@ from vllm_tt_plugin.config import (
     store_tt_prefill_first_step_tokens,
     store_tt_prefill_lookahead,
     store_tt_prefill_request_ids,
+    store_tt_prefill_step_quantum,
     store_tt_prefill_step_unit,
     store_tt_prefill_zone_cut,
     store_tt_prefix_hit_policy,
@@ -345,6 +346,7 @@ def _store_prefill_chunking(
         int(capabilities.get("prefill_step_requests", 1) or 1),
     )
     store_tt_prefill_request_ids(vllm_config, bool(capabilities.get("prefill_request_ids", False)))
+    store_tt_prefill_step_quantum(vllm_config, int(capabilities.get("prefill_step_quantum", 1) or 1))
     # the model's zone cut (``prefill_zone_cut``, default absent = off): a partial piece ends where the model's tail zone becomes one unit
     store_tt_prefill_zone_cut(vllm_config, capabilities.get("prefill_zone_cut") if alignment else None)
     if alignment:

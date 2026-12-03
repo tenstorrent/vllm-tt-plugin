@@ -816,6 +816,35 @@ def get_tt_prefill_step_unit(vllm_config: "VllmConfig") -> tuple[int, int, str]:
     return tokens, requests, pick
 
 
+_PREFILL_STEP_QUANTUM_KEY = "_tt_prefill_step_quantum"
+
+
+def get_tt_prefill_step_quantum(vllm_config: "VllmConfig") -> int:
+    """Units a partial prefill keeps the step for before the ``rr`` pick may hand it to another request (capability ``prefill_step_quantum``, default 1 = plain
+    ``rr``). DeepSeek-V4.1's P-only prefill holds ONE request's state on P: every change of request between prefill steps is a switch (carry out, views
+    rebuilt at the switch back), so the pick switches at most every ``quantum`` units (pone decision D1: q = 16). ``TT_PREFILL_STEP_QUANTUM`` overrides."""
+    import os
+
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    q = int(additional.get(_PREFILL_STEP_QUANTUM_KEY, 1) or 1)
+    env = os.environ.get("TT_PREFILL_STEP_QUANTUM")
+    if env is not None and env.strip() != "":
+        q = int(env)
+    if q < 1:
+        raise ValueError(f"prefill step quantum {q} must be >= 1")
+    return q
+
+
+def store_tt_prefill_step_quantum(vllm_config: "VllmConfig", quantum) -> None:
+    if isinstance(quantum, bool) or not isinstance(quantum, int) or quantum < 1:
+        raise ValueError(f"model_capabilities['prefill_step_quantum'] must be an integer >= 1, got {quantum!r}")
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_PREFILL_STEP_QUANTUM_KEY] = int(quantum)
+
+
 def store_tt_prefill_step_unit(vllm_config: "VllmConfig", tokens: int, requests: int) -> None:
     for name, value, low in (("prefill_step_tokens", tokens, 0), ("prefill_step_requests", requests, 1)):
         if isinstance(value, bool) or not isinstance(value, int) or value < low:
