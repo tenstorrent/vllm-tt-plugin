@@ -347,3 +347,56 @@ def test_preempted_prompt_resumes_from_its_own_blocks_and_never_waits_for_remote
     assert a.num_computed_tokens == 3 * UNIT, (a.num_computed_tokens, hooked.planned, hooked.bound)  # resumed at its own 4096, one unit
     _run_until_decoding(s, "A")
     assert a.num_computed_tokens >= 9000
+
+
+# ---- restart from position 0 (prefix_hooks.request_restart_from_zero; pone: an image request on a vLLM hit P cannot honour) --------------------------------------------
+
+
+def _commit(s, out, tokens_for=None):
+    sched = dict(out.num_scheduled_tokens)
+    ids = list(sched)
+    toks = [[] if s.requests[r].num_computed_tokens < s.requests[r].num_tokens else [7] for r in ids]
+    mro = ModelRunnerOutput(req_ids=ids, req_id_to_index={r: i for i, r in enumerate(ids)}, sampled_token_ids=toks, logprobs=None, prompt_logprobs_dict={}, pooler_output=[])
+    s.update_from_output(out, mro)
+    return sched
+
+
+def test_restart_from_zero_drops_the_step_and_readmits_from_zero(hooked):
+    s = _sched(prefill_step_tokens=UNIT, caching=True, prefix_cache_hit_policy="model")
+    s.add_request(_req("P", 5000, tok=31))
+    _run_until_decoding(s, "P")
+    hooked.published["R"] = 4096
+    s.add_request(_req("R", 5000, tok=31, max_tokens=4))
+    for _ in range(4):
+        out = s.schedule()
+        if "R" in out.num_scheduled_tokens:
+            break
+        _commit(s, out)
+    assert dict(out.num_scheduled_tokens) == {"R": 5000 - 4096}  # (admitted on its hit: the last piece of its prompt, final)
+    prefix_hooks.request_restart_from_zero("R")  # the model computed nothing for R and asks for a restart
+    _commit(s, out)
+    r = s.requests["R"]
+    assert r.num_output_tokens == 0  # (the placeholder token of the final piece was dropped)
+    hooked.planned.clear()
+    got, saw_preempt = None, False
+    for _ in range(4):
+        out = s.schedule()
+        if out.preempted_req_ids and "R" in out.preempted_req_ids:
+            saw_preempt = True  # (the runner releases the model state of R through this)
+            assert "R" in hooked.cancels  # (the model's hit cancelled)
+        if "R" in out.num_scheduled_tokens:
+            got = out.num_scheduled_tokens["R"]
+            break
+        _commit(s, out)
+    assert got == UNIT and r.num_computed_tokens == UNIT  # (re-admitted from position 0: its first unit, no vLLM hit and no model hit)
+    assert saw_preempt and "R" not in hooked.planned and s._restart_count == 1
+    _run_until_decoding(s, "R")
+    assert r.num_computed_tokens >= 5000
+
+
+def test_restart_hook_needs_a_request_id_and_is_idempotent():
+    with pytest.raises(ValueError):
+        prefix_hooks.request_restart_from_zero(None)
+    prefix_hooks.request_restart_from_zero("x")
+    prefix_hooks.request_restart_from_zero("x")
+    assert prefix_hooks.take_restarts() == {"x"} and prefix_hooks.take_restarts() == set()

@@ -35,7 +35,7 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.prefill_rows import prefill_row_capacity
-from vllm_tt_plugin.prefix_hooks import cancel_model_hit, peek_model_home, plan_model_hit
+from vllm_tt_plugin.prefix_hooks import cancel_model_hit, peek_model_home, plan_model_hit, take_restarts
 from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHOD
 
 if TYPE_CHECKING:
@@ -391,6 +391,10 @@ class TTScheduler(AsyncScheduler):
         self._step_stamp: dict[str, int] = {}
         self._step_waiting_bump = 0
         self._step_unit_stats = {"steps": 0, "empty": 0, "max_requests": 0, "max_tokens": 0}
+        # restart from position 0 (``prefix_hooks.request_restart_from_zero``): requests to preempt at the next schedule(), and those whose next prefix lookup is a miss
+        self._restart_pending: set[str] = set()
+        self._no_hit_once: set[str] = set()
+        self._restart_count = 0
         # Block-step decisions for the step currently being committed, read off
         # its SchedulerOutput in update_from_output so _update_request_with_output
         # sees the decision that produced THIS output (not a later schedule).
@@ -849,9 +853,31 @@ class TTScheduler(AsyncScheduler):
         limit, _ = _effective_prefill_step_limit(cfg)
         return limit
 
+    def _apply_restarts(self) -> None:
+        """Requests the model asked to restart from position 0 (``prefix_hooks.request_restart_from_zero``, collected in ``update_from_output``): cancel the model's
+        hit, preempt the request (its KV blocks and encoder inputs freed, ``num_computed_tokens`` 0, back at the front of the waiting queue; the runner releases the
+        model state through ``preempted_req_ids``) and make its next prefix lookup a miss, so it is recomputed from 0 with every multimodal input."""
+        pending = getattr(self, "_restart_pending", None)
+        if not pending:
+            return
+        now = time.monotonic()
+        for rid in sorted(pending):
+            request = self.requests.get(rid)
+            if request is None or request.is_finished():
+                continue
+            cancel_model_hit(rid)
+            self._no_hit_once.add(rid)
+            if request in self.running and request.status == RequestStatus.RUNNING:
+                self.running.remove(request)
+                self._preempt_request(request, now)
+            self._restart_count += 1
+            logger.info("TT scheduler: request %s restarts from position 0 (model asked; restart #%d)", rid, self._restart_count)
+        pending.clear()
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         # NOTE: `throttle_prefills` accepted for interface compatibility with the base
         #        scheduler but unused - TT separates prefill/decode explicitly.
+        self._apply_restarts()
         has_pending_prefill = self._has_pending_prefill()
         # A partial prefill occupies ``running`` but cannot produce a decode
         # token, so it must not make the decode fallback below look viable.
@@ -1349,6 +1375,12 @@ class TTScheduler(AsyncScheduler):
         Rounded hits keep the piece the scheduler hands out bounded by the budget. Also covers same-step phantom hits (vLLM registers blocks at schedule time).
         """
         blocks, num_local, boundary, diverged = super()._get_local_prefix_cache_hit(request)
+        no_hit = getattr(self, "_no_hit_once", None)
+        if no_hit and request.request_id in no_hit:
+            # a restart from position 0 (``_apply_restarts``): no vLLM hit and no model hit this once
+            no_hit.discard(request.request_id)
+            cancel_model_hit(request.request_id)
+            return self.kv_cache_manager.empty_kv_cache_blocks, 0, boundary, diverged
         if os.environ.get("VLLM_TT_PREFIX_DEBUG", "0") == "1":
             # Debug (default off): vLLM's raw local hit before the model hook. The model hook runs only ``if num_local`` (a cold prompt never asks the model for a lookup).
             logger.info(
@@ -1786,11 +1818,34 @@ class TTScheduler(AsyncScheduler):
             self._committing_block_step_decisions = get_tt_block_step_decisions(
                 scheduler_output
             )
+        self._collect_restarts(model_runner_output)
         try:
             return super().update_from_output(scheduler_output, model_runner_output)
         finally:
             self._committing_block_step_decisions = {}
             self.tt_release_output_frames(scheduler_output)
+
+    def _collect_restarts(self, model_runner_output: ModelRunnerOutput) -> None:
+        """The model asked (during the step being committed) to restart requests from position 0: their rows of this step produced nothing usable, so their
+        sampled tokens are dropped before the base commits them (a final piece would otherwise commit the model's placeholder token); preempted at the next schedule()."""
+        restarts = take_restarts()
+        if not restarts:
+            return
+        pending = getattr(self, "_restart_pending", None)
+        if pending is None:
+            pending = self._restart_pending = set()
+            self._no_hit_once, self._restart_count = set(), 0
+        pending |= restarts
+        index = getattr(model_runner_output, "req_id_to_index", None) or {}
+        toks = getattr(model_runner_output, "sampled_token_ids", None)
+        if toks is None or not len(toks):
+            return
+        toks = list(toks)
+        for rid in restarts:
+            i = index.get(rid)
+            if i is not None and i < len(toks):
+                toks[i] = []
+        model_runner_output.sampled_token_ids = toks
 
     def tt_release_output_frames(self, scheduler_output: SchedulerOutput) -> None:
         """Release the output frames ``scheduler_output`` reserved.

@@ -96,3 +96,27 @@ def peek_model_home(request_id, prompt_token_ids, num_tokens: int, finished_ids=
     except Exception:  # noqa: BLE001
         logger.exception("model prefix hook peek_home failed for %s", request_id)
         return None
+
+
+# ---- restart from position 0 (pone, coordinator 12-03) -----------------------------------------------------------------------------------------------------
+# A model may find, inside its prefill call, that it cannot serve a request from the start the scheduler gave it: DeepSeek-V4.1's P-only prefill with an image
+# request whose vLLM prefix hit it cannot honour (vLLM stripped the pixels of images inside the hit, and the model would have to compute them: the 10-31 bug).
+# The model computes nothing for that row and calls ``request_restart_from_zero``; the scheduler drops the row's output of that step, cancels the model's
+# hit, preempts the request and re-admits it from position 0 with no prefix hit once, so vLLM sends every image again (``TTScheduler._apply_restarts``).
+_restarts: set = set()
+
+
+def request_restart_from_zero(request_id) -> None:
+    """Model side (inside ``prefill_forward``): restart this request from position 0 with all its multimodal inputs (idempotent)."""
+    if request_id is None:
+        raise ValueError("request_restart_from_zero needs a request id (model capability prefill_request_ids)")
+    with _lock:
+        _restarts.add(request_id)
+
+
+def take_restarts() -> set:
+    """Scheduler side: the request ids the model asked to restart since the last call (cleared)."""
+    with _lock:
+        out = set(_restarts)
+        _restarts.clear()
+    return out
