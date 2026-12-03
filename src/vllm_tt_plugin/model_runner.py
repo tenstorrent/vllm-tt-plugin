@@ -925,9 +925,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # zeros is harmless — the kernel only reads up to each layer's
         # active block count.
         # The layers of one kv_cache_group get one padded tensor, as they
-        # share ``bt`` when no padding is needed: the model keys its host-side
-        # page-table caches (pad, compare, upload) on the tensor object, so a
-        # copy per layer makes every layer of a group miss them.
+        # share ``bt`` when no padding is needed: the read-only, one object
+        # per group contract of ``TTModelInput.block_tables_per_layer``, which
+        # lets a model key its host-side page-table work on the tensor.
         max_batch = self.tt_max_batch_size
         target_shape = (max_batch, self.max_num_blocks_per_req)
         padded = []

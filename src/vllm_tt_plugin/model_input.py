@@ -130,7 +130,10 @@ class TTModelInput:
     # layer-index order. ``None`` for non-hybrid models (the runner only
     # populates this when ``self._layer_to_group_idx`` was set at
     # ``initialize_kv_cache`` time, which itself only fires when the
-    # model class exposes ``get_kv_cache_spec``).
+    # model class exposes ``get_kv_cache_spec``). The layers of one
+    # kv_cache_group share one tensor object (the group's table, or its one
+    # padded copy): consumers may key per-table work on it and must not
+    # write to it.
     block_tables_per_layer: list[torch.Tensor] | None
     unpadded_batch_size: int | list[int]  # List is used for DP
     tt_sampling_params: TTSamplingParams

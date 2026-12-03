@@ -442,6 +442,7 @@ def test_mamba_page_tables_are_sized_from_groups_and_padded_to_8_columns():
     per_group = runner.input_batch.block_tables_for_rows(
         [0], runner.max_num_blocks_per_req
     )
+    per_group = [torch.full_like(t, g + 1) for g, t in enumerate(per_group)]
     per_layer = TTModelRunner._block_tables_per_layer(runner, per_group)
     assert len(per_layer) == NUM_LAYERS
     assert {tuple(t.shape) for t in per_layer} == {(MAX_BATCH, 24)}
@@ -449,6 +450,8 @@ def test_mamba_page_tables_are_sized_from_groups_and_padded_to_8_columns():
     first = {g: per_layer[groups.index(g)] for g in set(groups)}
     assert all(t is first[g] for t, g in zip(per_layer, groups))
     assert len({id(t) for t in per_layer}) == len(first)
+    for g, t in first.items():  # the group's own row, zero padding below it
+        assert torch.equal(t[:1], per_group[g]) and not t[1:].any()
 
 
 def test_attention_only_page_table_width_is_unchanged():
