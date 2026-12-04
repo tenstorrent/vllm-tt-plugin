@@ -404,13 +404,8 @@ class TTLaneCoordinator(SchedulerInterface):
         manager = sched.kv_cache_manager
         if not manager.prefix_cache_lookup_enabled(request):
             return 0
-        max_hit_len = (
-            request.get_max_cache_hit_length()
-            if hasattr(request, "get_max_cache_hit_length")
-            else request.num_tokens - 1
-        )
         hit = manager.coordinator.find_longest_cache_hit(
-            request.block_hashes, max_hit_len
+            request.block_hashes, request.get_max_cache_hit_length()
         )
         return int(hit[1])
 

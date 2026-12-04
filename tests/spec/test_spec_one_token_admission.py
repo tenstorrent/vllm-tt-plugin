@@ -318,7 +318,8 @@ def _runner_config() -> SimpleNamespace:
         attention_config=SimpleNamespace(hisparse_config=None),
         additional_config={},
         speculative_config=SimpleNamespace(
-            method=MODEL_OWNED_DRAFT_METHOD,
+            method=None,
+            custom_method=MODEL_OWNED_DRAFT_METHOD,
             num_speculative_tokens=K,
             use_eagle=lambda: False,
         ),

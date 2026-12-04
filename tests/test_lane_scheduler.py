@@ -13,10 +13,13 @@ import collections
 from types import SimpleNamespace
 
 import pytest
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_tt_plugin.lane_scheduler import (
     TTLaneCoordinator,
@@ -816,12 +819,11 @@ class FakeKVCacheManager:
         self.coordinator = self
         self.lookups = 0
 
-    def prefix_cache_lookup_enabled(self, request):
-        return self.enable_caching and not request.skip_reading_prefix_cache
+    prefix_cache_lookup_enabled = KVCacheManager.prefix_cache_lookup_enabled
 
     def find_longest_cache_hit(self, block_hashes, max_cache_hit_length):
         self.lookups += 1
-        hit = min(self._cached.get(block_hashes, 0), max_cache_hit_length)
+        hit = min(self._cached.get(block_hashes[0].decode(), 0), max_cache_hit_length)
         return ((), hit, 0)
 
 
@@ -833,15 +835,21 @@ def _lane_with_cache(waiting=0, running=0, **cached):
     return lane
 
 
-def _request(request_id, num_tokens=4096, prefix="", skip_reading_prefix_cache=False):
-    # ``block_hashes`` stands in for the prompt's block-hash list; the fake
-    # manager keys its cache on it.
-    return SimpleNamespace(
+def _request(
+    request_id: str,
+    num_tokens: int = 4096,
+    prefix: str = "",
+    skip_reading_prefix_cache: bool = False,
+) -> Request:
+    """Build a vLLM request with a known block hash for lane routing."""
+    return Request(
         request_id=request_id,
-        block_hashes=prefix or request_id,
-        num_tokens=num_tokens,
-        skip_reading_prefix_cache=skip_reading_prefix_cache,
-        status=RequestStatus.WAITING,
+        prompt_token_ids=[1] * num_tokens,
+        sampling_params=SamplingParams(
+            skip_reading_prefix_cache=skip_reading_prefix_cache
+        ),
+        pooling_params=None,
+        block_hashes=[BlockHash((prefix or request_id).encode())],
     )
 
 
@@ -937,6 +945,15 @@ def test_requests_that_skip_the_prefix_cache_read_are_load_routed():
     assert _lane_of(coordinator, request) == 0
 
 
+def test_lane_routing_counts_only_the_permitted_prefix() -> None:
+    """A positive cache-hit limit caps the prefill savings on a lane."""
+    coordinator = _routing_coordinator([_lane_with_cache(), _lane_with_cache(doc=3968)])
+    request = _request("q", prefix="doc")
+    request.prefix_cache_hit_limit = 256
+    assert _lane_of(coordinator, request) == 1
+    assert coordinator._uncached_tokens["q"] == 4096 - 256
+
+
 def test_finished_requests_drop_their_queued_prefill_record():
     finishing = FakeLane(pending_finished={"q"})
     finishing.kv_cache_manager = FakeKVCacheManager()
@@ -1001,7 +1018,7 @@ def test_a_prefix_cache_reset_drops_the_admission_time_estimates():
     victim = _request("victim", num_tokens=4096, prefix="doc")
     assert _lane_of(coordinator, victim) == 0
     assert coordinator._uncached_tokens["victim"] == 128
-    victim.num_tokens = 4097  # one generated token before the reset
+    victim.append_output_token_ids(7)
     assert coordinator.reset_prefix_cache(reset_running_requests=True) is True
     assert all(lane.reset_calls == [(True, False)] for lane in lanes)
     # The victim recomputes its whole prompt: 4097 tokens ahead, not 128.

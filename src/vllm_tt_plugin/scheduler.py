@@ -414,18 +414,9 @@ def prefill_qualifies_behind_verify(scheduler_output: SchedulerOutput) -> bool:
         scheduler_output
     ):
         return False
-    for r in scheduler_output.scheduled_new_reqs:
-        if getattr(r, "mm_features", None):
-            return False
-        # A request resumed after preemption arrives in ``scheduled_new_reqs``
-        # with its prior output tokens appended to ``prefill_token_ids``.
-        prefill_ids = getattr(r, "prefill_token_ids", None)
-        prompt_ids = getattr(r, "prompt_token_ids", None)
-        if (
-            prefill_ids is not None
-            and prompt_ids is not None
-            and len(prefill_ids) > len(prompt_ids)
-        ):
+    for request in scheduler_output.scheduled_new_reqs:
+        # A resumed prefill includes the tokens generated before preemption.
+        if request.mm_features or len(request.prefill_token_ids) > request.prompt_len:
             return False
     prefill = {r.req_id for r in scheduler_output.scheduled_new_reqs} | {
         r for r in cached.req_ids if cached.is_context_phase(r)

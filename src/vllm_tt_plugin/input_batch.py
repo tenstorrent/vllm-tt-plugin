@@ -198,12 +198,10 @@ def build_cached_request_state(
         raise NotImplementedError("TT backend does not support prompt_embeds yet")
     num_prompt_tokens = len(new_req_data.prompt_token_ids)
     prefill_token_ids = new_req_data.prefill_token_ids
-    if prefill_token_ids is None or len(prefill_token_ids) < num_prompt_tokens:
+    if len(prefill_token_ids) < num_prompt_tokens:
         raise ValueError(
-            f"Request {new_req_data.req_id}: prefill_token_ids is "
-            f"{'None' if prefill_token_ids is None else len(prefill_token_ids)}, "
-            f"expected at least its {num_prompt_tokens} prompt tokens. The TT "
-            "runner reads only vLLM's V2 scheduler output."
+            f"Request {new_req_data.req_id}: prefill_token_ids contains "
+            f"{len(prefill_token_ids)} tokens, expected at least {num_prompt_tokens}"
         )
     # Copied, never kept by reference: in a single-process engine
     # prefill_token_ids can be the scheduler's own Request._all_token_ids,

@@ -60,7 +60,10 @@ def _config(
     return SimpleNamespace(
         speculative_config=(
             SimpleNamespace(
-                method=method, num_speculative_tokens=requested_k, model=model
+                method=None if method == MODEL_OWNED_DRAFT_METHOD else method,
+                custom_method=method if method == MODEL_OWNED_DRAFT_METHOD else None,
+                num_speculative_tokens=requested_k,
+                model=model,
             )
             if speculative
             else None

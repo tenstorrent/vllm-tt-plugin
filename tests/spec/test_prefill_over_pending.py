@@ -13,6 +13,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from vllm.v1.core.sched.output import NewRequestData
 
 from vllm_tt_plugin.config import (
     get_tt_prefill_over_pending_spec,
@@ -80,10 +81,15 @@ def _step(
 ):
     cached = cached or _Cached()
     new_reqs = [
-        SimpleNamespace(
+        NewRequestData(
             req_id=r,
-            mm_features=[1] if r in mm else [],
             prompt_token_ids=[1, 2],
+            mm_features=[1] if r in mm else [],
+            sampling_params=None,
+            pooling_params=None,
+            block_ids=([],),
+            num_computed_tokens=0,
+            lora_request=None,
             prefill_token_ids=[1, 2, 3] if r in resumed else [1, 2],
         )
         for r in new

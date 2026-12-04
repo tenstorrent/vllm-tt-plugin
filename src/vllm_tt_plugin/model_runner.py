@@ -4561,7 +4561,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None,
         intermediate_mask: np.ndarray,
-        req_id_to_index: dict[str, int] | None = None,
         defer_state_apply: bool = False,
     ) -> ModelRunnerOutput:
         """Build a prefill output with intermediate rows suppressed.
@@ -5277,7 +5276,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None = None,
         req_ids: list[str] | None = None,
-        req_id_to_index: dict[str, int] | None = None,
         stage_outputs: dict[str, TTStageFrame] | None = None,
     ) -> ModelRunnerOutput:
         num_reqs = len(req_ids) if req_ids is not None else self.input_batch.num_reqs
@@ -5456,7 +5454,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None = None,
         req_ids: list[str] | None = None,
-        req_id_to_index: dict[str, int] | None = None,
         stage_outputs: dict[str, TTStageFrame] | None = None,
     ):
         """Apply sampled tokens to runner state and build `ModelRunnerOutput`.
@@ -5472,7 +5469,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             sampled_token_ids=sampled_token_ids,
             logprobs=logprobs,
             req_ids=req_ids,
-            req_id_to_index=req_id_to_index,
             stage_outputs=stage_outputs,
         )
 
@@ -5497,7 +5493,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 logprobs=None,
                 context=SubmittedStepContext(
                     req_ids=list(req_ids),
-                    req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
                     submit_time_ns=now,
                     request_states=tuple(self.requests.get(rid) for rid in req_ids),
                 ),
@@ -5511,14 +5506,12 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None = None,
         req_ids: list[str] | None = None,
-        req_id_to_index: dict[str, int] | None = None,
     ) -> ModelRunnerOutput:
         assert req_ids is not None, "deferred synchronous output needs request IDs"
         runner_output = self._build_runner_output(
             sampled_token_ids=sampled_token_ids,
             logprobs=logprobs,
             req_ids=req_ids,
-            req_id_to_index=req_id_to_index,
         )
         self._enqueue_deferred_state_apply(sampled_token_ids, req_ids, runner_output)
         return runner_output

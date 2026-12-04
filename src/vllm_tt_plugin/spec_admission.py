@@ -34,7 +34,7 @@ from vllm_tt_plugin.spec_decode import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import SpeculativeConfig, VllmConfig
 
 logger = init_tt_logger(__name__)
 
@@ -88,20 +88,18 @@ def register_tt_speculative_methods() -> None:
     )
 
 
-def resolve_speculative_method(speculative_config: Any | None) -> str | None:
+def resolve_speculative_method(
+    speculative_config: "SpeculativeConfig | None",
+) -> str | None:
     """Return the active speculative method name from a vLLM ``SpeculativeConfig``.
 
     For a registered custom speculative method, vLLM stores the method name in
     ``custom_method`` and sets ``method`` to the speculator's ``base_method``
-    (``None`` for standalone custom methods). Built-in methods and lightweight
-    test fakes store the name in ``method``.
+    (``None`` for standalone custom methods). Built-in methods use ``method``.
     """
     if speculative_config is None:
         return None
-    method = getattr(speculative_config, "custom_method", None) or getattr(
-        speculative_config, "method", None
-    )
-    return None if method is None else str(method)
+    return speculative_config.custom_method or speculative_config.method
 
 
 # Methods the runner can actually propose drafts for. The requirements table

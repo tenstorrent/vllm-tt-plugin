@@ -491,7 +491,10 @@ class _Harness:
                 supports_narrow_decode=narrow_decode,
             )
             cfg.speculative_config = SimpleNamespace(
-                method=spec_method,
+                method=None if spec_method == MODEL_OWNED_DRAFT_METHOD else spec_method,
+                custom_method=(
+                    spec_method if spec_method == MODEL_OWNED_DRAFT_METHOD else None
+                ),
                 num_speculative_tokens=num_speculative_tokens,
                 use_eagle=lambda: False,
                 use_eagle_block_drop=lambda: False,
