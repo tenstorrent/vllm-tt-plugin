@@ -222,8 +222,13 @@ CUT_A = dict(CUT, align=1)
 
 
 def _replays(pieces, n, unit=UNIT):
-    """pieces the model replays: on the unit grid, one full unit, not ending the sequence"""
-    return sum(1 for lo, hi in pieces if lo % unit == 0 and hi - lo == unit and hi < n)
+    """pieces the model replays (``pieces`` from the request's start): on the unit grid, one full unit, not ending the sequence, after a
+    whole unit (after a partial piece, or at the start itself, the model's window carry comes from a path it does not replay)"""
+    return sum(
+        1
+        for i, (lo, hi) in enumerate(pieces)
+        if lo % unit == 0 and hi - lo == unit and hi < n and i > 0 and pieces[i - 1][1] - pieces[i - 1][0] == unit
+    )
 
 
 def _rule_pieces(h, n, align):
@@ -248,9 +253,11 @@ def test_align_rule_examples():
     assert zone_cut_piece_end(11776, 14336, 60000, ROWS, UNIT, GRID, align=True) == 14336
     # the zone cut keeps priority (h 4096, n 11216: cut 7680, not 5120)
     assert zone_cut_piece_end(4096, 9216, 11216, ROWS, UNIT, GRID, align=True) == 7680
-    # no gain: n 21504 would take three pieces, none replayed, instead of two -> unchanged; n 23552: one replay, no added piece -> aligned
+    # no gain: n 21504 would take three pieces, none replayed, instead of two; n 23552: [15360, 20480) follows the partial [11776, 15360),
+    # no replay -> unchanged; n 28672: [20480, 25600) replays, no added piece -> aligned
     assert unit_align_end(11776, 16896, 21504, ROWS, UNIT, GRID) == 16896
-    assert unit_align_end(11776, 16896, 23552, ROWS, UNIT, GRID) == 15360
+    assert unit_align_end(11776, 16896, 23552, ROWS, UNIT, GRID) == 16896
+    assert unit_align_end(11776, 16896, 28672, ROWS, UNIT, GRID) == 15360
 
 
 def test_align_never_loses_replays_and_adds_at_most_one_piece():

@@ -295,8 +295,9 @@ def unit_align_end(start: int, end: int, total: int, rows: int, unit: int, grid:
     at h with h mod unit != 0) ends at the next unit boundary ``b = ceil(start / unit) * unit`` when ``b`` lies inside it and the
     model then replays more units than the pieces this adds. The model replays only units that start on the grid, are full and do
     not end the sequence; from ``start`` none does. With ``b - start = r`` and ``total - b = q * unit + s``: one more piece when
-    ``0 < s <= unit - r``; ``q`` replays, one fewer when ``s == 0`` (the last unit ends the sequence) or when the zone cut makes the
-    unit at ``b + (q - 1) * unit`` partial. Every later piece then starts on the grid. Otherwise ``end``.
+    ``0 < s <= unit - r``; ``q`` full units, one fewer when ``s == 0`` (the last unit ends the sequence) or when the zone cut makes the
+    unit at ``b + (q - 1) * unit`` partial, and the unit at ``b`` does not replay either (it follows the partial piece ``[start, b)``;
+    the model replays a unit only after a whole one). Every later piece then starts on the grid. Otherwise ``end``.
     (tt-metal ``p_tail.align_end``, PONE_RESUME_ALIGN=1.)"""
     b = -(-start // unit) * unit
     if start % unit == 0 or not start < b < end:
@@ -305,7 +306,7 @@ def unit_align_end(start: int, end: int, total: int, rows: int, unit: int, grid:
     extra = int(0 < s <= unit - (b - start))
     cut = max(0, total - rows) // grid * grid
     eats = s > 0 and q >= 1 and b + (q - 1) * unit < cut < total - s and total - cut <= unit
-    replays = q - int(s == 0 or eats)
+    replays = max(0, q - int(s == 0 or eats) - 1)
     return b if replays > extra else end
 
 
