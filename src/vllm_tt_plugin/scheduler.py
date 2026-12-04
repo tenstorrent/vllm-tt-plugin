@@ -127,6 +127,14 @@ def get_tt_block_step_decisions(
 # The lane coordinator's per-step state; see ``lane_scheduler.py``.
 _TT_STEP_STATE_ATTR = "_tt_step_state"
 
+# Pre-bind (pone, TT_PREFILL_PREBIND=1, default off; ``TTScheduler._maybe_prebind``): ``[(request_id, user, hit_tokens, num_tokens)]`` on a decode step; the runner hands each
+# to the model's ``pone_prebind`` before that step's decode forward (user -1: the model takes the user it reserved for the request in ``plan_hit``).
+_TT_PONE_PREBIND_ATTR = "_tt_pone_prebind"
+
+
+def get_tt_pone_prebind(scheduler_output: SchedulerOutput) -> list:
+    return list(getattr(scheduler_output, _TT_PONE_PREBIND_ATTR, ()) or ())
+
 # Every attribute TT attaches to a ``SchedulerOutput`` beside its dataclass fields.
 # Code that rebuilds a ``SchedulerOutput`` from those fields alone drops these, and
 # carries them over with ``carry_tt_scheduler_output_fields``.
@@ -136,6 +144,7 @@ TT_SCHEDULER_OUTPUT_FIELDS = (
     _TT_BLOCK_STEP_DECISIONS_ATTR,
     _TT_STEP_STATE_ATTR,
     _TT_PREFIX_CACHE_RESET_ATTR,
+    _TT_PONE_PREBIND_ATTR,
 )
 
 
@@ -459,6 +468,18 @@ class TTScheduler(AsyncScheduler):
         # retry later (``prefix_hooks.request_retry_later``): requests to preempt at the next schedule() and re-queue at the back, hits ON
         self._retry_pending: set[str] = set()
         self._retry_count = 0
+        # TT_PREFILL_RETRY_PIN=1 (default off; the rr smoke with one P slot): a retry means the model's slot holder cannot be parked; the request that last ran a
+        # piece keeps the step until its prefill completes (no rr switch, no admission), so no more steps are spent on requests the model must refuse
+        self._retry_pin = os.environ.get("TT_PREFILL_RETRY_PIN", "0") == "1"
+        self._step_recent: list[str] = []  # (the last single-request prefill steps' request ids, newest last)
+        self._retry_pins = 0
+        # pre-bind (pone wire 12-04, store lever 4 / PONE_WIRE_DEFER_REBUILD; TT_PREFILL_PREBIND=1, default off; ``_maybe_prebind``): the waiting head's hit planned one
+        # decode step before its first prefill step, so the store's view rebuild runs as pieces between D's replays; its admission reuses that plan
+        self._prebind_on = os.environ.get("TT_PREFILL_PREBIND", "0") == "1" and self._prefix_hit_policy == "model"
+        self._prebind_ttl = int(os.environ.get("TT_PREFILL_PREBIND_TTL", "16") or 16)
+        self._prebound: dict[str, tuple[int, int]] = {}  # request id -> (planned hit, schedule() call of the pre-bind)
+        self._prebind_stats: dict[str, int] = {}
+        self._sched_calls = 0
         # Block-step decisions for the step currently being committed, read off
         # its SchedulerOutput in update_from_output so _update_request_with_output
         # sees the decision that produced THIS output (not a later schedule).
@@ -1003,6 +1024,14 @@ class TTScheduler(AsyncScheduler):
                 self.waiting.add_request(request)
             if getattr(self, "_step_holder", None) == rid:  # (the rr quantum's holder gives the step up)
                 self._step_holder, self._step_run = None, 0
+                if getattr(self, "_retry_pin", False):
+                    # (TT_PREFILL_RETRY_PIN=1: the model's slot holder is the request that last ran a piece and was not refused, still part-way: it keeps
+                    #  the step until its prefill completes)
+                    partial = {r.request_id for r in self.running if r.is_prefill_chunk}
+                    pin = next((x for x in reversed(getattr(self, "_step_recent", [])) if x not in pending and x in partial), None)
+                    if pin is not None:
+                        self._step_holder, self._step_run = pin, -(1 << 40)
+                        self._retry_pins += 1
             self._retry_count += 1
             logger.info("TT scheduler: request %s retries later (model's prefill slot busy; retry #%d)", rid, self._retry_count)
         pending.clear()
@@ -1010,6 +1039,7 @@ class TTScheduler(AsyncScheduler):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         # NOTE: `throttle_prefills` accepted for interface compatibility with the base
         #        scheduler but unused - TT separates prefill/decode explicitly.
+        self._sched_calls = getattr(self, "_sched_calls", 0) + 1
         self._apply_restarts()
         self._apply_retries()
         has_pending_prefill = self._has_pending_prefill()
@@ -1051,6 +1081,7 @@ class TTScheduler(AsyncScheduler):
                     is_decode=True, prefill_pending=True
                 )
                 result = self._schedule_decode_only()
+                self._maybe_prebind(result)
                 return self._finalize_scheduler_output(result, is_decode=True)
             prefill_result = self._schedule_prefill_only()
             # If prefill cannot make progress (e.g. KV pressure), do not stall
@@ -1185,6 +1216,10 @@ class TTScheduler(AsyncScheduler):
             self._step_waiting_bump = served  # (the waiting queue's turn admitted nothing: the partials go first next time)
         if len(scheduled) == 1:  # (the quantum: consecutive units of one request; any other request served = a switch)
             (rid,) = scheduled
+            recent = getattr(self, "_step_recent", None)
+            if recent is not None:
+                recent.append(rid)
+                del recent[:-8]
             if rid == getattr(self, "_step_holder", None):
                 self._step_run += 1
             else:
@@ -1553,7 +1588,14 @@ class TTScheduler(AsyncScheduler):
         if policy == "model" and align:
             # The model owns the cache: its answer replaces vLLM's hit semantics (``prefix_hooks``). vLLM's own hit is only the upper bound (the blocks it can hand out); no hook, no hit.
             hit = 0
-            if num_local:
+            pre = self._prebound.pop(request.request_id, None) if getattr(self, "_prebound", None) else None
+            if pre is not None and num_local and pre[0] <= num_local:
+                # the pre-bind's plan (``_maybe_prebind``): the model holds its reservation and the bound store; no second plan_hit (same user, same hit)
+                hit = pre[0]
+                self._prebind_stats["used"] = self._prebind_stats.get("used", 0) + 1
+            elif num_local:
+                if pre is not None:  # (vLLM's own hit no longer backs the pre-bind's: plan again; the model drops the old reservation and its bind)
+                    self._prebind_stats["replanned"] = self._prebind_stats.get("replanned", 0) + 1
                 token_ids = getattr(request, "all_token_ids", None)
                 hit = plan_model_hit(
                     request.request_id,
@@ -1681,6 +1723,89 @@ class TTScheduler(AsyncScheduler):
         self.waiting = admitted
         return held
 
+    def _maybe_prebind(self, result: SchedulerOutput) -> None:
+        """Pre-bind (TT_PREFILL_PREBIND=1, default off; pone wire 12-04, store lever 4): on a decode step taken while prefill is pending (the decode interleave), with P
+        idle (no partial prefill: the next prefill step admits the waiting head) and the head a resume, plan the head's hit NOW (``plan_model_hit``: the model pins the
+        blocks and reserves the user) and put ``[(rid, -1, hit, num_tokens)]`` on this step; the runner calls the model's ``pone_prebind`` before the decode forward,
+        so the store's view rebuild runs as pieces between D's replays (``rebuild_tick``) instead of all at once in the first P chunk. The head's admission reuses
+        the plan (``_get_local_prefix_cache_hit``: no second ``plan_hit``, so the same user and the same hit).
+
+        Placement quality: only when the head's home row (``peek_model_home``) has a free user now: the plan then lands on the home row as a plan at the next step
+        would (a hit picks its row; users freed during this decode step could only matter for a busy home row, which is skipped). A cold head (no resident hit)
+        is never pre-bound: its user is placed by the model's own rule (ctx / count, ctxhome) at its first prefill step. One pre-bind at a time (P has one slot);
+        one that is not admitted within TT_PREFILL_PREBIND_TTL schedule() calls (16) is cancelled (``cancel_model_hit``: the model drops the reservation and the bind).
+        """
+        if not getattr(self, "_prebind_on", False):
+            return
+        st = self._prebind_stats
+        now = self._sched_calls
+
+        def count(key):
+            st[key] = st.get(key, 0) + 1
+
+        for rid, (_hit, at) in list(self._prebound.items()):
+            req = self.requests.get(rid)
+            if req is None or req.num_computed_tokens > 0 or req.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                del self._prebound[rid]
+                continue
+            if now - at > self._prebind_ttl:
+                del self._prebound[rid]
+                cancel_model_hit(rid)
+                count("expired")
+        if self._prebound:
+            return
+        align = getattr(self, "_prefill_chunk_alignment", 0)
+        if not align or not self.waiting:
+            return
+        if any(r.is_prefill_chunk for r in self.running):
+            count("skip_partial")
+            return
+        cap = min(int(self.max_num_running_reqs), int(getattr(self, "max_num_active_reqs", self.max_num_running_reqs)))
+        if len(self.running) >= cap:
+            count("skip_full")
+            return
+        head = self.waiting.peek_request()
+        rid = head.request_id
+        if (
+            head.num_computed_tokens > 0
+            or head.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            or rid in getattr(self, "_no_hit_once", ())
+            or rid in getattr(self, "_restart_pending", ())
+            or rid in getattr(self, "_retry_pending", ())
+        ):
+            count("skip_state")
+            return
+        if getattr(head, "mm_features", None):
+            count("skip_image")  # (the model declines image requests: their restore path re-plans through the encoder)
+            return
+        tokens = getattr(head, "all_token_ids", None)
+        tokens = tokens if tokens is not None else head.prompt_token_ids
+        # (the users of requests finished up to this step count as free: this step's output carries them (``result.finished_req_ids``, the base scheduler moved
+        #  them there) and the runner releases them before it hands the pre-bind over (``model_runner.hand_prebinds``))
+        finished = set(getattr(result, "finished_req_ids", ()) or ()) | set(getattr(self, "finished_req_ids", ()) or ())
+        mm = _mm_hook_args(head)
+        info = peek_model_home(rid, tokens, head.num_tokens, finished_ids=finished, **mm)
+        if info is None:
+            count("skip_no_peek")
+            return
+        resident, home, free = info
+        if int(resident or 0) < align:
+            count("skip_cold")
+            return
+        if home is None or int(home) < 0 or int(home) >= len(free) or not free[int(home)]:
+            count("skip_home_busy")
+            return
+        hit = plan_model_hit(rid, tokens, head.num_tokens, max_hit=None, finished_ids=finished, **mm) // align * align
+        if hit <= 0:
+            cancel_model_hit(rid)
+            count("skip_no_hit")
+            return
+        self._prebound[rid] = (hit, now)
+        count("emitted")
+        set_tt_scheduler_output_field(result, _TT_PONE_PREBIND_ATTR, [(rid, -1, int(hit), int(head.num_tokens))])
+        if st["emitted"] in (1, 10) or st["emitted"] % 100 == 0:
+            logger.info("TT scheduler: pre-bind %s (hit %d of %d, home row %d); pre-bind counters %s", rid, hit, head.num_tokens, int(home), dict(st))
+
     def _schedule_decode_only(self) -> SchedulerOutput:
         """Schedule only running decode requests.
 
@@ -1720,6 +1845,9 @@ class TTScheduler(AsyncScheduler):
             if request_ids is not None and not isinstance(request_ids, str):
                 request_ids = list(request_ids)  # (an iterator would be consumed below)
             cancel_model_hit(list(self.requests) if request_ids is None else request_ids)
+            if getattr(self, "_prebound", None):  # (a pre-bound request aborted while it waits: the cancel above drops the model's bind too)
+                for rid in list(self.requests) if request_ids is None else [request_ids] if isinstance(request_ids, str) else request_ids:
+                    self._prebound.pop(rid, None)
         return super().finish_requests(request_ids, finished_status)
 
     def reset_prefix_cache(

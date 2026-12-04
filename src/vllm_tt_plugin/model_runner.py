@@ -72,7 +72,7 @@ from vllm_tt_plugin.input_batch import (
     clone_torch_generator,
 )
 from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
-from vllm_tt_plugin.scheduler import get_tt_prefix_cache_reset
+from vllm_tt_plugin.scheduler import get_tt_pone_prebind, get_tt_prefix_cache_reset
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
@@ -109,6 +109,24 @@ if TYPE_CHECKING:
 import numpy as np
 
 logger = init_tt_logger(__name__)
+
+
+def hand_prebinds(model, scheduler_output) -> int:
+    """Pre-bind (pone, TT_PREFILL_PREBIND=1 in the scheduler, default off; ``TTScheduler._maybe_prebind``): hand the step's pre-binds to the model before its decode
+    forward, ``model.pone_prebind(request_id, user, hit_tokens, num_tokens)`` (user -1 = the user the model reserved for the request in ``plan_hit``). A model without
+    the method, or one that fails, changes nothing: the request binds at its first prefill step as without a pre-bind. -> the number handed over."""
+    prebind = get_tt_pone_prebind(scheduler_output)
+    fn = getattr(model, "pone_prebind", None) if prebind else None
+    if not callable(fn):
+        return 0
+    n = 0
+    for rid, user, hit, total in prebind:
+        try:
+            fn(rid, user, hit, total)
+            n += 1
+        except Exception:  # noqa: BLE001
+            logger.exception("model pone_prebind failed for %s: it binds at its first prefill step", rid)
+    return n
 
 # Matches the upstream attention-layer naming convention used by registered
 # vLLM models (e.g. "model.language_model.layers.5.self_attn") as well as
@@ -1027,6 +1045,10 @@ class TTModelRunner:
         # Only after the model released by slot: the release calls above read
         # the request's slot from the ownership map before it is dropped.
         self._release_dead_state_slots(scheduler_output)
+
+        # Pre-bind (pone, TT_PREFILL_PREBIND=1 in the scheduler, default off; ``hand_prebinds``): after the finished / preempted requests released their users
+        # (a pre-bind's reservation may take a user one of them held, as a plan in the scheduler's waiting loop does) and before this step's forward
+        hand_prebinds(getattr(self, "model", None), scheduler_output)
 
         # Remove the unscheduled requests from the persistent batch.
         # NOTE(woosuk): The unscheduled requests are either preempted requests
