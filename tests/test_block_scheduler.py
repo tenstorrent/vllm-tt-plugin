@@ -32,7 +32,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tests.support.platform import LOCAL_MODEL_CONFIG
+from tests.support.platform import LOCAL_MODEL_CONFIG, ResumingStubModel, StubModel
 from tests.support.platform import stub_model_resolution as _stub_model_resolution
 from vllm_tt_plugin.config import (
     resolve_tt_supports_stage_outputs,
@@ -90,7 +90,8 @@ def _scheduler(
         cache_dtype="auto",
         enable_prefix_caching=False,
     )
-    with _stub_model_resolution():
+    stub = StubModel if kv_transfer_config is None else ResumingStubModel
+    with _stub_model_resolution(stub):
         config = VllmConfig(
             scheduler_config=scheduler_config,
             model_config=model_config,
