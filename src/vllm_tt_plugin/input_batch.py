@@ -485,6 +485,34 @@ class InputBatch:
             and len(self.repetition_penalties_reqs) == 0
         )
 
+    def has_prefill_work(
+        self, row: int, output_tokens_per_step: int | None = None
+    ) -> bool:
+        """Check fresh request state for uncomputed prompt or replay tokens.
+
+        Parameters
+        ----------
+        row : int
+            Batch row with a current scheduler snapshot. Completed output can
+            advance ``num_tokens`` independently of ``num_computed_tokens_cpu``;
+            omitted lane rows must use their retained prefill status instead.
+        output_tokens_per_step : int, optional
+            Pending output width of a normal decode step. Defaults to the
+            batch's width; a larger uncomputed output tail is replay work.
+
+        Returns
+        -------
+        bool
+            Whether a prompt token or more than one output step is uncomputed.
+        """
+        if output_tokens_per_step is None:
+            output_tokens_per_step = self.output_tokens_per_step
+        num_computed = self.num_computed_tokens_cpu[row]
+        return bool(
+            num_computed < self.num_prompt_tokens[row]
+            or num_computed + output_tokens_per_step < self.num_tokens[row]
+        )
+
     def add_request(
         self,
         request: "CachedRequestState",
@@ -1013,6 +1041,9 @@ class TTLaneInputBatch(InputBatch):
         # gaps, instead of always appending at ``num_reqs``.
         self._req_ids = [None] * self.max_num_reqs
         self.req_output_token_ids = [None] * self.max_num_reqs
+        # Omitted rows keep their scheduler snapshot while completed output
+        # advances their token count. Track prefill separately from that gap.
+        self._prefill_rows: set[int] = set()
 
     # ------------------------------------------------------------------
     # Lane geometry / membership
@@ -1048,6 +1079,10 @@ class TTLaneInputBatch(InputBatch):
         if self._req_ids[row] is not None and self._req_ids[row] != request.req_id:
             raise ValueError(f"row {row} is already occupied")
         super().add_request(request, row)
+        if self.has_prefill_work(row):
+            self._prefill_rows.add(row)
+        else:
+            self._prefill_rows.discard(row)
         return row
 
     def remove_request(self, req_id: str) -> int | None:
@@ -1068,6 +1103,7 @@ class TTLaneInputBatch(InputBatch):
         self.num_tokens[row] = 0
         self.num_prompt_tokens[row] = 0
         self.num_computed_tokens_cpu[row] = 0
+        self._prefill_rows.discard(row)
 
     def condense(self, empty_req_indices: list[int]) -> None:
         """No-op: lane slots are stable.
@@ -1188,8 +1224,42 @@ class TTLaneInputBatch(InputBatch):
             self.add_request_to_row(requests[req_id], plan.req_id_to_row[req_id])
             layout_changed = True
 
+        # The coordinator schedules prefill and decode separately. Omission
+        # changes neither a request's prefill status nor its resident inputs.
+        if plan.is_decode:
+            self._prefill_rows.difference_update(plan.scheduled_rows)
+        else:
+            self._prefill_rows.update(plan.scheduled_rows)
+
         self.refresh_logitsprocs()
         return layout_changed
+
+    def note_prefill_completed(
+        self, rows: list[int], intermediate_prefill_mask: torch.Tensor
+    ) -> None:
+        """Record progress after a synchronous prefill has run.
+
+        Parameters
+        ----------
+        rows : list[int]
+            Stable batch rows, in the submitted prefill's order.
+        intermediate_prefill_mask : torch.Tensor
+            CPU boolean tensor of shape ``[len(rows)]``. True retains a row's
+            prefill status; False makes that row ready for decode.
+
+        Notes
+        -----
+        Call after prefill submission invalidates resident decode inputs, so
+        the next decode reloads positions for intermediate and final chunks.
+        Scheduler token-count snapshots remain unchanged.
+        """
+        for row, intermediate in zip(
+            rows, intermediate_prefill_mask.tolist(), strict=True
+        ):
+            if intermediate:
+                self._prefill_rows.add(row)
+            else:
+                self._prefill_rows.discard(row)
 
     def _free_row(
         self,
@@ -1511,9 +1581,14 @@ class TTLaneInputBatch(InputBatch):
 
         num_tokens = lane_batch.num_tokens
         positions_np = num_tokens[:total].astype(np.int32) - 1  # gaps -> -1
+        # Prefill and replay rows must not read unwritten KV or write through
+        # incomplete page tables. Omitted ordinary decoders keep their tables;
+        # a stale computed-token snapshot does not make them prefill rows.
+        decoding = [row for row in occupied if row not in lane_batch._prefill_rows]
+        positions_np[sorted(set(occupied) - set(decoding))] = -1
         input_positions = torch.from_numpy(positions_np)
         tokens_np = np.zeros((total, 1), dtype=np.int32)
-        for row in occupied:
+        for row in decoding:
             tokens_np[row, 0] = lane_batch.token_ids_cpu[row, num_tokens[row] - 1]
         input_tokens = torch.from_numpy(tokens_np)
 
@@ -1549,7 +1624,7 @@ class TTLaneInputBatch(InputBatch):
         walk_samples = spec.spec_mode == ACCEPT_MODE_LOGITS
 
         block_tables_per_group = lane_batch.slot_block_tables(
-            occupied, zero_gaps=True, total=total, width=runner.max_num_blocks_per_req
+            decoding, zero_gaps=True, total=total, width=runner.max_num_blocks_per_req
         )
         rows_all = list(range(total))
         tt_sampling_params = lane_batch.slot_sampling_params(rows_all)

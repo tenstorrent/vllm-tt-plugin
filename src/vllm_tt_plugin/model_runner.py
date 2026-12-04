@@ -2453,7 +2453,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         in every column: token 0 and position -1, no drafts, a count of 1. That
         covers a lane slot holding a request the step did not schedule, whose
         plain decode would carry its real last token: a plain decode of such a
-        row is idempotent (the same token at the same position), but a verify
+        row is idempotent (the same token at the same position; a slot whose
+        request still has prefill work is not, and
+        ``TTLaneInputBatch._build_decode_input`` already sends it as a gap),
+        but a verify
         or a proposal is not, because a drafter keeping a session per slot
         would advance a request the step commits nothing for, and the position
         is the one thing that marks a row as owned by no request. So on a
@@ -2720,13 +2723,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             # comparison dispatched every post-first block step as prompt
             # work, re-encoding the entire session per canvas: quadratic
             # prefill and decode never ran.
-            row = input_batch.req_id_to_index[req_id]
-            # ``num_computed_tokens`` is the scheduler's pre-step snapshot.
-            num_computed = input_batch.num_computed_tokens_cpu[row]
-            return (
-                num_computed < input_batch.num_prompt_tokens[row]
-                or num_computed + self._output_tokens_per_step
-                < input_batch.num_tokens[row]
+            return input_batch.has_prefill_work(
+                input_batch.req_id_to_index[req_id], self._output_tokens_per_step
             )
 
         # A "prefill" step can contain:
@@ -3457,6 +3455,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             # Prefill reorders against the per-lane request capacity.
             lane_total = lane_batch.max_num_reqs
             tt_out = self.submit_prefill(model_input, model_input.unpadded_batch_size)
+            lane_batch.note_prefill_completed(
+                scheduled_rows, model_input.intermediate_prefill_mask
+            )
             tt_log_probs = None
             assert isinstance(
                 model_input.tt_sampling_params.enable_log_probs, torch.Tensor
