@@ -49,6 +49,7 @@ from vllm_tt_plugin.config import (
     validate_tt_prefix_hit_confirmation,
     validate_tt_scheduler_config,
 )
+from vllm_tt_plugin.exceptions import VTTValueError
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.model_registry import (
     DIFFUSION_GEMMA_TT_ARCHITECTURES,
@@ -180,34 +181,30 @@ def _disable_chunked_prefill(vllm_config: "VllmConfig", reason: str) -> None:
         )
         scheduler_config.enable_chunked_prefill = False
 
-        # vLLM does this bump silently earlier if chunked prefill is already
-        # disabled and max_num_batched_tokens is not explicitly set. We can't
-        # know if it was specified or the default, hence the warning.
-        max_num_batched_tokens = scheduler_config.max_num_batched_tokens
-        max_model_len = model_config.max_model_len
-        if max_num_batched_tokens < max_model_len:
-            logger.warning(
-                "max_num_batched_tokens=%d < max_model_len=%d with chunked "
-                "prefill disabled, bumping max_num_batched_tokens to match.",
-                max_num_batched_tokens,
-                max_model_len,
-            )
-            scheduler_config.max_num_batched_tokens = max_model_len
+    # Unsplit execution needs every active budget to fit whole prompts.
+    max_num_batched_tokens = scheduler_config.max_num_batched_tokens
+    max_model_len = model_config.max_model_len
+    if max_num_batched_tokens < max_model_len:
+        logger.warning(
+            "max_num_batched_tokens=%d < max_model_len=%d with chunked "
+            "prefill disabled, bumping max_num_batched_tokens to match.",
+            max_num_batched_tokens,
+            max_model_len,
+        )
+        scheduler_config.max_num_batched_tokens = max_model_len
 
-        # Unsplit prefill needs a full prompt to fit in one step under every
-        # per-step budget the scheduler applies.
-        max_num_scheduled_tokens = scheduler_config.max_num_scheduled_tokens
-        if (
-            max_num_scheduled_tokens is not None
-            and max_num_scheduled_tokens < max_model_len
-        ):
-            logger.warning(
-                "max_num_scheduled_tokens=%d < max_model_len=%d with chunked "
-                "prefill disabled, bumping max_num_scheduled_tokens to match.",
-                max_num_scheduled_tokens,
-                max_model_len,
-            )
-            scheduler_config.max_num_scheduled_tokens = max_model_len
+    max_num_scheduled_tokens = scheduler_config.max_num_scheduled_tokens
+    if (
+        max_num_scheduled_tokens is not None
+        and max_num_scheduled_tokens < max_model_len
+    ):
+        logger.warning(
+            "max_num_scheduled_tokens=%d < max_model_len=%d with chunked "
+            "prefill disabled, bumping max_num_scheduled_tokens to match.",
+            max_num_scheduled_tokens,
+            max_model_len,
+        )
+        scheduler_config.max_num_scheduled_tokens = max_model_len
 
     # The base scheduler caps a prefill at this threshold before it consults
     # ``enable_chunked_prefill``, so leaving it nonzero still splits prefills
@@ -2202,6 +2199,12 @@ class TTPlatform(Platform):
 
         validate_tt_kv_transfer_config(vllm_config)
         is_lane_mode = uses_tt_lane_coordinator(vllm_config)
+        if is_lane_mode and getattr(model_config, "runner_type", None) == "pooling":
+            raise VTTValueError(
+                "TT runner_type='pooling' does not implement lane cache routing; "
+                f"got TT lanes={get_tt_data_parallel_size(vllm_config)}. "
+                "Use --data-parallel-size 1."
+            )
         if (
             getattr(model_config, "is_moe", False)
             and parallel_config.data_parallel_size > 1

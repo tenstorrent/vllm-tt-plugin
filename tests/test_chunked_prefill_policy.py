@@ -98,10 +98,18 @@ def test_llm_class_default_budget_is_kept():
         (32768, 32768, (16384, "max_num_batched_tokens")),
     ],
 )
+@pytest.mark.parametrize("was_enabled", [True, False])
 def test_undeclared_model_loses_chunked_prefill_and_gets_a_full_prompt_budget(
-    max_num_scheduled_tokens, expected, limit
-):
-    config = _vllm_config(max_num_scheduled_tokens=max_num_scheduled_tokens)
+    max_num_scheduled_tokens: int | None,
+    expected: int | None,
+    limit: tuple[int, str],
+    was_enabled: bool,
+) -> None:
+    """Unsplit scheduling budgets cover a whole prompt regardless of initial flags."""
+    config = _vllm_config(
+        max_num_scheduled_tokens=max_num_scheduled_tokens,
+        enable_chunked_prefill=was_enabled,
+    )
 
     _apply(config, {"supports_prefix_caching": True})
 
@@ -140,8 +148,7 @@ def test_undeclared_model_zeroes_the_long_prefill_threshold():
     _apply(config, None)
 
     assert config.scheduler_config.long_prefill_token_threshold == 0
-    # Chunked prefill was already off, so the token budget is left alone.
-    assert config.scheduler_config.max_num_batched_tokens == 2048
+    assert config.scheduler_config.max_num_batched_tokens == 16384
 
 
 def test_token_budget_is_left_alone_when_it_already_covers_the_model_len():

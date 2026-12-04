@@ -3,6 +3,7 @@
 
 from typing import TYPE_CHECKING, Any, Literal
 
+from vllm_tt_plugin.exceptions import VTTValueError
 from vllm_tt_plugin.logger import init_tt_logger
 
 if TYPE_CHECKING:
@@ -697,14 +698,30 @@ def uses_tt_lane_coordinator(vllm_config: "VllmConfig") -> bool:
 
 
 def validate_tt_kv_transfer_config(vllm_config: "VllmConfig") -> None:
-    """Validate that vllm server runs without data parallelism when
-    ``--kv-transfer-config`` is set.
+    """Reject KV transfer with pooling or data parallelism.
 
-    Lane-DP runs with ``data_parallel_size == 1``, so the lane count is checked
-    as well.
+    Parameters
+    ----------
+    vllm_config
+        Launch configuration after DP folding has resolved the TT lane count.
+
+    Raises
+    ------
+    VTTValueError
+        A pooling runner requests KV transfer without its connector lifecycle.
+    ValueError
+        Standard DP or lane-DP is combined with KV transfer.
     """
     if vllm_config.kv_transfer_config is None:
         return
+    runner_type = getattr(
+        getattr(vllm_config, "model_config", None), "runner_type", None
+    )
+    if runner_type == "pooling":
+        raise VTTValueError(
+            f"TT runner_type={runner_type!r} does not implement KV transfer; "
+            "remove --kv-transfer-config."
+        )
     data_parallel_size = vllm_config.parallel_config.data_parallel_size
     lanes = get_tt_data_parallel_size(vllm_config)
     if data_parallel_size != 1 or lanes != 1:

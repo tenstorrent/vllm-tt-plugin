@@ -15,6 +15,10 @@ prefix caching and chunked prefill on this path, even when the underlying
 generative adapter declares them. Requests execute individually within a
 scheduled batch; native pooling adapters return one `[prompt_len, features]`
 host tensor per user and supply their own upstream-compatible `pooler`.
+The platform raises undersized scheduling token budgets to `max_model_len`,
+including when chunked prefill was already disabled. Pooling does not implement
+lane cache routing or the KV connector lifecycle, so configuration rejects
+single-process lane-DP and `--kv-transfer-config`.
 
 `--convert embed` also adapts a generative TT model that implements:
 
