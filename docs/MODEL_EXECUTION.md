@@ -7,6 +7,50 @@ submitted batch and applies the resulting tokens to vLLM request state.
 Start with the [interface guide](MODEL_INTERFACE.md) for setup and lifecycle.
 The plugin rejects encoder-decoder models and `prompt_embeds` input.
 
+## Pooling and embedding conversion
+
+With `runner="pooling"`, each request receives its whole prompt in one
+`prefill_forward` call and completes without sampling. The platform disables
+prefix caching and chunked prefill on this path, even when the underlying
+generative adapter declares them. Requests execute individually within a
+scheduled batch; native pooling adapters return one `[prompt_len, features]`
+host tensor per user and supply their own upstream-compatible `pooler`.
+
+`--convert embed` also adapts a generative TT model that implements:
+
+```python
+hidden = adapter.prefill_forward(
+    tokens,                        # torch.long [1, prompt_len], no padding
+    prompt_lens=[prompt_len],
+    page_table=page_table,          # torch.int32 [1, max_num_blocks_per_req]
+    kv_cache=kv_cache,
+    return_hidden_states=True,
+    enable_trace=trace_mode == "all",
+)
+```
+
+The result must be a host tensor `[1, hidden_size]`: the last real token's
+hidden state after final model normalization and before the LM head. The
+conversion currently uses one KV group and LAST sequence pooling. The model
+retains the ordinary TT construction, KV allocation, warmup, and cleanup
+contracts. Conversion adds an instance-owned upstream sequence pooler; it
+does not call upstream's model constructor or change the model's weights.
+Native pooling adapters keep their own factory and pooler.
+
+The pooling cursor addresses the compact last-token outputs while retaining
+the original prompt lengths. Upstream pooling applies projection, requested
+Matryoshka dimensions, and normalization (`use_activation`) as usual. The
+runner converts the result to the per-request list required by
+`ModelRunnerOutput.pooler_output`.
+
+Invalid pooling tasks and unsupported KV group layouts raise the shared
+`VTTValueError`. Scheduler inconsistencies, page-table overflow, and malformed
+converted hidden states raise `VTTRuntimeError`.
+
+See [Qwen3 embedding serving](SERVING.md#qwen3-text-embeddings) for the validated
+checkpoint, precision settings, and launch command. An adapter that only
+returns logits does not gain embedding computation from registration alone.
+
 ## Rows, positions, and page tables
 
 `B` below means the number of submitted tensor rows, including decode padding.

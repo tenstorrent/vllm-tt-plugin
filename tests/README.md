@@ -19,6 +19,9 @@ model-output parsers use this layout; existing tests at the root and under
 | [support/front_packed.py](support/front_packed.py), [support/lane.py](support/lane.py), [support/platform.py](support/platform.py), [support/sampling_routing.py](support/sampling_routing.py) | Runner fakes, scheduler outputs, step plans, and config stubs shared by the custom logits processor tests and older root-level tests |
 | [tt/test_logprobs.py](tt/test_logprobs.py) | Logprobs returned by a live server on TT hardware |
 | [tt/test_systemone.py](tt/test_systemone.py) | `/v1/systemone` structured decisions on a live server; skips on models vLLM does not serve it for |
+| [tt/test_embeddings.py](tt/test_embeddings.py) | Embedding API normalization, dimension reduction, raw pooling, and concurrent request isolation |
+| [tt/embedding_diagnostics.py](tt/embedding_diagnostics.py) | Standalone numerical measurements against CPU FP32 LAST embeddings, written to JSON without an accuracy threshold |
+| [support/embedding_cases.py](support/embedding_cases.py) | Shared mixed-length and repetitive inputs for embedding tests and diagnostics |
 
 ## Host-only setup
 
@@ -111,6 +114,48 @@ for model-specific options and [speculative regression tests](tt/spec/README.md)
 for their launch configurations, evidence requirements, and driver.
 
 ## Device test options
+
+### Embeddings
+
+Start the [Qwen3 embedding server](../docs/SERVING.md#qwen3-text-embeddings)
+using the accuracy preset and Matryoshka dimensions, then run the four API
+behavior tests separately from the generation tests:
+
+```bash
+"$VIRTUAL_ENV/bin/python" -m pytest tests/tt/test_embeddings.py -v \
+  --tt-server-url=http://localhost:8000 \
+  --tt-model-name=Qwen/Qwen3-Embedding-0.6B \
+  --tt-max-num-seqs=4
+```
+
+These tests send HTTP requests; the separately started TT server owns the
+device. A 404 embedding endpoint skips the module on generation servers;
+connection and other HTTP errors fail. All seven inputs, including repetitive
+text, remain in the batch-normalization and concurrent-request checks.
+
+Numerical comparisons run as a separate host diagnostic, outside pytest
+acceptance. Use the same embedding checkpoint as the server; a local path
+works when its served model name is an alias:
+
+```bash
+"$VIRTUAL_ENV/bin/python" -m tests.tt.embedding_diagnostics \
+  --server-url=http://localhost:8000 \
+  --model=Qwen/Qwen3-Embedding-0.6B \
+  --reference-model=/path/to/Qwen3-Embedding-0.6B \
+  --output=/tmp/embedding-measurements.json
+```
+
+The JSON records each input's token count, embedding dimensions, and cosine
+against CPU FP32 normalized LAST-token states. The diagnostic preserves all
+seven inputs and applies no accuracy threshold. HTTP errors, unavailable
+checkpoints, incompatible dimensions, and nonfinite cosine values fail the
+command; finite similarities are measurements, not accuracy acceptance.
+
+Successful completion means valid measurements were collected. Numerical
+acceptance requires an agreed tolerance and representative evaluation;
+diagnostic completion alone does not demonstrate retrieval quality.
+
+### Generation
 
 Device tests cover request isolation, sampling behavior, penalties, logprobs,
 host-only parameter handling, and TT utility helpers.
