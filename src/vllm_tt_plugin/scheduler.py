@@ -497,6 +497,9 @@ class TTScheduler(AsyncScheduler):
         # decode step before its first prefill step, so the store's view rebuild runs as pieces between D's replays; its admission reuses that plan
         self._prebind_on = os.environ.get("TT_PREFILL_PREBIND", "0") == "1" and self._prefix_hit_policy == "model"
         self._prebind_ttl = int(os.environ.get("TT_PREFILL_PREBIND_TTL", "16") or 16)
+        # pre-unpark (TT_PREFILL_PREUNPARK=1, default off): ``_maybe_preunpark``
+        self._preunpark_on = os.environ.get("TT_PREFILL_PREUNPARK", "0") == "1" and self._prefix_hit_policy == "model"
+        self._preunparked: tuple[str, int] | None = None
         self._prebound: dict[str, tuple[int, int]] = {}  # request id -> (planned hit, schedule() call of the pre-bind)
         self._prebind_stats: dict[str, int] = {}
         self._prebind_cancels: list[tuple[str, str]] = []  # (to the runner on the next step's output: model.pone_prebind_cancel)
@@ -1235,7 +1238,7 @@ class TTScheduler(AsyncScheduler):
                 admit = min(free, self._step_requests - len(chosen))
         return chosen, admit
 
-    def _pick_by_policy(self, partials: list[Request], n_decodes: int, waiting: bool, seq: int, stamp: dict) -> tuple[list[Request], int]:
+    def _pick_by_policy(self, partials: list[Request], n_decodes: int, waiting: bool, seq: int, stamp: dict, dry: bool = False):
         """``_pick_step_unit`` under the switching policy knobs (``vllm_tt_plugin.prefill_policy.choose``, the function the offline simulator runs): every
         partial prefill and the first 8 waiting requests are candidates; a waiting request's remaining prefill is its prompt minus the model's resident hit
         (``peek_model_home``, read-only, once per request) when srpt or short_max needs it. A waiting pick goes to the head of the waiting queue for this pass."""
@@ -1277,6 +1280,13 @@ class TTScheduler(AsyncScheduler):
         holder = _PolicyHolder(rid=self._step_holder if any(r.request_id == self._step_holder for r in partials) else None,
                                run_units=self._step_run, run_start=self._step_run_start)
         pick = _policy_choose(cands, holder, now, pol)
+        if dry:  # (``_maybe_preunpark``: the next prefill step's pick, no side effects)
+            return (by[pick.rid][0], by[pick.rid][1], holder.rid) if pick is not None else None
+        pu = getattr(self, "_preunparked", None)
+        if pu is not None:
+            self._preunparked = None
+            if pick is None or pick.rid != pu[0]:
+                self._prebind_stats["preunpark_changed"] = self._prebind_stats.get("preunpark_changed", 0) + 1
         if pick is None:
             return [], 0
         st = self._policy_stats
@@ -1843,7 +1853,8 @@ class TTScheduler(AsyncScheduler):
         one that is not admitted within TT_PREFILL_PREBIND_TTL schedule() calls (16) is cancelled. Every cancel of a pre-bound request (abort while waiting, TTL,
         hit vanished, re-plan) goes through the runner on the model thread (``_prebind_cancel`` -> ``model.pone_prebind_cancel``), never the scheduler-thread hook.
         """
-        if not getattr(self, "_prebind_on", False):
+        pre_on, unp_on = getattr(self, "_prebind_on", False), getattr(self, "_preunpark_on", False)
+        if not (pre_on or unp_on):
             return
         st = self._prebind_stats
         now = self._sched_calls
@@ -1866,11 +1877,14 @@ class TTScheduler(AsyncScheduler):
             del self._prebind_cancel_at[rid]
         if self._prebound:
             return
-        align = getattr(self, "_prefill_chunk_alignment", 0)
-        if not align or not self.waiting:
-            return
         if any(r.is_prefill_chunk for r in self.running):
+            if unp_on:
+                self._maybe_preunpark(result, count)
+                return
             count("skip_partial")
+            return
+        align = getattr(self, "_prefill_chunk_alignment", 0)
+        if not pre_on or not align or not self.waiting:
             return
         cap = min(int(self.max_num_running_reqs), int(getattr(self, "max_num_active_reqs", self.max_num_running_reqs)))
         if len(self.running) >= cap:
@@ -1918,6 +1932,29 @@ class TTScheduler(AsyncScheduler):
         set_tt_scheduler_output_field(result, _TT_PONE_PREBIND_ATTR, [(rid, -1, int(hit), int(head.num_tokens))])
         if st["emitted"] in (1, 10) or st["emitted"] % 100 == 0:
             logger.info("TT scheduler: pre-bind %s (hit %d of %d, home row %d); pre-bind counters %s", rid, hit, head.num_tokens, int(home), dict(st))
+
+    def _maybe_preunpark(self, result: SchedulerOutput, count) -> None:
+        """TT_PREFILL_PREUNPARK=1 (default off; needs the switching policy knobs and wire's c6 PPrefill.preunpark, PONE_WIRE_DEFER_REBUILD=1): on a decode step
+        with partial prefills, when the policy's pick for the next prefill step is a PARKED partial (a switch away from the holder), put
+        ``[(rid, -1, its position, its prompt length)]`` on this step: the model parks the holder now and binds the parked request with its rebuild deferred to
+        D's replays (``rebuild_tick``), so the switch costs no P time at the next step. A pick that changes before the step (a new arrival) wastes one
+        switch (the model unparks the holder again); counted as preunpark_changed at the next prefill step."""
+        if getattr(self, "_policy", None) is None or self._step_requests != 1:
+            count("preunpark_no_policy")
+            return
+        partials = [r for r in self.running if r.is_prefill_chunk]
+        n_decodes = sum(1 for r in self.running if not r.is_prefill_chunk)
+        got = self._pick_by_policy(partials, n_decodes, True, self._step_seq + 1, dict(self._step_stamp), dry=True)
+        if got is None:
+            return
+        req, is_waiting, holder_rid = got
+        if is_waiting or holder_rid is None or req.request_id == holder_rid:
+            count("preunpark_none")  # (no switch to a parked partial at the next step)
+            return
+        rid = req.request_id
+        set_tt_scheduler_output_field(result, _TT_PONE_PREBIND_ATTR, [(rid, -1, int(req.num_computed_tokens), int(req.num_prompt_tokens))])
+        self._preunparked = (rid, self._sched_calls)
+        count("preunpark_emitted")
 
     def _prebind_cancel(self, rid: str, why: str) -> None:
         """Cancel a pre-bound request through the runner (model thread): ``(rid, why)`` rides on the next step's output (``_finalize_scheduler_output``) and the

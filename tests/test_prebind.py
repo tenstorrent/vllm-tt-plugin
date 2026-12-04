@@ -260,3 +260,40 @@ def test_runner_hands_prebinds_to_the_model():
     both = SimpleNamespace(_tt_pone_prebind=[("S", -1, 2048, 3000)], _tt_pone_prebind_cancel=[("R", "abort")])
     assert hand_prebinds(m2, both) == 1 and order == [("cancel", "R", "abort"), ("bind", "S", -1, 2048, 3000)]  # (cancels first)
     assert hand_prebinds(SimpleNamespace(pone_prebind=lambda *a: None), both) == 1  # (no pone_prebind_cancel: warned, the step goes on)
+
+
+def test_preunpark_on_the_decode_step_before_a_switch_to_a_parked_partial(monkeypatch, peek):
+    """TT_PREFILL_PREUNPARK=1 (default off) under the policy path: the decode step before the prefill step that switches to a parked partial carries
+    [(rid, -1, its position, its prompt)] (wire c6 PPrefill.preunpark); the next prefill step serves that request"""
+    from .test_prefill_step_unit import _commit
+
+    monkeypatch.setenv("TT_PREFILL_PREUNPARK", "1")
+    monkeypatch.setenv("TT_PREFILL_STEP_PICK", "rr")
+    monkeypatch.setenv("TT_PREFILL_STEP_QUANTUM", "1")  # (rr switches every unit: the 2:1 cadence puts a decode step before every other switch)
+    monkeypatch.setenv("TT_PREFILL_RR_FINISH_CHUNKS", "1")  # (a knob: the policy path)
+    s = _sched(prefill_step_tokens=UNIT, caching=True, prefix_cache_hit_policy="model", max_model_len=131072, budget=8192)
+    assert s._preunpark_on and s._policy is not None
+    s.add_request(_req("D", 200, max_tokens=10_000))
+    _run_until_decoding(s, "D")
+    s.add_request(_req("A", 8 * UNIT, tok=71))
+    s.add_request(_req("B", 8 * UNIT, tok=73))
+    emitted, served_next = [], []
+    pending = None
+    for _ in range(60):
+        out = s.schedule()
+        sched = dict(out.num_scheduled_tokens)
+        pre = [r for r, n in sched.items() if n > 1]
+        if pending is not None and pre:
+            served_next.append((pending, pre[0]))
+            pending = None
+        pb = get_tt_pone_prebind(out)
+        if pb:
+            (rid, user, pos, total), = pb
+            assert user == -1 and pos > 0 and total == 8 * UNIT
+            emitted.append(rid)
+            pending = rid
+        _commit(s, out)
+        if all(s.requests.get(x) is None or s.requests[x].num_computed_tokens >= 8 * UNIT for x in ("A", "B")):
+            break
+    assert emitted, "no pre-unpark"
+    assert all(a == b for a, b in served_next) and s._prebind_stats.get("preunpark_emitted", 0) == len(emitted)
