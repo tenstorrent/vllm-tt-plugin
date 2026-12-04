@@ -301,12 +301,7 @@ section 4d included, and the request's next scheduled step rebuilds its row
 from host state. The slot's page table stays its own; the row is inactive by
 position. Nothing else differs between the layouts: the side tensors,
 `spec_mode`, the return layout of section 6 and the proposal's rows are all
-the slot batch's. One occupied slot is a gap on every launch, speculating or
-not: a slot whose request still has prefill work, a chunked prefill or the
-replay of a request resumed after preemption (`InputBatch.has_prefill_work`,
-read by `TTLaneInputBatch._build_decode_input`). Decoding it again is not
-idempotent, since its last position's K / V is not written yet and its block
-table covers only the chunks so far, so it gets position -1 and no blocks.
+the slot batch's. One occupied slot is a gap on every launch, speculating or not: a slot whose request still has prefill work, a chunked prefill or the replay of a request resumed after preemption. `TTLaneInputBatch` tracks this status from placement, scheduled prefill/decode steps, and completed prefill chunks, retaining the status when the scheduler omits a request. The scheduler's computed-token snapshot can be stale for an omitted ordinary decoder whose completed output has advanced its token count; that difference does not make the decoder a replay. Decoding an actual prefill row again is not idempotent, since its last position's K / V is not written yet and its block table covers only the chunks so far, so it gets position -1 and no blocks. Prefill submission invalidates resident decode inputs, and row ownership changes invalidate the decode layout, so the next decode reloads the inactive positions together with the cleared tables. An omitted ordinary decoder keeps its valid tables and resident inputs.
 
 A row with fewer than K valid drafts pads its own tail columns, and the cap is
 per row: one request whose drafter ran short never shortens another request's

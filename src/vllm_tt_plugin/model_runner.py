@@ -2943,6 +2943,9 @@ class TTModelRunner:
             # Prefill reorders against the per-lane request capacity.
             lane_total = lane_batch.max_num_reqs
             tt_out = self.submit_prefill(model_input, model_input.unpadded_batch_size)
+            lane_batch.note_prefill_completed(
+                scheduled_rows, model_input.intermediate_prefill_mask
+            )
             tt_log_probs = None
             assert isinstance(
                 model_input.tt_sampling_params.enable_log_probs, torch.Tensor

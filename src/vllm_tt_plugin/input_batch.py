@@ -395,9 +395,10 @@ class InputBatch:
         """Whether ``row``'s request still has prefill work this step: an
         uncomputed prompt token, or, in a replay after preemption, more than
         one step's output (``output_tokens_per_step``, default the batch's)
-        uncomputed. A decode row has exactly one step's output left (the
-        sampled token for AR, one whole canvas for block models).
-        ``num_computed_tokens_cpu`` is the scheduler's pre-step snapshot."""
+        uncomputed. Only use this comparison with fresh request state:
+        ``num_computed_tokens_cpu`` is the scheduler's pre-step snapshot,
+        while completed output can advance ``num_tokens`` independently.
+        Lane rows omitted by the scheduler retain their prefill status."""
         if output_tokens_per_step is None:
             output_tokens_per_step = self.output_tokens_per_step
         num_computed = self.num_computed_tokens_cpu[row]
@@ -898,6 +899,9 @@ class TTLaneInputBatch(InputBatch):
         # gaps, instead of always appending at ``num_reqs``.
         self._req_ids = [None] * self.max_num_reqs
         self.req_output_token_ids = [None] * self.max_num_reqs
+        # Omitted rows keep their scheduler snapshot while completed output
+        # advances their token count. Track prefill separately from that gap.
+        self._prefill_rows: set[int] = set()
 
     # ------------------------------------------------------------------
     # Lane geometry / membership
@@ -933,6 +937,10 @@ class TTLaneInputBatch(InputBatch):
         if self._req_ids[row] is not None and self._req_ids[row] != request.req_id:
             raise ValueError(f"row {row} is already occupied")
         super().add_request(request, row)
+        if self.has_prefill_work(row):
+            self._prefill_rows.add(row)
+        else:
+            self._prefill_rows.discard(row)
         return row
 
     def remove_request(self, req_id: str) -> int | None:
@@ -953,6 +961,7 @@ class TTLaneInputBatch(InputBatch):
         self.num_tokens[row] = 0
         self.num_prompt_tokens[row] = 0
         self.num_computed_tokens_cpu[row] = 0
+        self._prefill_rows.discard(row)
 
     def condense(self, empty_req_indices: list[int]) -> None:
         """No-op: lane slots are stable.
@@ -1071,8 +1080,31 @@ class TTLaneInputBatch(InputBatch):
             self.add_request_to_row(requests[req_id], plan.req_id_to_row[req_id])
             layout_changed = True
 
+        # The coordinator schedules prefill and decode separately. Omission
+        # changes neither a request's prefill status nor its resident inputs.
+        if plan.is_decode:
+            self._prefill_rows.difference_update(plan.scheduled_rows)
+        else:
+            self._prefill_rows.update(plan.scheduled_rows)
+
         self.refresh_logitsprocs()
         return layout_changed
+
+    def note_prefill_completed(
+        self, rows: list[int], intermediate_prefill_mask: torch.Tensor
+    ) -> None:
+        """Record progress after a synchronous prefill has run.
+
+        Prefill submission invalidates the resident decode inputs, so the
+        next decode reloads positions for both intermediate and final chunks.
+        """
+        for row, intermediate in zip(
+            rows, intermediate_prefill_mask.tolist(), strict=True
+        ):
+            if intermediate:
+                self._prefill_rows.add(row)
+            else:
+                self._prefill_rows.discard(row)
 
     def _free_row(
         self,
@@ -1395,7 +1427,7 @@ class TTLaneInputBatch(InputBatch):
         # table covers only the chunks so far, so decoding it at its last
         # position would attend over unwritten rows and write K / V through
         # table entries that are still zero, the null block.
-        decoding = [row for row in occupied if not lane_batch.has_prefill_work(row)]
+        decoding = [row for row in occupied if row not in lane_batch._prefill_rows]
         positions_np[sorted(set(occupied) - set(decoding))] = -1
         input_positions = torch.from_numpy(positions_np)
         tokens_np = np.zeros((total, 1), dtype=np.int32)
