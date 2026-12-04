@@ -61,7 +61,7 @@ the KV's DRAM regions (see [KV in DRAM banks](#kv-in-dram-banks)).
 `NixlConnector` (pull mode) moves KV directly between the DRAM of two servers'
 cards: an RDMA network card reads and writes the cards' memory, and no KV
 passes through host memory. It needs NIXL's Tenstorrent build, tt-kmd 2.10.0
-or newer, a tt-metal with `ttnn.experimental.export_dram_bank_dmabuf`, and an
+or newer, a tt-metal with `ttnn.experimental.DramBankDmabuf`, and an
 RDMA network card; there is no TCP fallback. It runs only with
 `"kv_buffer_device": "tt"` (the default on TT); any other buffer device is
 refused at launch:

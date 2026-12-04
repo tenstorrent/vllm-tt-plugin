@@ -105,15 +105,61 @@ class Cluster(NamedTuple):
     banks
         By ttnn device ID, what ``ttnn.cluster.get_dram_bank_table`` returns.
     dmabufs
-        By ``(device ID, bank ID)``, the ``fd``, ``address`` and ``size`` that
-        ``ttnn.experimental.export_dram_bank_dmabuf`` returned, until
-        ``release_dram_bank_address_range`` gets that address back. The fd is a real
-        one, so a test can see it closed.
+        By ``(device ID, bank ID)``, each ``ttnn.experimental.DramBankDmabuf``
+        created and not yet closed.
     """
 
     cards: dict[int, int]
     banks: dict[int, list[dict[str, int]]]
-    dmabufs: dict[tuple[int, int], dict[str, int]]
+    dmabufs: dict[tuple[int, int], "FakeDramBankDmabuf"]
+
+
+class FakeDramBankDmabuf:
+    """One bank's ``ttnn.experimental.DramBankDmabuf``, faked.
+
+    Parameters
+    ----------
+    exports
+        Where the object records itself while open, by ``(device ID, bank ID)``.
+    device_id, bank_id
+        The exported bank.
+    size
+        The bank's size in bytes.
+
+    Attributes
+    ----------
+    fd
+        A real descriptor, so a test can see it closed; -1 after ``close``.
+    address
+        A distinct address per bank, as tt-metal reserves for the bank.
+    size
+        The bank's size in bytes.
+    """
+
+    def __init__(
+        self,
+        exports: dict[tuple[int, int], "FakeDramBankDmabuf"],
+        device_id: int,
+        bank_id: int,
+        size: int,
+    ) -> None:
+        self.fd = os.open(os.devnull, os.O_RDONLY)
+        self.address = (0x7000 + device_id * BANKS + bank_id) << 32
+        self.size = size
+        self._exports = exports
+        self._key = (device_id, bank_id)
+        exports[self._key] = self
+
+    def close(self) -> None:
+        """Close ``fd`` and drop the record, as tt-metal releases the range.
+
+        Later calls do nothing, as in tt-metal.
+        """
+        if self.fd == -1:
+            return
+        os.close(self.fd)
+        self.fd = -1
+        del self._exports[self._key]
 
 
 def fake_cluster(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Cluster:
@@ -157,26 +203,9 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Cluster:
         raising=False,
     )
 
-    def export(device_id: int, bank_id: int) -> dict[str, int]:
-        bank = {
-            "fd": os.open(os.devnull, os.O_RDONLY),
-            "address": (0x7000 + device_id * BANKS + bank_id) << 32,
-            "size": cluster.banks[device_id][bank_id]["bank_size"],
-        }
-        cluster.dmabufs[device_id, bank_id] = bank
-        return bank
+    def export(device_id: int, bank_id: int) -> FakeDramBankDmabuf:
+        size = cluster.banks[device_id][bank_id]["bank_size"]
+        return FakeDramBankDmabuf(cluster.dmabufs, device_id, bank_id, size)
 
-    def release(address: int, size: int) -> None:
-        (key,) = [
-            key
-            for key, bank in cluster.dmabufs.items()
-            if (bank["address"], bank["size"]) == (address, size)
-        ]
-        del cluster.dmabufs[key]
-
-    for name, fake in (
-        ("export_dram_bank_dmabuf", export),
-        ("release_dram_bank_address_range", release),
-    ):
-        monkeypatch.setattr(ttnn.experimental, name, fake, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "DramBankDmabuf", export, raising=False)
     return cluster

@@ -685,7 +685,7 @@ def _rows(
     (sizes,) = (reader or layout).regions.values()
     return [
         [
-            cluster.dmabufs[devices[r.card], r.addr >> 32]["address"] + _offset(r),
+            cluster.dmabufs[devices[r.card], r.addr >> 32].address + _offset(r),
             size.block_bytes,
             0,
             r.block_stride,
@@ -772,7 +772,7 @@ class TestNixlConnectorOnTT:
             assert agent.registered == [
                 (
                     [
-                        (b["address"], b["size"], 0, f"dmabuf_fd={b['fd']},offset=0")
+                        (b.address, b.size, 0, f"dmabuf_fd={b.fd},offset=0")
                         for b in cluster.dmabufs.values()
                     ],
                     "VRAM",
@@ -798,7 +798,7 @@ class TestNixlConnectorOnTT:
         connector = _nixl_connector()
         connector.register_kv_caches(_dram_layout([0]))
         agent = connector.connector_worker.nixl_wrapper
-        fds = [bank["fd"] for bank in cluster.dmabufs.values()]
+        fds = [bank.fd for bank in cluster.dmabufs.values()]
         # NIXL must let go of a dma-buf before its fd is closed.
         agent.deregister_memory = lambda descs: [os.fstat(fd) for fd in fds]
 

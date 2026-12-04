@@ -113,12 +113,7 @@ cluster = _Cluster()
 
 
 class _Experimental:
-    export_dram_bank_dmabuf = staticmethod(
-        _no_device("experimental.export_dram_bank_dmabuf")
-    )
-    release_dram_bank_address_range = staticmethod(
-        _no_device("experimental.release_dram_bank_address_range")
-    )
+    DramBankDmabuf = staticmethod(_no_device("experimental.DramBankDmabuf"))
 
 
 experimental = _Experimental()

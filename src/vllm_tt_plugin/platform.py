@@ -871,14 +871,15 @@ def _install_tt_nixl_dram_registration_patch() -> None:
     upstream's and works from those records.
 
     NIXL names memory by an address in the process, and card DRAM has none. For
-    each bank, ``ttnn.experimental.export_dram_bank_dmabuf`` gives a dma-buf, a file
-    descriptor a network card can register, and an address that names byte 0
-    of the bank. The address range is reserved and cannot be accessed: it only
-    names the bank. The patched method registers each bank with NIXL at that
+    each bank, ``ttnn.experimental.DramBankDmabuf`` exports a dma-buf, a file
+    descriptor a network card can register, and reserves an address that names
+    byte 0 of the bank. The address range cannot be accessed: it only names
+    the bank. The patched method registers each bank with NIXL at that
     address, with a note that carries the dma-buf, and records each region at
-    its offset past its bank's address. The worker owns the dma-bufs in
-    ``tt_dram_banks``; the patched ``shutdown`` closes them and gives the
-    address ranges back after upstream has deregistered the memory.
+    its offset past its bank's address. The worker owns the
+    ``DramBankDmabuf`` objects in ``tt_dram_banks``; the patched ``shutdown``
+    closes them, which closes the dma-bufs and releases the address ranges,
+    after upstream has deregistered the memory.
 
     The patched ``add_remote_agent`` refuses a peer whose block size differs
     before upstream builds any descriptor for it. Upstream pairs a larger
@@ -948,10 +949,10 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             )
         import ttnn
 
-        # By (card, bank ID): the fd, address and size of the bank's dma-buf.
+        # By (card, bank ID): the bank's exported dma-buf.
         devices = {card: device for device, card in card_by_device().items()}
         self.tt_dram_banks = {
-            (card, addr >> 32): ttnn.experimental.export_dram_bank_dmabuf(
+            (card, addr >> 32): ttnn.experimental.DramBankDmabuf(
                 devices[card], addr >> 32
             )
             for addr, _, card in layout.banks
@@ -983,7 +984,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         for name in sorted(layout.regions, key=base_worker._region_sort_key):
             for region in layout.regions[name]:
                 bank = self.tt_dram_banks[region.card, region.addr >> 32]
-                base_addresses.append(bank["address"] + (region.addr & 0xFFFFFFFF))
+                base_addresses.append(bank.address + (region.addr & 0xFFFFFFFF))
                 self.block_len_per_layer.append(region.block_bytes)
                 self.block_stride_per_layer.append(region.block_stride)
                 self.region_group_ids.append(group_by_layer[name])
@@ -1007,10 +1008,10 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         descs = self.nixl_wrapper.get_reg_descs(
             [
                 (
-                    bank["address"],
-                    bank["size"],
+                    bank.address,
+                    bank.size,
                     self.device_id,
-                    f"dmabuf_fd={bank['fd']},offset=0",
+                    f"dmabuf_fd={bank.fd},offset=0",
                 )
                 for bank in self.tt_dram_banks.values()
             ],
@@ -1086,13 +1087,8 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         upstream_shutdown(self)
         if not hasattr(self, "tt_dram_banks"):
             return
-        import ttnn
-
         for bank in self.tt_dram_banks.values():
-            os.close(bank["fd"])
-            ttnn.experimental.release_dram_bank_address_range(
-                bank["address"], bank["size"]
-            )
+            bank.close()
         del self.tt_dram_banks
 
     shutdown.upstream = upstream_shutdown
