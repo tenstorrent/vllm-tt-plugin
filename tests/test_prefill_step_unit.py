@@ -394,6 +394,51 @@ def test_restart_from_zero_drops_the_step_and_readmits_from_zero(hooked):
     assert r.num_computed_tokens >= 5000
 
 
+def test_retry_later_drops_the_step_requeues_at_the_back_and_keeps_the_hit(hooked):
+    """pone wire 12-04 (rr with one P slot): the model found no prefill slot for R and computed nothing (``request_retry_later``): R's token of the
+    step is dropped, R is preempted (the runner releases its model state) and re-queued BEHIND the waiting W, and it comes back on its prefix hit"""
+    s = _sched(prefill_step_tokens=UNIT, caching=True, prefix_cache_hit_policy="model")
+    s.add_request(_req("P", 5000, tok=37))
+    _run_until_decoding(s, "P")
+    hooked.published["R"] = 4096
+    s.add_request(_req("R", 5000, tok=37, max_tokens=4))
+    for _ in range(4):
+        out = s.schedule()
+        if "R" in out.num_scheduled_tokens:
+            break
+        _commit(s, out)
+    assert dict(out.num_scheduled_tokens) == {"R": 5000 - 4096}  # (admitted on its hit, its last piece)
+    s.add_request(_req("W", 3000, tok=41, max_tokens=2))  # (arrives while R's step runs)
+    prefix_hooks.request_retry_later("R")
+    _commit(s, out)
+    r = s.requests["R"]
+    assert r.num_output_tokens == 0  # (the final piece's placeholder token dropped)
+    hooked.planned.clear()
+    order, saw_preempt, got = [], False, None
+    for _ in range(12):
+        out = s.schedule()
+        if out.preempted_req_ids and "R" in out.preempted_req_ids:
+            saw_preempt = True
+        order += [x for x in out.num_scheduled_tokens if x in ("R", "W") and x not in order]
+        if "R" in out.num_scheduled_tokens:
+            got = out.num_scheduled_tokens["R"]
+            break
+        _commit(s, out)
+    assert saw_preempt and s._retry_count == 1 and "R" not in s._no_hit_once
+    assert order and order[0] == "W"  # (re-queued at the back: W, which came later, is admitted first)
+    assert got == 5000 - 4096 and hooked.planned.get("R") == 4096  # (back on its prefix hit, not from 0)
+    _run_until_decoding(s, "R")
+    assert r.num_computed_tokens >= 5000
+
+
+def test_retry_later_hook_needs_a_request_id_and_is_idempotent():
+    with pytest.raises(ValueError):
+        prefix_hooks.request_retry_later(None)
+    prefix_hooks.request_retry_later("y")
+    prefix_hooks.request_retry_later("y")
+    assert prefix_hooks.take_retries() == {"y"} and prefix_hooks.take_retries() == set()
+
+
 def test_restart_hook_needs_a_request_id_and_is_idempotent():
     with pytest.raises(ValueError):
         prefix_hooks.request_restart_from_zero(None)

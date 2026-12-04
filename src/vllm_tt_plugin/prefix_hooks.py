@@ -120,3 +120,26 @@ def take_restarts() -> set:
         out = set(_restarts)
         _restarts.clear()
     return out
+
+
+# Retry later (pone wire 12-04, rr with one P slot): the model could not start or continue a request's prefill this step (its only prefill slot is
+# held by a request that cannot be parked) and computed nothing for it. The scheduler drops that row's token, preempts the request (its blocks freed
+# except the published / model-held ones, ``num_computed_tokens`` 0) and re-queues it at the BACK of the waiting queue with prefix hits ON: it
+# resumes from its published blocks through the model's hit (``TTScheduler._apply_retries``).
+_retries: set = set()
+
+
+def request_retry_later(request_id) -> None:
+    """Model side (inside ``prefill_forward``): this request found no prefill slot; preempt it and admit it again later, hits on (idempotent)."""
+    if request_id is None:
+        raise ValueError("request_retry_later needs a request id (model capability prefill_request_ids)")
+    with _lock:
+        _retries.add(request_id)
+
+
+def take_retries() -> set:
+    """Scheduler side: the request ids the model asked to retry later since the last call (cleared)."""
+    with _lock:
+        out = set(_retries)
+        _retries.clear()
+    return out

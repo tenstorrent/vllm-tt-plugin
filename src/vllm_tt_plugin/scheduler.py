@@ -38,7 +38,7 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.prefill_rows import prefill_row_capacity
-from vllm_tt_plugin.prefix_hooks import cancel_model_hit, peek_model_home, plan_model_hit, take_restarts
+from vllm_tt_plugin.prefix_hooks import cancel_model_hit, peek_model_home, plan_model_hit, take_restarts, take_retries
 from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHOD
 
 if TYPE_CHECKING:
@@ -438,6 +438,9 @@ class TTScheduler(AsyncScheduler):
         self._restart_pending: set[str] = set()
         self._no_hit_once: set[str] = set()
         self._restart_count = 0
+        # retry later (``prefix_hooks.request_retry_later``): requests to preempt at the next schedule() and re-queue at the back, hits ON
+        self._retry_pending: set[str] = set()
+        self._retry_count = 0
         # Block-step decisions for the step currently being committed, read off
         # its SchedulerOutput in update_from_output so _update_request_with_output
         # sees the decision that produced THIS output (not a later schedule).
@@ -959,10 +962,38 @@ class TTScheduler(AsyncScheduler):
             logger.info("TT scheduler: request %s restarts from position 0 (model asked; restart #%d)", rid, self._restart_count)
         pending.clear()
 
+    def _apply_retries(self) -> None:
+        """Requests the model asked to retry later (``prefix_hooks.request_retry_later``, collected in ``update_from_output``): the model computed nothing
+        for them (its one prefill slot is held by a request it cannot park). Cancel any reservation of the model, preempt the request (KV blocks freed
+        except the published ones, ``num_computed_tokens`` 0; the runner releases the model state through ``preempted_req_ids``) and move it to the
+        BACK of the waiting queue, so the slot holder progresses first. Unlike a restart its next prefix lookup stays ON: it resumes from its own
+        published blocks through the model's hit."""
+        pending = getattr(self, "_retry_pending", None)
+        if not pending:
+            return
+        now = time.monotonic()
+        for rid in sorted(pending):
+            request = self.requests.get(rid)
+            if request is None or request.is_finished():
+                continue
+            cancel_model_hit(rid)
+            if request in self.running and request.status == RequestStatus.RUNNING:
+                self.running.remove(request)
+                self._preempt_request(request, now)
+            if request.status != RequestStatus.RUNNING and request in self.waiting:  # (preempted: re-queued at the front; the back instead)
+                self.waiting.remove_request(request)
+                self.waiting.add_request(request)
+            if getattr(self, "_step_holder", None) == rid:  # (the rr quantum's holder gives the step up)
+                self._step_holder, self._step_run = None, 0
+            self._retry_count += 1
+            logger.info("TT scheduler: request %s retries later (model's prefill slot busy; retry #%d)", rid, self._retry_count)
+        pending.clear()
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         # NOTE: `throttle_prefills` accepted for interface compatibility with the base
         #        scheduler but unused - TT separates prefill/decode explicitly.
         self._apply_restarts()
+        self._apply_retries()
         has_pending_prefill = self._has_pending_prefill()
         # A partial prefill occupies ``running`` but cannot produce a decode
         # token, so it must not make the decode fallback below look viable.
@@ -1932,13 +1963,21 @@ class TTScheduler(AsyncScheduler):
         """The model asked (during the step being committed) to restart requests from position 0: their rows of this step produced nothing usable, so their
         sampled tokens are dropped before the base commits them (a final piece would otherwise commit the model's placeholder token); preempted at the next schedule()."""
         restarts = take_restarts()
-        if not restarts:
+        retries = take_retries()
+        if retries:
+            rp = getattr(self, "_retry_pending", None)
+            if rp is None:
+                rp = self._retry_pending = set()
+                self._retry_count = 0
+            rp |= retries
+        if not restarts and not retries:
             return
         pending = getattr(self, "_restart_pending", None)
         if pending is None:
             pending = self._restart_pending = set()
             self._no_hit_once, self._restart_count = set(), 0
         pending |= restarts
+        restarts = restarts | retries  # (both: the row of this step produced nothing usable, its token is dropped below)
         index = getattr(model_runner_output, "req_id_to_index", None) or {}
         toks = getattr(model_runner_output, "sampled_token_ids", None)
         if toks is None or not len(toks):
