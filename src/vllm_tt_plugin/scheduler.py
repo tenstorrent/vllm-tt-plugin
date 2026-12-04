@@ -27,6 +27,7 @@ from vllm_tt_plugin.config import (
     get_tt_prefill_row_aware,
     get_tt_prefill_step_quantum,
     get_tt_prefill_step_unit,
+    get_tt_prefill_zone_align,
     get_tt_prefill_zone_cut,
     get_tt_prefix_hit_policy,
     round_tt_prefix_hit,
@@ -273,19 +274,39 @@ class TTDecodeInterleavePolicy:
             self._decode_run = 0
 
 
-def zone_cut_piece_end(start: int, end: int, total: int, rows: int, unit: int, grid: int) -> int:
+def zone_cut_piece_end(start: int, end: int, total: int, rows: int, unit: int, grid: int, align: bool = False) -> int:
     """Where a prefill piece ``[start, end)`` of a sequence of ``total`` tokens must end under the model's zone cut
     (capability ``prefill_zone_cut``: ``rows``, ``unit``, ``grid``). The model's tail zone is ``[total - rows, total)``;
     ``cut = floor(max(0, total - rows) / grid) * grid``. When the rest of the sequence does not fit one ``unit``
     (``total - start > unit``) and ``[cut, total)`` does, a piece that strictly contains the cut ends there, so the
-    next piece ``[cut, total)`` is the zone as ONE unit. Otherwise ``end``. Every cut lies on ``grid``.
+    next piece ``[cut, total)`` is the zone as ONE unit. Otherwise ``end``, or with ``align`` (the capability's
+    ``align``) ``unit_align_end``. Every cut lies on ``grid``.
     (DeepSeek-V4.1 P-only prefill: tt-metal ``p_tail.piece_end`` with ``PONE_TAIL_STAIR=split``.)"""
     if total - start <= unit:
         return end
     cut = max(0, total - rows) // grid * grid
     if start < cut < end and total - cut <= unit:
         return cut
-    return end
+    return unit_align_end(start, end, total, rows, unit, grid) if align else end
+
+
+def unit_align_end(start: int, end: int, total: int, rows: int, unit: int, grid: int) -> int:
+    """The zone cut's ``align`` (no zone cut applies; ``total - start > unit``): a piece that starts OFF the unit grid (a prefix hit
+    at h with h mod unit != 0) ends at the next unit boundary ``b = ceil(start / unit) * unit`` when ``b`` lies inside it and the
+    model then replays more units than the pieces this adds. The model replays only units that start on the grid, are full and do
+    not end the sequence; from ``start`` none does. With ``b - start = r`` and ``total - b = q * unit + s``: one more piece when
+    ``0 < s <= unit - r``; ``q`` replays, one fewer when ``s == 0`` (the last unit ends the sequence) or when the zone cut makes the
+    unit at ``b + (q - 1) * unit`` partial. Every later piece then starts on the grid. Otherwise ``end``.
+    (tt-metal ``p_tail.align_end``, PONE_RESUME_ALIGN=1.)"""
+    b = -(-start // unit) * unit
+    if start % unit == 0 or not start < b < end:
+        return end
+    q, s = divmod(total - b, unit)
+    extra = int(0 < s <= unit - (b - start))
+    cut = max(0, total - rows) // grid * grid
+    eats = s > 0 and q >= 1 and b + (q - 1) * unit < cut < total - s and total - cut <= unit
+    replays = q - int(s == 0 or eats)
+    return b if replays > extra else end
 
 
 def _effective_prefill_step_limit(scheduler_config) -> tuple[int, str]:
@@ -445,6 +466,9 @@ class TTScheduler(AsyncScheduler):
         # the model's zone cut (capability ``prefill_zone_cut``, default off): applied in ``_align_prefill_chunk_end``
         self._zone_cut = get_tt_prefill_zone_cut(self.vllm_config) if self._prefill_chunk_alignment > 1 else None
         self._zone_cuts = 0
+        # the zone cut's ``align`` (``unit_align_end``, default off): a piece after an off-grid prefix hit ends on the unit grid
+        self._zone_align = self._zone_cut is not None and get_tt_prefill_zone_align(self.vllm_config)
+        self._unit_aligns = 0
         if self._zone_cut is not None:
             rows, unit, grid = self._zone_cut
             if grid % self._prefill_chunk_alignment:
@@ -456,6 +480,8 @@ class TTScheduler(AsyncScheduler):
                 "TT scheduler: zone cut on: a partial prefill piece ends at floor((total - %d) / %d) * %d when that makes the last %d-token unit hold the zone",
                 rows, grid, grid, unit,
             )  # fmt: skip
+            if self._zone_align:
+                logger.info("TT scheduler: unit align on: a piece after an off-grid prefix hit ends at the next %d-token boundary when the model gains replays", unit)
         self._output_tokens_per_step = get_tt_output_tokens_per_step(self.vllm_config)
         self._is_block_output_model = is_tt_block_output_model(self.vllm_config)
         self._requests_cannot_resume = tt_requests_cannot_resume(self.vllm_config)
@@ -897,6 +923,11 @@ class TTScheduler(AsyncScheduler):
         if cut < end:
             self._zone_cuts += 1
             return cut - start
+        if getattr(self, "_zone_align", False):
+            cut = zone_cut_piece_end(start, end, total, rows, unit, grid, align=True)
+            if cut < end:
+                self._unit_aligns += 1
+                return cut - start
         return num_new_tokens
 
     def _full_step_prefill_cap(self) -> int:

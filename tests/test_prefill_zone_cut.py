@@ -12,8 +12,8 @@ import time
 import pytest
 from vllm.v1.request import RequestStatus
 
-from vllm_tt_plugin.config import get_tt_prefill_zone_cut
-from vllm_tt_plugin.scheduler import zone_cut_piece_end
+from vllm_tt_plugin.config import get_tt_prefill_zone_align, get_tt_prefill_zone_cut
+from vllm_tt_plugin.scheduler import unit_align_end, zone_cut_piece_end
 
 from .test_prefill_step_unit import _Hook, _req, _run_until_decoding, _sched, _step, _with_decoder, hooked  # noqa: F401
 
@@ -214,3 +214,89 @@ def test_preempted_request_resumes_from_its_own_blocks_on_the_split_grid(hooked)
     got = _pieces(s, "A")
     assert got == [(5120, 7680), (7680, 11216)] == _split_grid(11216, start=5120) == _split_grid(11216)[1:]
     assert a.status == RequestStatus.RUNNING
+
+
+# ---- the zone cut's align (``"align": 1``; tt-metal PONE_RESUME_ALIGN, p_tail.align_end) ------------------------------------------------------------------------
+
+CUT_A = dict(CUT, align=1)
+
+
+def _replays(pieces, n, unit=UNIT):
+    """pieces the model replays: on the unit grid, one full unit, not ending the sequence"""
+    return sum(1 for lo, hi in pieces if lo % unit == 0 and hi - lo == unit and hi < n)
+
+
+def _rule_pieces(h, n, align):
+    pos, out = h, []
+    while pos < n:
+        end = min(pos + UNIT, n)
+        if end < n:
+            end = zone_cut_piece_end(pos, end, n, ROWS, UNIT, GRID, align=align)
+        out.append((pos, end))
+        pos = end
+    return out
+
+
+def test_align_rule_examples():
+    # a prefix hit at 11776 = 2 * 5120 + 1536 of a long request: the first piece ends at 15360, every later one is a full unit on the grid
+    assert zone_cut_piece_end(11776, 16896, 60000, ROWS, UNIT, GRID, align=True) == 15360
+    assert _rule_pieces(11776, 60000, True)[:3] == [(11776, 15360), (15360, 20480), (20480, 25600)]
+    # off by default; on the grid already; the rest fits one unit; a piece that ends before the boundary: unchanged
+    assert zone_cut_piece_end(11776, 16896, 60000, ROWS, UNIT, GRID) == 16896
+    assert zone_cut_piece_end(10240, 15360, 60000, ROWS, UNIT, GRID, align=True) == 15360
+    assert zone_cut_piece_end(11776, 15000, 16896, ROWS, UNIT, GRID, align=True) == 15000
+    assert zone_cut_piece_end(11776, 14336, 60000, ROWS, UNIT, GRID, align=True) == 14336
+    # the zone cut keeps priority (h 4096, n 11216: cut 7680, not 5120)
+    assert zone_cut_piece_end(4096, 9216, 11216, ROWS, UNIT, GRID, align=True) == 7680
+    # no gain: n 21504 would take three pieces, none replayed, instead of two -> unchanged; n 23552: one replay, no added piece -> aligned
+    assert unit_align_end(11776, 16896, 21504, ROWS, UNIT, GRID) == 16896
+    assert unit_align_end(11776, 16896, 23552, ROWS, UNIT, GRID) == 15360
+
+
+def test_align_never_loses_replays_and_adds_at_most_one_piece():
+    n_al = 0
+    for h in range(GRID, 8 * UNIT, GRID):
+        for n in range(h + UNIT + GRID, h + 8 * UNIT + 1, GRID):
+            on, off = _rule_pieces(h, n, True), _rule_pieces(h, n, False)
+            assert on[-1][1] == n and all(e % GRID == 0 for _, e in on[:-1])
+            assert _replays(on, n) >= _replays(off, n) and len(on) <= len(off) + 1
+            assert _replays(on, n) - _replays(off, n) > len(on) - len(off) or on == off  # (aligned only when it gains replays)
+            n_al += on != off
+    assert n_al > 1000
+
+
+def test_align_capability_plumbing(monkeypatch):
+    s = _sched(prefill_step_tokens=UNIT, prefill_zone_cut=CUT, max_model_len=65536)
+    assert s._zone_cut == (ROWS, UNIT, GRID) and not s._zone_align and not get_tt_prefill_zone_align(s.vllm_config)
+    s = _sched(prefill_step_tokens=UNIT, prefill_zone_cut=CUT_A, max_model_len=65536)
+    assert s._zone_cut == (ROWS, UNIT, GRID) and s._zone_align and get_tt_prefill_zone_align(s.vllm_config)
+    monkeypatch.setenv("TT_PREFILL_ZONE_ALIGN", "0")
+    s = _sched(prefill_step_tokens=UNIT, prefill_zone_cut=CUT_A, max_model_len=65536)
+    assert s._zone_cut == (ROWS, UNIT, GRID) and not s._zone_align
+
+
+@pytest.mark.parametrize("bad", [dict(CUT, align=2), dict(CUT, align=True), dict(CUT, align="1"), dict(CUT, other=1)])
+def test_malformed_align_is_refused(bad):
+    with pytest.raises(ValueError, match="prefill_zone_cut"):
+        _sched(prefill_step_tokens=UNIT, prefill_zone_cut=bad, max_model_len=65536)
+
+
+@pytest.mark.parametrize("n", N_SWEEP)
+def test_align_leaves_fresh_requests_alone(n):
+    """a request from position 0 starts on the grid: the same pieces as the zone cut alone, no alignment"""
+    s = _sched(prefill_step_tokens=UNIT, prefill_zone_cut=CUT_A, max_model_len=65536)
+    s.add_request(_req("A", n))
+    assert _pieces(s, "A") == _split_grid(n) and s._unit_aligns == 0
+
+
+def test_resume_at_an_off_grid_hit_aligns(hooked):
+    # n 40000 admitted at h 11776: [11776, 15360) then full units on the grid; the zone [36928, 40000) lies in the final piece
+    s = _sched(prefill_step_tokens=UNIT, prefill_zone_cut=CUT_A, max_model_len=65536, caching=True, prefix_cache_hit_policy="model")
+    s.add_request(_req("P", 40000, tok=37))
+    _run_until_decoding(s, "P")
+    hooked.published["A"] = 11776
+    s.add_request(_req("A", 40000, tok=37))
+    got = _pieces(s, "A")
+    assert got == [(11776, 15360), (15360, 20480), (20480, 25600), (25600, 30720), (30720, 35840), (35840, 40000)] == _rule_pieces(11776, 40000, True)
+    assert s._unit_aligns == 1 and s._zone_cuts == 0
+    s.finish_requests(["A", "P"], RequestStatus.FINISHED_ABORTED)

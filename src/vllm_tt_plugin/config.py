@@ -878,21 +878,42 @@ def get_tt_prefill_zone_cut(vllm_config: "VllmConfig") -> tuple[int, int, int] |
 
 
 def store_tt_prefill_zone_cut(vllm_config: "VllmConfig", cut) -> None:
-    """``cut``: the capability's value, ``{"rows": R, "unit": U, "grid": G}`` (positive integers), or None / {} (off)."""
-    value = None
+    """``cut``: the capability's value, ``{"rows": R, "unit": U, "grid": G}`` (positive integers) with an optional ``"align": 0 | 1``
+    (``get_tt_prefill_zone_align``), or None / {} (off)."""
+    value, align = None, False
     if cut:
-        if not isinstance(cut, dict) or set(cut) != {"rows", "unit", "grid"}:
-            raise ValueError(f"model_capabilities['prefill_zone_cut'] must be a dict with keys rows, unit, grid; got {cut!r}")
+        if not isinstance(cut, dict) or set(cut) - {"align"} != {"rows", "unit", "grid"}:
+            raise ValueError(f"model_capabilities['prefill_zone_cut'] must be a dict with keys rows, unit, grid (and optional align); got {cut!r}")
         for name in ("rows", "unit", "grid"):
             v = cut[name]
             if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
                 raise ValueError(f"model_capabilities['prefill_zone_cut']['{name}'] must be a positive integer, got {v!r}")
         value = (int(cut["rows"]), int(cut["unit"]), int(cut["grid"]))
+        a = cut.get("align", 0)
+        if isinstance(a, bool) or a not in (0, 1):
+            raise ValueError(f"model_capabilities['prefill_zone_cut']['align'] must be 0 or 1, got {a!r}")
+        align = a == 1
     additional = getattr(vllm_config, "additional_config", None)
     if not isinstance(additional, dict):
         additional = {}
         vllm_config.additional_config = additional
     additional[_PREFILL_ZONE_CUT_KEY] = value
+    additional[_PREFILL_ZONE_ALIGN_KEY] = align
+
+
+_PREFILL_ZONE_ALIGN_KEY = "_tt_prefill_zone_align"
+
+
+def get_tt_prefill_zone_align(vllm_config: "VllmConfig") -> bool:
+    """True when the model's zone cut carries ``"align": 1``: a piece that starts off the ``unit`` grid (a prefix hit at h, h mod unit != 0)
+    and needs no zone cut ends at the next unit boundary when the model then replays more units than the pieces this adds
+    (``scheduler.unit_align_end``; DeepSeek-V4.1 P replays unit-aligned chunks only). ``TT_PREFILL_ZONE_ALIGN=0`` turns it off."""
+    import os
+
+    if os.environ.get("TT_PREFILL_ZONE_ALIGN", "").strip() == "0":
+        return False
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_PREFILL_ZONE_ALIGN_KEY, False))
 
 
 def get_tt_prefill_request_ids(vllm_config: "VllmConfig") -> bool:
