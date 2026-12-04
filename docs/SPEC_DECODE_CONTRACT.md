@@ -513,13 +513,15 @@ section 4d.
 
 `hidden` is whatever this step's own `VerifyOutput.hidden` carried, handed back
 without being interpreted. A model that needs none returns none and receives
-none. Selecting this drafter requires vLLM's `custom_class` method, whose
-`model` key must be exactly `vllm_tt_plugin.model_owned_drafter`: vLLM demands
-a dotted proposer path for its custom-proposer extension. Upstream
-`create_custom_proposer` imports and constructs that class. The TT runner
-instead recognizes the fixed marker and calls the loaded model adapter; the TT
-runner does not import `vllm_tt_plugin.model_owned_drafter` or load a separate
-draft checkpoint from that value.
+none. Selecting this drafter uses the `custom_class` speculative method, which
+`register_tt_speculative_methods` registers with vLLM's custom-speculator
+registry (`vllm.v1.worker.gpu.spec_decode.speculator_config.register_speculative_method`)
+using a TT `SpeculatorConfig` subclass whose `speculator_class` is
+`vllm_tt_plugin.model_owned_drafter`. TT admission (`resolve_speculative_plan`)
+requires the speculative config's `model` key to be that exact fixed TT marker,
+`vllm_tt_plugin.model_owned_drafter`. The TT runner never imports or
+instantiates `speculator_class` and loads no separate draft checkpoint from
+`model`; it calls the loaded model adapter's `propose_draft_tokens` directly.
 
 ## 4c. The verify call under asynchronous scheduling
 
@@ -935,9 +937,13 @@ no accepted count for a request whose slot a preemption already released.
 
 `TTScheduler.__init__` raises `self.num_lookahead_tokens` to at least
 `spec_lookahead_tokens(get_tt_spec_plan(vllm_config), self.num_spec_tokens,
-speculative_config.method)`, and `spec_lookahead_tokens` returns
+resolve_speculative_method(speculative_config))`, where
+`resolve_speculative_method` reads `speculative_config.custom_method` (set by
+vLLM for registered custom speculative methods, with
+`speculative_config.method` set to `None`) and falls back to
+`speculative_config.method`. `spec_lookahead_tokens` returns
 `num_spec_tokens + 1` when a `SpecPlan` was admitted, `num_spec_tokens` is
-positive, and `speculative_config.method` is `custom_class`. An
+positive, and the resolved speculative method is `custom_class`. An
 `ngram` launch also carries an admitted plan, but its drafts come from the
 plugin and its target verifies them inside the step's own allocation, so
 `spec_lookahead_tokens` returns zero for `ngram`. `TTScheduler.__init__` uses
@@ -951,10 +957,10 @@ The reason is where a model-owned drafter writes. Such a drafter proposes for
 the next step from inside the current one: after the accept walk commits, the
 adapter's fused body runs over the committed anchor plus each of the `K`
 drafts and writes K/V for those `K + 1` positions, none of which the current
-step's own allocation covers. Upstream vLLM reserves lookahead only for the
-drafter methods it knows, and `custom_class` is not one of them, so without
-this reservation the rows that cross into the next block land in the null
-block and the first token that reads them diverges from an ordinary decode.
+step's own allocation covers. Upstream vLLM's `SpeculatorConfig` for
+`custom_class` inherits `num_lookahead_tokens = 0`, so without this
+reservation the rows that cross into the next block land in the null block and
+the first token that reads them diverges from an ordinary decode.
 
 `K + 1` is the demonstrated bound for the drafter implementation this was
 measured against. It is not a proof about every adapter. An adapter whose

@@ -34,7 +34,10 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.mamba_state import mamba_attention_block_size
-from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHOD
+from vllm_tt_plugin.spec_admission import (
+    MODEL_OWNED_DRAFT_METHOD,
+    resolve_speculative_method,
+)
 from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID
 
 if TYPE_CHECKING:
@@ -407,16 +410,14 @@ def prefill_qualifies_behind_verify(scheduler_output: SchedulerOutput) -> bool:
     continuation, none is resumed or preempted, and none carries multimodal
     input. ``TTScheduler`` and ``TTModelRunner`` decide with this one rule."""
     cached = scheduler_output.scheduled_cached_reqs
-    if (
-        cached.resumed_req_ids
-        or scheduler_output.preempted_req_ids
-        or get_tt_forced_reset_discard_counts(scheduler_output)
+    if scheduler_output.preempted_req_ids or get_tt_forced_reset_discard_counts(
+        scheduler_output
     ):
         return False
-    if any(
-        getattr(r, "mm_features", None) for r in scheduler_output.scheduled_new_reqs
-    ):
-        return False
+    for request in scheduler_output.scheduled_new_reqs:
+        # A resumed prefill includes the tokens generated before preemption.
+        if request.mm_features or len(request.prefill_token_ids) > request.prompt_len:
+            return False
     prefill = {r.req_id for r in scheduler_output.scheduled_new_reqs} | {
         r for r in cached.req_ids if cached.is_context_phase(r)
     }
@@ -479,13 +480,16 @@ class TTScheduler(AsyncScheduler):
       the next chunk until the prompt is fully computed. Those continuations
       count as prefill work here, never as decodes.
 
-    The base scheduler admits prefills from two queues: ``kv_holding_waiting``
-    (requests that still hold KV blocks, e.g. a streaming-input session waiting
-    for its next chunk), which it drains first, and ``waiting``. A temporarily
-    blocked request (e.g. while a structured-output grammar compiles) stays in
-    its queue, and the prefill loop skips it until its dependency is ready.
-    Decode-only scheduling must hide both queues so that the base scheduler
-    cannot admit a prefill into a decode step.
+    The base scheduler admits prefills from three queues:
+    ``kv_holding_waiting`` (requests that still hold KV blocks, e.g. a
+    streaming-input session waiting for its next chunk), ``waiting``, and
+    ``async_kv_waiting`` (requests whose KV connector may load remote KV
+    asynchronously when ``max_num_inflight_kv_loads`` is positive). A
+    temporarily blocked request (e.g. while a structured-output grammar
+    compiles) stays in its queue, and the prefill loop skips it until its
+    dependency is ready. Decode-only and release-step scheduling must hide all
+    three waiting queues so that the base scheduler cannot admit a prefill into
+    a decode or release step.
 
     Inherits from AsyncScheduler to get num_output_placeholders support.
     TT uses this scheduler in both sync and async execution modes:
@@ -635,7 +639,7 @@ class TTScheduler(AsyncScheduler):
             spec_lookahead_tokens(
                 get_tt_spec_plan(self.vllm_config),
                 self.num_spec_tokens,
-                speculative_config.method if speculative_config is not None else None,
+                resolve_speculative_method(speculative_config),
             ),
         )
         if self._is_block_output_model:
@@ -827,9 +831,9 @@ class TTScheduler(AsyncScheduler):
         item starts after the checkpoint.
         """
         if getattr(self, "_multimodal_prefill_block_size", 0) and request.mm_features:
-            # Request.__init__ derives the flag from the sampling parameters;
-            # the KV cache manager reads it at the prefix-cache lookup.
-            request.skip_reading_prefix_cache = True
+            # Request.__init__ derives prefix_cache_hit_limit from the sampling
+            # parameters; the KV cache manager skips prefix lookups when it is 0.
+            request.prefix_cache_hit_limit = 0
         if self._is_block_output_model:
             existing = self.requests.get(request.request_id)
             if existing is not None and existing.streaming_queue is None:
@@ -906,6 +910,14 @@ class TTScheduler(AsyncScheduler):
                 "ordinary tokens)",
                 request.request_id,
             )
+            if request.prompt_is_token_ids is not None:
+                # Request.prefill_token_ids falls back to prompt_token_ids once
+                # prompt_is_token_ids is cleared; copy the zeroed prompt slice
+                # from _all_token_ids so out-of-vocab embed sentinels do not
+                # resurface.
+                request.prompt_token_ids = list(
+                    request._all_token_ids[: request.num_prompt_tokens]
+                )
             request.prompt_embeds = None
             request.prompt_is_token_ids = None
 
@@ -1060,10 +1072,11 @@ class TTScheduler(AsyncScheduler):
     def _has_pending_prefill(self) -> bool:
         """Whether any request still needs prefill work.
 
-        A blocked request in ``waiting`` or ``kv_holding_waiting`` still needs
-        a future prefill pass: only the base scheduler's prefill loop checks
-        whether its dependency became ready. In decode-only mode this check also
-        ensures both waiting queues are hidden from the base scheduler.
+        A blocked request in ``waiting``, ``kv_holding_waiting``, or
+        ``async_kv_waiting`` still needs a future prefill pass: only the base
+        scheduler's prefill loop checks whether its dependency became ready.
+        In decode-only mode this check also ensures all three waiting queues
+        are hidden from the base scheduler.
 
         A running ``is_prefill_chunk`` request is a partial prefill whose next
         chunk can only be scheduled by a prefill step.
@@ -1071,6 +1084,7 @@ class TTScheduler(AsyncScheduler):
         return (
             bool(self.waiting)
             or bool(self.kv_holding_waiting)
+            or bool(self.async_kv_waiting)
             or any(request.is_prefill_chunk for request in self.running)
         )
 
@@ -1556,19 +1570,22 @@ class TTScheduler(AsyncScheduler):
     def _schedule_decode_only(self) -> SchedulerOutput:
         """Schedule only running decode requests.
 
-        Temporarily hides both the ``waiting`` and ``kv_holding_waiting``
-        queues so the base scheduler's waiting loop is a no-op and cannot admit
-        a prefill (for example a grammar-ready structured-output request) into
-        this decode step, and hides partial prefills so their next chunk is not
-        scheduled into it either.  Any requests that get preempted during
-        decode scheduling are merged back into the original queues afterwards.
+        Temporarily hides the ``waiting``, ``kv_holding_waiting``, and
+        ``async_kv_waiting`` queues so the base scheduler's waiting loop is a
+        no-op and cannot admit a prefill (for example a grammar-ready
+        structured-output request or a remote-prefill request) into this decode
+        step, and hides partial prefills so their next chunk is not scheduled
+        into it either.  Any requests that get preempted during decode
+        scheduling are merged back into the original queues afterwards.
         """
         partial_prefills = [r for r in self.running if r.is_prefill_chunk]
 
         saved_waiting = self.waiting
         saved_kv_holding = self.kv_holding_waiting
+        saved_async_kv = self.async_kv_waiting
         self.waiting = create_request_queue(self.policy)
         self.kv_holding_waiting = create_request_queue(self.policy)
+        self.async_kv_waiting = create_request_queue(self.policy)
         if partial_prefills:
             self.running = [r for r in self.running if not r.is_prefill_chunk]
         try:
@@ -1578,8 +1595,11 @@ class TTScheduler(AsyncScheduler):
                 saved_waiting.prepend_requests(self.waiting)
             if self.kv_holding_waiting:
                 saved_kv_holding.prepend_requests(self.kv_holding_waiting)
+            if self.async_kv_waiting:
+                saved_async_kv.prepend_requests(self.async_kv_waiting)
             self.waiting = saved_waiting
             self.kv_holding_waiting = saved_kv_holding
+            self.async_kv_waiting = saved_async_kv
             if partial_prefills:
                 self.running.extend(partial_prefills)
         return result
@@ -1665,15 +1685,24 @@ class TTScheduler(AsyncScheduler):
         """
         saved_waiting = self.waiting
         saved_kv_holding = self.kv_holding_waiting
+        saved_async_kv = self.async_kv_waiting
         saved_running = self.running
         self.waiting = create_request_queue(self.policy)
         self.kv_holding_waiting = create_request_queue(self.policy)
+        self.async_kv_waiting = create_request_queue(self.policy)
         self.running = []
         try:
             return super().schedule()
         finally:
+            if self.waiting:
+                saved_waiting.prepend_requests(self.waiting)
+            if self.kv_holding_waiting:
+                saved_kv_holding.prepend_requests(self.kv_holding_waiting)
+            if self.async_kv_waiting:
+                saved_async_kv.prepend_requests(self.async_kv_waiting)
             self.waiting = saved_waiting
             self.kv_holding_waiting = saved_kv_holding
+            self.async_kv_waiting = saved_async_kv
             self.running = saved_running
 
     def reset_prefix_cache(

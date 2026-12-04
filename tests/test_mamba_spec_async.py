@@ -572,7 +572,8 @@ class _AsyncHarness:
             supports_narrow_decode=True,
         )
         cfg.speculative_config = SimpleNamespace(
-            method=MODEL_OWNED_DRAFT_METHOD,
+            method=None,
+            custom_method=MODEL_OWNED_DRAFT_METHOD,
             num_speculative_tokens=K,
             use_eagle=lambda: False,
             use_eagle_block_drop=lambda: False,

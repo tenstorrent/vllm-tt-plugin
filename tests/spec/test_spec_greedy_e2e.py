@@ -204,9 +204,7 @@ def _scheduler_output_for(
     scheduler_output.total_num_scheduled_tokens = len(req_ids)
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=list(req_ids),
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in req_ids],
-        all_token_ids={},
         new_block_ids=[None for _ in req_ids],
         num_computed_tokens=[
             int(runner.input_batch.num_tokens[runner.input_batch.req_id_to_index[r]])

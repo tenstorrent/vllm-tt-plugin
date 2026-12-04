@@ -237,14 +237,17 @@ class MambaCacheGroups:
     windows: dict[str, MambaWindow] = field(default_factory=dict)
 
     def forget(self, scheduler_output: SchedulerOutput) -> None:
-        """Drop the windows of finished, preempted and resumed requests, as
-        upstream ``cleanup_mamba_state_idx`` does. A resumed request starts
-        from position 0 or from a prefix-cache hit, on blocks vLLM gave it
-        anew (``restored_state_column``)."""
+        """Drop the windows of finished and preempted requests.
+
+        Every preemption in vLLM 0.34+ (including ``reset_prefix_cache``)
+        reports the request in ``preempted_req_ids``. Resumable streaming-input
+        continuations also arrive in ``scheduled_new_reqs`` without releasing
+        their blocks or model-owned state, so ``scheduled_new_reqs`` is not
+        dropped here.
+        """
         for req_id in (
             *scheduler_output.finished_req_ids,
             *(scheduler_output.preempted_req_ids or ()),
-            *scheduler_output.scheduled_cached_reqs.resumed_req_ids,
         ):
             self.windows.pop(req_id, None)
 
@@ -494,7 +497,7 @@ class MambaCacheGroups:
             raise RuntimeError(
                 f"request {req_id} starts at position 0, but its previous step's "
                 f"window at block-table column {window.column} is recorded; "
-                "vLLM resumes a request only through resumed_req_ids"
+                "vLLM frees and resumes a request only through preempted_req_ids"
             )
         if not 1 <= count <= 1 + self.num_speculative_blocks:
             raise RuntimeError(

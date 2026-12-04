@@ -92,7 +92,10 @@ from vllm_tt_plugin.pooling import execute_pooling_step, supported_pooling_tasks
 from vllm_tt_plugin.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from vllm_tt_plugin.sample.metadata import SamplingMetadata
 from vllm_tt_plugin.spec_accept import accept_sampled_drafts, spec_sampling_inputs
-from vllm_tt_plugin.spec_admission import method_requirements
+from vllm_tt_plugin.spec_admission import (
+    method_requirements,
+    resolve_speculative_method,
+)
 from vllm_tt_plugin.spec_chain import (
     ChainPlan,
     chained_rows,
@@ -335,7 +338,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         self._spec_plan = spec_plan
         self._num_speculative_tokens = spec_plan.effective_k if spec_plan else 0
         self._spec_method = (
-            str(vllm_config.speculative_config.method) if spec_plan else None
+            resolve_speculative_method(vllm_config.speculative_config)
+            if spec_plan
+            else None
         )
         # A model that also serves a narrow [B, 1] decode lets a step on which
         # no request carries drafts run as the ordinary decode it is, which is
@@ -4345,7 +4350,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         """
         return ModelRunnerOutput(
             req_ids=list(row_req_ids),
-            req_id_to_index={req: idx for idx, req in enumerate(row_req_ids)},
             sampled_token_ids=[list(prefix) for prefix in prefixes],
             logprobs=logprobs,
             prompt_logprobs_dict=dict.fromkeys(row_req_ids, None),
@@ -4536,7 +4540,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None,
         intermediate_mask: np.ndarray,
-        req_id_to_index: dict[str, int] | None = None,
         defer_state_apply: bool = False,
     ) -> ModelRunnerOutput:
         """Build a prefill output with intermediate rows suppressed.
@@ -4574,11 +4577,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         runner_output = ModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index=(
-                dict(req_id_to_index)
-                if req_id_to_index is not None
-                else {req_id: idx for idx, req_id in enumerate(req_ids)}
-            ),
             sampled_token_ids=sampled_token_id_lists,
             logprobs=logprobs,
             prompt_logprobs_dict=dict.fromkeys(req_ids, None),
@@ -5257,7 +5255,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None = None,
         req_ids: list[str] | None = None,
-        req_id_to_index: dict[str, int] | None = None,
         stage_outputs: dict[str, TTStageFrame] | None = None,
     ) -> ModelRunnerOutput:
         num_reqs = len(req_ids) if req_ids is not None else self.input_batch.num_reqs
@@ -5265,11 +5262,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             list(req_ids)
             if req_ids is not None
             else list(self.input_batch.req_ids[:num_reqs])
-        )
-        output_req_id_to_index = (
-            dict(req_id_to_index)
-            if req_id_to_index is not None
-            else {req_id: idx for idx, req_id in enumerate(output_req_ids)}
         )
         sampled_token_ids = _coerce_output_block(
             sampled_token_ids, num_reqs, self._tt_committed_width(sampled_token_ids)
@@ -5288,7 +5280,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         output = ModelRunnerOutput(
             req_ids=output_req_ids,
-            req_id_to_index=output_req_id_to_index,
             sampled_token_ids=sampled_token_id_lists,
             logprobs=logprobs,
             prompt_logprobs_dict=prompt_logprobs_dict,
@@ -5442,7 +5433,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None = None,
         req_ids: list[str] | None = None,
-        req_id_to_index: dict[str, int] | None = None,
         stage_outputs: dict[str, TTStageFrame] | None = None,
     ):
         """Apply sampled tokens to runner state and build `ModelRunnerOutput`.
@@ -5458,7 +5448,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             sampled_token_ids=sampled_token_ids,
             logprobs=logprobs,
             req_ids=req_ids,
-            req_id_to_index=req_id_to_index,
             stage_outputs=stage_outputs,
         )
 
@@ -5483,7 +5472,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 logprobs=None,
                 context=SubmittedStepContext(
                     req_ids=list(req_ids),
-                    req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
                     submit_time_ns=now,
                     request_states=tuple(self.requests.get(rid) for rid in req_ids),
                 ),
@@ -5497,14 +5485,12 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None = None,
         req_ids: list[str] | None = None,
-        req_id_to_index: dict[str, int] | None = None,
     ) -> ModelRunnerOutput:
         assert req_ids is not None, "deferred synchronous output needs request IDs"
         runner_output = self._build_runner_output(
             sampled_token_ids=sampled_token_ids,
             logprobs=logprobs,
             req_ids=req_ids,
-            req_id_to_index=req_id_to_index,
         )
         self._enqueue_deferred_state_apply(sampled_token_ids, req_ids, runner_output)
         return runner_output

@@ -94,13 +94,10 @@ def test_the_generated_tokens_are_copied_out_of_the_schedulers_list():
     assert state.output_token_ids == GENERATED
 
 
-@pytest.mark.parametrize("prefill_token_ids", [None, PROMPT[:2]])
-def test_a_record_without_its_prompt_in_prefill_token_ids_is_refused(
-    prefill_token_ids,
-):
-    """``None`` is what the V1 scheduler output sends."""
+def test_a_record_without_its_prompt_in_prefill_token_ids_is_refused() -> None:
+    """Reject a prefill record shorter than the request's prompt."""
     record = _record("a", PROMPT)
-    record.prefill_token_ids = prefill_token_ids
+    record.prefill_token_ids = PROMPT[:2]
 
     with pytest.raises(ValueError):
         build_cached_request_state(record, supports_stage_inputs=False)
