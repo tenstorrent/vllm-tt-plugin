@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from pydantic import ValidationError
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
@@ -18,6 +19,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.model_executor.layers.pooler.activations import PoolerNormalize
 from vllm.model_executor.layers.pooler.seqwise.heads import EmbeddingPoolerHead
 from vllm.model_executor.layers.pooler.seqwise.methods import LastPool
@@ -159,10 +161,14 @@ def test_explicit_conversion_preserves_a_native_pooler(
     assert model.pooler is original.pooler
 
 
-def test_pooling_admission_requires_uncached_whole_prompts(
+def _pooling_launch(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Generation capabilities cannot enable partial execution on the pooling rail."""
+    *,
+    chunked_prefill: bool = True,
+    parallel_config: ParallelConfig | None = None,
+    kv_transfer_config: KVTransferConfig | None = None,
+) -> VllmConfig:
+    """Run real pooling admission with a local checkpoint and TT adapter double."""
     model_config = ModelConfig(
         model=str(LOCAL_MODEL_CONFIG),
         runner="pooling",
@@ -176,23 +182,76 @@ def test_pooling_admission_requires_uncached_whole_prompts(
             "vllm.model_executor.model_loader.utils.get_model_architecture",
             lambda _: (_Generator, "TTQwen2ForCausalLM"),
         )
-        config = VllmConfig(
+        return VllmConfig(
             model_config=model_config,
             scheduler_config=SchedulerConfig(
                 max_model_len=model_config.max_model_len,
                 is_encoder_decoder=False,
-                enable_chunked_prefill=True,
-                max_num_batched_tokens=1024,
+                enable_chunked_prefill=chunked_prefill,
+                max_num_batched_tokens=model_config.max_model_len,
+                max_num_scheduled_tokens=128,
                 long_prefill_token_threshold=128,
             ),
             cache_config=CacheConfig(block_size=128, enable_prefix_caching=True),
-            parallel_config=ParallelConfig(),
+            parallel_config=parallel_config or ParallelConfig(),
             device_config=DeviceConfig(device="cpu"),
+            kv_transfer_config=kv_transfer_config,
         )
+
+
+@pytest.mark.parametrize("chunked_prefill", [True, False], ids=["enabled", "disabled"])
+def test_pooling_admission_requires_uncached_whole_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+    chunked_prefill: bool,
+) -> None:
+    """Pooling admits a whole prompt even when chunking was initially disabled."""
+    config = _pooling_launch(monkeypatch, chunked_prefill=chunked_prefill)
 
     assert config.cache_config.enable_prefix_caching is False
     assert config.scheduler_config.enable_chunked_prefill is False
     assert config.scheduler_config.long_prefill_token_threshold == 0
+    assert (
+        config.scheduler_config.max_num_batched_tokens
+        >= config.model_config.max_model_len
+    )
+    assert (
+        config.scheduler_config.max_num_scheduled_tokens
+        >= config.model_config.max_model_len
+    )
+
+
+def test_pooling_admission_rejects_folded_lanes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Folding DP into lanes cannot bypass the pooling cache-routing restriction."""
+    monkeypatch.setattr(
+        _Generator,
+        "model_capabilities",
+        {**_Generator.model_capabilities, "folds_dp_into_lanes": True},
+    )
+    monkeypatch.setattr(
+        "vllm.config.parallel.get_open_ports_list",
+        lambda count: list(range(30000, 30000 + count)),
+    )
+    parallel = ParallelConfig(data_parallel_size=2, data_parallel_size_local=2)
+
+    with pytest.raises(ValidationError) as error:
+        _pooling_launch(monkeypatch, parallel_config=parallel)
+
+    assert isinstance(error.value.errors()[0]["ctx"]["error"], VTTValueError)
+    assert parallel.data_parallel_size == 1
+
+
+def test_pooling_admission_rejects_kv_transfer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pooling cannot admit connectors whose transfer lifecycle it never executes."""
+    transfer = KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_both")
+
+    with pytest.raises(ValidationError) as error:
+        _pooling_launch(monkeypatch, kv_transfer_config=transfer)
+
+    assert isinstance(error.value.errors()[0]["ctx"]["error"], VTTValueError)
 
 
 @pytest.mark.parametrize("normalize", [True, False], ids=["normalized", "raw"])
