@@ -11,8 +11,12 @@ area is reorganized.
 | [unit/test_logger.py](unit/test_logger.py) | Logger setup, warning deduplication, record context, and stdlib-only startup |
 | [unit/parsers/test_kolibri1.py](unit/parsers/test_kolibri1.py) | Kolibri thinking switches, reasoning/content extraction, streaming, and input ownership |
 | [unit/test_model_registry.py](unit/test_model_registry.py) | `TT_MODEL_CLASS_OVERRIDES` parsing and malformed-entry errors |
+| [unit/test_loader.py](unit/test_loader.py) | Original TT factory construction, embedding pooler attachment, and native pooler preservation |
+| [unit/test_pooling.py](unit/test_pooling.py) | Shared plugin exception categories and diagnostics for invalid pooling requests, scheduler state, KV layouts, and adapter outputs; adapter exceptions propagate unchanged |
 | [integration/test_parser_registration.py](integration/test_parser_registration.py) | General entry point and vLLM registries: lazy resolution, aliases, repeated setup, and existing-name precedence |
 | [integration/test_model_registration.py](integration/test_model_registration.py) | Built-in TT architectures, deprecated `TT_*_TEXT_VER` selectors, override precedence, `EXTRA_MODELS_DIR` bundles, the Kolibri-1 config type, and `tt.register_test_models` validation against the vLLM and Transformers registries |
+| [integration/test_embedding.py](integration/test_embedding.py) | Original TT factory and native pooler preservation during embedding conversion, rejection of unsupported conversion pooling, whole-prompt admission, compact LAST pooling, normalization, requested dimensions, and scheduler output format |
+| [integration/test_pooling.py](integration/test_pooling.py) | Native token pooling through `TTModelRunner` and upstream poolers: activation, audio inputs, STEP selection, and request validation |
 | [integration/test_custom_logits_processors.py](integration/test_custom_logits_processors.py) | V2-interface custom logits processors through the input batches, `Sampler`, the runner's request lifecycle and sampling paths, and the platform config hook: slot lifetimes, token history, and which rows the processors see |
 | [integration/test_decode_logprobs.py](integration/test_decode_logprobs.py) | Decode controller and runner cooperating on host logprob payloads |
 | [integration/test_logprob_token_ids.py](integration/test_logprob_token_ids.py) | `SamplingParams.logprob_token_ids` through the input batches, host-sampling routing, and `TTHostSampler`, including batches that mix named-id rows with top-N rows |
@@ -22,6 +26,9 @@ area is reorganized.
 | [support/front_packed.py](support/front_packed.py), [support/lane.py](support/lane.py), [support/platform.py](support/platform.py), [support/sampling_routing.py](support/sampling_routing.py) | Runner fakes, scheduler outputs, step plans, and config stubs shared by the custom logits processor tests and older root-level tests |
 | [tt/test_logprobs.py](tt/test_logprobs.py) | Logprobs returned by a live server on TT hardware |
 | [tt/test_systemone.py](tt/test_systemone.py) | `/v1/systemone` structured decisions on a live server; skips on models vLLM does not serve it for |
+| [tt/test_embeddings.py](tt/test_embeddings.py) | Embedding API normalization, dimension reduction, raw pooling, and concurrent request isolation |
+| [tt/embedding_diagnostics.py](tt/embedding_diagnostics.py) | Standalone numerical measurements against CPU FP32 LAST embeddings, written to JSON without an accuracy threshold |
+| [support/embedding_cases.py](support/embedding_cases.py) | Shared mixed-length and repetitive inputs for embedding tests and diagnostics |
 
 ## Host-only setup
 
@@ -114,6 +121,48 @@ for model-specific options and [speculative regression tests](tt/spec/README.md)
 for their launch configurations, evidence requirements, and driver.
 
 ## Device test options
+
+### Embeddings
+
+Start the [Qwen3 embedding server](../docs/SERVING.md#qwen3-text-embeddings)
+using the accuracy preset and Matryoshka dimensions, then run the four API
+behavior tests separately from the generation tests:
+
+```bash
+"$VIRTUAL_ENV/bin/python" -m pytest tests/tt/test_embeddings.py -v \
+  --tt-server-url=http://localhost:8000 \
+  --tt-model-name=Qwen/Qwen3-Embedding-0.6B \
+  --tt-max-num-seqs=4
+```
+
+These tests send HTTP requests; the separately started TT server owns the
+device. A 404 embedding endpoint skips the module on generation servers;
+connection and other HTTP errors fail. All seven inputs, including repetitive
+text, remain in the batch-normalization and concurrent-request checks.
+
+Numerical comparisons run as a separate host diagnostic, outside pytest
+acceptance. Use the same embedding checkpoint as the server; a local path
+works when its served model name is an alias:
+
+```bash
+"$VIRTUAL_ENV/bin/python" -m tests.tt.embedding_diagnostics \
+  --server-url=http://localhost:8000 \
+  --model=Qwen/Qwen3-Embedding-0.6B \
+  --reference-model=/path/to/Qwen3-Embedding-0.6B \
+  --output=/tmp/embedding-measurements.json
+```
+
+The JSON records each input's token count, embedding dimensions, and cosine
+against CPU FP32 normalized LAST-token states. The diagnostic preserves all
+seven inputs and applies no accuracy threshold. HTTP errors, unavailable
+checkpoints, incompatible dimensions, and nonfinite cosine values fail the
+command; finite similarities are measurements, not accuracy acceptance.
+
+Successful completion means valid measurements were collected. Numerical
+acceptance requires an agreed tolerance and representative evaluation;
+diagnostic completion alone does not demonstrate retrieval quality.
+
+### Generation
 
 Device tests cover request isolation, sampling behavior, penalties, logprobs,
 host-only parameter handling, and TT utility helpers.
