@@ -1386,6 +1386,18 @@ class TTScheduler(AsyncScheduler):
             return None
         return k, float(os.environ.get("DSV41_ROW_MATCH_WAIT_S", "60")), float(os.environ.get("DSV41_ROW_MATCH_DELTA_S", "0.3"))
 
+    def _row_match_count(self, key: str, n: int = 1) -> None:
+        """DSV41_ROW_MATCH_LOG=1 (default off): the row matcher's counters (calls, cap_zero = no admission this step, one_waiting, peek_none = no
+        model answer, free_empty, kept = order unchanged, moves = requests moved ahead), one log line every 200 calls."""
+        if os.environ.get("DSV41_ROW_MATCH_LOG", "0") != "1":
+            return
+        st = getattr(self, "_row_match_stats", None)
+        if st is None:
+            st = self._row_match_stats = dict(calls=0, cap_zero=0, one_waiting=0, peek_none=0, free_empty=0, kept=0, moves=0)
+        st[key] = st.get(key, 0) + n
+        if key == "calls" and st["calls"] % 200 == 0:
+            logger.info("TT scheduler: row-match stats %s", dict(st))
+
     def _match_waiting_to_free_rows(self, now: float | None = None) -> None:
         """Row-matching admission (default off, ``DSV41_ROW_MATCH_K``): which waiting request gets the free users of this step.
 
@@ -1400,7 +1412,9 @@ class TTScheduler(AsyncScheduler):
             return
         k_win, w_max, delta = params
         cap = int(self.max_num_running_reqs) - len(self.running)
+        self._row_match_count("calls")
         if cap <= 0 or len(self.waiting) < 2:
+            self._row_match_count("cap_zero" if cap <= 0 else "one_waiting")
             return
         now = time.monotonic() if now is None else now
         state = getattr(self, "_row_match_state", None)
@@ -1441,8 +1455,10 @@ class TTScheduler(AsyncScheduler):
                     free = list(i[2])
                     break
             if free is None:
+                self._row_match_count("peek_none")
                 return
             if not free:  # [] (peek_home returns (0, -1, []) for a request it cannot key): nothing to match against
+                self._row_match_count("free_empty")
                 logger.warning(
                     "DSV41-PATCH row-match skipped: empty free-users list. running=%d waiting=%d window=%s",
                     len(self.running), len(waiting),
@@ -1494,10 +1510,13 @@ class TTScheduler(AsyncScheduler):
                 rest = [r for r in waiting if r not in picks]
                 waiting = picks + rest
                 if moved:
+                    self._row_match_count("moves", len(moved))
                     logger.info(
                         "TT scheduler: row-matching admission moved %d of the first %d waiting request(s) ahead (free users per row %s): %s",
                         len(moved), len(window), free, moved,
                     )
+            else:
+                self._row_match_count("kept")
         finally:
             for r in waiting:
                 self.waiting.add_request(r)

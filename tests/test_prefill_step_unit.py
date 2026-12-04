@@ -515,3 +515,21 @@ def test_quantum_under_the_2_to_1_cadence():
             break
     run = "".join(phases)
     assert "PPP" not in run and "D" in run  # (the quantum counts units, the interleave still holds two prefill steps between decode steps)
+
+
+def test_row_match_log_counts(monkeypatch, caplog):
+    """DSV41_ROW_MATCH_LOG=1: the matcher's counters (no admission this step -> cap_zero) and the periodic line; off -> no counters"""
+    s = _sched(prefill_step_tokens=UNIT)
+    monkeypatch.setenv("DSV41_ROW_MATCH_K", "8")
+    monkeypatch.delenv("DSV41_ROW_MATCH_LOG", raising=False)
+    s._row_match_count("calls")
+    assert getattr(s, "_row_match_stats", None) is None
+    monkeypatch.setenv("DSV41_ROW_MATCH_LOG", "1")
+    s.add_request(_req("A", 3000))
+    s.add_request(_req("B", 3000))
+    s.max_num_running_reqs = len(s.running)  # (no admission room this step)
+    s._match_waiting_to_free_rows()
+    assert s._row_match_stats["calls"] == 1 and s._row_match_stats["cap_zero"] == 1
+    for _ in range(199):
+        s._row_match_count("calls")
+    assert s._row_match_stats["calls"] == 200
