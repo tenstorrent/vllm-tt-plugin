@@ -38,6 +38,10 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.prefill_rows import prefill_row_capacity
+from vllm_tt_plugin.prefill_policy import Cand as _PolicyCand
+from vllm_tt_plugin.prefill_policy import Holder as _PolicyHolder
+from vllm_tt_plugin.prefill_policy import PolicyKnobs
+from vllm_tt_plugin.prefill_policy import choose as _policy_choose
 from vllm_tt_plugin.prefix_hooks import cancel_model_hit, peek_model_home, plan_model_hit, take_restarts, take_retries
 from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHOD
 
@@ -467,6 +471,14 @@ class TTScheduler(AsyncScheduler):
         # the pick's quantum (capability ``prefill_step_quantum`` / TT_PREFILL_STEP_QUANTUM, default 1): the partial prefill served last keeps the step for up to
         # ``quantum`` consecutive units (``_step_holder``, ``_step_run``) before rr may switch
         self._step_quantum = get_tt_prefill_step_quantum(self.vllm_config)
+        # the switching policy knobs (vllm_tt_plugin.prefill_policy; user 12-04): srpt / time quantum / finish chunks / short max / aging. None = today's rr / fifo
+        # code path below (the knobs unset); the policy path only with a step unit of one request
+        _pk = PolicyKnobs.from_env(pick=self._step_pick, quantum=self._step_quantum, unit=max(int(self._step_tokens or 0), 1))
+        self._policy = None if _pk.default() else _pk
+        self._step_run_start = 0.0
+        self._served_at: dict[str, float] = {}
+        self._policy_hits: dict[str, tuple[int, int]] = {}  # request id -> (num_tokens, resident hit) from peek_model_home (the remaining prefill of a waiting one)
+        self._policy_stats = {"picks": 0, "waiting_moved": 0, "kept_holder": 0, "switched": 0}
         self._step_holder: str | None = None
         self._step_run = 0
         # restart from position 0 (``prefix_hooks.request_restart_from_zero``): requests to preempt at the next schedule(), and those whose next prefix lookup is a miss
@@ -1185,6 +1197,10 @@ class TTScheduler(AsyncScheduler):
         self._step_seq += 1
         seq = self._step_seq
         stamp = self._step_stamp
+        if getattr(self, "_policy", None) is not None and self._step_requests == 1:
+            for rid in [r for r in stamp if r not in self.requests]:
+                del stamp[rid]
+            return self._pick_by_policy(partials, n_decodes, waiting, seq, stamp)
         for rid in [r for r in stamp if r not in self.requests]:
             del stamp[rid]
         free = (
@@ -1219,6 +1235,65 @@ class TTScheduler(AsyncScheduler):
                 admit = min(free, self._step_requests - len(chosen))
         return chosen, admit
 
+    def _pick_by_policy(self, partials: list[Request], n_decodes: int, waiting: bool, seq: int, stamp: dict) -> tuple[list[Request], int]:
+        """``_pick_step_unit`` under the switching policy knobs (``vllm_tt_plugin.prefill_policy.choose``, the function the offline simulator runs): every
+        partial prefill and the first 8 waiting requests are candidates; a waiting request's remaining prefill is its prompt minus the model's resident hit
+        (``peek_model_home``, read-only, once per request) when srpt or short_max needs it. A waiting pick goes to the head of the waiting queue for this pass."""
+        pol = self._policy
+        now, wall = time.monotonic(), time.time()
+        free = (
+            min(int(self.max_num_running_reqs), int(getattr(self, "max_num_active_reqs", self.max_num_running_reqs)))
+            - n_decodes
+            - len(partials)
+        )
+        cands, by = [], {}
+        for r in partials:
+            rid = r.request_id
+            cands.append(_PolicyCand(rid=rid, remaining=max(int(r.num_prompt_tokens) - int(r.num_computed_tokens), 0), stamp=stamp.setdefault(rid, 2 * seq),
+                                     order=float(getattr(r, "arrival_time", 0.0) or 0.0), waited_s=now - self._served_at.get(rid, now), partial=True))
+            by[rid] = (r, False)
+        if waiting and free > 0 and self.waiting:
+            need_hit = pol.pick == "srpt" or pol.short_max > 0
+            for k, r in enumerate(self.waiting):
+                if k >= 8:
+                    break
+                rid = r.request_id
+                rem = int(r.num_tokens) - int(r.num_computed_tokens)
+                if need_hit and r.num_computed_tokens == 0:
+                    got = self._policy_hits.get(rid)
+                    if got is None or got[0] != int(r.num_tokens):
+                        tokens = getattr(r, "all_token_ids", None)
+                        info = peek_model_home(rid, tokens if tokens is not None else r.prompt_token_ids, r.num_tokens,
+                                               finished_ids=getattr(self, "finished_req_ids", None), **_mm_hook_args(r))
+                        got = (int(r.num_tokens), int(info[0] or 0) if info else 0)
+                        self._policy_hits[rid] = got
+                    rem = max(int(r.num_tokens) - got[1], 1)
+                cands.append(_PolicyCand(rid=rid, remaining=rem, stamp=max(stamp.setdefault(rid, 2 * seq), self._step_waiting_bump),
+                                         order=float(getattr(r, "arrival_time", 0.0) or 0.0), waited_s=max(wall - float(getattr(r, "arrival_time", wall) or wall), 0.0),
+                                         partial=False))
+                by[rid] = (r, True)
+        for rid in [x for x in self._policy_hits if x not in self.requests]:
+            del self._policy_hits[rid]
+        holder = _PolicyHolder(rid=self._step_holder if any(r.request_id == self._step_holder for r in partials) else None,
+                               run_units=self._step_run, run_start=self._step_run_start)
+        pick = _policy_choose(cands, holder, now, pol)
+        if pick is None:
+            return [], 0
+        st = self._policy_stats
+        st["picks"] += 1
+        key = "kept_holder" if pick.rid == holder.rid else ("switched" if holder.rid is not None else "picks_free")
+        st[key] = st.get(key, 0) + 1
+        if st["picks"] == 1 or st["picks"] % 500 == 0:
+            logger.info("TT scheduler: prefill policy %s: %s", pol, dict(st))
+        r, is_waiting = by[pick.rid]
+        if not is_waiting:
+            return [r], 0
+        if self.waiting.peek_request() is not r:
+            self.waiting.remove_request(r)
+            self.waiting.prepend_request(r)
+            self._policy_stats["waiting_moved"] += 1
+        return [], 1
+
     def _note_step_unit(self, result: SchedulerOutput, chosen: list[Request], admit: int) -> None:
         """Stamp what this prefill pass served (``_pick_step_unit``); a chosen candidate that got nothing goes to the back of the round too."""
         served = 2 * self._step_seq + 1
@@ -1226,6 +1301,12 @@ class TTScheduler(AsyncScheduler):
         chosen_ids = {r.request_id for r in chosen}
         for rid in set(scheduled) | chosen_ids:
             self._step_stamp[rid] = served
+        if getattr(self, "_policy", None) is not None:
+            t = time.monotonic()
+            for rid in scheduled:
+                self._served_at[rid] = t
+            for rid in [x for x in self._served_at if x not in self.requests]:
+                del self._served_at[rid]
         if admit and not any(rid not in chosen_ids for rid in scheduled):
             self._step_waiting_bump = served  # (the waiting queue's turn admitted nothing: the partials go first next time)
         if len(scheduled) == 1:  # (the quantum: consecutive units of one request; any other request served = a switch)
@@ -1240,6 +1321,7 @@ class TTScheduler(AsyncScheduler):
                 if getattr(self, "_step_holder", None) is not None:
                     self._step_unit_stats["switches"] += 1
                 self._step_holder, self._step_run = rid, 1
+                self._step_run_start = time.monotonic()
 
     def _schedule_prefill_only(self) -> SchedulerOutput:
         """Schedule prefill work: waiting requests and partial continuations.

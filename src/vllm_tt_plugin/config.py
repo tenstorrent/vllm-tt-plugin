@@ -786,7 +786,7 @@ def store_tt_prefill_lookahead(vllm_config: "VllmConfig", enabled: bool) -> None
 _PREFILL_STEP_TOKENS_KEY = "_tt_prefill_step_tokens"
 _PREFILL_STEP_REQUESTS_KEY = "_tt_prefill_step_requests"
 _PREFILL_REQUEST_IDS_KEY = "_tt_prefill_request_ids"
-PREFILL_STEP_PICKS = ("rr", "fifo")
+PREFILL_STEP_PICKS = ("rr", "fifo", "srpt")  # (srpt: vllm_tt_plugin.prefill_policy)
 
 
 def get_tt_prefill_step_unit(vllm_config: "VllmConfig") -> tuple[int, int, str]:
@@ -827,7 +827,7 @@ def get_tt_prefill_step_quantum(vllm_config: "VllmConfig") -> int:
 
     additional = getattr(vllm_config, "additional_config", None) or {}
     q = int(additional.get(_PREFILL_STEP_QUANTUM_KEY, 1) or 1)
-    env = os.environ.get("TT_PREFILL_STEP_QUANTUM")
+    env = os.environ.get("TT_PREFILL_RR_QUANTUM") or os.environ.get("TT_PREFILL_STEP_QUANTUM")  # (TT_PREFILL_RR_QUANTUM: the prefill_policy alias)
     if env is not None and env.strip() != "":
         q = int(env)
     if q < 1:

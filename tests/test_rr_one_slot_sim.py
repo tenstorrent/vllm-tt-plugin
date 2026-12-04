@@ -150,3 +150,23 @@ def test_retry_pin_spends_no_more_steps_on_refused_requests(monkeypatch, hooked)
     i_end0 = max(i for i, p in enumerate(log0) if p[0] == "I1")
     i_end1 = max(i for i, p in enumerate(log1) if p[0] == "I1")
     assert i_end1 <= i_end0  # (the image finishes no later in prefill steps)
+
+
+@pytest.mark.parametrize("age", ["0", "30"])
+def test_srpt_finish2_pin_on_one_slot(monkeypatch, hooked, age):
+    """the served A/B arms (user 12-04): srpt + TT_PREFILL_RR_FINISH_CHUNKS=2 + no partial cap + TT_PREFILL_RETRY_PIN=1 (+ TT_PREFILL_RR_AGE_S=30): every
+    prompt completes, the unparkable image is never parked, short prompts go first, refused steps stay rare"""
+    monkeypatch.setenv("TT_PREFILL_STEP_PICK", "srpt")
+    monkeypatch.setenv("TT_PREFILL_RR_FINISH_CHUNKS", "2")
+    monkeypatch.setenv("TT_PREFILL_RETRY_PIN", "1")
+    monkeypatch.setenv("TT_PREFILL_RR_AGE_S", age)
+    s = _sched(prefill_step_tokens=UNIT, caching=True, prefix_cache_hit_policy="model", max_num_seqs=8, max_model_len=262144, budget=8192)
+    assert s._policy is not None and s._policy.pick == "srpt" and s._policy.finish_chunks == 2
+    s.add_request(_req("D", 200, max_tokens=100_000))
+    _run_until_decoding(s, "D")
+    hooked.published.clear()
+    arrivals = {0: [("L1", 30 * UNIT)], 2: [("I1", 20 * UNIT + 100)], 4: [("S1", UNIT)], 6: [("S2", 2 * UNIT)], 20: [("L2", 24 * UNIT)], 22: [("S3", 600)]}
+    log, st = _sim(s, hooked, arrivals, unparkable={"I1"}, steps=3000)
+    first = {rid: next(i for i, p in enumerate(log) if p[0] == rid) for rid in ("L1", "I1", "S1", "S2", "L2", "S3")}
+    assert first["S1"] < first["L2"] and first["S3"] < max(i for i, p in enumerate(log) if p[0] == "L2")  # (short ones ahead of long ones)
+    assert st["retries"] <= 3
