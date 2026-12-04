@@ -52,6 +52,11 @@ Sources: [platform.py](../src/vllm_tt_plugin/platform.py),
 
 ## Scheduling and output capabilities
 
+The pooling runner always processes whole, uncached prompts. Its platform
+admission disables chunked prefill and prefix caching regardless of the
+underlying model's declarations below. See
+[pooling and embedding conversion](MODEL_EXECUTION.md#pooling-and-embedding-conversion).
+
 | `model_capabilities` key | Default when absent | Meaning and current validation |
 |---|---|---|
 | `supports_chunked_prefill` | `False` | Permits scheduler-driven chunked prefill when `scheduler_config.enable_chunked_prefill` is also true. The platform disables chunked prefill for `output_tokens_per_step > 1` regardless of this declaration. When chunked prefill remains enabled, the platform sets `disable_chunked_mm_input=True`. |

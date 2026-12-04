@@ -56,7 +56,8 @@ adapter = model_class.initialize_vllm_model(
 
 `initialize_vllm_model` returns the instance that implements the execution,
 allocation, and lifecycle hooks. The adapter owns model and weight preparation;
-`TTModelLoader.download_model` and `TTModelLoader.load_weights` are not implemented.
+`TTModelLoader.download_model` and `TTModelLoader.load_weights` raise
+`VTTNotImplementedError`.
 
 | Factory input | Meaning |
 |---|---|
@@ -69,6 +70,17 @@ allocation, and lifecycle hooks. The adapter owns model and weight preparation;
 
 `TTWorker.shutdown` releases runner resources before closing the mesh. See
 [Model lifecycle](MODEL_LIFECYCLE.md) for adapter cleanup hooks.
+
+For `--convert embed`, the loader resolves the original TT class and invokes
+this same factory, then attaches an upstream LAST sequence pooler. This
+preserves the TT constructor signature rather than invoking upstream's
+converted model constructor. See [embedding execution](MODEL_EXECUTION.md#pooling-and-embedding-conversion)
+for the required hidden-state output. Native pooling models keep their own
+factory and pooler, identified by their existing `is_pooling_model` marker;
+they do not need upstream constructor or forward interfaces. Unsupported
+conversion pooling types raise `VTTValueError` before the TT factory runs.
+The loader forwards `optimizations` unchanged; the adapter owns preset
+validation, and its exceptions propagate unchanged.
 
 Sources: [loader.py](../src/vllm_tt_plugin/loader.py), `TTWorker.init_device` and
 `set_fabric` in [worker.py](../src/vllm_tt_plugin/worker.py), and
