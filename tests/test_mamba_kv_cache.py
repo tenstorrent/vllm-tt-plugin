@@ -428,7 +428,8 @@ def test_mamba_page_tables_are_sized_from_groups_and_padded_to_8_columns():
     """The page-table width comes from the group block sizes, rounded to 8.
 
     ``cache_config.block_size`` (64) is no group's block size here; it would
-    give ceil(20000 / 64) = 313 columns.
+    give ceil(20000 / 64) = 313 columns. A one-row table is padded to the
+    warmup shape once per kv_cache_group: the group's layers get one tensor.
     """
     cfg = _vllm_config()
     kv_cache_config = _kv_cache_config(cfg, _layer_specs(), 256)
@@ -441,9 +442,16 @@ def test_mamba_page_tables_are_sized_from_groups_and_padded_to_8_columns():
     per_group = runner.input_batch.block_tables_for_rows(
         [0], runner.max_num_blocks_per_req
     )
+    per_group = [torch.full_like(t, g + 1) for g, t in enumerate(per_group)]
     per_layer = TTModelRunner._block_tables_per_layer(runner, per_group)
     assert len(per_layer) == NUM_LAYERS
     assert {tuple(t.shape) for t in per_layer} == {(MAX_BATCH, 24)}
+    groups = runner._layer_to_group_idx
+    first = {g: per_layer[groups.index(g)] for g in set(groups)}
+    assert all(t is first[g] for t, g in zip(per_layer, groups))
+    assert len({id(t) for t in per_layer}) == len(first)
+    for g, t in first.items():  # the group's own row, zero padding below it
+        assert torch.equal(t[:1], per_group[g]) and not t[1:].any()
 
 
 def test_attention_only_page_table_width_is_unchanged():

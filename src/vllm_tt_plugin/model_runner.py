@@ -891,8 +891,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         """
         if self._layer_to_group_idx is None:
             return None
-        result = [block_tables_per_group[g] for g in self._layer_to_group_idx]
-        # Pad to the warmup shape ``[max_batch, max_num_blocks_per_req]``.
+        # Pad each group's table to the warmup shape
+        # ``[max_batch, max_num_blocks_per_req]``.
         # The model side (``Transformer._page_tables_to_ttnn``) allocates
         # *persistent* ttnn device tensors at this shape during warmup so
         # captured traces can be replayed against stable device addresses;
@@ -901,22 +901,23 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # tables push their content into those buffers. Padding rows with
         # zeros is harmless — the kernel only reads up to each layer's
         # active block count.
+        # The layers of one kv_cache_group get one padded tensor, as they
+        # share ``bt`` when no padding is needed: the read-only, one object
+        # per group contract of ``TTModelInput.block_tables_per_layer``.
         max_batch = self.tt_max_batch_size
         target_shape = (max_batch, self.max_num_blocks_per_req)
-        padded = []
-        for bt in result:
-            if bt is None:
-                padded.append(None)
-                continue
-            if bt.shape == target_shape:
-                padded.append(bt)
+        padded_by_group: dict[int, torch.Tensor | None] = {}
+        for g in set(self._layer_to_group_idx):
+            bt = block_tables_per_group[g]
+            if bt is None or bt.shape == target_shape:
+                padded_by_group[g] = bt
                 continue
             full = torch.zeros(target_shape, dtype=bt.dtype)
             rows = min(bt.shape[0], target_shape[0])
             cols = min(bt.shape[1], target_shape[1])
             full[:rows, :cols] = bt[:rows, :cols]
-            padded.append(full)
-        return padded
+            padded_by_group[g] = full
+        return [padded_by_group[g] for g in self._layer_to_group_idx]
 
     def _build_per_layer_specs(
         self, kv_cache_config: KVCacheConfig, num_layers: int
