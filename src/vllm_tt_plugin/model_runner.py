@@ -72,7 +72,7 @@ from vllm_tt_plugin.input_batch import (
     clone_torch_generator,
 )
 from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
-from vllm_tt_plugin.scheduler import get_tt_pone_prebind, get_tt_prefix_cache_reset
+from vllm_tt_plugin.scheduler import get_tt_pone_prebind, get_tt_pone_prebind_cancel, get_tt_prefix_cache_reset
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
@@ -112,9 +112,20 @@ logger = init_tt_logger(__name__)
 
 
 def hand_prebinds(model, scheduler_output) -> int:
-    """Pre-bind (pone, TT_PREFILL_PREBIND=1 in the scheduler, default off; ``TTScheduler._maybe_prebind``): hand the step's pre-binds to the model before its decode
-    forward, ``model.pone_prebind(request_id, user, hit_tokens, num_tokens)`` (user -1 = the user the model reserved for the request in ``plan_hit``). A model without
-    the method, or one that fails, changes nothing: the request binds at its first prefill step as without a pre-bind. -> the number handed over."""
+    """Pre-bind (pone, TT_PREFILL_PREBIND=1 in the scheduler, default off; ``TTScheduler._maybe_prebind``): first the step's pre-bind cancels,
+    ``model.pone_prebind_cancel(request_id, why)`` (abort while waiting, TTL, hit vanished, re-plan: the model releases P's deferred plan, the APC binding, its pages
+    and the user on this thread), then the step's pre-binds, ``model.pone_prebind(request_id, user, hit_tokens, num_tokens)`` (user -1 = the user the model reserved
+    for the request in ``plan_hit``); both before the forward. A model without the methods, or one that fails, changes nothing for the step: the request binds at
+    its first prefill step as without a pre-bind. -> the number of pre-binds handed over."""
+    cancels = get_tt_pone_prebind_cancel(scheduler_output)
+    fc = getattr(model, "pone_prebind_cancel", None) if cancels else None
+    if cancels and not callable(fc):
+        logger.warning("model has no pone_prebind_cancel: %d pre-bind cancel(s) dropped (%s)", len(cancels), cancels[:4])
+    for rid, why in cancels if callable(fc) else ():
+        try:
+            fc(rid, why)
+        except Exception:  # noqa: BLE001
+            logger.exception("model pone_prebind_cancel failed for %s (%s)", rid, why)
     prebind = get_tt_pone_prebind(scheduler_output)
     fn = getattr(model, "pone_prebind", None) if prebind else None
     if not callable(fn):

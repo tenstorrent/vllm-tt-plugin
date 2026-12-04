@@ -12,7 +12,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_tt_plugin import prefix_hooks
 from vllm_tt_plugin.model_runner import hand_prebinds
-from vllm_tt_plugin.scheduler import get_tt_pone_prebind
+from vllm_tt_plugin.scheduler import get_tt_pone_prebind, get_tt_pone_prebind_cancel
 
 from .test_prefill_step_unit import UNIT, _Hook, _req, _run_until_decoding, _sched, _step
 
@@ -69,12 +69,22 @@ def _scene_steps(hook):
     hook.published["R"] = 4096
     s.add_request(_req("A", 2 * UNIT, tok=59))
     s.add_request(_req("R", 5000, tok=53))
+    _scene_steps.last = s
     for _ in range(20):
         out = s.schedule()
         if get_tt_pone_prebind(out):
+            _commit(s, out)
             return out
         _commit(s, out)
     raise AssertionError("no pre-bind step")
+
+
+def _scene_cancel_step(hook):
+    """the scene's pre-bound R aborted: -> the SchedulerOutput that carries its cancel"""
+    s_out = _scene_steps(hook)
+    s = _scene_steps.last
+    s.finish_requests(["R"], RequestStatus.FINISHED_ABORTED)
+    return s.schedule()
 
 
 def _steps_until(s, rid, limit=20):
@@ -149,57 +159,88 @@ def test_no_prebind_while_a_partial_prefill_holds_p(monkeypatch, peek):
     assert s._prebind_stats.get("skip_partial", 0) >= 1 or s._prebind_stats.get("emitted", 0) == 0
 
 
-def test_abort_of_a_prebound_request_cancels_it(monkeypatch, peek):
+def _until_prebind(s):
+    from .test_prefill_step_unit import _commit
+
+    for _ in range(12):
+        out = s.schedule()
+        _commit(s, out)
+        if get_tt_pone_prebind(out):
+            return out
+    raise AssertionError("no pre-bind step")
+
+
+def _next(s):
+    """one schedule + commit -> (sched, prebind, cancels, plan_hit calls for R so far)"""
+    from .test_prefill_step_unit import _commit
+
+    out = s.schedule()
+    sched = dict(out.num_scheduled_tokens)
+    pb, pc = get_tt_pone_prebind(out), get_tt_pone_prebind_cancel(out)
+    _commit(s, out)
+    return sched, pb, pc
+
+
+def _prebound_scene(monkeypatch, peek):
     s = _scene(monkeypatch)
     peek.published["R"] = 4096
     s.add_request(_req("A", 2 * UNIT, tok=59))
     s.add_request(_req("R", 5000, tok=53))
-    for _ in range(12):
-        out = s.schedule()
-        from .test_prefill_step_unit import _commit
+    _until_prebind(s)
+    assert "R" in s._prebound and peek.plans["R"] == 1
+    return s
 
-        _commit(s, out)
-        if get_tt_pone_prebind(out):
-            break
-    assert "R" in s._prebound and "R" in peek.planned
+
+def test_abort_of_a_prebound_request_cancels_it_through_the_runner(monkeypatch, peek):
+    s = _prebound_scene(monkeypatch, peek)
     s.finish_requests(["R"], RequestStatus.FINISHED_ABORTED)
-    assert "R" in peek.cancels and "R" not in s._prebound and "R" not in peek.planned
+    assert "R" not in peek.cancels  # (never the scheduler-thread hook for a pre-bound request: its cancel drops planned reservations only)
+    assert "R" not in s._prebound
+    _, _, pc = _next(s)
+    assert pc == [("R", "abort")]  # (the runner calls model.pone_prebind_cancel before the step's forward)
+    assert s._prebind_stats.get("cancel_abort") == 1
 
 
-def test_a_prebind_not_admitted_within_the_ttl_is_cancelled(monkeypatch, peek):
-    s = _scene(monkeypatch)
-    peek.published["R"] = 4096
-    s.add_request(_req("A", 2 * UNIT, tok=59))
-    s.add_request(_req("R", 5000, tok=53))
-    for _ in range(12):
-        out = s.schedule()
-        from .test_prefill_step_unit import _commit
-
-        _commit(s, out)
-        if get_tt_pone_prebind(out):
-            break
-    assert "R" in s._prebound
+def test_a_prebind_not_admitted_within_the_ttl_is_cancelled_through_the_runner(monkeypatch, peek):
+    s = _prebound_scene(monkeypatch, peek)
     s._sched_calls += s._prebind_ttl + 1  # (R not admitted for longer than the TTL)
-    s._maybe_prebind(SimpleNamespace())
-    assert "R" in peek.cancels and s._prebind_stats.get("expired") == 1
-    # (the same call may pre-bind R again at once: it is still the waiting head with a free home row)
+    out = SimpleNamespace()
+    s._maybe_prebind(out)
+    assert "R" not in peek.cancels and s._prebind_stats.get("expired") == 1
+    assert not get_tt_pone_prebind(out) and peek.plans["R"] == 1  # (not pre-bound / planned again in the call that cancels it)
+    assert s._prebind_cancels == [("R", "ttl")]
+    s._finalize_scheduler_output(out, is_decode=False)
+    assert get_tt_pone_prebind_cancel(out) == [("R", "ttl")] and not s._prebind_cancels
 
 
-def test_vllm_hit_below_the_prebind_hit_replans(monkeypatch, peek):
-    s = _scene(monkeypatch)
-    peek.published["R"] = 4096
-    s.add_request(_req("A", 2 * UNIT, tok=59))
-    s.add_request(_req("R", 5000, tok=53))
-    for _ in range(12):
-        out = s.schedule()
-        from .test_prefill_step_unit import _commit
-
-        _commit(s, out)
-        if get_tt_pone_prebind(out):
+def test_hit_vanished_at_admission_cancels_through_the_runner_and_computes_from_zero(monkeypatch, peek):
+    s = _prebound_scene(monkeypatch, peek)
+    kvm = s.kv_cache_manager
+    orig = kvm.get_computed_blocks
+    monkeypatch.setattr(kvm, "get_computed_blocks", lambda req: (kvm.empty_kv_cache_blocks, 0, 0) if req.request_id == "R" else orig(req))
+    for _ in range(4):
+        sched, _, pc = _next(s)
+        if "R" in sched:
             break
-    s._prebound["R"] = (1 << 20, s._prebound["R"][1])  # (a pre-bind hit vLLM's own blocks cannot back)
-    log = _steps_until(s, "R")
-    assert log[-1][0]["R"] == 5000 - 4096 and peek.plans["R"] == 2 and s._prebind_stats.get("replanned") == 1
+    assert pc == [("R", "hit_vanished")] and sched["R"] == UNIT  # (the cancel rides on the step that admits R from 0: the runner drops the pre-bind first)
+    assert "R" not in peek.cancels and peek.plans["R"] == 1  # (no hook cancel, no plan_hit for the pre-bound request)
+
+
+def test_replan_holds_the_request_one_step_and_plans_at_the_next_schedule(monkeypatch, peek):
+    s = _prebound_scene(monkeypatch, peek)
+    monkeypatch.setattr(s, "_prebind_vllm_hit", lambda req: 2048 if req.request_id == "R" else None)  # (vLLM's hit fell below the pre-bind's 4096)
+    for _ in range(4):
+        sched, _, pc = _next(s)
+        if pc:
+            break
+    assert pc == [("R", "replan")] and "R" not in sched  # (held out of this prefill pass: no plan_hit while the model still holds the pre-bind)
+    assert peek.plans["R"] == 1 and "R" not in peek.cancels
+    monkeypatch.setattr(s, "_prebind_vllm_hit", lambda req: None)
+    for _ in range(4):
+        sched, _, _ = _next(s)
+        if "R" in sched:
+            break
+    assert sched["R"] == 5000 - 4096 and peek.plans["R"] == 2  # (planned again at a later schedule(): the hook's plan, then admitted on it)
 
 
 def test_runner_hands_prebinds_to_the_model():
@@ -214,3 +255,8 @@ def test_runner_hands_prebinds_to_the_model():
         raise RuntimeError("model refused")
 
     assert hand_prebinds(SimpleNamespace(pone_prebind=boom), out) == 0  # (a failing model hook does not stop the runner)
+    order = []
+    m2 = SimpleNamespace(pone_prebind=lambda *a: order.append(("bind",) + a), pone_prebind_cancel=lambda *a: order.append(("cancel",) + a))
+    both = SimpleNamespace(_tt_pone_prebind=[("S", -1, 2048, 3000)], _tt_pone_prebind_cancel=[("R", "abort")])
+    assert hand_prebinds(m2, both) == 1 and order == [("cancel", "R", "abort"), ("bind", "S", -1, 2048, 3000)]  # (cancels first)
+    assert hand_prebinds(SimpleNamespace(pone_prebind=lambda *a: None), both) == 1  # (no pone_prebind_cancel: warned, the step goes on)

@@ -38,11 +38,11 @@ def _lane_step():
     return _make_coordinator([FakeLane(running=1), FakeLane()]).schedule()
 
 
-def _prebind_step():
-    """the decode step that carries a pre-bind (TT_PREFILL_PREBIND=1, tests/test_prebind.py's scene)"""
+def _prebind_step(cancel=False):
+    """the decode step that carries a pre-bind (TT_PREFILL_PREBIND=1, tests/test_prebind.py's scene); cancel: the step after its abort (carries the cancel)"""
     import os
 
-    from tests.test_prebind import _PeekHook, _scene_steps
+    from tests.test_prebind import _PeekHook, _scene_cancel_step, _scene_steps
     from vllm_tt_plugin import prefix_hooks
 
     saved = {k: os.environ.get(k) for k in ("TT_PREFILL_PREBIND", "TT_PREFILL_STEP_PICK")}
@@ -50,7 +50,7 @@ def _prebind_step():
     prefix_hooks.set_prefix_hook(hook)
     try:
         os.environ.update(TT_PREFILL_PREBIND="1", TT_PREFILL_STEP_PICK="fifo")
-        return _scene_steps(hook)
+        return _scene_cancel_step(hook) if cancel else _scene_steps(hook)
     finally:
         prefix_hooks.set_prefix_hook(None)
         for k, v in saved.items():
@@ -60,11 +60,15 @@ def _prebind_step():
                 os.environ[k] = v
 
 
+def _prebind_cancel_step():
+    return _prebind_step(cancel=True)
+
+
 def _tt_fields(scheduler_output):
     return {name for name in vars(scheduler_output) if name.startswith("_tt_")}
 
 
-@pytest.mark.parametrize("step", [_block_step, _forced_reset_step, _lane_step, _prebind_step])
+@pytest.mark.parametrize("step", [_block_step, _forced_reset_step, _lane_step, _prebind_step, _prebind_cancel_step])
 def test_the_tt_fields_a_step_sets_survive_a_rebuild_from_dataclass_fields(step):
     scheduler_output = step()
     attached = _tt_fields(scheduler_output)
@@ -87,7 +91,7 @@ def test_the_tt_fields_a_step_sets_survive_a_rebuild_from_dataclass_fields(step)
 
 def test_the_inventory_covers_every_tt_field_a_step_sets():
     seen = set().union(
-        *(_tt_fields(step()) for step in (_block_step, _forced_reset_step, _lane_step, _prebind_step))
+        *(_tt_fields(step()) for step in (_block_step, _forced_reset_step, _lane_step, _prebind_step, _prebind_cancel_step))
     )
 
     assert seen == set(TT_SCHEDULER_OUTPUT_FIELDS)
