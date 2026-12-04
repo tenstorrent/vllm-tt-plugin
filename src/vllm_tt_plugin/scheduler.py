@@ -1397,24 +1397,38 @@ class TTScheduler(AsyncScheduler):
                 )
                 result = self._schedule_decode_only()
                 return self._finalize_scheduler_output(result, is_decode=True)
-            # A held step here is a decode or a verify.
-            release_step = (
-                self._schedule_release_step()
-                if held is not None and self.scheduler_config.async_scheduling
-                else None
-            )
-            with self._skip_kv_connector_meta_for_discarded_prefill(has_running_decode):
+            # A held step here is a decode or a verify. Building KV connector
+            # metadata drains the connector's recorded work and shows it the
+            # step's finished and preempted request IDs, so it is built only
+            # for an output that is returned, and after _carry_cleanup has
+            # added to that output what a dropped pass drained. With a release
+            # pass, neither base pass builds it; without one, a prefill pass
+            # that schedules nothing beside running decodes leaves it to the
+            # decode pass.
+            release_step = None
+            if held is not None and self.scheduler_config.async_scheduling:
+                with self._skip_kv_connector_meta(lambda _: True):
+                    release_step = self._schedule_release_step()
+            with self._skip_kv_connector_meta(
+                lambda out: release_step is not None
+                or (out.total_num_scheduled_tokens == 0 and has_running_decode)
+            ):
                 prefill_result = self._schedule_prefill_only()
             if release_step is not None and self._prefill_runs_behind_verify(
                 held, prefill_result
             ):
                 _carry_cleanup(release_step, prefill_result)
+                self._attach_kv_connector_meta(prefill_result)
                 self._decode_interleave.record_step(
                     is_decode=False, prefill_pending=True
                 )
                 return self._finalize_scheduler_output(prefill_result, is_decode=False)
             if release_step is not None:
                 if prefill_result.total_num_scheduled_tokens > 0:
+                    # The prefill pass recorded its loads before the release
+                    # pass, so the prefill's metadata carries them.
+                    self._attach_kv_connector_meta(prefill_result)
+                    self._attach_kv_connector_meta(release_step)
                     self._decode_interleave.record_step(
                         is_decode=False, prefill_pending=True
                     )
@@ -1426,6 +1440,8 @@ class TTScheduler(AsyncScheduler):
                     )
                     return release_step
                 _carry_cleanup(release_step, prefill_result)
+                if not has_running_decode:
+                    self._attach_kv_connector_meta(prefill_result)
             # If prefill cannot make progress (e.g. KV pressure), do not stall
             # decode. Fall back to decode-only so running requests can advance
             # and free capacity for a later prefill admission.
@@ -1455,26 +1471,38 @@ class TTScheduler(AsyncScheduler):
         return self._finalize_scheduler_output(result, is_decode=True)
 
     @contextmanager
-    def _skip_kv_connector_meta_for_discarded_prefill(self, has_running_decode: bool):
-        """``schedule`` discards a prefill pass when it schedules no tokens and
-        decodes are running, then runs a decode pass instead. KV connector
-        metadata built for the discarded pass would be lost with it. Skip
-        ``_build_kv_connector_meta`` for that pass; the decode pass builds it.
+    def _skip_kv_connector_meta(self, skip: Callable[[SchedulerOutput], bool]):
+        """Leave ``kv_connector_metadata`` unbuilt for a base pass whose output
+        ``skip`` says may be dropped; the pass whose output is returned builds
+        it instead and carries the work the connector recorded.
         """
         original = self._build_kv_connector_meta
 
-        def build_unless_discarded(connector, scheduler_output):
-            no_prefill_tokens = scheduler_output.total_num_scheduled_tokens == 0
-
-            if no_prefill_tokens and has_running_decode:
+        def build_unless_skipped(connector, scheduler_output):
+            if skip(scheduler_output):
                 return None
             return original(connector, scheduler_output)
 
-        self._build_kv_connector_meta = build_unless_discarded
+        self._build_kv_connector_meta = build_unless_skipped
         try:
             yield
         finally:
             self._build_kv_connector_meta = original
+
+    def _attach_kv_connector_meta(self, scheduler_output: SchedulerOutput) -> None:
+        """Build ``kv_connector_metadata`` for an output a base pass left unbuilt.
+
+        Parameters
+        ----------
+        scheduler_output
+            An output that ``schedule`` returns now or on its next call. Its
+            ``kv_connector_metadata`` is set; nothing changes without a
+            connector.
+        """
+        if self.connector is not None:
+            scheduler_output.kv_connector_metadata = self._build_kv_connector_meta(
+                self.connector, scheduler_output
+            )
 
     def _finalize_scheduler_output(
         self, scheduler_output: SchedulerOutput, *, is_decode: bool

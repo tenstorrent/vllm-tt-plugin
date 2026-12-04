@@ -12,7 +12,6 @@ from dataclasses import dataclass, fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-import regex as re
 import torch
 import ttnn
 from vllm.config import VllmConfig, set_current_vllm_config
@@ -74,6 +73,7 @@ from vllm_tt_plugin.input_batch import (
     prefill_next_token_ids,
 )
 from vllm_tt_plugin.kv_connector import KVConnectorModelRunnerMixin
+from vllm_tt_plugin.kv_layout import parse_layer_index
 from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
@@ -132,29 +132,6 @@ if TYPE_CHECKING:
 import numpy as np
 
 logger = init_tt_logger(__name__)
-
-# Matches the upstream attention-layer naming convention used by registered
-# vLLM models (e.g. "model.language_model.layers.5.self_attn") as well as
-# bare "layers.5" forms used in TT spec hooks. The first capture group is
-# the integer layer index.
-_LAYER_NAME_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
-
-
-def _parse_layer_index(layer_name: str) -> int:
-    """Extract the integer layer index from a layer name.
-
-    Used to map ``KVCacheGroupSpec.layer_names`` back to model-side layer
-    indices when distributing per-group KV cache shapes across the
-    layer-indexed allocator. The hook author is expected to follow the
-    ``...layers.<idx>...`` convention.
-    """
-    match = _LAYER_NAME_RE.search(layer_name)
-    if match is None:
-        raise ValueError(
-            f"Could not parse a layer index from layer name '{layer_name}'. "
-            "TT spec hooks must use the '...layers.<idx>...' naming convention."
-        )
-    return int(match.group(1))
 
 
 @dataclass(frozen=True)
@@ -801,7 +778,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             mapping: list[int | None] = [None] * num_layers
             for g_idx, group in enumerate(kv_cache_groups):
                 for layer_name in group.layer_names:
-                    idx = _parse_layer_index(layer_name)
+                    idx = parse_layer_index(layer_name)
                     if not 0 <= idx < num_layers:
                         raise ValueError(
                             f"Layer index {idx} parsed from '{layer_name}' is "
@@ -981,7 +958,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             ] * num_layers
             for layer_name, layer_spec in spec.kv_cache_specs.items():
                 assert isinstance(layer_spec, AttentionSpec)
-                idx = _parse_layer_index(layer_name)
+                idx = parse_layer_index(layer_name)
                 if not 0 <= idx < num_layers:
                     raise ValueError(
                         f"Layer index {idx} parsed from '{layer_name}' is out "
@@ -1024,7 +1001,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                         f"KVCacheTensor.layers names layer '{layer_name}' "
                         "but it doesn't appear in any kv_cache_group"
                     )
-                idx = _parse_layer_index(layer_name)
+                idx = parse_layer_index(layer_name)
                 if not 0 <= idx < num_layers:
                     raise ValueError(
                         f"Layer index {idx} parsed from '{layer_name}' is "
