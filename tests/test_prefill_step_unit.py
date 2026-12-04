@@ -522,7 +522,9 @@ def test_row_match_log_counts(monkeypatch, caplog):
     s = _sched(prefill_step_tokens=UNIT)
     monkeypatch.setenv("DSV41_ROW_MATCH_K", "8")
     monkeypatch.delenv("DSV41_ROW_MATCH_LOG", raising=False)
-    s._row_match_count("calls")
+    from vllm_tt_plugin.scheduler import _row_match_count
+
+    _row_match_count(s, "calls")
     assert getattr(s, "_row_match_stats", None) is None
     monkeypatch.setenv("DSV41_ROW_MATCH_LOG", "1")
     s.add_request(_req("A", 3000))
@@ -531,5 +533,5 @@ def test_row_match_log_counts(monkeypatch, caplog):
     s._match_waiting_to_free_rows()
     assert s._row_match_stats["calls"] == 1 and s._row_match_stats["cap_zero"] == 1
     for _ in range(199):
-        s._row_match_count("calls")
+        _row_match_count(s, "calls")
     assert s._row_match_stats["calls"] == 200
