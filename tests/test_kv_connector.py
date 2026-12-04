@@ -1344,6 +1344,26 @@ class TestChunkedPushWorker:
         _chunk(prefill, 2, [2])
         assert _written(prefill) == [([3, 1, 2], [0, 2, 1], b"")]
 
+    def test_a_registration_still_in_nixl_meets_the_first_chunk(self, chunked_pair):
+        """The writer thread reads NIXL notifications after the chunks it was
+        woken for. A registration that reached the prefill server while the
+        first chunk was computed still gets that chunk written."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+            NixlConnectorMetadata,
+        )
+
+        prefill, decode = chunked_pair
+        registered = NixlConnectorMetadata()
+        registered.push_registrations = {
+            DECODE_REQUEST: _registration(prefill, decode, DECODE_REQUEST, [0, 2, 1, 3])
+        }
+        decode.connector_worker.start_load_kv(registered)
+        _wait_for(lambda: prefill.connector_worker.nixl_wrapper._notifs)
+
+        _chunk(prefill, 0, [3, 1])
+
+        assert _written(prefill) == [([3, 1], [0, 2], b"")]
+
     def test_blocks_wait_while_the_decode_server_is_being_connected(self, push_pair):
         prefill, decode = push_pair(_install_tt_nixl_chunked_push_patch)
         worker = prefill.connector_worker

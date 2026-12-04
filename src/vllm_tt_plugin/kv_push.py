@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
     NixlPushConnectorScheduler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
+    PUSH_REG_NOTIF_PREFIX,
     NixlPushConnectorWorker,
 )
 
@@ -297,6 +298,9 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
 
         Without the decode server's registration, or while the connection to
         it is being set up, the blocks stay unsent and go with a later write.
+        The registration may still wait in NIXL: the writer thread reads
+        notifications only after the chunks it was woken for, so this reads
+        them before it gives up on the registration.
         """
         push = self._pushes.setdefault(request_id, _Push())
         if chunk.first < len(push.blocks):
@@ -306,6 +310,9 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
         push.blocks[chunk.first :] = chunk.blocks
 
         registration = self._pop_matching_registration(request_id)
+        if registration is None:
+            self._read_notifs()
+            registration = self._pop_matching_registration(request_id)
         if registration is None:
             return
         # Upstream's final write looks the registration up again.
@@ -330,6 +337,21 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
             remote = decode_blocks[start - held : len(push.blocks) - held]
             push.handles.append(self._write_blocks(engine_id, local, remote))
         push.sent = len(push.blocks)
+
+    def _read_notifs(self) -> None:
+        """Route the NIXL notifications that arrived, as upstream's writer
+        loop does at the end of each pass: registrations to
+        ``_handle_push_reg_notif``, the rest to the engine thread.
+
+        Only the writer thread reads notifications in push mode, and this
+        runs on it.
+        """
+        for notifs in self.nixl_wrapper.get_new_notifs().values():
+            for notif in notifs:
+                if notif.startswith(PUSH_REG_NOTIF_PREFIX):
+                    self._handle_push_reg_notif(notif)
+                else:
+                    self._pending_completion_notifs.put(notif)
 
     def _write_rest(
         self,
