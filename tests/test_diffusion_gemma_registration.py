@@ -73,7 +73,7 @@ def _capture_registry_calls(monkeypatch, module, *, test_models_cli=False):
     events = []
     monkeypatch.setattr(
         module,
-        "_should_pre_register_tt_test_models_from_cli",
+        "cli_requests_test_models",
         lambda: test_models_cli,
     )
     monkeypatch.setattr(
@@ -84,7 +84,7 @@ def _capture_registry_calls(monkeypatch, module, *, test_models_cli=False):
         ),
     )
     monkeypatch.setattr(
-        module,
+        tt_platform,
         "_install_diffusion_gemma_architecture_patch",
         lambda: events.append("patch"),
     )
@@ -96,7 +96,7 @@ def test_pre_register_reinstalls_the_architecture_patch(
 ):
     # VLLM_PLUGINS=tt keeps the platform but drops the general-plugins entry
     # point, so this hook must reinstall the (idempotent) rewrite.
-    monkeypatch.setattr(tt_platform, "_pin_v1_model_runner", lambda: None)
+    monkeypatch.setattr(tt_platform, "_pin_v2_model_runner", lambda: None)
     monkeypatch.setattr(
         tt_platform, "_install_tt_harmony_truncation_patch", lambda: None
     )
@@ -112,11 +112,11 @@ def test_general_plugin_entry_point_installs_architecture_patch(
 ):
     # Engine-core/worker/registry subprocesses never run pre_register_and_
     # update; the rewrite must travel with registration.
-    from vllm_tt_plugin import model_registry
+    from vllm_tt_plugin import entrypoints, model_registry
 
     events = _capture_registry_calls(monkeypatch, model_registry)
 
-    model_registry.register_tt_models_from_plugin()
+    entrypoints._activate_models()
 
     assert events == [("register", False), "patch"]
 
@@ -128,12 +128,12 @@ def test_general_plugin_entry_point_is_inert_without_ttnn(
     # upstream DiffusionGemma serving on a non-TT box.
     import sys
 
-    from vllm_tt_plugin import model_registry
+    from vllm_tt_plugin import entrypoints, model_registry
 
     events = _capture_registry_calls(monkeypatch, model_registry)
     monkeypatch.setitem(sys.modules, "ttnn", None)
 
-    model_registry.register_tt_models_from_plugin()
+    entrypoints._activate_models()
 
     assert events == []
 

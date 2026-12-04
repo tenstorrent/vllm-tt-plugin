@@ -78,6 +78,7 @@ def _decode_input(row_req_ids, tokens, positions, padded_rows=0):
         block_tables=page_table,
         block_tables_per_group=[page_table],
         block_tables_per_layer=None,
+        mamba_state=None,
         unpadded_batch_size=len(row_req_ids),
         row_req_ids=list(row_req_ids),
         tt_sampling_params=_sampling_params(rows),
@@ -189,10 +190,12 @@ def test_prefill_never_asks_for_stage_outputs():
         prompt_lens=[4],
         input_positions=torch.zeros((1,), dtype=torch.int32),
         block_tables_per_layer=None,
+        mamba_state=None,
         multi_modal_kwargs={},
         stage_inputs=None,
         perform_device_sampling=False,
         prefill_empty_slots=[0],
+        prefill_next_token_ids=None,
     )
 
     TTModelRunner.submit_prefill(runner, model_input, [1])
@@ -252,7 +255,10 @@ def test_preempting_a_stage_request_fails_loudly():
         free_encoder_mm_hashes=[],
         preempted_req_ids={"a"},
     )
-    runner.input_batch = SimpleNamespace(remove_request=lambda req_id: None)
+    runner.input_batch = SimpleNamespace(
+        remove_request=lambda req_id: None,
+        release_custom_logitsproc_slots=lambda scheduler_output: None,
+    )
 
     with pytest.raises(RuntimeError, match="Request a was preempted"):
         TTModelRunner._update_states(runner, scheduler_output)
@@ -288,7 +294,6 @@ def test_the_resolved_capability_is_stored_on_the_config():
         (_config(), True, "lane mode"),
         (_config(output_tokens_per_step=4), False, "output_tokens_per_step=4"),
         (_config(speculative_config=object()), False, "speculative decoding"),
-        (_config(max_num_seqs=2), False, "max_num_seqs=2"),
     ],
 )
 def test_stage_outputs_need_one_token_front_packed_steps(config, is_lane_mode, message):
@@ -296,6 +301,16 @@ def test_stage_outputs_need_one_token_front_packed_steps(config, is_lane_mode, m
         resolve_tt_supports_stage_outputs(
             config, {"supports_stage_outputs": True}, _Model, is_lane_mode
         )
+
+
+def test_more_than_one_sequence_is_left_to_the_scheduler_kv_check():
+    config = _config(max_num_seqs=4)
+
+    resolve_tt_supports_stage_outputs(
+        config, {"supports_stage_outputs": True}, _Model, False
+    )
+
+    assert get_tt_supports_stage_outputs(config) is True
 
 
 def test_stage_outputs_refuse_async_decode():

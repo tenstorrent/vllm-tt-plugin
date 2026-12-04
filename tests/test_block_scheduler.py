@@ -2,10 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
 import time
-from contextlib import contextmanager
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -17,6 +14,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -27,13 +25,15 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    SlidingWindowSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
-from vllm.v1.sample.logits_processor import build_logitsprocs
 from vllm.v1.structured_output import StructuredOutputManager
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+from tests.support.platform import LOCAL_MODEL_CONFIG, ResumingStubModel, StubModel
+from tests.support.platform import stub_model_resolution as _stub_model_resolution
 from vllm_tt_plugin.config import (
     resolve_tt_supports_stage_outputs,
     store_tt_adaptive_block_output,
@@ -42,8 +42,11 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.input_batch import InputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner
+from vllm_tt_plugin.request_state import CachedRequestState
+from vllm_tt_plugin.sample.logits_processor import build_logitsprocs
 from vllm_tt_plugin.scheduler import (
     TTScheduler,
+    _require_kv_for_every_sequence,
     get_tt_block_step_decisions,
     get_tt_forced_reset_discard_counts,
 )
@@ -51,38 +54,6 @@ from vllm_tt_plugin.scheduler import (
 BLOCK_SIZE = 128
 CANVAS = 16
 MAX_MODEL_LEN = 256
-LOCAL_MODEL_CONFIG = Path(__file__).parent / "model_configs" / "qwen2"
-
-
-class _StubModel:
-    """No model_capabilities: the platform hook resolves
-    output_tokens_per_step=1; tests inject the block width afterwards."""
-
-
-@contextmanager
-def _stub_model_resolution():
-    """Resolve the stub instead of tt-metal's TTQwen2ForCausalLM while the
-    platform hook runs inside VllmConfig.__post_init__ (mirrors
-    test_block_request_validation._patch_model_resolution)."""
-    with (
-        # Fresh-process semantics: don't leave this file's configs as the
-        # platform's process-level admission handle across tests.
-        patch("vllm_tt_plugin.platform.TTPlatform._tt_vllm_config", None),
-        patch("vllm_tt_plugin.platform.register_tt_models"),
-        patch(
-            "vllm_tt_plugin.platform._resolve_standard_dp_visible_device_groups",
-            return_value=None,
-        ),
-        patch(
-            "vllm.model_executor.models.registry.ModelRegistry.get_supported_archs",
-            return_value=["TTQwen2ForCausalLM"],
-        ),
-        patch(
-            "vllm.model_executor.model_loader.utils.get_model_architecture",
-            return_value=(_StubModel, None),
-        ),
-    ):
-        yield
 
 
 def _scheduler(
@@ -95,6 +66,8 @@ def _scheduler(
     max_num_seqs: int = 1,
     kv_extent: int = 0,
     stage_outputs: bool = False,
+    num_blocks: int | None = None,
+    kv_transfer_config: KVTransferConfig | None = None,
 ) -> TTScheduler:
     model_config = ModelConfig(
         model=str(LOCAL_MODEL_CONFIG),
@@ -117,15 +90,19 @@ def _scheduler(
         cache_dtype="auto",
         enable_prefix_caching=False,
     )
-    with _stub_model_resolution():
+    stub = StubModel if kv_transfer_config is None else ResumingStubModel
+    with _stub_model_resolution(stub):
         config = VllmConfig(
             scheduler_config=scheduler_config,
             model_config=model_config,
             cache_config=cache_config,
             parallel_config=ParallelConfig(),
             device_config=DeviceConfig(device="cpu"),
+            kv_transfer_config=kv_transfer_config,
         )
     config.scheduler_config.async_scheduling = async_scheduling
+    # EngineCore resolves the KV cache layout before it builds the scheduler.
+    config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC.name
     if diffusion_checkpoint:
         # Reproduce the platform hook's post-update state, including
         # invalidation of ModelConfig.is_diffusion's cached True value.
@@ -144,7 +121,8 @@ def _scheduler(
         store_tt_adaptive_block_output(config, True)
     if kv_extent:
         store_tt_block_kv_extent_tokens(config, kv_extent)
-    num_blocks = max_model_len // BLOCK_SIZE + 2
+    if num_blocks is None:
+        num_blocks = max_model_len // BLOCK_SIZE + 2
     cache_config.num_gpu_blocks = num_blocks
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -238,6 +216,7 @@ def test_prefill_fallback_releases_finished_runner_state(async_scheduling):
     runner = TTModelRunner.__new__(TTModelRunner)
     runner.tt_per_lane_max_num_seqs = 2
     runner._req_state_slot = {}
+    runner._proposed_draft_token_ids = {}
     runner._pending_state_slot_settle = None
     runner.requests = {}
     runner.encoder_cache = {}
@@ -248,10 +227,8 @@ def test_prefill_fallback_releases_finished_runner_state(async_scheduling):
     runner.input_batch = InputBatch(
         max_num_reqs=2,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=64,
         block_sizes=[BLOCK_SIZE],
-        kernel_block_sizes=[BLOCK_SIZE],
     )
 
     prefill = scheduler.schedule()
@@ -417,8 +394,9 @@ def test_add_request_strips_host_sampling_controls_from_bypassed_request():
     # A resumable session would park the stopped request forever and leak the
     # model-owned state slot.
     assert request.resumable is False
-    # With the structured-output request gone, nothing could ever promote the
-    # request out of skipped_waiting; it must be schedulable immediately.
+    # With the structured-output request gone, no grammar ever arrives and the
+    # base prefill loop would skip the request forever; it must be schedulable
+    # immediately.
     assert request.status == RequestStatus.WAITING
     scheduled = scheduler.schedule()
     assert scheduled.num_scheduled_tokens == {"bypass-0": 32}
@@ -448,18 +426,13 @@ def test_repaired_bypassed_request_keeps_block_step_on_device_sampling(repaired)
     batch = InputBatch(
         max_num_reqs=1,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=64,
         block_sizes=[BLOCK_SIZE],
-        kernel_block_sizes=[BLOCK_SIZE],
         logitsprocs=build_logitsprocs(
             SimpleNamespace(
                 speculative_config=None,
                 scheduler_config=SimpleNamespace(max_num_seqs=1),
             ),
-            torch.device("cpu"),
-            is_pin_memory=False,
-            is_pooling_model=False,
         ),
         disable_logprobs=True,
         output_tokens_per_step=CANVAS,
@@ -484,7 +457,6 @@ def test_repaired_bypassed_request_keeps_block_step_on_device_sampling(repaired)
         tt_data_parallel_size=1,
         input_batch=batch,
         seeded_sampling_policy="auto",
-        model_config=SimpleNamespace(logits_processors=[]),
         supports_device_grammar=False,
         scheduler_config=SimpleNamespace(async_scheduling=False),
         supports_topk_logprobs=False,
@@ -961,9 +933,10 @@ def _pause_guarded_engine(scheduler: TTScheduler) -> SimpleNamespace:
 
 @pytest.mark.parametrize("stage_outputs", [False, True])
 def test_keep_pause_with_clear_cache_is_refused_up_front(stage_outputs):
-    # The keep-mode reset runs from an idle callback whose result upstream
-    # discards, so the only honest failure is a synchronous one before any
-    # pause state changes.
+    # The keep-mode reset runs from an idle callback after the scheduler is
+    # paused, and upstream reports its refusal there only as a generic cache
+    # reset failure, so the guard fails synchronously before any pause state
+    # changes.
     scheduler, request, _ = _scheduled(stage_outputs=stage_outputs)
     engine = _pause_guarded_engine(scheduler)
 
@@ -1035,6 +1008,77 @@ def test_ar_prefix_cache_reset_delegates_to_upstream_preemption():
     assert request.num_output_placeholders == 0
 
 
+@pytest.mark.parametrize("max_num_seqs", [1, 3])
+def test_a_stage_output_model_needs_kv_for_every_sequence_at_full_length(
+    max_num_seqs,
+):
+    """Its requests cannot resume, so no step may run short of blocks and preempt."""
+    per_sequence = MAX_MODEL_LEN // BLOCK_SIZE
+    enough = max_num_seqs * per_sequence + 1  # plus vLLM's null block
+
+    _scheduler(1, stage_outputs=True, max_num_seqs=max_num_seqs, num_blocks=enough)
+    with pytest.raises(
+        ValueError, match=f"max_num_seqs={max_num_seqs} requests at max_model_len"
+    ):
+        _scheduler(
+            1, stage_outputs=True, max_num_seqs=max_num_seqs, num_blocks=enough - 1
+        )
+    # Other models may still run short and preempt.
+    _scheduler(1, max_num_seqs=max_num_seqs, num_blocks=enough - 1)
+
+
+@pytest.mark.parametrize("max_num_seqs", [1, 2])
+def test_a_stage_output_model_counts_sliding_groups_by_their_window(max_num_seqs):
+    """A sliding-window group frees blocks behind its window, so a hybrid pool
+    sized for full context in one group and the window in the rest suffices."""
+    block_size, window, in_flight, max_model_len = 32, 513, 1024, 1 << 20
+    common = dict(
+        block_size=block_size, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+    )
+    specs = [FullAttentionSpec(**common)] + [
+        SlidingWindowSpec(**common, sliding_window=window) for _ in range(4)
+    ]
+    groups = [
+        KVCacheGroupSpec([f"layer.{g}.{i}" for i in range(10)], spec)
+        for g, spec in enumerate(specs)
+    ]
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=max_model_len),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=None,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        max_in_flight_tokens=in_flight,
+    )
+    full = max_model_len // block_size
+    sliding = -(-(window - 1 + in_flight) // block_size) + 1
+    enough = max_num_seqs * (full + 4 * sliding) + 1  # plus vLLM's null block
+
+    def pool(num_blocks):
+        return KVCacheConfig(
+            num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
+        )
+
+    _require_kv_for_every_sequence(config, pool(enough))
+    with pytest.raises(ValueError, match=f"max_num_seqs={max_num_seqs} requests"):
+        _require_kv_for_every_sequence(config, pool(enough - 1))
+
+
+def test_a_stage_output_model_without_kv_groups_passes_the_pool_check():
+    """An attention-free model gets only the null block and never preempts."""
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=MAX_MODEL_LEN),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+    )
+    _require_kv_for_every_sequence(
+        config, KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+
+
 def test_ordinary_async_preemption_keeps_inflight_token_for_resume():
     scheduler, request, submitted = _scheduled(output_width=1, async_scheduling=True)
     scheduler.running.remove(request)
@@ -1048,7 +1092,14 @@ def test_ordinary_async_preemption_keeps_inflight_token_for_resume():
     assert request.num_output_placeholders == 0
 
     resumed = scheduler.schedule()
-    assert request.request_id in resumed.scheduled_cached_reqs.resumed_req_ids
+    assert _resumed_history(resumed, request) == [*request.prompt_token_ids, 7]
+
+
+def _resumed_history(output, request):
+    """The V2 scheduler output delivers a resume as a new request whose
+    ``prefill_token_ids`` holds the prompt and every delivered token."""
+    (record,) = [r for r in output.scheduled_new_reqs if r.req_id == request.request_id]
+    return list(record.prefill_token_ids)
 
 
 def test_preempted_request_waits_for_inflight_output_before_resume():
@@ -1067,7 +1118,7 @@ def test_preempted_request_waits_for_inflight_output_before_resume():
     assert request.num_output_placeholders == 0
 
     resumed = scheduler.schedule()
-    assert request.request_id in resumed.scheduled_cached_reqs.resumed_req_ids
+    assert _resumed_history(resumed, request) == [*request.prompt_token_ids, 7]
     assert request.num_output_placeholders == 1
 
     following = scheduler.update_from_output(resumed, _runner_output(resumed, [8]))
@@ -1080,9 +1131,13 @@ def test_forced_reset_discards_stale_frame_before_following_valid_frame():
     scheduler, request, submitted = _scheduled(output_width=1, async_scheduling=True)
 
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    # The empty step that goes ahead of the resumed prefill while ``submitted``
+    # is uncommitted (TTScheduler._schedule_release_step) carries the counts.
+    first = scheduler.schedule()
     resumed = scheduler.schedule()
 
-    assert get_tt_forced_reset_discard_counts(resumed) == {request.request_id: 1}
+    assert first.total_num_scheduled_tokens == 0
+    assert get_tt_forced_reset_discard_counts(first) == {request.request_id: 1}
     stale = scheduler.update_from_output(submitted, _runner_output(submitted, [7]))
     assert stale[0].outputs == []
     assert request.num_stale_output_tokens == 0
@@ -1104,9 +1159,13 @@ def test_forced_reset_counts_one_speculative_forward_as_one_output_frame():
 
     assert request.num_output_placeholders == 4
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    # The empty step that goes ahead of the resumed prefill while ``submitted``
+    # is uncommitted (TTScheduler._schedule_release_step) carries the counts.
+    first = scheduler.schedule()
     resumed = scheduler.schedule()
 
-    assert get_tt_forced_reset_discard_counts(resumed) == {request.request_id: 1}
+    assert first.total_num_scheduled_tokens == 0
+    assert get_tt_forced_reset_discard_counts(first) == {request.request_id: 1}
     assert request.drop_stale_output is True
 
     stale = scheduler.update_from_output(
@@ -1196,14 +1255,14 @@ def test_diffusion_checkpoint_books_exactly_one_canvas():
     assert request.num_output_placeholders == CANVAS
     assert request.num_computed_tokens == 32
 
-    cache_calls = []
-    scheduler.kv_cache_manager.cache_blocks = lambda *args: cache_calls.append(args)
+    # vLLM calls cache_blocks for a request with output placeholders. Block
+    # output runs with prefix caching off, so that call caches nothing.
+    assert scheduler.kv_cache_manager.enable_caching is False
     outputs = scheduler.update_from_output(
         prefill, _runner_output(prefill, list(range(CANVAS)))
     )
     assert outputs[0].outputs[0].new_token_ids == list(range(CANVAS))
     assert request.num_output_placeholders == 0
-    assert cache_calls == []
 
     decode = scheduler.schedule()
     assert decode.num_scheduled_tokens == {"req-0": CANVAS}
@@ -1213,7 +1272,6 @@ def test_diffusion_checkpoint_books_exactly_one_canvas():
 
     scheduler.update_from_output(decode, _runner_output(decode, list(range(CANVAS))))
     assert request.num_output_placeholders == 0
-    assert cache_calls == []
     assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
 
 

@@ -28,7 +28,7 @@ declare the required [model capabilities](../../../docs/MODEL_CAPABILITIES.md).
 | `test_mixed_sampling.py` | with narrow decode, a sampled request that joins a speculating greedy one is sampled from the fixed target's distribution, the join step drops the greedy request's drafts, and the greedy output stays the rule's sequence; without narrow decode, a sampled or penalized request is refused |
 | `test_sampled_speculation.py` | on a launch declaring `logits`: sampled requests speculate, accept and reject, and commit the target distribution under temperature, top-k, top-p and penalties; a greedy penalized request emits its exact reference; a seeded request repeats alone and in company; greedy and sampled rows keep their own semantics in one verify |
 | `test_sampled_controls.py` | on a launch declaring `logits`: `allowed_token_ids`, a two-token `bad_words` entry and `min_tokens` hold at every committed token and the pooled counts match the filtered target; logprobs report the target's raw distribution for every committed token; two regular grammars in one batch each hold over their own requests; a grammar the model drafter follows accepts drafts, which under asynchronous scheduling only the deferred grammar handoff allows; one request per control in one batch keeps its own |
-| `test_request_admission.py` | logprobs, structured output, `allowed_token_ids`, `bad_words` and `min_tokens` are admitted on a launch declaring `logits` and refused with HTTP 400 on one serving only `argmax_ids`; `logit_bias` is refused on both |
+| `test_request_admission.py` | logprobs, structured output, `allowed_token_ids`, `bad_words` and `min_tokens` are admitted on a launch declaring `logits` and refused with HTTP 400 on one serving only `argmax_ids`, except structured output on a launch with narrow decode (`solo`); `logit_bias` is refused on both |
 
 The suite checks token IDs, counter deltas, or direct scheduler and runner log
 evidence for each tested behavior. The capacity tests skip rather than pass
@@ -70,6 +70,7 @@ Common to every configuration:
 source /path/to/env.sh                  # TT_METAL_HOME, the venv, HF cache
 export MESH_DEVICE="(1, 1)"             # this model does no device work
 PLUGIN=/path/to/vllm-tt-plugin
+cd "$PLUGIN"                           # all test paths are relative to this checkout
 SPEC='{"method":"custom_class","model":"vllm_tt_plugin.model_owned_drafter","num_speculative_tokens":5}'
 COMMON="--model models/vllm_test_utils/spec_test
         --tokenizer meta-llama/Llama-3.1-8B-Instruct
@@ -77,6 +78,10 @@ COMMON="--model models/vllm_test_utils/spec_test
 ```
 
 Two things about invoking pytest here, both of which fail loudly rather than subtly.
+
+The server commands below run in the foreground. Run their matching test
+commands in another terminal with the same environment and checkout setup.
+Use real TTNN without `tests/host-stubs` on `PYTHONPATH`.
 
 Pass every option in `--name=value` form. These options are registered in `tests/tt/spec/conftest.py`, which pytest loads only after its first pass over the command line, so on that pass `--tt-metal-home /path/to/tt-metal` leaves the path standing as a positional argument: pytest collects that directory, walks it for `conftest.py` files, and dies importing the tt-metal checkout's root conftest before any test runs.
 
@@ -222,11 +227,11 @@ The asynchronous variant is the launch of recipe 6 with this selection and `--tt
 ```bash
 mkdir -p /tmp/spec-run/sampled
 TT_SPEC_TARGET=fixed TT_SPEC_ACCEPT_MODES=argmax_ids,logits TT_SPEC_ACCEPT_DEPTH=-1 \
-python $PLUGIN/examples/server_example_tt.py $COMMON --no-async-scheduling \
+"$VIRTUAL_ENV/bin/python" "$PLUGIN/examples/server_example_tt.py" $COMMON --no-async-scheduling \
     --max_num_seqs 8 --max_model_len 2048 --port 8100 \
     --speculative-config "$SPEC" >/tmp/spec-run/sampled/server.log 2>&1
 
-pytest tests/tt/spec/test_sampled_speculation.py tests/tt/spec/test_sampled_controls.py \
+"$VIRTUAL_ENV/bin/python" -m pytest tests/tt/spec/test_sampled_speculation.py tests/tt/spec/test_sampled_controls.py \
     --tt-server-url=http://localhost:8100 --tt-model-name=models/vllm_test_utils/spec_test \
     --tt-max-num-seqs=8 --tt-spec-k=5 --tt-spec-accept-depth=all \
     --tt-spec-target=fixed --tt-spec-accept-modes=argmax_ids,logits \

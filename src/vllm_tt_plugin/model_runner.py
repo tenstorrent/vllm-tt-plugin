@@ -6,35 +6,38 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-import regex as re
 import torch
 import ttnn
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.distributed.kv_transfer import has_kv_transfer_group
+from vllm.forward_context import set_forward_context
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.tasks import GenerationTask, PoolingTask, SupportedTask
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    MambaSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     DraftTokenIds,
+    KVConnectorOutput,
     LogprobsLists,
     LogprobsTensors,
     ModelRunnerOutput,
 )
-from vllm.v1.sample.logits_processor import LogitsProcessors, build_logitsprocs
-from vllm.v1.sample.metadata import SamplingMetadata
 
 from vllm_tt_plugin.async_decode import (
     AsyncTTModelRunnerOutput,
+    AsyncTTSpecDecodeOutput,
     CompletedDecodeStep,
     DeferredDecodeOutput,
     SubmittedStepContext,
@@ -49,6 +52,7 @@ from vllm_tt_plugin.config import (
     get_tt_seeded_sampling_policy,
     get_tt_spec_plan,
     get_tt_supports_device_grammar,
+    get_tt_supports_prefill_next_token_ids,
     get_tt_supports_stage_inputs,
     get_tt_supports_stage_outputs,
     is_tt_adaptive_block_output_model,
@@ -64,12 +68,17 @@ from vllm_tt_plugin.input_batch import (
     apply_cached_req_state_update,
     build_cached_request_state,
     clone_torch_generator,
+    drop_unbounded_top_k_top_p,
     log_prefill_chunks,
+    prefill_next_token_ids,
 )
+from vllm_tt_plugin.kv_connector import KVConnectorModelRunnerMixin
+from vllm_tt_plugin.kv_layout import parse_layer_index
 from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
+from vllm_tt_plugin.mamba_state import MambaCacheGroups, mamba_cache_groups
 from vllm_tt_plugin.model_input import (
     TTModelInput,
     TTSamplingParams,
@@ -79,19 +88,38 @@ from vllm_tt_plugin.model_input import (
     slice_tt_sampling_params,
 )
 from vllm_tt_plugin.platform import TTPlatform
+from vllm_tt_plugin.pooling import execute_pooling_step, supported_pooling_tasks
+from vllm_tt_plugin.sample.logits_processor import LogitsProcessors, build_logitsprocs
+from vllm_tt_plugin.sample.metadata import SamplingMetadata
 from vllm_tt_plugin.spec_accept import accept_sampled_drafts, spec_sampling_inputs
 from vllm_tt_plugin.spec_admission import method_requirements
+from vllm_tt_plugin.spec_chain import (
+    ChainPlan,
+    chained_rows,
+    check_chained_rows_certifiable,
+    fill_chained_input,
+    plan_chain,
+    prefill_over_pending,
+)
 from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_ARGMAX_IDS,
+    ACCEPT_MODE_FUSED_SAMPLE,
     ACCEPT_MODE_LOGITS,
     PLACEHOLDER_TOKEN_ID,
     SPEC_REQUIREMENT_DEVICE_PROPOSE,
     DraftOutput,
     accept_greedy_drafts,
 )
+from vllm_tt_plugin.spec_token_mask import (
+    compose_token_mask,
+    mask_may_allow_nothing,
+    spec_masks_on_device,
+    step_static_token_mask,
+)
 from vllm_tt_plugin.stage_outputs import TTStageFrame, set_tt_stage_outputs
 from vllm_tt_plugin.structured_output import (
     capture_structured_decode_request_ids,
+    grammar_mask_stride,
     has_structured_outputs,
     reorder_grammar_bitmask_for_tt_batch,
     scheduled_structured_output_request_ids,
@@ -104,29 +132,6 @@ if TYPE_CHECKING:
 import numpy as np
 
 logger = init_tt_logger(__name__)
-
-# Matches the upstream attention-layer naming convention used by registered
-# vLLM models (e.g. "model.language_model.layers.5.self_attn") as well as
-# bare "layers.5" forms used in TT spec hooks. The first capture group is
-# the integer layer index.
-_LAYER_NAME_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
-
-
-def _parse_layer_index(layer_name: str) -> int:
-    """Extract the integer layer index from a layer name.
-
-    Used to map ``KVCacheGroupSpec.layer_names`` back to model-side layer
-    indices when distributing per-group KV cache shapes across the
-    layer-indexed allocator. The hook author is expected to follow the
-    ``...layers.<idx>...`` convention.
-    """
-    match = _LAYER_NAME_RE.search(layer_name)
-    if match is None:
-        raise ValueError(
-            f"Could not parse a layer index from layer name '{layer_name}'. "
-            "TT spec hooks must use the '...layers.<idx>...' naming convention."
-        )
-    return int(match.group(1))
 
 
 @dataclass(frozen=True)
@@ -191,6 +196,10 @@ class SpecDecodeRows(NamedTuple):
     accepted_counts: torch.Tensor | None = None
     spec_mode: str | None = None
     spec_min_tokens: dict[int, tuple[int, tuple[int, ...]]] | None = None
+    # An ``argmax_ids`` verify whose draws a device token mask constrains
+    # (``supports_spec_device_mask``): it samples on the device, deferred to
+    # ``sample_tokens``.
+    token_mask: bool = False
 
 
 def _step_verifies(
@@ -289,7 +298,7 @@ def _notify_model_slot_moves(runner, moves: dict[int, int]) -> None:
 _SUPPORTED_MM_MODALITIES = frozenset({"image", "video", "audio"})
 
 
-class TTModelRunner:
+class TTModelRunner(KVConnectorModelRunnerMixin):
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -298,8 +307,11 @@ class TTModelRunner:
         enable_model_warmup: bool,
         num_devices: int,
     ):
+        """Set up runner state from the config; ``load_model`` loads the model."""
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        # runner="pooling": each request is one prefill whose output is pooled.
+        self.runs_pooling = getattr(self.model_config, "runner_type", None) == "pooling"
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
         self.load_config = vllm_config.load_config
@@ -359,6 +371,11 @@ class TTModelRunner:
         self.trace_mode = trace_mode
         self.enable_model_warmup = enable_model_warmup
         self.supports_stage_inputs = get_tt_supports_stage_inputs(vllm_config)
+        # MODEL_CAPABILITIES.md: a prefill also hands the model each
+        # intermediate row's next prompt token.
+        self.supports_prefill_next_token_ids = get_tt_supports_prefill_next_token_ids(
+            vllm_config
+        )
         self.supports_stage_outputs = get_tt_supports_stage_outputs(vllm_config)
         self.supports_device_grammar = is_tt_device_grammar_preload_eligible(
             vllm_config,
@@ -383,15 +400,10 @@ class TTModelRunner:
         self.sample_on_device_mode = getattr(TTPlatform, "sample_on_device_mode", None)
         assert self.sample_on_device_mode in (None, "all", "decode_only")
         self.seeded_sampling_policy = get_tt_seeded_sampling_policy(vllm_config)
-        if self.supports_device_grammar and (
-            self.sample_on_device_mode is None or self.scheduler_config.async_scheduling
-        ):
+        if self.supports_device_grammar and self.sample_on_device_mode is None:
             logger.info(
                 "TT device grammar runtime activation is disabled "
-                "(sample_on_device_mode=%s, async_scheduling=%s); retaining "
-                "host grammar sampling",
-                self.sample_on_device_mode,
-                self.scheduler_config.async_scheduling,
+                "(sample_on_device_mode=None); retaining host grammar sampling"
             )
             self.supports_device_grammar = False
         # Whether the model supports top-K logprobs on device.
@@ -451,6 +463,8 @@ class TTModelRunner:
         self.tt_data_parallel_size = get_tt_data_parallel_size(vllm_config)
         self.tt_max_batch_size = get_tt_max_batch_size(vllm_config)
         self.tt_per_lane_max_num_seqs = get_tt_per_lane_max_num_seqs(vllm_config)
+        # The KV cache config's MambaSpec groups, set by ``initialize_kv_cache``.
+        self._mamba_groups: MambaCacheGroups | None = None
 
         # req_id -> device slot holding its per-slot state (GDN recurrent/conv, seed
         # RNG, decode trace buffers). Needed because evict/re-add and condense move a
@@ -478,8 +492,9 @@ class TTModelRunner:
         # See _grammar_validated_drafts.
         self._grammar_draft_handoff: dict[str, list[int]] = {}
         self._grammar_handed_over_req_ids: set[str] = set()
-        # Built on first use rather than here, because constructing it compiles
-        # numba kernels and a launch that never speculates must not pay that.
+        # Built on first use rather than here: importing its module imports
+        # numba, which a launch that never speculates must not pay for. numba
+        # compiles the n-gram kernel at the first proposal.
         self._ngram_proposer: Any = None
         self._pending_state_slot_settle: dict[str, int] | None = None
         # Slot-level ``old -> new`` for the same pending gather, forwarded to the
@@ -496,9 +511,6 @@ class TTModelRunner:
         # sampling isn't supported for a given batch.
         self._host_logitsprocs: LogitsProcessors = build_logitsprocs(
             vllm_config=vllm_config,
-            device=torch.device("cpu"),
-            is_pin_memory=False,
-            is_pooling_model=False,
             custom_logitsprocs=(self.model_config.logits_processors or ()),
         )
 
@@ -583,9 +595,11 @@ class TTModelRunner:
 
     def load_model(self) -> None:
         loader = TTModelLoader(self.load_config)
-        self.model = loader.load_model(
-            vllm_config=self.vllm_config, model_config=self.model_config
-        )
+        # As upstream's loader: a model reads the config when it builds its pooler.
+        with set_current_vllm_config(self.vllm_config):
+            self.model = loader.load_model(
+                vllm_config=self.vllm_config, model_config=self.model_config
+            )
         if self.supports_device_grammar:
             activate = getattr(self.model, "enable_device_grammar", None)
             if callable(activate):
@@ -631,8 +645,7 @@ class TTModelRunner:
         return ["generate"]
 
     def get_supported_pooling_tasks(self) -> list[PoolingTask]:
-        # TT backend does not support pooling/embedding tasks yet.
-        return []
+        return supported_pooling_tasks(self.model)
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         tasks = list[SupportedTask]()
@@ -656,6 +669,17 @@ class TTModelRunner:
         """
         kv_cache_groups = kv_cache_config.kv_cache_groups
         self._validate_kv_cache_groups(kv_cache_groups)
+        self._mamba_groups = mamba_cache_groups(kv_cache_config, self.vllm_config)
+        if self._mamba_groups is not None and not callable(
+            getattr(self.model, "zero_kv_cache_blocks", None)
+        ):
+            # vLLM sends ``new_block_ids_to_zero`` for every config with Mamba
+            # layers (``KVCacheConfig.needs_kv_cache_zeroing``); see
+            # ``_zero_new_kv_cache_blocks``.
+            raise ValueError(
+                f"{type(self.model).__name__} declares MambaSpec KV cache groups "
+                "but does not implement zero_kv_cache_blocks"
+            )
 
         # Stash on the runner for downstream phases that need to walk the
         # group structure during input prep / forward.
@@ -678,7 +702,18 @@ class TTModelRunner:
 
         max_num_reqs = self.tt_max_batch_size
         max_model_len = self.model_config.max_model_len
-        max_num_batched_tokens = self.scheduler_config.max_num_batched_tokens
+        # Block-table row width per group, as upstream's
+        # ``MambaSpec.max_num_blocks_per_req``: a MambaSpec row also holds the
+        # K speculative blocks past the running one.
+        per_group_max_num_blocks = [
+            cdiv(max_model_len, g.kv_cache_spec.block_size)
+            + (
+                g.kv_cache_spec.num_speculative_blocks
+                if isinstance(g.kv_cache_spec, MambaSpec)
+                else 0
+            )
+            for g in kv_cache_groups
+        ]
         if self._is_lane_mode:
             # Lane-chunked persistent batch: rows are partitioned into
             # ``tt_data_parallel_size`` lanes of ``tt_per_lane_max_num_seqs``
@@ -690,10 +725,8 @@ class TTModelRunner:
                 num_lanes=self.tt_data_parallel_size,
                 per_lane=self.tt_per_lane_max_num_seqs,
                 max_model_len=max_model_len,
-                max_num_batched_tokens=max_num_batched_tokens,
                 vocab_size=self.vocab_size,
                 block_sizes=per_group_block_sizes,
-                kernel_block_sizes=per_group_block_sizes,
                 logitsprocs=self._host_logitsprocs,
                 disable_logprobs=self._is_block_output_model,
                 output_tokens_per_step=self._output_tokens_per_step,
@@ -702,10 +735,9 @@ class TTModelRunner:
             self.input_batch = InputBatch(
                 max_num_reqs=max_num_reqs,
                 max_model_len=max_model_len,
-                max_num_batched_tokens=max_num_batched_tokens,
                 vocab_size=self.vocab_size,
                 block_sizes=per_group_block_sizes,
-                kernel_block_sizes=per_group_block_sizes,
+                max_num_blocks=per_group_max_num_blocks,
                 logitsprocs=self._host_logitsprocs,
                 disable_logprobs=self._is_block_output_model,
                 output_tokens_per_step=self._output_tokens_per_step,
@@ -719,6 +751,18 @@ class TTModelRunner:
             cdiv(max_model_len, self.cache_config.block_size),
             kv_cache_config.num_blocks,
         )
+        if self._mamba_groups is not None:
+            # A MambaSpec model sets its block sizes in ``get_kv_cache_spec``
+            # (upstream's ``update_block_size_for_backend`` returns before
+            # ``_align_hybrid_block_size``: a TT model registers no vLLM
+            # attention layer for ``_find_non_ssm_backends`` to find), so
+            # ``cache_config.block_size`` need not be any group's block size:
+            # size the table from the groups. TT chunked SDPA requires a
+            # page-table row of a multiple of 32 bytes, so 8 int32 columns.
+            self.max_num_blocks_per_req = round_up(
+                min(max(per_group_max_num_blocks), kv_cache_config.num_blocks),
+                8,
+            )
 
         # Cache layer→group index mapping for hybrid models so submit_*
         # can expand ``block_tables_per_group`` into ``block_tables_per_layer``
@@ -730,13 +774,16 @@ class TTModelRunner:
         # worker loads the model.
         self._layer_to_group_idx: list[int] | None = None
         if len(kv_cache_groups) > 1:
-            num_layers = self.model_config.get_num_layers_by_block_type(
-                self.parallel_config, "attention"
-            )
+            num_layers = self._num_kv_layers(kv_cache_config)
             mapping: list[int | None] = [None] * num_layers
             for g_idx, group in enumerate(kv_cache_groups):
                 for layer_name in group.layer_names:
-                    idx = _parse_layer_index(layer_name)
+                    idx = parse_layer_index(layer_name)
+                    if not 0 <= idx < num_layers:
+                        raise ValueError(
+                            f"Layer index {idx} parsed from '{layer_name}' is "
+                            f"out of range for {num_layers} KV cache layers"
+                        )
                     mapping[idx] = g_idx
             missing = [i for i, g in enumerate(mapping) if g is None]
             if missing:
@@ -762,12 +809,28 @@ class TTModelRunner:
             # full layers 1x512). We unwrap it to per-layer specs in
             # ``_build_per_layer_specs``, so accept it here too.
             if not isinstance(
-                group.kv_cache_spec, (AttentionSpec, UniformTypeKVCacheSpecs)
+                group.kv_cache_spec,
+                (AttentionSpec, UniformTypeKVCacheSpecs, MambaSpec),
             ):
                 raise TypeError(
-                    f"Expected AttentionSpec/UniformTypeKVCacheSpecs for group "
-                    f"{group.layer_names}, got {type(group.kv_cache_spec).__name__}"
+                    "Expected AttentionSpec/UniformTypeKVCacheSpecs/MambaSpec "
+                    f"for group {group.layer_names}, got "
+                    f"{type(group.kv_cache_spec).__name__}"
                 )
+
+    def _num_kv_layers(self, kv_cache_config: KVCacheConfig) -> int:
+        """Length of the per-layer lists handed to the model.
+
+        Without MambaSpec groups this is the model's attention-layer count.
+        With them, the recurrent layers sit between the attention layers in
+        decoder-layer index order, so the lists cover every layer the groups
+        name.
+        """
+        if self._mamba_groups is None:
+            return self.model_config.get_num_layers_by_block_type(
+                self.parallel_config, "attention"
+            )
+        return sum(len(g.layer_names) for g in kv_cache_config.kv_cache_groups)
 
     def _kv_cache_shape(
         self, spec: AttentionSpec, num_blocks: int
@@ -787,15 +850,13 @@ class TTModelRunner:
         """Allocate KV cache tensors, falling back to legacy uniform API.
 
         Builds a ``per_layer_specs`` list of ``(shape, dtype)`` tuples — one
-        entry per attention layer in model layer-index order. Hybrid models
-        opt in to per-layer allocation by exposing
+        entry per layer in model layer-index order (see ``_num_kv_layers``).
+        Hybrid models opt in to per-layer allocation by exposing
         ``allocate_kv_cache_per_layer(per_layer_specs)``; legacy models keep
         the older ``allocate_kv_cache(shape, dtype, num_layers)`` signature
         and we adapt to it here, asserting the per-layer specs are uniform.
         """
-        num_layers = self.model_config.get_num_layers_by_block_type(
-            self.parallel_config, "attention"
-        )
+        num_layers = self._num_kv_layers(kv_cache_config)
         per_layer_specs = self._build_per_layer_specs(kv_cache_config, num_layers)
 
         if hasattr(self.model, "allocate_kv_cache_per_layer"):
@@ -859,9 +920,10 @@ class TTModelRunner:
 
     def _build_per_layer_specs(
         self, kv_cache_config: KVCacheConfig, num_layers: int
-    ) -> list[tuple[tuple[int, int, int, int], Any, int]]:
+    ) -> list[tuple[Any, Any, int]]:
         """Resolve ``KVCacheConfig`` → list of ``(shape, dtype, tensor_idx)``
-        per layer in model layer-index order.
+        per layer in model layer-index order. A ``MambaSpec`` layer's entry
+        is ``(MambaSpec.shapes, MambaSpec.dtypes, tensor_idx)``.
 
         ``tensor_idx`` identifies the unique DRAM buffer that each layer's
         KV cache lives in. Multiple layers from different
@@ -896,7 +958,7 @@ class TTModelRunner:
             ] * num_layers
             for layer_name, layer_spec in spec.kv_cache_specs.items():
                 assert isinstance(layer_spec, AttentionSpec)
-                idx = _parse_layer_index(layer_name)
+                idx = parse_layer_index(layer_name)
                 if not 0 <= idx < num_layers:
                     raise ValueError(
                         f"Layer index {idx} parsed from '{layer_name}' is out "
@@ -914,16 +976,18 @@ class TTModelRunner:
 
         # Multi-group: every group's KVCacheTensor starts at byte 0, so layers
         # whose regions start at the same byte share one buffer -- the i-th
-        # layer of each group, as ``shared_by`` listed before vLLM 0.29.
-        spec_by_layer_name: dict[str, AttentionSpec] = {}
+        # layer of each group, as ``shared_by`` listed before vLLM 0.29. A
+        # MambaSpec layer shares the buffer of the attention layers at its
+        # position; its entry carries the spec's state shapes and dtypes
+        # instead of a KV shape.
+        spec_by_layer_name: dict[str, AttentionSpec | MambaSpec] = {}
         for group in kv_cache_groups:
-            assert isinstance(group.kv_cache_spec, AttentionSpec)
+            assert isinstance(group.kv_cache_spec, (AttentionSpec, MambaSpec))
             for layer_name in group.layer_names:
                 spec_by_layer_name[layer_name] = group.kv_cache_spec
 
-        per_layer: list[tuple[tuple[int, int, int, int], Any, int] | None] = [
-            None
-        ] * num_layers
+        per_layer: list[tuple[Any, Any, int] | None] = [None] * num_layers
+        mamba_tensor_idx: dict[int, int] = {}
         tensor_idx_by_start: dict[int, int] = {}
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             for position, layer_name in enumerate(kv_cache_tensor.layers):
@@ -937,7 +1001,7 @@ class TTModelRunner:
                         f"KVCacheTensor.layers names layer '{layer_name}' "
                         "but it doesn't appear in any kv_cache_group"
                     )
-                idx = _parse_layer_index(layer_name)
+                idx = parse_layer_index(layer_name)
                 if not 0 <= idx < num_layers:
                     raise ValueError(
                         f"Layer index {idx} parsed from '{layer_name}' is "
@@ -949,6 +1013,10 @@ class TTModelRunner:
                         "by more than one KVCacheTensor; each layer must "
                         "map to exactly one DRAM buffer"
                     )
+                if isinstance(spec, MambaSpec):
+                    per_layer[idx] = (spec.shapes, spec.dtypes, tensor_idx)
+                    mamba_tensor_idx[idx] = tensor_idx
+                    continue
                 shape = self._kv_cache_shape(spec, kv_cache_config.num_blocks)
                 per_layer[idx] = (shape, spec.dtype, tensor_idx)
 
@@ -958,6 +1026,24 @@ class TTModelRunner:
                 f"No KVCacheTensor covers layer indices {missing}; "
                 "every attention layer must appear in some "
                 "kv_cache_tensors[i].layers"
+            )
+        # The model sizes each buffer from its attention entries, so a buffer
+        # holding only Mamba state would have no shape.
+        attention_tensor_idx = {
+            entry[2]
+            for i, entry in enumerate(per_layer)
+            if entry is not None and i not in mamba_tensor_idx
+        }
+        mamba_only = {
+            idx: t
+            for idx, t in mamba_tensor_idx.items()
+            if t not in attention_tensor_idx
+        }
+        if mamba_only:
+            raise ValueError(
+                "MambaSpec layers share no buffer with an attention layer "
+                f"(layer index: tensor_idx) {mamba_only}; attention layers "
+                f"use tensor_idx {sorted(attention_tensor_idx)}"
             )
         return per_layer  # type: ignore[return-value]
 
@@ -988,10 +1074,12 @@ class TTModelRunner:
         Based on _update_states for GPU/TPU backends.
         """
         persistent_batch_layout_changed = False
+        self.input_batch.release_custom_logitsproc_slots(scheduler_output)
 
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
+            self._proposed_draft_token_ids.pop(req_id, None)
 
         # Remove the finished requests from the persistent batch.
         # Upstream input processing gives resubmissions fresh internal IDs, but
@@ -1022,6 +1110,9 @@ class TTModelRunner:
                     f"this step: {sorted(scheduler_output.preempted_req_ids)}"
                 )
             self._release_model_request(req_id)
+            # A resume re-prefills, and its first decode verifies nothing, as
+            # ``Scheduler._preempt_request`` clears ``spec_token_ids``.
+            self._proposed_draft_token_ids.pop(req_id, None)
 
         # Only after the model released by slot: the release calls above read
         # the request's slot from the ownership map before it is dropped.
@@ -1049,28 +1140,39 @@ class TTModelRunner:
         # Add new requests to the cached states.
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
+            # A scheduled_new_reqs entry rebuilds the request from its record;
+            # ``build_cached_request_state`` keeps from the held state only what
+            # the record cannot carry. The id still holds a row when the request
+            # was in the previous step and comes back as new in this one: a
+            # resumable streaming-input request with its next input chunk, or,
+            # in vLLM's V2 scheduler output, a request that resumes in the same
+            # step that reports its preemption. Model-owned state is not
+            # released here: only the finish and preemption handling above
+            # releases it, so a streaming-input continuation keeps it.
+            req_index = self.input_batch.remove_request(req_id)
+            if req_index is not None:
+                removed_req_indices.append(req_index)
+                persistent_batch_layout_changed = True
             self.requests[req_id] = build_cached_request_state(
-                new_req_data, supports_stage_inputs=self.supports_stage_inputs
+                new_req_data,
+                supports_stage_inputs=self.supports_stage_inputs,
+                held=self.requests.get(req_id),
             )
             req_ids_to_add.append(req_id)
 
-        # Update the states of the running/resumed requests.
+        # Update the states of the running requests.
         req_data = scheduler_output.scheduled_cached_reqs
         for i, req_id in enumerate(req_data.req_ids):
             req_state = self.requests[req_id]
             num_computed_tokens = req_data.num_computed_tokens[i]
             new_block_ids = req_data.new_block_ids[i]
-            resumed_from_preemption = req_id in req_data.resumed_req_ids
 
             # Update the cached states.
-            apply_cached_req_state_update(
-                req_state, num_computed_tokens, new_block_ids, resumed_from_preemption
-            )
+            apply_cached_req_state_update(req_state, num_computed_tokens, new_block_ids)
 
             req_index = self.input_batch.req_id_to_index.get(req_id)
             if req_index is None:
-                # The request is not in the persistent batch.
-                # The request was either preempted and resumed later, or was not
+                # The request is not in the persistent batch: it was not
                 # scheduled in the previous step and needs to be added again.
                 req_ids_to_add.append(req_id)
                 continue
@@ -1318,8 +1420,42 @@ class TTModelRunner:
             for req_id, slot in self._req_state_slot.items()
             if req_id not in prefilling and req_id in self.requests
         }
+        # A request mid-prefill keeps the slot recorded for it: a stateful
+        # model (recurrent carries, per-slot chunk cursors) continues from the
+        # state its earlier chunks wrote, and the record follows that state
+        # through any decode gather in between (_decode_state_slot_remap moves
+        # every slot's owner). Reserve those first so a request joining the
+        # batch at a lower row cannot take a continuing request's slot.
+        kept = {
+            req_id: slot
+            for req_id, slot in self._req_state_slot.items()
+            if req_id in prefilling
+        }
+        kept_slots = list(kept.values())
+        # Checked over every live request's record rather than ``held``, a set
+        # that collapses two off-batch holders recorded at one slot into one
+        # entry and would hand the third request a slot as if nothing were
+        # wrong.
+        live_slots = [
+            slot
+            for req_id, slot in self._req_state_slot.items()
+            if req_id in prefilling or req_id in self.requests
+        ]
+        shared = sorted({s for s in live_slots if live_slots.count(s) > 1})
+        if shared:
+            # The map records one live request per slot; two requests on one
+            # slot means it has stopped describing the device, and handing
+            # either a different slot continues it from state it never wrote.
+            raise RuntimeError(
+                f"device state slots {shared} are recorded for more than one live "
+                f"request: prefilling={row_req_ids}, map={self._req_state_slot}"
+            )
+        held.update(kept_slots)
         slots: list[int] = []
         for row, req_id in enumerate(row_req_ids):
+            if req_id in kept:
+                slots.append(kept[req_id])
+                continue
             if row not in held:
                 slot = row
             else:
@@ -1566,7 +1702,7 @@ class TTModelRunner:
                 drafts[row, :valid] = torch.tensor(row_drafts, dtype=torch.int32)
         return drafts, num_valid, counts
 
-    def _publish_draft(self, req_id: str, tokens) -> None:
+    def _publish_draft(self, req_id: str, tokens, device_sampled: bool) -> None:
         """Record this step's proposal for ``req_id``, or erase the last one.
 
         Every proposer publishes through here, so ``_request_is_speculable``
@@ -1576,13 +1712,33 @@ class TTModelRunner:
         Erasing on an empty offer is not optional. This map is what the
         scheduler is told to verify next, so an entry nothing rewrote would be
         verified against a token the request has already moved past.
+
+        A sampled request is speculable only while its steps sample on the
+        device (a model declaring ``spec_ids_are_sampled``): ``device_sampled``
+        is the submission's decision for the step this proposal answers
+        (``TTModelInput.perform_device_sampling``, handed down by the proposer),
+        and the step that verifies it decides again over its own rows
+        (``_spec_decode_rows``).
+
+        A request with a control a device token mask carries
+        (``_needs_token_mask``) is speculable under the mask on a launch whose
+        verifies can carry one (``spec_masks_on_device``): the step that
+        verifies it is a token-masked ``argmax_ids`` verify, which samples on
+        the device, and that step decides again over its own rows
+        (``_decode_mask_sampled``). A request the mask cannot certify
+        (logprobs, a penalty, ``mask_may_allow_nothing``) publishes nothing.
         """
-        if tokens and self._request_is_speculable(req_id):
+        masked = spec_masks_on_device(self) and self._needs_token_mask(req_id)
+        if tokens and self._request_is_speculable(
+            req_id, device_sampled or masked, masked
+        ):
             self._proposed_draft_token_ids[req_id] = list(tokens)
         else:
             self._proposed_draft_token_ids.pop(req_id, None)
 
-    def _request_is_speculable(self, req_id: str) -> bool:
+    def _request_is_speculable(
+        self, req_id: str, device_sampled: bool = False, masked: bool = False
+    ) -> bool:
         """False when no accept walk this launch drives can certify the request.
 
         A model that serves ``logits`` lets a verify walk acceptance against
@@ -1590,13 +1746,19 @@ class TTModelRunner:
         top-p, penalties, seed, token filters and grammar, and return its
         logprobs, which covers every control admission lets through on a
         speculating launch, whichever proposer drafted. Without it only the
-        greedy walk exists.
+        greedy walk exists, which also certifies a sampled request on a model
+        declaring ``spec_ids_are_sampled`` when the step samples on the device
+        (``device_sampled``), and a request with token controls when the step's
+        verify carries a device token mask (``masked``; see
+        ``_request_is_argmax_certifiable``).
         """
         if ACCEPT_MODE_LOGITS in getattr(self, "_spec_accept_modes", ()):
             return True
-        return self._request_is_argmax_certifiable(req_id)
+        return self._request_is_argmax_certifiable(req_id, device_sampled, masked)
 
-    def _spec_mode_for_step(self, row_req_ids: list[str]) -> str:
+    def _spec_mode_for_step(
+        self, row_req_ids: list[str], device_sampled: bool = False, masked: bool = False
+    ) -> str:
         """The accept mode one verify asks for, from the rows it carries.
 
         ``argmax_ids`` while every row is certifiable by id equality
@@ -1604,18 +1766,49 @@ class TTModelRunner:
         ids rather than ``[B, 1+K, V]`` logits. One row that needs its target
         distribution makes the whole step ``logits``: the mode is per step, and
         that row would otherwise commit the argmax even with no draft of its
-        own.
+        own. ``device_sampled`` says whether the step samples on the device if
+        it is not a ``logits`` verify (``_decode_device_sampled``), and
+        ``masked`` whether its ``argmax_ids`` verify would carry a device token
+        mask (``_decode_mask_sampled``).
         """
         modes = getattr(self, "_spec_accept_modes", ()) or (ACCEPT_MODE_ARGMAX_IDS,)
+        # ``fused_sample`` certifies exactly the rows ``argmax_ids`` does (the
+        # device commits under the same greedy / spec_ids_are_sampled rules),
+        # so it stands in for ``argmax_ids`` wherever that would be chosen, and
+        # a model offering it has asked for it: the device's commit may span
+        # more tokens than the drafts the runner sent. Not on a step whose
+        # verify carries a device token mask: the mask reaches the model at
+        # ``sample_tokens``, after the forward, and a ``fused_sample`` verify
+        # accepts inside the forward. Such a step is one deferred, unchained
+        # ``argmax_ids`` verify, which ``spec_masks_on_device`` requires the
+        # plan to offer.
+        if masked and ACCEPT_MODE_ARGMAX_IDS not in modes:
+            raise RuntimeError(
+                "a step whose verify carries a device token mask is an "
+                f"argmax_ids verify, and this launch's plan offers {modes}"
+            )
+        id_mode = (
+            ACCEPT_MODE_FUSED_SAMPLE
+            if ACCEPT_MODE_FUSED_SAMPLE in modes and not masked
+            else ACCEPT_MODE_ARGMAX_IDS
+        )
         if ACCEPT_MODE_LOGITS not in modes:
-            return ACCEPT_MODE_ARGMAX_IDS
-        if ACCEPT_MODE_ARGMAX_IDS not in modes:
+            return id_mode
+        if (
+            ACCEPT_MODE_ARGMAX_IDS not in modes
+            and ACCEPT_MODE_FUSED_SAMPLE not in modes
+        ):
             return ACCEPT_MODE_LOGITS
-        if all(self._request_is_argmax_certifiable(req_id) for req_id in row_req_ids):
-            return ACCEPT_MODE_ARGMAX_IDS
+        if all(
+            self._request_is_argmax_certifiable(req_id, device_sampled, masked)
+            for req_id in row_req_ids
+        ):
+            return id_mode
         return ACCEPT_MODE_LOGITS
 
-    def _request_is_argmax_certifiable(self, req_id: str) -> bool:
+    def _request_is_argmax_certifiable(
+        self, req_id: str, device_sampled: bool = False, masked: bool = False
+    ) -> bool:
         """False when this request's sampling cannot be certified by id equality.
 
         ``accept_greedy_drafts`` compares token ids, so it can only certify a
@@ -1627,21 +1820,50 @@ class TTModelRunner:
         distribution that temperature 0 has already collapsed to a point, so a
         greedy request carrying them is still greedy.
 
+        A model declaring ``spec_ids_are_sampled`` answers an ``argmax_ids``
+        verify of a device-sampled step with the device sampler's draws: for a
+        drafted row one draw per candidate column under the row's own
+        temperature, top-k, top-p and seed, for an undrafted row the plain
+        decode's own draw. Against the drafts the id walk is then exact
+        rejection sampling, so on such a step (``device_sampled``) a sampled
+        request is certifiable; on a host-sampled step it is not, because the
+        ids would be the argmax. A penalised request stays uncertifiable
+        either way: the draws carry no penalty history.
+
         A greedy request is still not certifiable when a control moves its
         argmax or asks for more than ids: a grammar, an allowlist, a bad word
         or a pending ``min_tokens`` rules out the token the unfiltered argmax
         might be, and logprobs need the logits themselves. Admission refuses
-        all of these on a launch without ``logits``, so in practice they only
-        make ``_spec_mode_for_step`` pick ``logits`` on a launch that serves
-        both modes.
+        all of these on a launch without ``logits``, except the four a device
+        token mask carries on a launch whose verifies can carry one
+        (``masked`` below), and a grammar on a launch with narrow decode; a
+        step that cannot carry the mask runs as the ordinary decode
+        (``_step_verifies``). On a launch that also serves ``logits`` they
+        make ``_spec_mode_for_step`` pick ``logits``.
+
+        ``masked`` is True for a step whose ``argmax_ids`` verify carries a
+        device token mask (``_decode_mask_sampled``: a model declaring
+        ``supports_spec_device_mask``, a device-sampled step). The model then
+        draws every column of a row the mask constrains from the masked
+        distribution, a greedy row the masked argmax, so a grammar, an
+        allowlist, a bad word and a pending ``min_tokens`` are certifiable,
+        unless the row's mask can allow no token at some column
+        (``mask_may_allow_nothing``). Logprobs and penalties are not.
         """
         batch = self.input_batch
+        draws_ids = bool(device_sampled) and bool(
+            self.model.model_capabilities.get("spec_ids_are_sampled", False)
+        )
         # getattr rather than attribute access: the gate has to stay total for
         # any batch the runner is handed. A batch that tracks none of these
         # sets has no sampled request to withhold drafts from, so the answer is
         # the same as an empty set -- speculable.
+        # Under ``draws_ids`` only the temperature rule is lifted: the draws
+        # follow the row's temperature, top-k, top-p and seed, not a penalty
+        # history, so the three penalty sets keep withholding.
+        if not draws_ids and req_id in getattr(batch, "random_reqs", ()):
+            return False
         for attr in (
-            "random_reqs",
             "presence_penalties_reqs",
             "frequency_penalties_reqs",
             "repetition_penalties_reqs",
@@ -1652,15 +1874,25 @@ class TTModelRunner:
         params = getattr(req_state, "sampling_params", None)
         if params is None:
             return True
+        min_tokens_pending = params.min_tokens > len(
+            req_state.output_token_ids
+        ) and bool(params.all_stop_token_ids)
+        if params.logprobs is not None:
+            return False
+        if masked:
+            return not mask_may_allow_nothing(
+                structured=params.structured_outputs is not None,
+                allowed_ids=params.allowed_token_ids,
+                bad_words=params.bad_words_token_ids or (),
+                stop_ids=params.all_stop_token_ids or (),
+                min_tokens_pending=min_tokens_pending,
+                vocab_size=self.vocab_size,
+            )
         return not (
-            params.logprobs is not None
-            or params.structured_outputs is not None
+            params.structured_outputs is not None
             or bool(params.allowed_token_ids)
             or bool(params.bad_words_token_ids)
-            or (
-                params.min_tokens > len(req_state.output_token_ids)
-                and bool(params.all_stop_token_ids)
-            )
+            or min_tokens_pending
         )
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
@@ -1706,7 +1938,9 @@ class TTModelRunner:
         drafts = [proposed[req_id] for req_id in req_ids]
         return DraftTokenIds(req_ids, drafts)
 
-    def _propose_ngram_drafts(self, committed: dict[str, list[int]]) -> None:
+    def _propose_ngram_drafts(
+        self, committed: dict[str, list[int]], device_sampled: bool
+    ) -> None:
         """Propose the next step's drafts from the tokens just committed.
 
         The n-gram proposer searches the request's own text for a repeat of its
@@ -1725,7 +1959,7 @@ class TTModelRunner:
         if self._spec_method != "ngram" or not committed:
             return
         if self._ngram_proposer is None:
-            from vllm.v1.spec_decode.ngram_proposer import NgramProposer
+            from vllm_tt_plugin.ngram_proposer import NgramProposer
 
             self._ngram_proposer = NgramProposer(self.vllm_config)
 
@@ -1748,7 +1982,7 @@ class TTModelRunner:
             # A row the proposer found no repeat for drafts nothing this step,
             # and a request whose sampling the accept walk cannot certify is
             # not drafted for at all; _publish_draft handles both by erasing.
-            self._publish_draft(req_id, row_drafts)
+            self._publish_draft(req_id, row_drafts, device_sampled)
 
     def _propose_model_drafts(
         self,
@@ -1759,6 +1993,7 @@ class TTModelRunner:
         row_req_ids: list[str],
         *,
         skip_req_ids: set[str] | None = None,
+        chain_successor: AsyncTTSpecDecodeOutput | None = None,
     ) -> None:
         """Ask the model's own drafter for the next step's drafts.
 
@@ -1894,6 +2129,30 @@ class TTModelRunner:
         max_model_len = int(self.model_config.max_model_len)
         skipped = set(skip_req_ids or ())
         counts_by_row = counts.tolist()
+        chained: set[str] = set()
+        if chain_successor is not None:
+            # These drafts already ran as the chained verify's: they fill its
+            # rows and are not published for another step.
+            successor = chain_successor.model_input
+            chained = set(successor.row_req_ids or ())
+            if chained & skipped:
+                raise RuntimeError(
+                    f"chained verify rows {sorted(chained & skipped)} were "
+                    "skipped at their predecessor's commit"
+                )
+            chain_successor.fill_chained(
+                fill_chained_input(
+                    successor,
+                    model_input,
+                    committed,
+                    counts,
+                    draft_token_ids,
+                    offered_by_row,
+                    max_model_len,
+                )
+            )
+            for req_id in chained:
+                self._proposed_draft_token_ids.pop(req_id, None)
         # ``row`` is the request's row of the step's block, which a lane step
         # places at the request's slot rather than at its live position.
         for row, req_id in zip(live_rows, row_req_ids, strict=True):
@@ -1905,34 +2164,42 @@ class TTModelRunner:
                 continue
             # A row that committed nothing this step proposes nothing: there is
             # no continuation to draft from.
-            if counts_by_row[row] < 1:
+            if counts_by_row[row] < 1 or req_id in chained:
                 continue
             if declined:
-                # Erase, as ``_publish_draft`` does for an empty offer, for a
-                # request that still holds a row (the published-for rows of the
-                # full loop below).
-                if req_id in self.input_batch.req_id_to_index:
-                    self._proposed_draft_token_ids.pop(req_id, None)
+                # Erase, as ``_publish_draft`` does for an empty offer.
+                self._proposed_draft_token_ids.pop(req_id, None)
                 continue
             # Two row spaces meet here. ``counts`` and ``draft_token_ids`` are
             # indexed by the step's rows, which is the order the model answered
             # in; the persistent batch is indexed by where the request sits
             # now, and a completion between this step's submission and its
-            # commit makes ``condense`` slide a request into another row. A
-            # request with no row has no current length for max-model-length
-            # trimming, so this step records its retained accepted count but
-            # does not publish a proposal.
+            # commit makes ``condense`` slide a request into another row.
             batch_row = self.input_batch.req_id_to_index.get(req_id)
-            if batch_row is None:
+            if batch_row is not None:
+                num_tokens = int(self.input_batch.num_tokens[batch_row])
+            elif req_id in self._req_state_slot:
+                # A running request the step being built left out. Under
+                # asynchronous scheduling this commit runs at that step's
+                # build, and a prefill step leaves out every decode row. The
+                # proposal waits for the step that schedules the request
+                # again, as a synchronous launch's drafts wait on
+                # ``request.spec_token_ids``; without it that step verifies
+                # nothing for the row.
+                num_tokens = self.requests[req_id].num_tokens
+            else:
+                # Finished or preempted: no step continues this commit.
                 continue
             # Trimmed to what the request can still hold, the way the host
             # proposer trims itself. Drafts past ``max_model_len`` would be
             # verified and then dropped at the commit.
-            room = max_model_len - int(self.input_batch.num_tokens[batch_row])
+            room = max_model_len - num_tokens
             row_offered = num_drafts if offered_by_row is None else offered_by_row[row]
             usable = max(0, min(row_offered, room))
             self._publish_draft(
-                req_id, [int(token) for token in draft_token_ids[row, :usable]]
+                req_id,
+                [int(token) for token in draft_token_ids[row, :usable]],
+                model_input.perform_device_sampling,
             )
 
     @staticmethod
@@ -2031,7 +2298,7 @@ class TTModelRunner:
     def _spec_grammar_rows_per_request(
         self, scheduler_output: SchedulerOutput
     ) -> dict[str, int] | None:
-        """How many grammar bitmask rows each scheduled request owns this step.
+        """How many grammar bitmask rows vLLM fills for each request this step.
 
         One per scheduled draft position plus one for the bonus. Every
         scheduled request is counted, not only one build's rows, because the
@@ -2080,6 +2347,82 @@ class TTModelRunner:
         self._grammar_draft_handoff = {}
         self._grammar_handed_over_req_ids = set()
 
+    def _decode_device_sampled(
+        self,
+        scheduler_output: SchedulerOutput,
+        grammar_output: GrammarOutput | None,
+        req_indices: list[int],
+    ) -> bool:
+        """Whether a decode step samples on the device unless it becomes a
+        ``logits`` verify.
+
+        The standing ``check_perform_device_sampling`` decision over the step's
+        rows, with the structured-output rule the submission applies (a
+        grammar in the batch that this step does not schedule keeps the step
+        on the host). The ``logits``-mode override is not included, because the
+        mode is what this value helps decide (``_spec_decode_rows``).
+        """
+        bitmask = grammar_output.grammar_bitmask if grammar_output is not None else None
+        has_structured = has_structured_outputs(
+            self.requests, scheduler_output, bitmask
+        )
+        if has_structured and not scheduled_structured_output_request_ids(
+            self.requests, scheduler_output
+        ):
+            return False
+        return bool(
+            self.check_perform_device_sampling(
+                is_decode=True,
+                has_structured_outputs=has_structured,
+                sampling_rows=req_indices,
+            )
+        )
+
+    def _decode_mask_sampled(
+        self, scheduler_output: SchedulerOutput, req_indices: list[int]
+    ) -> bool:
+        """Whether a decode step's verify can carry a device token mask.
+
+        True on a launch whose model declares ``supports_spec_device_mask``
+        (``spec_masks_on_device``) when a live row has a control the mask
+        carries (a grammar, ``allowed_token_ids``, ``bad_words`` or a pending
+        ``min_tokens``) and the step samples on the device once those controls
+        leave the host (``check_perform_device_sampling`` with
+        ``token_masks``). ``_spec_decode_rows`` then asks for a masked
+        ``argmax_ids`` verify where every row is certifiable under the mask.
+        Read before the block, like ``_decode_device_sampled``.
+        """
+        if not spec_masks_on_device(self):
+            return False
+        if not any(
+            self._needs_token_mask(self.input_batch.req_ids[row]) for row in req_indices
+        ):
+            return False
+        return bool(
+            self.check_perform_device_sampling(
+                is_decode=True,
+                has_structured_outputs=False,
+                sampling_rows=req_indices,
+                token_masks=True,
+            )
+        )
+
+    def _needs_token_mask(self, req_id: str) -> bool:
+        """Whether a request has a control a device token mask carries."""
+        req_state = self.requests.get(req_id)
+        params = getattr(req_state, "sampling_params", None)
+        if params is None:
+            return False
+        return bool(
+            params.structured_outputs is not None
+            or params.allowed_token_ids
+            or params.bad_words_token_ids
+            or (
+                params.min_tokens > len(req_state.output_token_ids)
+                and params.all_stop_token_ids
+            )
+        )
+
     def _spec_decode_rows(
         self,
         scheduler_output: SchedulerOutput,
@@ -2087,12 +2430,19 @@ class TTModelRunner:
         input_tokens: torch.Tensor,
         input_positions: torch.Tensor,
         live_rows: Sequence[int] | None = None,
+        device_sampled: bool = False,
+        chain: ChainPlan | None = None,
+        mask_sampled: bool = False,
     ) -> SpecDecodeRows:
         """Turn a plain decode's rows into this step's speculative rows.
 
         The one candidate-block builder, for both layouts. ``input_tokens`` is
         the plain ``[B, 1]`` decode and ``input_positions`` its ``[B]``
-        positions; ``row_req_ids`` names the live requests and ``live_rows``
+        positions; ``device_sampled`` says whether the step samples on the
+        device unless it becomes a ``logits`` verify
+        (``_decode_device_sampled``), which decides what an ``argmax_ids``
+        walk can certify on a model declaring ``spec_ids_are_sampled``;
+        ``row_req_ids`` names the live requests and ``live_rows``
         the block row each sits at, ``None`` meaning the first
         ``len(row_req_ids)`` rows. The front-packed builder passes its live
         rows alone and pads afterwards; the lane builder passes its whole slot
@@ -2116,6 +2466,12 @@ class TTModelRunner:
         decides the cap or the call shape. On an ordinary decode inside a
         speculating launch the rows stay narrow and only an unresolved
         ``accepted_counts`` is kept.
+
+        ``mask_sampled`` (``_decode_mask_sampled``) says the step's verify may
+        carry a device token mask: when every live row is certifiable under
+        the mask, the step is an ``argmax_ids`` verify that samples on the
+        device (``SpecDecodeRows.token_mask``). An ordinary decode never
+        carries a mask, so a row with a token control keeps it on the host.
         """
         if not self._num_speculative_tokens:
             return SpecDecodeRows(input_tokens, input_positions)
@@ -2142,6 +2498,28 @@ class TTModelRunner:
         scheduled_drafts = self._drafts_to_verify(scheduler_output, row_req_ids)
         self._grammar_draft_handoff = {}
         self._grammar_handed_over_req_ids = set()
+        if chain is not None:
+            # The predecessor has not proposed yet: a held proposal would be
+            # an older step's.
+            if any(scheduled_drafts.values()) or bool(padding.any()):
+                raise RuntimeError(
+                    "a chained verify carries host drafts "
+                    f"{ {r: d for r, d in scheduled_drafts.items() if d} } or "
+                    f"padding rows among {row_req_ids}"
+                )
+            check_chained_rows_certifiable(self, row_req_ids, device_sampled)
+            spec_plan = getattr(self, "_spec_plan", None)
+            cap = (
+                spec_plan.draft_cap(num_live)
+                if spec_plan is not None
+                else self._num_speculative_tokens
+            )
+            tokens, positions, drafts, num_valid, counts = chained_rows(
+                input_positions, self._num_speculative_tokens, cap
+            )
+            return SpecDecodeRows(
+                tokens, positions, drafts, num_valid, counts, ACCEPT_MODE_ARGMAX_IDS
+            )
         if (
             self._spec_supports_narrow_decode
             and not any(scheduled_drafts.values())
@@ -2182,14 +2560,20 @@ class TTModelRunner:
         num_valid_drafts[rows] = live_num_valid
         accepted_counts = torch.ones(num_rows, dtype=torch.int32)
         accepted_counts[rows] = live_counts
+        # A masked verify samples on the device whatever kept the plain
+        # decision on the host: only the token controls can have.
+        sampled = device_sampled or mask_sampled
         if _step_verifies(
             self._spec_supports_narrow_decode,
-            all(self._request_is_speculable(req_id) for req_id in row_req_ids),
+            all(
+                self._request_is_speculable(req_id, sampled, mask_sampled)
+                for req_id in row_req_ids
+            ),
             live_num_valid,
             live_counts,
             num_live,
         ):
-            spec_mode = self._spec_mode_for_step(row_req_ids)
+            spec_mode = self._spec_mode_for_step(row_req_ids, sampled, mask_sampled)
             # Uniformly 1+K wide, so a model needs one verify shape rather
             # than two.
             input_tokens, input_positions = self._spec_candidate_block(
@@ -2214,6 +2598,7 @@ class TTModelRunner:
                     if spec_mode == ACCEPT_MODE_LOGITS
                     else None
                 ),
+                token_mask=mask_sampled and spec_mode == ACCEPT_MODE_ARGMAX_IDS,
             )
         # Either this step has nothing to verify, or a row that is not
         # speculable shares it (see ``_step_verifies``). It runs as the
@@ -2238,6 +2623,7 @@ class TTModelRunner:
         self,
         scheduler_output: SchedulerOutput,
         grammar_output: GrammarOutput | None,
+        chain: ChainPlan | None = None,
     ) -> TTModelInput:
         """Build a ``TTModelInput`` for one prefill or decode step.
 
@@ -2315,7 +2701,8 @@ class TTModelRunner:
         # models additionally consume ``block_tables_per_group`` via the
         # ``page_tables_per_group`` kwarg in submit_prefill / submit_decode; the
         # legacy generator_vllm wrappers strip it on the way through and raise
-        # loudly if the list has more than one entry.
+        # loudly if the list has more than one entry. With MambaSpec groups,
+        # ``build_model_input`` replaces it with the first attention group's.
         block_tables = block_tables_per_group[0]
 
         # NOTE: We assume that all sequences in the group are all prompts or
@@ -2340,29 +2727,25 @@ class TTModelRunner:
             )
 
         # A "prefill" step can contain:
-        # - brand new requests (scheduled_new_reqs), and/or
-        # - resumed-from-preemption requests (scheduled_cached_reqs with
-        #   resumed_req_ids set) that need to replay tokens to rebuild KV,
-        #   and/or
+        # - new requests (scheduled_new_reqs), which include requests resumed
+        #   after preemption that replay their tokens to rebuild KV, and/or
         # - chunked-prefill continuations: cached requests that have not
-        #   computed all their prompt tokens yet.
+        #   computed all their prompt tokens, or all of a resume's replay, yet.
         has_chunked_continuation = any(
-            _is_still_prefilling(req_id)
-            for req_id in cached_reqs.req_ids
-            if req_id not in cached_reqs.resumed_req_ids
+            _is_still_prefilling(req_id) for req_id in cached_reqs.req_ids
         )
         is_prompt = (
-            len(scheduler_output.scheduled_new_reqs) > 0
-            or bool(cached_reqs.resumed_req_ids)
-            or has_chunked_continuation
+            len(scheduler_output.scheduled_new_reqs) > 0 or has_chunked_continuation
         )
         sample_params = input_batch.sampling
         intermediate_prefill_mask: torch.Tensor | None = None
+        next_token_ids: torch.Tensor | None = None
         num_valid_drafts: torch.Tensor | None = None
         accepted_counts: torch.Tensor | None = None
         spec_drafts: torch.Tensor | None = None
         spec_mode: str | None = None
         spec_min_tokens: dict[int, tuple[int, tuple[int, ...]]] | None = None
+        token_mask = False
         if is_prompt:
             # num_computed_tokens for each request is the input position
             # (=computed previously and cached)
@@ -2397,8 +2780,16 @@ class TTModelRunner:
             input_tokens = input_batch.token_ids_cpu_tensor[
                 req_indices, :max_prefill_tokens
             ]
+            if self.supports_prefill_next_token_ids:
+                next_token_ids = prefill_next_token_ids(
+                    input_batch.token_ids_cpu_tensor,
+                    req_indices,
+                    prompt_lens,
+                    intermediate_prefill_mask,
+                )
             decode_layout_changed = False
             self._reset_spec_state_for_prefill(row_req_ids)
+            device_sampled = None  # a prefill step decides at its submission
         else:
             positions_np = input_batch.num_tokens[req_indices] - 1
             input_positions = torch.from_numpy(positions_np)
@@ -2410,11 +2801,29 @@ class TTModelRunner:
             # decode. The controller translates this lifecycle fact into either
             # explicit contract commands or the legacy ``reset_batch`` keyword.
             decode_layout_changed = self._decode_layout_changed_since_last_decode
-
+            # Whether this step samples on the device, decided once, before
+            # the block: on a model declaring ``spec_ids_are_sampled`` that is
+            # what lets the id walk certify a sampled request, and the
+            # submission below applies its own overrides on top of it.
+            device_sampled = self._decode_device_sampled(
+                scheduler_output, grammar_output, req_indices
+            )
             # The live rows alone; the padding below widens with the block.
             spec = self._spec_decode_rows(
-                scheduler_output, row_req_ids, input_tokens, input_positions
+                scheduler_output,
+                row_req_ids,
+                input_tokens,
+                input_positions,
+                device_sampled=device_sampled,
+                chain=chain,
+                mask_sampled=(
+                    chain is None
+                    and spec_masks_on_device(self)
+                    and self._decode_mask_sampled(scheduler_output, req_indices)
+                ),
             )
+            token_mask = spec.token_mask
+            device_sampled = device_sampled or token_mask
             input_tokens, input_positions = spec.input_tokens, spec.input_positions
             spec_drafts = spec.draft_token_ids
             num_valid_drafts = spec.num_valid_drafts
@@ -2547,9 +2956,8 @@ class TTModelRunner:
             # unpadded for prefill, padded for decode
             batch_length = input_tokens.shape[0]
             # `structured_output_request_ids` comes from GrammarOutput as a list
-            # of request IDs (bitmask rows are in this order). TT does not support
-            # speculative decoding in this path, so we assume a single bitmask row
-            # per request.
+            # of request IDs (bitmask blocks are in this order). This path reads
+            # one row per request, the first of its block.
             structured_output_request_ids = (
                 grammar_output.structured_output_request_ids
                 if grammar_output is not None
@@ -2561,15 +2969,22 @@ class TTModelRunner:
                 row_req_ids=row_req_ids,
                 batch_length=batch_length,
                 expected_structured_output_request_ids=structured_output_req_ids,
+                mask_stride=grammar_mask_stride(self._num_speculative_tokens),
             )
 
-        perform_device_sampling = self.check_perform_device_sampling(
-            is_decode=not is_prompt,
-            has_structured_outputs=has_structured,
-            sampling_rows=req_indices,
-        )
-        if has_structured and not has_scheduled_structured:
-            perform_device_sampling = False
+        if is_prompt:
+            perform_device_sampling = self.check_perform_device_sampling(
+                is_decode=False,
+                has_structured_outputs=has_structured,
+                sampling_rows=req_indices,
+            )
+            if has_structured and not has_scheduled_structured:
+                perform_device_sampling = False
+        else:
+            # The standing decode decision, made once before the block
+            # (``_decode_device_sampled``, the structured-output rule
+            # included); the overrides below are this submission's own.
+            perform_device_sampling = device_sampled
         if intermediate_prefill_mask is not None and intermediate_prefill_mask.any():
             # Device sampling advances device RNG state for every row it reads,
             # which an intermediate chunk must not do. Host sampling can hand
@@ -2582,10 +2997,10 @@ class TTModelRunner:
             perform_device_sampling = False
         defer_device_sampling = (
             perform_device_sampling and has_scheduled_structured and not is_prompt
-        )
+        ) or token_mask
 
         # Populate prompt_tokens and output_tokens if penalties are needed
-        # (decode only). Bad words need output_tokens too: vLLM's bad-words op
+        # (decode only). Bad words need output_tokens too: the bad-words op
         # bans a word's last token only when this history ends with the rest of
         # the word.
         prompt_tokens = None
@@ -2650,6 +3065,12 @@ class TTModelRunner:
             for local, g in enumerate(req_indices)
             if g in src_bad_words
         }
+        src_logprob_token_ids = input_batch.sampling.logprob_token_ids
+        logprob_token_ids = {
+            local: src_logprob_token_ids[g]
+            for local, g in enumerate(req_indices)
+            if g in src_logprob_token_ids
+        }
 
         # Builtin/custom logits processors hold per-row state over the whole
         # local batch, so the host sampler reuses them as-is.
@@ -2704,6 +3125,7 @@ class TTModelRunner:
             # Host-only sampling params - wrapped in lists for DP compatibility
             allowed_token_ids_mask_list=[allowed_token_ids_mask],
             bad_words_token_ids_list=[bad_words_token_ids],
+            logprob_token_ids_list=[logprob_token_ids],
             max_num_logprobs=[input_batch.max_num_logprobs],
             logitsprocs_list=[logitsprocs],
             generators_list=[generators],
@@ -2712,6 +3134,7 @@ class TTModelRunner:
             # state. Stateless models ignore it.
             prefill_empty_slots=prefill_empty_slots,
             intermediate_prefill_mask=intermediate_prefill_mask,
+            prefill_next_token_ids=next_token_ids,
             defer_device_sampling=defer_device_sampling,
             structured_output_req_ids=structured_output_req_ids,
             grammar_row_req_ids=tuple(row_req_ids)
@@ -2725,6 +3148,11 @@ class TTModelRunner:
             spec_mode=spec_mode if spec_drafts is not None else None,
             grammar_rows_per_request=grammar_rows_per_request,
             spec_min_tokens=spec_min_tokens,
+            spec_token_mask=(
+                step_static_token_mask(self, row_req_ids, spec_drafts, num_valid_drafts)
+                if token_mask
+                else None
+            ),
         )
 
     def _structured_drafts(
@@ -2749,7 +3177,7 @@ class TTModelRunner:
     ) -> dict[int, tuple[int, tuple[int, ...]]]:
         """Per row, how many more tokens must pass before a stop token may.
 
-        What vLLM's ``MinTokensLogitsProcessor`` reads, from the same fields:
+        What ``MinTokensLogitsProcessor`` reads, from the same fields:
         ``min_tokens``, the request's own output list, and
         ``all_stop_token_ids``, which holds the end-of-sequence id even under
         ``ignore_eos``. Captured at build time, when every earlier step has
@@ -2772,6 +3200,7 @@ class TTModelRunner:
         self,
         scheduler_output: SchedulerOutput,
         grammar_output: GrammarOutput | None,
+        chain: ChainPlan | None = None,
     ) -> TTModelInput | None:
         """
         Update internal state with the scheduler output and build
@@ -2780,13 +3209,24 @@ class TTModelRunner:
 
         For data parallel, this function is called by each DP rank to build
         TTModelInput from it's own scheduler output.
+
+        ``chain`` builds a chained verify over the unread verify it names
+        (``spec_chain``), whose commit is applied after the submission instead
+        of before the build.
         """
         # Update scheduler-owned state before accepting any older async result.
         # Reject late results for request IDs already reported finished. The
         # result that finished the request was accepted earlier. Ordinary
-        # preemption or resume keeps a completed token valid for replay. Only a
-        # forced prefix-cache reset marks an in-flight result for discard.
+        # preemption or resume keeps a completed token valid for replay. A
+        # forced prefix-cache reset marks an in-flight result for discard. A
+        # result submitted before its request was rebuilt from
+        # ``scheduled_new_reqs`` (``SubmittedStepContext.rebuilt_req_ids``)
+        # stays published but is not applied: the rebuilt record already holds
+        # the tokens vLLM accepted.
         self._update_states(scheduler_output)
+        self._zero_new_kv_cache_blocks(scheduler_output)
+        if self._mamba_groups is not None:
+            self._mamba_groups.forget(scheduler_output)
         if (
             self.async_decode.decode_input_update_contract_version() < 1
             and self._decode_layout_changed_since_last_decode
@@ -2794,13 +3234,84 @@ class TTModelRunner:
             # Preserve the legacy path's drain point: version-0 adapters still
             # own reload policy and receive reset_batch after batch mutation.
             self.async_decode.wait_for_all_pending_async_steps()
-        self.async_decode.apply_completed_decode_steps_before_build(scheduler_output)
+        if chain is None:
+            self.async_decode.apply_completed_decode_steps_before_build(
+                scheduler_output
+            )
         if not scheduler_output.total_num_scheduled_tokens:
             return None
 
         # Prepare model inputs only
-        model_input = self._prepare_model_inputs(scheduler_output, grammar_output)
+        model_input = self._prepare_model_inputs(
+            scheduler_output, grammar_output, chain=chain
+        )
+        if chain is not None:
+            # ``slot_remap`` stays: it names each row's predecessor row.
+            if model_input.spec_mode is None:
+                raise RuntimeError(
+                    "a chained verify was built as another step: spec_mode "
+                    f"{model_input.spec_mode!r}"
+                )
+            model_input = replace(
+                model_input, spec_predecessor=chain.predecessor.verify_output
+            )
+        if self._mamba_groups is not None:
+            # Group 0 can be a MambaSpec group, so ``page_table`` is the first
+            # attention group's table instead.
+            row_req_ids = model_input.row_req_ids or []
+            batch = self.input_batch
+            # A verify, and an ordinary decode after a multi-token commit,
+            # carry each row's previous count; every other step's is 1.
+            accepted_counts = model_input.accepted_counts
+            model_input = replace(
+                model_input,
+                block_tables=model_input.block_tables_per_group[
+                    self._mamba_groups.attention_group_index
+                ],
+                mamba_state=self._mamba_groups.step_state(
+                    model_input.block_tables_per_group,
+                    row_req_ids,
+                    [
+                        int(batch.num_computed_tokens_cpu[batch.req_id_to_index[r]])
+                        for r in row_req_ids
+                    ],
+                    [scheduler_output.num_scheduled_tokens[r] for r in row_req_ids],
+                    self.tt_max_batch_size,
+                    accepted_counts=(
+                        None
+                        if accepted_counts is None
+                        else accepted_counts[live_row_index(model_input)].tolist()
+                    ),
+                    intermediate_prefill_mask=(
+                        None
+                        if model_input.intermediate_prefill_mask is None
+                        else model_input.intermediate_prefill_mask.tolist()
+                    ),
+                    chained=None if chain is None else [True] * len(row_req_ids),
+                ),
+            )
         return model_input
+
+    def _zero_new_kv_cache_blocks(self, scheduler_output: SchedulerOutput) -> None:
+        """Hand the model the blocks vLLM asks to zero before this step.
+
+        With Mamba layers vLLM lists every block it newly allocated to an
+        attention group in ``new_block_ids_to_zero``: the block can still hold
+        recurrent-state bytes that read as NaN or Inf at positions attention
+        has not written yet and masks. The upstream GPU runner zeroes them
+        before the forward; the TT model owns the device buffers, so the runner
+        passes the whole list to ``zero_kv_cache_blocks``, which
+        ``initialize_kv_cache`` requires of a model with MambaSpec groups.
+        Without MambaSpec groups nothing changes.
+        """
+        if self._mamba_groups is None:
+            return
+        self._mamba_groups.refuse_block_copies(scheduler_output.kv_cache_block_copies)
+        block_ids = scheduler_output.new_block_ids_to_zero
+        if block_ids:
+            self.model.zero_kv_cache_blocks(
+                kv_cache=self.kv_caches, block_ids=list(block_ids)
+            )
 
     # All lane-specific input/output shaping lives in ``TTLaneInputBatch``
     # (``apply_step_plan`` / ``build_model_input`` / ``extract_output``) and the
@@ -2884,7 +3395,7 @@ class TTModelRunner:
         if plan.is_decode:
             # ``slot_grammar_bitmask`` reorders against the full decode capacity.
             lane_total = plan.capacity
-            if model_input.defer_device_sampling:
+            if model_input.defer_device_sampling and not steady_decode_candidate:
                 self.async_decode.wait_for_all_pending_async_steps()
             if self.async_decode_scheduling and not model_input.defer_device_sampling:
                 req_ids = [
@@ -2960,9 +3471,9 @@ class TTModelRunner:
                 tt_out, _ = tt_out
             is_decode = False
 
-        # Forward done; defer the lane sampling tail to ``sample_tokens``. The
-        # step runs synchronously, so the lane batch layout is stable between
-        # this enqueue and the deferred sample.
+        # Forward done; defer the lane sampling tail to ``sample_tokens``.
+        # model_input retains submitted row identities for sampling and any
+        # deferred token readback.
         self._pending_samples.append(
             partial(
                 self._finish_lane_sync,
@@ -2988,7 +3499,7 @@ class TTModelRunner:
         is_decode: bool,
         lane_total: int,
         decode_submission: TTDecodeSubmission | None = None,
-    ) -> ModelRunnerOutput:
+    ) -> ModelRunnerOutput | AsyncTTModelRunnerOutput:
         deferred = bool(getattr(model_input, "defer_device_sampling", False))
         try:
             return TTModelRunner._finish_lane_sync_impl(
@@ -3018,8 +3529,8 @@ class TTModelRunner:
         is_decode: bool,
         lane_total: int,
         decode_submission: TTDecodeSubmission | None = None,
-    ) -> ModelRunnerOutput:
-        """Sample and build the runner output for a deferred lane forward."""
+    ) -> ModelRunnerOutput | AsyncTTModelRunnerOutput:
+        """Sample a lane forward, optionally deferring token readback."""
         model_input = self._apply_grammar_to_input(
             model_input, grammar_output, lane_total=lane_total
         )
@@ -3028,6 +3539,15 @@ class TTModelRunner:
                 raise RuntimeError(
                     "deferred lane decode is missing its device submission"
                 )
+
+            if self.async_decode_scheduling:
+                return self.async_decode.complete_deferred_device_sampling(
+                    decode_submission,
+                    model_input,
+                    async_read=True,
+                    scheduled_rows=scheduled_rows,
+                )
+
             finalized = self.async_decode.complete_deferred_device_sampling(
                 decode_submission,
                 model_input,
@@ -3108,6 +3628,8 @@ class TTModelRunner:
         DP reaches this entrypoint once per rank, each over its own mesh.
         """
         TTModelRunner._raise_if_device_grammar_poisoned(self)
+        if getattr(self, "runs_pooling", False):
+            return execute_pooling_step(self.model, scheduler_output)
 
         # Single-process lane-DP: the lane scheduler attaches a per-step plan to
         # the scheduler output. When present, the step runs over the merged lane
@@ -3123,31 +3645,71 @@ class TTModelRunner:
         steady_decode_candidate = (
             self.async_decode.can_attempt_steady_decode_from_scheduler(scheduler_output)
         )
-        if self.async_decode.must_drain_pending_async_steps(
+        # A step that continues the one unread verify row for row is built
+        # over it rather than after it (``spec_chain``).
+        chain, reason = plan_chain(self, scheduler_output)
+        if chain is None and self.async_decode.must_drain_pending_async_steps(
             steady_decode_candidate, scheduler_output
         ):
-            self.async_decode.wait_for_all_pending_async_steps()
+            if prefill_over_pending(self, scheduler_output):
+                self.async_decode._prefills_over_pending += 1
+            else:
+                if reason != "off":
+                    self.async_decode._chain_drains[reason] += 1
+                self.async_decode.wait_for_all_pending_async_steps()
 
         # Grammar is applied at sample time, so the forward builds without it.
-        model_input = self.build_model_input(scheduler_output, None)
+        model_input = (
+            self.build_model_input(scheduler_output, None)
+            if chain is None
+            else self.build_model_input(scheduler_output, None, chain=chain)
+        )
         if model_input is None:
+            if has_kv_transfer_group():
+                # The KV connector can do loads and saves even
+                # when there is no model input to run this step.
+                return TTModelRunner.kv_connector_no_forward(
+                    scheduler_output, self.vllm_config
+                )
             return EMPTY_MODEL_RUNNER_OUTPUT
 
         is_decode = model_input.prompt_lens is None
-        if model_input.defer_device_sampling:
-            self.async_decode.wait_for_all_pending_async_steps()
-        if (
+        # A token-masked verify defers its sampling to ``sample_tokens`` but
+        # still reads back on the asynchronous path (``_finish_async_decode``).
+        async_decode = (
             self.async_decode_scheduling
             and is_decode
-            and not model_input.defer_device_sampling
+            and (
+                not model_input.defer_device_sampling
+                or model_input.spec_mode is not None
+            )
+        )
+        if chain is not None and (
+            not async_decode or model_input.defer_device_sampling
         ):
+            # Only the asynchronous decode path calls complete_chain, which
+            # commits the predecessor verify into the chained rows, and only
+            # for a verify that samples at submission.
+            raise RuntimeError(
+                "plan_chain chained a step that builds for a path without "
+                f"complete_chain: async_decode_scheduling="
+                f"{self.async_decode_scheduling}, is_decode={is_decode}, "
+                f"defer_device_sampling={model_input.defer_device_sampling}"
+            )
+        if model_input.defer_device_sampling and not steady_decode_candidate:
+            self.async_decode.wait_for_all_pending_async_steps()
+        if async_decode:
             steady_decode_fast_path = self.async_decode.can_use_steady_decode_fast_path(
                 model_input
             )
-            wrapper = self.async_decode.submit_async_decode(
-                model_input,
-                steady_decode_fast_path=steady_decode_fast_path,
-            )
+            with TTModelRunner._kv_connector_step(self, scheduler_output) as kv_out:
+                wrapper = self.async_decode.submit_async_decode(
+                    model_input,
+                    steady_decode_fast_path=steady_decode_fast_path,
+                )
+            wrapper.kv_connector_output = kv_out
+            if chain is not None:
+                self.async_decode.complete_chain(chain, wrapper, scheduler_output)
             self._pending_samples.append(
                 partial(
                     self._finish_async_decode,
@@ -3158,11 +3720,38 @@ class TTModelRunner:
             )
             return None
 
-        # Synchronous path (prefill, or decode without async scheduling): run
-        # the forward now and defer sampling to ``sample_tokens``.
-        fwd = self._forward_with_model_input(model_input)
-        self._pending_samples.append(partial(self._finish_front_packed_sync, fwd=fwd))
+        # Prefill and deferred device sampling submit their forward here;
+        # ``sample_tokens`` receives the grammar and chooses readback timing.
+        with TTModelRunner._kv_connector_step(self, scheduler_output) as kv_out:
+            fwd = self._forward_with_model_input(model_input)
+        self._pending_samples.append(
+            partial(self._finish_front_packed_sync, fwd=fwd, kv_out=kv_out)
+        )
         return None
+
+    @contextmanager
+    def _kv_connector_step(
+        self, scheduler_output: SchedulerOutput
+    ) -> Generator[KVConnectorOutput | None, None, None]:
+        """Run the KV connector around one prefill or decode forward.
+
+        * Entering the context block starts the connector's KV loads.
+        * Leaving it waits for the connector's KV saves and records which
+          transfers finished in a ``KVConnectorOutput``.
+
+        Yields that ``KVConnectorOutput`` or ``None`` when no connector is configured.
+
+        NOTE: An async decode is still running on device when the block exits,
+        so the KV it writes is not saved.
+        """
+        if not has_kv_transfer_group():
+            yield None
+            return
+        with (
+            set_forward_context(None, self.vllm_config),
+            TTModelRunner.maybe_get_kv_connector_output(scheduler_output) as kv_out,
+        ):
+            yield kv_out
 
     def _reorder_grammar_bitmask(
         self,
@@ -3210,7 +3799,9 @@ class TTModelRunner:
                     if model_input.spec_mode is not None
                     else None
                 ),
+                mask_stride=grammar_mask_stride(self._num_speculative_tokens),
             )
+        # A launch that does not speculate: one row per structured request.
         return reorder_grammar_bitmask_for_tt_batch(
             bitmask=bitmask,
             structured_output_request_ids=grammar_output.structured_output_request_ids,
@@ -3228,10 +3819,34 @@ class TTModelRunner:
         *,
         lane_total: int | None,
     ) -> TTModelInput:
-        """Return ``model_input`` with the sample-time grammar bitmask attached."""
-        bitmask = self._reorder_grammar_bitmask(
-            grammar_output, model_input, lane_total=lane_total
+        """Attach the bitmask; async deferred steps keep only masked structured IDs.
+
+        Under async scheduling vLLM may build the grammar after applying the
+        previous step's output. A request that finished there has no grammar
+        row: its row samples unrestricted and vLLM drops the token. Every other
+        step requires a row for each structured request.
+        """
+        allow_finished_rows = (
+            model_input.defer_device_sampling and self.scheduler_config.async_scheduling
         )
+        bitmask = self._reorder_grammar_bitmask(
+            grammar_output,
+            model_input,
+            lane_total=lane_total,
+            require_complete=not allow_finished_rows,
+        )
+        if allow_finished_rows:
+            grammar_req_ids = (
+                grammar_output.structured_output_request_ids
+                if grammar_output is not None
+                else ()
+            )
+            model_input = replace(
+                model_input,
+                structured_output_req_ids=(
+                    model_input.structured_output_req_ids.intersection(grammar_req_ids)
+                ),
+            )
         if bitmask is None:
             return model_input
         return replace(model_input, grammar_bitmask=[bitmask])
@@ -3251,13 +3866,38 @@ class TTModelRunner:
         row finished by the preceding queued result may be absent from the new
         grammar output; it stays unrestricted here and late-output suppression
         discards its sampled token.
+
+        A token-masked verify is sampled here instead
+        (``AsyncTTSpecDecodeOutput.sample_deferred``). Its forward has run, so
+        any failure from the reorder to the sample poisons the runner
+        (docs/SPEC_DECODE_CONTRACT.md, section 4j).
         """
-        bitmask = self._reorder_grammar_bitmask(
-            grammar_output,
-            model_input,
-            lane_total=lane_total,
-            require_complete=False,
+        deferred = (
+            model_input.spec_mode is not None and model_input.defer_device_sampling
         )
+        try:
+            bitmask = self._reorder_grammar_bitmask(
+                grammar_output,
+                model_input,
+                lane_total=lane_total,
+                require_complete=False,
+            )
+            if deferred:
+                wrapper.sample_deferred(
+                    compose_token_mask(
+                        model_input.spec_token_mask, bitmask, vocab_size=self.vocab_size
+                    ),
+                    (
+                        model_input.num_valid_drafts
+                        if bitmask is None
+                        else self._grammar_validated_drafts(model_input, grammar_output)
+                    ),
+                )
+                return wrapper
+        except Exception:
+            if deferred:
+                self._poison_device_grammar()
+            raise
         if bitmask is None:
             return wrapper
         if model_input.spec_mode is None:
@@ -3270,6 +3910,39 @@ class TTModelRunner:
             ),
         )
         return wrapper
+
+    def _sample_token_masked_verify(self, fwd: _SyncForward) -> _SyncForward:
+        """Sample a token-masked verify on the synchronous tail and read it.
+
+        The step's mask is its build-time controls (``spec_token_mask``) and
+        the grammar bitmask ``_apply_grammar_to_input`` attached; the drafts
+        are the scheduler's, which it validated against each grammar, so every
+        submitted count stands.
+        """
+        model_input = fwd.model_input
+        if fwd.decode_submission is None:
+            raise RuntimeError("a token-masked verify is missing its device submission")
+        submission = self.async_decode.complete_deferred_spec_sampling(
+            fwd.decode_submission,
+            model_input,
+            compose_token_mask(
+                model_input.spec_token_mask,
+                model_input.grammar_bitmask[0],
+                vocab_size=self.vocab_size,
+            ),
+            model_input.num_valid_drafts,
+            async_read=False,
+        )
+        finalized = self.async_decode.finalize_decode(submission)
+        if finalized is None:
+            raise RuntimeError("a token-masked verify produced no output")
+        return replace(
+            fwd,
+            tt_out=finalized.tt_out,
+            decode_submission=submission,
+            spec_hidden=submission.spec_hidden,
+            model_input=replace(model_input, defer_device_sampling=False),
+        )
 
     def _grammar_validated_drafts(
         self, model_input: TTModelInput, grammar_output: GrammarOutput
@@ -3350,6 +4023,53 @@ class TTModelRunner:
 
         if model_input.spec_mode == ACCEPT_MODE_LOGITS:
             return self._walk_sampled_acceptance(model_input, tt_out)
+        if model_input.spec_mode == ACCEPT_MODE_FUSED_SAMPLE:
+            # The device accepted already: its committed ids are the walk's
+            # result, counted to the first placeholder (fused_sample_ids checked
+            # them against the model's counts at the unwrap). The commit may run
+            # past the drafts the runner sent -- a model running several
+            # device steps per call -- up to the block's 1+K columns, which
+            # the scheduler's lookahead reservation (effective_k + 1) covers.
+            from vllm_tt_plugin.async_decode import (
+                fused_sample_counts,
+                refuse_empty_fused_rows,
+            )
+
+            ids = torch.as_tensor(tt_out).to(torch.int64)
+            if model_input.max_num_logprobs[0] is not None:
+                raise RuntimeError(
+                    "a fused_sample verify carries a row that asked for "
+                    "logprobs, which ids cannot answer; _spec_mode_for_step "
+                    "asks for logits for such a row"
+                )
+            # Both dimensions against the submitted block: the commit and the
+            # prefixes index the walk by the submitted row layout, so a
+            # missing row would shift every row after it.
+            rows, width = (int(size) for size in model_input.input_tokens.shape)
+            if (
+                ids.dim() != 2
+                or int(ids.shape[0]) != rows
+                or not 1 <= int(ids.shape[1]) <= width
+            ):
+                raise ValueError(
+                    f"a fused_sample verify returns [{rows}, 1..{width}]: one row "
+                    "per submitted row, each committing at least one and at most "
+                    f"the block's {width} columns; got {tuple(ids.shape)}"
+                )
+            counts = fused_sample_counts(ids)
+            # Checked here too: on the asynchronous path the walk reads what
+            # the model's read_decode_output returned, after the unwrap's check.
+            refuse_empty_fused_rows(counts)
+            # Laid out as the argmax walk lays it out: [B, 1+K] at the block's
+            # width, each row's committed prefix followed by placeholders.
+            committed = torch.full(
+                (int(ids.shape[0]), width), PLACEHOLDER_TOKEN_ID, dtype=torch.int64
+            )
+            cols = torch.arange(int(ids.shape[1])).unsqueeze(0)
+            committed[:, : int(ids.shape[1])] = torch.where(
+                cols < counts.unsqueeze(1), ids, committed[:, : int(ids.shape[1])]
+            )
+            return SpecWalk(committed.to(torch.int32), counts.to(torch.int32))
         if model_input.spec_mode != ACCEPT_MODE_ARGMAX_IDS:
             raise NotImplementedError(
                 f"the runner drives no accept walk for spec_mode "
@@ -3514,6 +4234,7 @@ class TTModelRunner:
         spec_hidden: Any,
         *,
         skip_req_ids: set[str] | None = None,
+        chain_successor: AsyncTTSpecDecodeOutput | None = None,
     ) -> dict[str, list[int]]:
         """Apply the accepted prefixes and publish the next proposal.
 
@@ -3521,6 +4242,8 @@ class TTModelRunner:
         synchronous path inside the sampling tail, and on the asynchronous path
         when the next step drains this one. ``skip_req_ids`` is how a forced
         prefix-cache reset drops a frame it has already accounted for.
+        ``chain_successor`` is the chained verify that already ran this
+        step's proposal (``spec_chain``): the proposal fills its rows.
         """
         row_req_ids = model_input.row_req_ids
         live = live_row_index(model_input)
@@ -3538,9 +4261,14 @@ class TTModelRunner:
                 spec_hidden,
                 row_req_ids,
                 skip_req_ids=skip_req_ids,
+                chain_successor=chain_successor,
             )
+        elif chain_successor is not None:
+            raise RuntimeError("a chained verify follows a host-drafted verify")
         else:
-            self._propose_ngram_drafts(committed_by_req)
+            self._propose_ngram_drafts(
+                committed_by_req, model_input.perform_device_sampling
+            )
         return committed_by_req
 
     def propose_after_plain_step(
@@ -3597,7 +4325,8 @@ class TTModelRunner:
                 req_id: [int(sampled_np[row, 0])]
                 for row, req_id in enumerate(row_req_ids)
                 if req_id not in skipped
-            }
+            },
+            model_input.perform_device_sampling,
         )
 
     def build_spec_runner_output(
@@ -3690,11 +4419,15 @@ class TTModelRunner:
         return committed_by_req
 
     def _finish_front_packed_sync(
-        self, grammar_output: GrammarOutput | None, *, fwd: _SyncForward | None
-    ) -> ModelRunnerOutput:
+        self,
+        grammar_output: GrammarOutput | None,
+        *,
+        fwd: _SyncForward | None,
+        kv_out: KVConnectorOutput | None = None,
+    ) -> ModelRunnerOutput | AsyncTTModelRunnerOutput:
         deferred = bool(fwd is not None and fwd.model_input.defer_device_sampling)
         try:
-            return TTModelRunner._finish_front_packed_sync_impl(
+            output = TTModelRunner._finish_front_packed_sync_impl(
                 self,
                 grammar_output,
                 fwd=fwd,
@@ -3703,11 +4436,14 @@ class TTModelRunner:
             if deferred:
                 self._poison_device_grammar()
             raise
+        if kv_out is not None:
+            output.kv_connector_output = kv_out
+        return output
 
     def _finish_front_packed_sync_impl(
         self, grammar_output: GrammarOutput | None, *, fwd: _SyncForward | None
-    ) -> ModelRunnerOutput:
-        """Sample and build output for a deferred front-packed forward.
+    ) -> ModelRunnerOutput | AsyncTTModelRunnerOutput:
+        """Sample a front-packed forward, optionally deferring token readback.
 
         A synchronous lane verify lands here too: the speculative tail below
         reads its rows through ``TTModelInput.live_rows`` and assumes nothing
@@ -3724,7 +4460,20 @@ class TTModelRunner:
             ),
         )
         if fwd.model_input.spec_mode is not None:
+            if fwd.model_input.defer_device_sampling:
+                fwd = self._sample_token_masked_verify(fwd)
             return self._finish_spec_decode(fwd)
+
+        if (
+            getattr(fwd.model_input, "defer_device_sampling", False)
+            and self.async_decode_scheduling
+        ):
+            if fwd.decode_submission is None:
+                raise RuntimeError("deferred decode is missing its device submission")
+
+            return self.async_decode.complete_deferred_device_sampling(
+                fwd.decode_submission, fwd.model_input, async_read=True
+            )
 
         sampled_token_ids_per_dp, logprobs_per_dp = self._sample_sync_forward(fwd)
         sampled_token_ids = sampled_token_ids_per_dp[0]
@@ -3870,7 +4619,21 @@ class TTModelRunner:
         has_structured_outputs: bool,
         *,
         sampling_rows: list[int] | None = None,
+        token_masks: bool = False,
     ) -> bool:
+        """Return whether this step's rows can be sampled on device.
+
+        Structured outputs use the device only for decode. Async scheduling
+        keeps the single traced logits buffer safe: the engine samples each
+        forward before submitting the next. Stable device-sampled continuations
+        can overlap readback; transitions requiring host state drain first.
+
+        ``token_masks`` asks for a verify that carries a device token mask
+        (``_decode_mask_sampled``): ``allowed_token_ids``, ``bad_words`` and
+        ``min_tokens`` then do not keep the step on the host, because the mask
+        applies them. The caller passes ``has_structured_outputs=False`` for
+        the same reason.
+        """
         want_device_sampling = self.sample_on_device_mode == "all" or (
             self.sample_on_device_mode == "decode_only" and is_decode
         )
@@ -3920,25 +4683,29 @@ class TTModelRunner:
         ):
             return False
         has_always_host_only_sampling_params = (
-            not input_batch.no_allowed_token_ids  # allowed_token_ids set
-            or input_batch.sampling.bad_words_token_ids  # bad_words set
-            or input_batch.sampling.has_active_logitsprocs()  # min_p, logit_bias,
-            # min_tokens
-            or bool(self.model_config.logits_processors)  # custom logitsprocs
+            (
+                not token_masks
+                and (
+                    not input_batch.no_allowed_token_ids  # allowed_token_ids set
+                    or input_batch.sampling.bad_words_token_ids  # bad_words set
+                )
+            )
+            # logprob_token_ids: the device sampler returns no full-vocab logprobs
+            or input_batch.sampling.logprob_token_ids
+            # min_p, logit_bias, custom logits processors, min_tokens (unless
+            # the token mask carries it)
+            or (
+                input_batch.sampling.has_active_logitsprocs(include_min_tokens=False)
+                if token_masks
+                else input_batch.sampling.has_active_logitsprocs()
+            )
         )
         if has_always_host_only_sampling_params:
             return False
 
-        # The initial model contract covers decode only. Prefill keeps the
-        # established host path so its first token remains grammar-safe.
-        # Upstream async scheduling can queue another forward before the
-        # current sample-time grammar arrives; the traced TT logits buffer is
-        # single-owner, so structured decode stays on host until that overlap
-        # has a dedicated multi-buffer contract.
+        # Prefill stays on host so its first token is grammar-safe.
         if has_structured_outputs and (
-            not is_decode
-            or not self.supports_device_grammar
-            or self.scheduler_config.async_scheduling
+            not is_decode or not self.supports_device_grammar
         ):
             return False
 
@@ -3954,7 +4721,7 @@ class TTModelRunner:
         max_lp = input_batch.max_num_logprobs
         if has_structured_outputs and max_lp is not None:
             # Grammar-aware device logprob parity is not part of the initial
-            # contract. Keep vLLM's host path rather than publish incomplete
+            # contract. Keep the host path rather than publish incomplete
             # or force-argmax placeholder metadata.
             return False
         if max_lp is not None:
@@ -3990,6 +4757,8 @@ class TTModelRunner:
         # and never see the kwarg.
         if model_input.block_tables_per_layer is not None:
             kwargs["page_tables_per_layer"] = model_input.block_tables_per_layer
+        if model_input.mamba_state is not None:
+            kwargs["mamba_state"] = model_input.mamba_state
         kwargs.update(model_input.multi_modal_kwargs)
         if model_input.stage_inputs is not None:
             kwargs["stage_inputs"] = model_input.stage_inputs
@@ -4021,6 +4790,8 @@ class TTModelRunner:
                     empty_slots.append(dp_rank * stride + i)
         if empty_slots is not None:
             kwargs["empty_slots"] = list(empty_slots)
+        if model_input.prefill_next_token_ids is not None:
+            kwargs["next_token_ids"] = model_input.prefill_next_token_ids
 
         if self.request_specific_rope:
             tt_out, rope_deltas = self.model.prefill_forward(**kwargs)
@@ -4233,6 +5004,7 @@ class TTModelRunner:
                 temperature = _take(sampling_params.temperature)
                 top_k = _take(sampling_params.top_k)
                 top_p = _take(sampling_params.top_p)
+                top_k, top_p = drop_unbounded_top_k_top_p(top_k, top_p, self.vocab_size)
                 presence_penalty = _take(sampling_params.presence_penalty)
                 frequency_penalty = _take(sampling_params.frequency_penalty)
                 repetition_penalty = _take(sampling_params.repetition_penalty)
@@ -4294,10 +5066,23 @@ class TTModelRunner:
                     allowed_token_ids_mask = allowed_token_ids_mask[:sz]
 
                 bad_words_token_ids = model_input.bad_words_token_ids_list[dp_rank]
+                logprob_token_ids = (
+                    model_input.logprob_token_ids_list[dp_rank]
+                    if model_input.logprob_token_ids_list is not None
+                    else None
+                )
 
                 logitsprocs = model_input.logitsprocs_list[dp_rank]
                 if logitsprocs is None:
                     logitsprocs = LogitsProcessors()
+
+                # The output drops the tokens of intermediate prefill chunks.
+                committed_rows = list(range(sz))
+                if not is_decode and model_input.intermediate_prefill_mask is not None:
+                    intermediate = model_input.intermediate_prefill_mask[rows].tolist()
+                    committed_rows = [
+                        row for row, skip in enumerate(intermediate) if not skip
+                    ]
 
                 # Create SamplingMetadata for this DP rank
                 sampling_metadata = SamplingMetadata(
@@ -4308,6 +5093,7 @@ class TTModelRunner:
                     top_k=top_k,
                     generators=generators,
                     max_num_logprobs=rank_max_num_logprobs,
+                    logprob_token_ids=logprob_token_ids or None,
                     no_penalties=no_penalties,
                     prompt_token_ids=prompt_token_ids,
                     frequency_penalties=frequency_penalty,
@@ -4317,6 +5103,7 @@ class TTModelRunner:
                     allowed_token_ids_mask=allowed_token_ids_mask,
                     bad_words_token_ids=bad_words_token_ids,
                     logitsprocs=logitsprocs,
+                    committed_rows=committed_rows,
                 )
 
                 sampler_output = self.host_sampler(
@@ -4330,6 +5117,17 @@ class TTModelRunner:
                 assert model_input.grammar_bitmask[dp_rank] is None, (
                     "grammar bitmask is set but device sampling can't apply it"
                 )
+
+                output_shape = tuple(tt_out.shape)
+                if not output_shape or output_shape[0] < start + sz:
+                    raise ValueError(
+                        f"TT device-sampled {'decode' if is_decode else 'prefill'} "
+                        f"output has shape={output_shape}, but DP segment {dp_rank} "
+                        f"requires rows [{start}, {start + sz}); "
+                        f"batch_size_per_dp={batch_size_per_dp}, "
+                        "submitted_request_ids="
+                        f"{getattr(model_input, 'row_req_ids', None)}"
+                    )
 
                 next_token_ids = _take(tt_out).reshape(sz, -1)
                 allowed_widths = (
@@ -4362,7 +5160,7 @@ class TTModelRunner:
                         )
                     logprobs_per_dp.append(
                         build_device_logprobs(
-                            tt_log_probs=tt_log_probs,
+                            logprobs=tt_log_probs,
                             sampled_token_ids=next_token_ids.reshape(sz),
                             rows=rows,
                             max_num_logprobs=rank_max_num_logprobs or 0,
@@ -4511,8 +5309,8 @@ class TTModelRunner:
         # coordinator's free list sends it. The live row is still the right
         # target, because ``InputBatch.add_request`` re-derives ``num_tokens``
         # from the request state when it places the request. ``skip_req_ids``
-        # (finished requests and forced-reset frames) is checked before any
-        # row is resolved.
+        # (finished requests, forced-reset frames, and requests rebuilt since
+        # the step was submitted) is checked before any row is resolved.
         use_captured_req_ids = req_ids is not None
         num_reqs = len(req_ids) if req_ids is not None else self.input_batch.num_reqs
         num_out_tokens = self._tt_committed_width(sampled_token_ids)
@@ -4686,6 +5484,7 @@ class TTModelRunner:
                     req_ids=list(req_ids),
                     req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
                     submit_time_ns=now,
+                    request_states=tuple(self.requests.get(rid) for rid in req_ids),
                 ),
                 completion_time_ns=now,
                 runner_output=runner_output,

@@ -26,6 +26,7 @@ below is a real point in the step, not a sleep.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import io
 import logging
@@ -56,13 +57,18 @@ from vllm_tt_plugin.scheduler import (
     get_tt_forced_reset_discard_counts,
     set_tt_forced_reset_discard_counts,
 )
-from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID
+from vllm_tt_plugin.spec_decode import (
+    ACCEPT_MODE_ARGMAX_IDS,
+    ACCEPT_MODE_FUSED_SAMPLE,
+    PLACEHOLDER_TOKEN_ID,
+)
 
 from .deterministic_target import (
     TARGET_VOCAB_SIZE,
     DeterministicTarget,
     continuation,
 )
+from .fake_spec_model import make_fake_spec_model
 
 # The output-equality suite's own draft cases and unspeculated reference arm.
 # Imported rather than restated so that both execution paths answer to one
@@ -368,10 +374,8 @@ def _runner(model: DeferredVerifyTarget) -> SimpleNamespace:
     batch = InputBatch(
         max_num_reqs=MAX_NUM_REQS,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=TARGET_VOCAB_SIZE,
         block_sizes=[BLOCK_SIZE],
-        kernel_block_sizes=[BLOCK_SIZE],
     )
     released: list[int] = []
     runner = SimpleNamespace(
@@ -394,6 +398,7 @@ def _runner(model: DeferredVerifyTarget) -> SimpleNamespace:
         _proposed_draft_token_ids={},
         _ngram_proposer=None,
         _req_state_slot={},
+        _mamba_groups=None,
         released_slots=released,
         # The asynchronous half of the runner's state.
         async_decode_scheduling=True,
@@ -454,15 +459,17 @@ def _runner(model: DeferredVerifyTarget) -> SimpleNamespace:
 def _new_request(
     req_id: str, first_token: int, temperature: float = 0.0
 ) -> NewRequestData:
+    prompt = list(range(first_token, first_token + PROMPT_LEN))
     return NewRequestData(
         req_id=req_id,
-        prompt_token_ids=list(range(first_token, first_token + PROMPT_LEN)),
+        prompt_token_ids=prompt,
         mm_features=[],
         sampling_params=SamplingParams(temperature=temperature),
         pooling_params=None,
         block_ids=([0],),
         num_computed_tokens=PROMPT_LEN,
         lora_request=None,
+        prefill_token_ids=list(prompt),
     )
 
 
@@ -490,19 +497,16 @@ def _scheduler_output(
     drafts=None,
 ) -> SchedulerOutput:
     output = SchedulerOutput.make_empty()
-    output.scheduled_new_reqs = [_new_request(*spec) for spec in new]
-    scheduled = [spec[0] for spec in new] + list(decoding)
+    output.scheduled_new_reqs = [_new_request(*spec) for spec in new] + [
+        _resume_record(runner, req_id) for req_id in resumed
+    ]
+    scheduled = [spec[0] for spec in new] + list(resumed) + list(decoding)
     output.scheduled_cached_reqs = CachedRequestData(
         req_ids=list(decoding),
-        resumed_req_ids=set(resumed),
+        resumed_req_ids=set(),
         new_token_ids=[[] for _ in decoding],
         all_token_ids={},
-        # A resumed request carries fresh blocks, which
-        # ``apply_cached_req_state_update`` requires of a resume: the scheduler
-        # freed the request's blocks when it preempted it.
-        new_block_ids=[
-            ([1],) if req_id in set(resumed) else None for req_id in decoding
-        ],
+        new_block_ids=[None for _ in decoding],
         num_computed_tokens=[_computed_tokens(runner, req_id) for req_id in decoding],
         num_output_tokens=[
             len(runner.requests[req_id].output_token_ids) for req_id in decoding
@@ -514,6 +518,24 @@ def _scheduler_output(
     output.preempted_req_ids = set(preempted)
     output.scheduled_spec_decode_tokens = dict(drafts or {})
     return output
+
+
+def _resume_record(runner, req_id: str) -> NewRequestData:
+    """A resume as vLLM's V2 scheduler output delivers it: a new request with
+    fresh blocks, whose ``prefill_token_ids`` holds the prompt and every token
+    the request generated before the preemption."""
+    state = runner.requests[req_id]
+    return NewRequestData(
+        req_id=req_id,
+        prompt_token_ids=list(state.prompt_token_ids),
+        mm_features=[],
+        sampling_params=state.sampling_params,
+        pooling_params=None,
+        block_ids=([1],),
+        num_computed_tokens=_computed_tokens(runner, req_id),
+        lora_request=None,
+        prefill_token_ids=[*state.prompt_token_ids, *state.output_token_ids],
+    )
 
 
 def _admit(runner, *specs) -> None:
@@ -1114,7 +1136,7 @@ def test_a_late_result_does_not_revive_a_preempted_candidate_state():
 
     # The resume: fresh blocks, and the row comes back. It speculates again,
     # from the history the preemption kept.
-    runner._update_states(_scheduler_output(runner, decoding=["a"], resumed=["a"]))
+    runner._update_states(_scheduler_output(runner, resumed=["a"]))
     assert "a" in runner.input_batch.req_id_to_index
 
     next_expected = continuation(*_tail(runner, "a"), DRAFT_LEN + 1)
@@ -1406,6 +1428,68 @@ def test_a_condensed_row_is_drafted_against_its_own_remaining_context():
     assert int(runner.input_batch.num_tokens[2]) == MAX_MODEL_LEN - DRAFT_LEN - 3
     # b did not move and has context to spare, so it keeps the full draft set.
     assert len(runner._proposed_draft_token_ids["b"]) == DRAFT_LEN
+
+
+def test_a_decode_row_keeps_its_proposal_across_a_prefill_step():
+    """A prefill step does not cost the decode rows their next drafts.
+
+    The asynchronous commit, and the proposal it publishes, run at the next
+    step's build, after ``_update_states``. When a request arrives, that step
+    is its prefill, which schedules no decode row, so ``_update_states`` has
+    taken "a" and "b" out of the persistent batch before their verify commits.
+    Their proposals still reach the verify that schedules them again, as a
+    synchronous launch's drafts wait on ``request.spec_token_ids``, and that
+    verify checks all ``K`` drafts. Only "c", whose first decode follows its
+    prefill, has none.
+    """
+    model = DeferredVerifyTarget()
+    runner = _runner(model)
+    runner._spec_drafts_from_model = True
+    _admit(runner, ("a", 11), ("b", 41))
+    # The state slots the real runner claims at each request's prefill.
+    runner._req_state_slot.update({"a": 0, "b": 1})
+    wrapper = _submit_step(
+        runner,
+        "a",
+        "b",
+        drafts={req: _accept_everything(runner, req) for req in ("a", "b")},
+    )
+    model.release()
+    wrapper.get_output()
+
+    _drain(runner, new=[("c", 71)])
+
+    assert "a" not in runner.input_batch.req_id_to_index
+    proposed = runner._proposed_draft_token_ids
+    assert {req: len(proposed.get(req, ())) for req in "ab"} == {
+        "a": DRAFT_LEN,
+        "b": DRAFT_LEN,
+    }
+    for req in "ab":
+        # What a scheduler reports for a decoding request.
+        runner.requests[req].num_computed_tokens = runner.requests[req].num_tokens
+    placeholders = [PLACEHOLDER_TOKEN_ID] * DRAFT_LEN
+    scheduler_output = _scheduler_output(
+        runner, decoding=("a", "b", "c"), drafts=dict.fromkeys("abc", placeholders)
+    )
+    assert runner.execute_model(scheduler_output) is None
+    wrapper = runner.sample_tokens(None)
+    num_valid = model.verify_calls[-1]["num_valid_drafts"].tolist()
+    rows = runner.input_batch.req_id_to_index
+    assert {req: num_valid[rows[req]] for req in "abc"} == {
+        "a": DRAFT_LEN,
+        "b": DRAFT_LEN,
+        "c": 0,
+    }
+    model.release()
+    wrapper.get_output()
+    _drain(runner, "a", "b", "c")
+    # The drafts continue each row's own commit, so the verify accepts them.
+    assert {req: runner._req_accepted_counts[req] for req in "abc"} == {
+        "a": DRAFT_LEN + 1,
+        "b": DRAFT_LEN + 1,
+        "c": 1,
+    }
 
 
 # endregion Adverse ordering
@@ -1771,6 +1855,57 @@ def test_the_runner_verifies_its_own_proposal_when_the_scheduler_sends_none():
     assert "a" not in runner._proposed_draft_token_ids
 
 
+def test_a_fused_sample_commit_past_the_drafts_crosses_the_deferral():
+    """``fused_sample`` through the asynchronous step, the model drafting.
+
+    The stand-in walks acceptance itself and commits two of its own tokens past
+    the walk, as a model chaining device steps per call does: the draftless
+    first step commits three tokens, and the second, verifying one draft of the
+    proposal the first commit published, commits the whole ``1+K`` block. Each
+    commit is published at resolve, applied at the drain, and its count is
+    what the next verify is handed.
+
+    Each step here is built after the previous commit is known. A served
+    asynchronous launch schedules the next step before that, which a commit
+    past the drafts leaves stale, so ``TTPlatform`` serves ``fused_sample``
+    synchronously only (``test_spec_kv_lookahead``'s queued-step test). This
+    pins the runner's deferral mechanics alone.
+    """
+    model = make_fake_spec_model(
+        accept_modes=(ACCEPT_MODE_FUSED_SAMPLE,), fused_extra_tokens=2
+    )()
+    runner = _runner(model)
+    runner._spec_accept_modes = (ACCEPT_MODE_FUSED_SAMPLE,)
+    runner._spec_drafts_from_model = True
+    runner._spec_method = "custom_class"
+    _admit(runner, ("a", 11))
+    last, _ = _tail(runner, "a")
+    before = int(runner.input_batch.num_tokens[0])
+
+    first = _submit_step(runner, "a", drafts=_reservation(runner, "a"))
+    first_output = first.get_output()
+    # Published, not yet applied: the commit waits for the engine thread.
+    assert int(runner.input_batch.num_tokens[0]) == before
+    _drain(runner, "a")
+    assert int(runner.input_batch.num_tokens[0]) == before + 3
+    # A one-position reservation: one draft of the published proposal.
+    second = _submit_step(runner, "a", drafts={"a": [PLACEHOLDER_TOKEN_ID]})
+    second_output = second.get_output()
+    _drain(runner, "a")
+
+    committed = first_output.sampled_token_ids[0] + second_output.sampled_token_ids[0]
+    assert len(first_output.sampled_token_ids[0]) == 3
+    assert len(second_output.sampled_token_ids[0]) == DRAFT_LEN + 1
+    assert committed == [(last + 1 + i) % TARGET_VOCAB_SIZE for i in range(7)]
+    assert runner.requests["a"].output_token_ids == committed
+    assert [call["spec_mode"] for call in model.verify_calls] == [
+        ACCEPT_MODE_FUSED_SAMPLE
+    ] * 2
+    assert [int(call["num_valid_drafts"][0]) for call in model.verify_calls] == [0, 1]
+    assert int(model.verify_calls[1]["accepted_counts"][0]) == 3
+    assert runner._req_accepted_counts["a"] == DRAFT_LEN + 1
+
+
 def test_a_placeholder_is_never_verified_as_a_draft():
     """The reservation is read as a count, never as token ids.
 
@@ -1922,6 +2057,52 @@ def test_a_sampled_row_keeps_the_overlap_whatever_the_greedy_row_proposed():
     assert not runner.async_decode.must_drain_pending_async_steps(
         steady_decode_candidate=True, scheduler_output=scheduler_output
     ), "a step the sampled row keeps ordinary was predicted to verify"
+    # On a model declaring ``spec_ids_are_sampled`` the sampled row is
+    # speculable on a device-sampled step, so the same proposal makes the
+    # next step a verify and the outstanding step must drain first. The
+    # preflight reads the step as device-sampled (its own decision needs the
+    # updated batch), which errs towards the drain.
+    declared = dict(model.model_capabilities)
+    model.model_capabilities = {**declared, "spec_ids_are_sampled": True}
+    try:
+        assert runner.async_decode.must_drain_pending_async_steps(
+            steady_decode_candidate=True, scheduler_output=scheduler_output
+        ), "a verify of a sampled row was built over the outstanding step"
+    finally:
+        model.model_capabilities = declared
+    # A row with a token control is speculable on a step whose verify carries
+    # a device token mask, so on a launch whose verifies can carry one
+    # (``supports_spec_device_mask``) the proposal makes the next step a verify
+    # as well.
+    params = runner.requests["s"].sampling_params
+    saved_allowed = params.allowed_token_ids
+    unset = object()
+    launch = {
+        "_spec_accept_modes": (ACCEPT_MODE_ARGMAX_IDS,),
+        "sample_on_device_mode": "decode_only",
+        "vocab_size": TARGET_VOCAB_SIZE,
+    }
+    saved = {name: getattr(runner, name, unset) for name in launch}
+    params.allowed_token_ids = list(range(0, TARGET_VOCAB_SIZE, 2))
+    model.model_capabilities = {
+        **declared,
+        "spec_ids_are_sampled": True,
+        "supports_spec_device_mask": True,
+    }
+    for name, value in launch.items():
+        setattr(runner, name, value)
+    try:
+        assert runner.async_decode.must_drain_pending_async_steps(
+            steady_decode_candidate=True, scheduler_output=scheduler_output
+        ), "a token-masked verify was built over the outstanding step"
+    finally:
+        model.model_capabilities = declared
+        params.allowed_token_ids = saved_allowed
+        for name, value in saved.items():
+            if value is unset:
+                delattr(runner, name)
+            else:
+                setattr(runner, name, value)
 
     model.release()
     outstanding.get_output()
@@ -2107,6 +2288,26 @@ def test_overlapping_submissions_are_counted_and_unsafe_ones_are_not():
     assert controller._overlapped_unsafe_submissions == 0
 
 
+@contextlib.contextmanager
+def _captured_async_decode_log():
+    """Capture the async-decode logger's records, INFO included.
+
+    vLLM applies its logging configuration at engine start, so in a bare test
+    process the logger inherits the root logger's WARNING level.
+    """
+    logger = async_decode_module.logger
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    saved_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        yield stream
+    finally:
+        logger.setLevel(saved_level)
+        logger.removeHandler(handler)
+
+
 def test_an_unsafe_overlap_is_logged_at_its_exact_counter_value(tmp_path):
     """The device parser must observe an unsafe non-power-of-two overlap."""
     from tests.tt.spec.test_async_transitions import _overlap_counts
@@ -2115,16 +2316,11 @@ def test_an_unsafe_overlap_is_logged_at_its_exact_counter_value(tmp_path):
     runner = _baseline_runner(model)
     controller = runner.async_decode
 
-    stream = io.StringIO()
-    handler = logging.StreamHandler(stream)
-    async_decode_module.logger.addHandler(handler)
-    try:
+    with _captured_async_decode_log() as stream:
         for steady in (True, True, True, False):
             controller.register_pending_async_step(
                 object(), steady=steady, overlap_ok=steady
             )
-    finally:
-        async_decode_module.logger.removeHandler(handler)
 
     server_log = tmp_path / "server.log"
     server_log.write_text(stream.getvalue())
@@ -2238,14 +2434,9 @@ def test_the_submission_report_is_the_line_the_benchmark_parses():
     controller._overlapped_submissions = 9
     ordinary = SimpleNamespace(spec_mode=None)
 
-    stream = io.StringIO()
-    handler = logging.StreamHandler(stream)
-    async_decode_module.logger.addHandler(handler)
-    try:
+    with _captured_async_decode_log() as stream:
         controller.count_decode_submission(ordinary)
         controller.count_decode_submission(ordinary)
-    finally:
-        async_decode_module.logger.removeHandler(handler)
 
     lines = stream.getvalue().splitlines()
     reported = [found.groups() for line in lines if (found := SUBMISSIONS.search(line))]

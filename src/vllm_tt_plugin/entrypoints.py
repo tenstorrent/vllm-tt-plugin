@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
+"""Activates TT model/parser registration and optional TT platform discovery.
+
+vLLM invokes ``register`` and ``platform_plugin`` through package entry points.
+Model and parser registration imports are deferred until activation so importing
+this module does not initialize vLLM or load model-output parsers.
+"""
 
 from vllm_tt_plugin.logger import init_tt_logger
 
@@ -7,52 +13,11 @@ logger = init_tt_logger(__name__)
 
 
 def register() -> None:
-    """Register TT models in every vLLM process."""
-    from vllm_tt_plugin.model_registry import register_tt_models_from_plugin
+    """Registers TT models and missing model-output parsers in this vLLM process."""
+    from vllm_tt_plugin.parsers.registration import register_parsers
 
-    register_tt_models_from_plugin()
-    _register_tt_reasoning_parsers()
-    _register_tt_tool_parsers()
-
-
-# Parsers for TT-served models that upstream vLLM lacks. Registered lazily and
-# only while the name is free, so a future upstream parser wins.
-_TT_REASONING_PARSERS = {
-    "kolibri1": (
-        "vllm_tt_plugin.kolibri1_reasoning_parser",
-        "Kolibri1ReasoningParser",
-    ),
-}
-# Kolibri 1 shares the Hermes `<tool_call>...</tool_call>` format.
-_TT_TOOL_PARSERS = {
-    "kolibri1": ("vllm.tool_parsers.hermes_tool_parser", "Hermes2ProToolParser"),
-}
-
-
-def _register_tt_reasoning_parsers() -> None:
-    try:
-        from vllm.reasoning import ReasoningParserManager
-    except Exception as exc:  # pragma: no cover - vLLM without reasoning support
-        logger.debug("Skipping TT reasoning parser registration: %s", exc)
-        return
-    registered = set(ReasoningParserManager.list_registered())
-    for name, (module_path, class_name) in _TT_REASONING_PARSERS.items():
-        if name in registered:
-            continue
-        ReasoningParserManager.register_lazy_module(name, module_path, class_name)
-
-
-def _register_tt_tool_parsers() -> None:
-    try:
-        from vllm.tool_parsers import ToolParserManager
-    except Exception as exc:  # pragma: no cover - vLLM without tool parsers
-        logger.debug("Skipping TT tool parser registration: %s", exc)
-        return
-    registered = set(ToolParserManager.list_registered())
-    for name, (module_path, class_name) in _TT_TOOL_PARSERS.items():
-        if name in registered:
-            continue
-        ToolParserManager.register_lazy_module(name, module_path, class_name)
+    _activate_models()
+    register_parsers()
 
 
 def platform_plugin() -> str | None:
@@ -65,3 +30,27 @@ def platform_plugin() -> str | None:
 
     logger.debug("Confirmed TT plugin platform is available because ttnn is found.")
     return "vllm_tt_plugin.platform.TTPlatform"
+
+
+def _activate_models() -> None:
+    """Registers TT models and installs their runtime patches in this process.
+
+    Notes
+    -----
+    - Without ``ttnn`` it does nothing, so non-TT hosts keep upstream's
+      DiffusionGemma.
+    - Processes that run no platform hook (engine core, workers) still need
+      the DiffusionGemma rewrite.
+    """
+    try:
+        import ttnn  # noqa: F401
+    except Exception:
+        return
+    from vllm_tt_plugin import model_registry
+    from vllm_tt_plugin import platform as tt_platform
+
+    model_registry.register_tt_models(
+        register_test_models=model_registry.cli_requests_test_models()
+    )
+    tt_platform._install_diffusion_gemma_architecture_patch()
+    tt_platform._install_torch_accelerator_cleanup_patch()

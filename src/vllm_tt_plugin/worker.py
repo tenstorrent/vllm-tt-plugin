@@ -14,6 +14,12 @@ from typing import TYPE_CHECKING, Any
 
 import ttnn
 from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer import (
+    ensure_kv_transfer_initialized,
+    ensure_kv_transfer_shutdown,
+    get_kv_transfer_group,
+    has_kv_transfer_group,
+)
 from vllm.model_executor.model_loader import get_model_architecture
 from vllm.tasks import SupportedTask
 from vllm.utils.torch_utils import (
@@ -21,14 +27,16 @@ from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
     set_torch_threads_for_runtime,
 )
-from vllm.v1.core.kv_cache_utils import (
+from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups,
     get_uniform_page_size,
 )
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
@@ -46,6 +54,11 @@ from vllm_tt_plugin.config import (
     is_tt_block_output_model,
 )
 from vllm_tt_plugin.logger import init_tt_logger
+from vllm_tt_plugin.mamba_state import check_mamba_launch
+from vllm_tt_plugin.model_registry import (
+    cli_requests_test_models,
+    register_tt_models,
+)
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.platform import (
     _STANDARD_DP_VISIBLE_GROUPS_KEY,
@@ -53,13 +66,16 @@ from vllm_tt_plugin.platform import (
     TTPlatform,
     _load_standard_dp_visible_groups,
     _min_block_output_max_model_len,
-    _should_pre_register_tt_test_models_from_cli,
-    register_tt_models,
+)
+from vllm_tt_plugin.scheduler import (
+    PrefixHitConfirmer,
+    publish_prefix_hit_confirmer,
 )
 from vllm_tt_plugin.utils.dp_discovery import (
     format_tt_visible_devices,
     parse_mesh_grid,
 )
+from vllm_tt_plugin.utils.dp_lane_metal_env import compute_dp_lane_metal_env
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -71,7 +87,7 @@ logger = init_tt_logger(__name__)
 # possible. `WorkerWrapperBase.init_worker` imports the worker class module
 # before initializing multimodal caches; without this, early architecture
 # inspection may fail for TT-prefixed architectures.
-register_tt_models(register_test_models=_should_pre_register_tt_test_models_from_cli())
+register_tt_models(register_test_models=cli_requests_test_models())
 
 
 def _bind_visible_devices_env(vllm_config: VllmConfig) -> None:
@@ -134,6 +150,36 @@ def _bind_visible_devices_env(vllm_config: VllmConfig) -> None:
         parallel_config.data_parallel_rank_local,
         inherited,
     )
+
+
+def _bind_dp_lane_metal_env(vllm_config: VllmConfig) -> None:
+    """Give this standard-DP lane its own tt-metal Inspector address and logs.
+
+    Every lane is a separate tt-metal process on one host, so without this
+    they all bind the Inspector RPC default ``localhost:50051`` and share one
+    Inspector log directory, and the auto-triage run on a dispatch timeout
+    reads a neighbouring lane (tt-metal #63345). The overrides come from
+    ``compute_dp_lane_metal_env`` and must land before the first device open,
+    which is when tt-metal reads its runtime options. Launches without
+    discovered groups (MPI) keep the inherited values: tt-metal offsets by MPI
+    rank itself.
+    """
+    groups = _load_standard_dp_visible_groups(vllm_config)
+    if not groups:
+        return
+    overrides = compute_dp_lane_metal_env(
+        vllm_config.parallel_config.data_parallel_rank_local,
+        len(groups),
+        os.environ,
+    )
+    for key, value in overrides.items():
+        os.environ[key] = value
+    if overrides:
+        logger.info(
+            "Bound per-lane tt-metal diagnostics env for local DP rank %s: %s",
+            vllm_config.parallel_config.data_parallel_rank_local,
+            ", ".join(f"{k}={v}" for k, v in overrides.items()),
+        )
 
 
 def _resolve_mesh_grid(
@@ -254,6 +300,7 @@ class TTWorker(WorkerBase):
         # re-reads the env var, so bind before `check_and_update_config` ->
         # `get_model_architecture` imports the tt-metal model module.
         _bind_visible_devices_env(self.vllm_config)
+        _bind_dp_lane_metal_env(self.vllm_config)
 
         # Validate/apply TT config in this worker process (multiprocessing
         # means platform class attrs + config mutations must be applied per
@@ -312,6 +359,10 @@ class TTWorker(WorkerBase):
 
     def load_model(self):
         self.model_runner.load_model()
+        # The scheduler of this process is constructed after the model loads
+        # (EngineCore.__init__: executor, KV caches, then the scheduler) and
+        # takes the confirmer from here; None for a model without one.
+        publish_prefix_hit_confirmer(self._prefix_hit_confirmer())
 
     def take_draft_token_ids(self) -> "DraftTokenIds | None":
         """Hand the runner's proposed drafts to the engine.
@@ -321,6 +372,30 @@ class TTWorker(WorkerBase):
         admission raises ``AttributeError`` on its first step.
         """
         return self.model_runner.take_draft_token_ids()
+
+    def _prefix_hit_confirmer(self) -> PrefixHitConfirmer | None:
+        """The loaded model's ``confirm_prefix_cache_hit(token_ids, mm_items,
+        num_computed_tokens) -> int`` when it declares
+        ``model_capabilities["confirms_prefix_cache_hits"]`` (the platform
+        checked the method is there), else None.
+
+        Raises
+        ------
+        ValueError
+            If the loaded model's declaration is not a boolean.
+        """
+        model = self.model_runner.model
+        capabilities = getattr(model, "model_capabilities", None) or {}
+        confirms = capabilities.get("confirms_prefix_cache_hits", False)
+        if not isinstance(confirms, bool):
+            raise ValueError(
+                f"Model {type(model).__module__}.{type(model).__name__} must "
+                "declare model_capabilities['confirms_prefix_cache_hits'] as a "
+                f"boolean, got {confirms!r}"
+            )
+        if not confirms:
+            return None
+        return model.confirm_prefix_cache_hit
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.model_runner.get_supported_tasks()
@@ -335,7 +410,7 @@ class TTWorker(WorkerBase):
         For the GPU/TPU backends, this method generates the KVCacheSpec by
         parsing the kv cache format from each Attention module in the static
         forward context (compilation_config.static_forward_context).
-        core/kv_cache_utils.py uses the KVCacheSpec along with available
+        core/kv_cache_planning.py uses the KVCacheSpec along with available
         memory info from a profiling run to determine num blocks.
 
         For the TT backend, the static forward context is not populated since
@@ -402,6 +477,10 @@ class TTWorker(WorkerBase):
     def _build_default_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """Single-layer spec used by the legacy non-hybrid path. Downstream
         sizing is overridden via ``cache_config.num_gpu_blocks_override``.
+
+        With a KV connector the same spec is listed once per attention layer,
+        because a connector transfers and names each layer's KV separately.
+        Equal specs still form one KV cache group with one block table.
         """
         model_config = self.model_config
         parallel_config = self.parallel_config
@@ -435,7 +514,12 @@ class TTWorker(WorkerBase):
                 dtype=dtype,
                 sliding_window=sliding_window,
             )
-        return {"foo": attn_spec}
+        if self.vllm_config.kv_transfer_config is None:
+            return {"foo": attn_spec}
+        num_layers = model_config.get_num_layers_by_block_type(
+            parallel_config, "attention"
+        )
+        return {f"model.layers.{i}.self_attn": attn_spec for i in range(num_layers)}
 
     def determine_available_memory(self) -> int:
         """
@@ -472,8 +556,25 @@ class TTWorker(WorkerBase):
         Every standard-DP rank owns its own TT mesh/KV cache, while
         single-process lane mode has only one rank. Without a token KV cache
         the config has no KV groups.
+
+        The worker-side KV connector is created first, when one is configured,
+        so it exists by the time the runner allocates the KV cache.
         """
+        ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
+
+    def get_kv_connector_handshake_metadata(self) -> dict[tuple[int, int], Any] | None:
+        """This worker's connector handshake metadata, keyed ``(pp_rank, tp_rank)``.
+
+        ``EngineCore`` calls this whenever a connector is configured and hands
+        the result to the scheduler-side connector. TT runs one worker, so the
+        key is always ``(0, 0)``.
+        """
+        # No KV connector is configured.
+        if not has_kv_transfer_group():
+            return None
+        metadata = get_kv_transfer_group().get_handshake_metadata()
+        return {(0, 0): metadata} if metadata else None
 
     def update_max_model_len(self, max_model_len: int) -> None:
         # The engine calls this via collective_rpc when --max-model-len -1
@@ -556,6 +657,16 @@ class TTWorker(WorkerBase):
         best-effort backstop and deliberately does not call it; see the note
         there.
         """
+        try:
+            # The connector may hold the model's KV tensors, so it lets go
+            # before the model and the mesh do.
+            ensure_kv_transfer_shutdown()
+        except Exception:
+            logger.exception("KV connector shutdown failed; closing the mesh anyway")
+        # The published prefix-hit confirmer is a bound method of the model:
+        # left in place it would keep the model alive past the mesh close
+        # below. The scheduler holds it weakly.
+        publish_prefix_hit_confirmer(None)
         if getattr(self, "model_runner", None) is not None:
             try:
                 self.model_runner.shutdown()
@@ -664,23 +775,19 @@ def _upstream_admission_blocks(
     """Smallest pool, in blocks, that upstream ``get_kv_cache_configs`` admits.
 
     Mirrors its steps for one worker: tag sliding-window specs with
-    ``extra_retained_tokens`` (multi-module MTP only), group the specs, take
+    ``extra_retained_tokens`` (nonzero for multi-module MTP), group the specs, take
     the memory one request at ``max_model_len`` needs, and add BlockPool's
     null block, which the admission check subtracts from the pool before
     comparing. The private helpers are imported here, not at module scope,
     so a vLLM rename breaks only this path.
     """
-    from vllm.v1.core.kv_cache_utils import (
+    from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+    from vllm.v1.core.kv_cache_planning import (
         _max_memory_usage_bytes_from_groups,
-        _pool_bytes_per_block,
+        _pool_bytes_per_block_from_builder,
     )
 
-    spec_config = vllm_config.speculative_config
-    extra_retained_tokens = (
-        spec_config.num_speculative_tokens - 1
-        if spec_config is not None and spec_config.use_multi_module_mtp()
-        else 0
-    )
+    extra_retained_tokens = max(0, vllm_config.num_prefill_lookahead_tokens - 1)
     if extra_retained_tokens:
         kv_cache_specs = {
             name: (
@@ -695,10 +802,94 @@ def _upstream_admission_blocks(
     )
     if not groups:
         return 0
-    bytes_per_block = _pool_bytes_per_block(groups)
-    one_request_bytes = _max_memory_usage_bytes_from_groups(sizing_config, groups)
+    builder = get_kv_cache_config_builder(sizing_config)
+    bytes_per_block = _pool_bytes_per_block_from_builder(builder, sizing_config, groups)
+    one_request_bytes = _max_memory_usage_bytes_from_groups(
+        builder, sizing_config, groups
+    )
     null_block = 1
     return -(-one_request_bytes // bytes_per_block) + null_block
+
+
+def _mamba_hybrid_num_blocks(
+    vllm_config: VllmConfig,
+    kv_cache_specs: dict[str, KVCacheSpec],
+    max_tokens_all_users: int,
+    max_batch: int,
+) -> int:
+    """Pool size, in blocks, for a model with ``MambaSpec`` layers.
+
+    vLLM overlays every KV cache group on the same memory, so one block costs
+    one page in every layer slot, whichever group owns it. The page is the
+    unified page size of all groups: vLLM pads the smaller pages, which can be
+    the attention page. ``max_tokens_all_users`` counts attention tokens, so
+    this converts it to bytes per layer slot with the attention layers' bytes
+    per token and divides by the page. A token count divided by the block size
+    would ignore that padding.
+
+    On top of that come one block per running request in every attention
+    group, for the output reservation, the blocks every running request
+    holds in each Mamba group, which the token budget does not count, and
+    vLLM's null block 0, which BlockPool keeps out of every request.
+
+    The pool stays within that budget. When it cannot admit one request at
+    ``max_model_len``, this raises; the sliding-window path instead grows its
+    pool to upstream's admission floor. ``--max-model-len -1`` keeps the
+    budget and lets vLLM fit the length to it.
+    """
+    model_config = vllm_config.model_config
+    check_mamba_launch(
+        vllm_config,
+        [spec for spec in kv_cache_specs.values() if isinstance(spec, MambaSpec)],
+        [
+            spec.block_size
+            for spec in kv_cache_specs.values()
+            if not isinstance(spec, MambaSpec)
+        ],
+    )
+    _, groups = _kv_cache_groups_for_sizing(vllm_config, dict(kv_cache_specs))
+    page_size = get_uniform_page_size(group.kv_cache_spec for group in groups)
+    attention_specs = [
+        g.kv_cache_spec for g in groups if isinstance(g.kv_cache_spec, AttentionSpec)
+    ]
+    bytes_per_token = {
+        spec.real_page_size_bytes // spec.block_size for spec in attention_specs
+    }
+    if len(bytes_per_token) != 1:
+        raise ValueError(
+            "Sizing the TT KV pool of a MambaSpec model needs one attention "
+            "byte count per token and layer, got "
+            f"{sorted(bytes_per_token)} from attention specs {attention_specs}"
+        )
+    attention_blocks = -(-max_tokens_all_users * bytes_per_token.pop() // page_size)
+    output_reservation_blocks = max_batch * len(attention_specs)
+    mamba_blocks = max_batch * sum(
+        -(-g.kv_cache_spec.max_memory_usage_bytes(vllm_config) // page_size)
+        for g in groups
+        if isinstance(g.kv_cache_spec, MambaSpec)
+    )
+    null_block = 1
+    num_tt_blocks = (
+        attention_blocks + output_reservation_blocks + mamba_blocks + null_block
+    )
+    if getattr(model_config, "original_max_model_len", None) == -1:
+        return num_tt_blocks
+    admission_floor = (
+        _upstream_admission_blocks(vllm_config, kv_cache_specs)
+        + output_reservation_blocks
+    )
+    if admission_floor > num_tt_blocks:
+        raise ValueError(
+            f"The TT KV pool of this MambaSpec model holds {num_tt_blocks} "
+            f"blocks (max_tokens_all_users={max_tokens_all_users}, "
+            f"max_num_seqs={max_batch}), but one request at max_model_len="
+            f"{model_config.max_model_len} needs {admission_floor} blocks "
+            f"(including the null block and {output_reservation_blocks} "
+            "output-reservation blocks). Lower --max-model-len, launch with "
+            "--max-model-len -1 to fit it to the pool, or raise the model's "
+            "get_max_tokens_all_users budget."
+        )
+    return num_tt_blocks
 
 
 def get_num_available_blocks_tt(vllm_config: VllmConfig, num_devices: int = 1) -> int:
@@ -768,6 +959,22 @@ def get_num_available_blocks_tt(vllm_config: VllmConfig, num_devices: int = 1) -
     # regardless of how parallelism is expressed.
     max_batch = get_tt_per_lane_max_num_seqs(vllm_config)
     output_tokens_per_step = get_tt_output_tokens_per_step(vllm_config)
+    auto_fit = getattr(model_config, "original_max_model_len", None) == -1
+    # A model with MambaSpec layers is sized from bytes, not tokens. vLLM
+    # resolves mamba_block_size only for an architecture with Mamba layers,
+    # the same field _declares_mamba_spec reads at config time; no other
+    # class's hook runs here unless the hybrid floor below needs it.
+    model_specs = (
+        kv_cache_spec_from_model_class(model_class, vllm_config)
+        if getattr(cache_config, "mamba_block_size", None) is not None
+        else None
+    )
+    if model_specs is not None and any(
+        isinstance(spec, MambaSpec) for spec in model_specs.values()
+    ):
+        return _mamba_hybrid_num_blocks(
+            vllm_config, model_specs, max_tokens_all_users, max_batch
+        )
     per_user_output_reservation = max(cache_config.block_size, output_tokens_per_step)
     max_tokens_all_users += per_user_output_reservation * max_batch
 
@@ -812,8 +1019,7 @@ def get_num_available_blocks_tt(vllm_config: VllmConfig, num_devices: int = 1) -
     # to it instead.
     specs = (
         kv_cache_spec_from_model_class(model_class, vllm_config)
-        if hybrid_kv_cache_groups_enabled
-        and getattr(model_config, "original_max_model_len", None) != -1
+        if hybrid_kv_cache_groups_enabled and not auto_fit
         else None
     )
     if specs:
@@ -869,7 +1075,7 @@ def _fit_block_output_max_model_len(
     """Fit ``--max-model-len -1`` to the block-output KV pool.
 
     Deliberately pre-empts vLLM's ``_auto_fit_max_model_len``
-    (vllm/v1/core/kv_cache_utils.py:2092): the TT pool is a fixed budget
+    (vllm/v1/core/kv_cache_planning.py): the TT pool is a fixed budget
     rather than profiled memory, and the upstream fit would hand the whole
     pool to ``max_model_len``, while a block-output request also needs one
     full output canvas of headroom. The engine snapshots ``max_model_len``

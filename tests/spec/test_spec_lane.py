@@ -25,8 +25,6 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams, SamplingType
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.sample.sampler import Sampler
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
 from vllm_tt_plugin.async_decode import (
@@ -36,6 +34,8 @@ from vllm_tt_plugin.async_decode import (
 from vllm_tt_plugin.input_batch import TTLaneInputBatch
 from vllm_tt_plugin.lane_scheduler import TTStepPlan
 from vllm_tt_plugin.model_runner import TTModelRunner
+from vllm_tt_plugin.request_state import CachedRequestState
+from vllm_tt_plugin.sample.sampler import Sampler
 from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_ARGMAX_IDS,
     ACCEPT_MODE_LOGITS,
@@ -78,10 +78,8 @@ def _lane_runner(
         num_lanes=NUM_LANES,
         per_lane=PER_LANE,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=vocab_size,
         block_sizes=[BLOCK_SIZE],
-        kernel_block_sizes=[BLOCK_SIZE],
     )
     runner = SimpleNamespace(
         model=model,
@@ -314,6 +312,38 @@ def test_a_lane_verify_keeps_each_request_at_its_slot():
         PROMPT_LEN + j for j in range(DRAFT_LEN + 1)
     ]
     assert set(runner._proposed_draft_token_ids) == {"a", "b"}
+
+    # On a model declaring ``spec_ids_are_sampled`` a sampled slot is drafted
+    # when the lane step samples on the device: the lane builder reads the
+    # step's decision the way the front-packed path does, the verify carries
+    # the sampled slot's drafts, and the proposal after it keeps the offer.
+    model = FakeSpecModel()
+    model.model_capabilities = {
+        **model.model_capabilities,
+        "spec_ids_are_sampled": True,
+    }
+    runner = _lane_runner(model)
+    # The decision is made over the rows the submission samples: every occupied
+    # slot, an unscheduled occupant included (``u`` sits in row 1 and is not
+    # part of this step). A decision read over the scheduled rows alone would
+    # answer differently here and the sampled slot would not be certified.
+    runner.check_perform_device_sampling = lambda **kw: sorted(kw["sampling_rows"]) == [
+        0,
+        1,
+        3,
+    ]
+    _place(runner, "a", 0, first_token=1)
+    _place(runner, "u", 1, first_token=41)
+    _place(runner, "s", 3, first_token=21, params=SamplingParams(temperature=1.0))
+    drafts = {"a": _agreed_drafts(runner, "a"), "s": _agreed_drafts(runner, "s")}
+    output = _lane_step(runner, "a", "s", drafts=drafts)
+    call = model.verify_calls[-1]
+    assert call["spec_mode"] == ACCEPT_MODE_ARGMAX_IDS
+    assert call["num_valid_drafts"].tolist() == [DRAFT_LEN, 0, 0, DRAFT_LEN]
+    assert _by_request(output)["s"] == drafts["s"] + [
+        (drafts["s"][-1] + 1) % FAKE_VOCAB_SIZE
+    ]
+    assert set(runner._proposed_draft_token_ids) == {"a", "s"}
 
 
 def test_the_candidate_block_pads_the_empty_slots():

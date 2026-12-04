@@ -27,6 +27,7 @@ from vllm_tt_plugin.config import (
     TT_LANE_SCHEDULER_CLS,
     TT_SCHEDULER_CLS,
     TT_WORKER_CLS,
+    get_tt_supports_prefill_next_token_ids,
     get_tt_supports_stage_inputs,
     get_tt_supports_stage_outputs,
     resolve_tt_scheduler_cls,
@@ -93,7 +94,7 @@ class TestDPModes:
         return type(
             "DummyModel",
             (),
-            {"__module__": "models.tt_transformers.tt.generator_vllm"},
+            {"__module__": "models.ttt_compat.tt.generator_vllm"},
         )
 
     @staticmethod
@@ -230,6 +231,42 @@ class TestDPModes:
 
         with pytest.raises(ValueError, match="lane mode does not pass stage inputs"):
             self.register_dummy_model(monkeypatch, vllm_config, dummy_model_class)
+
+    @pytest.mark.parametrize(
+        ("capabilities", "lane_count", "expected"),
+        [
+            ({"prefill_next_token_ids": True}, 1, True),
+            # Lane prefill builds pass the token too.
+            ({"prefill_next_token_ids": True}, 2, True),
+            ({}, 1, False),
+            # A non-boolean declaration is refused.
+            ({"prefill_next_token_ids": 1}, 1, None),
+        ],
+    )
+    def test_check_and_update_config_stores_prefill_next_token_ids(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        vllm_config: SimpleNamespace,
+        dummy_model_class: type,
+        capabilities: dict,
+        lane_count: int,
+        expected: bool | None,
+    ) -> None:
+        """The declaration reaches the flag ``TTModelRunner.__init__`` reads."""
+        if lane_count > 1:
+            vllm_config.additional_config = {"_tt_resolved_lane_count": lane_count}
+            vllm_config.parallel_config.data_parallel_size = 1
+        dummy_model_class.model_capabilities = capabilities
+
+        if expected is None:
+            with pytest.raises(
+                ValueError, match=r"prefill_next_token_ids'\] as a bool"
+            ):
+                self.register_dummy_model(monkeypatch, vllm_config, dummy_model_class)
+            return
+        self.register_dummy_model(monkeypatch, vllm_config, dummy_model_class)
+
+        assert get_tt_supports_prefill_next_token_ids(vllm_config) is expected
 
     def test_check_and_update_config_stores_stage_output_support(
         self,
@@ -746,6 +783,7 @@ def _dp_client(
         lb_engines=[list(c) for c in (counts or [[0, 0, 0.0]] * num_engines)],
         engine_inflight=Counter(),
         reqs_in_flight={},
+        streaming_reqs=set(),
         client_count=1,
         client_index=0,
         eng_start_index=0,
@@ -797,6 +835,7 @@ def _dp_request(
         pooling_params=None,
         cache_salt=cache_salt,
         data_parallel_rank=data_parallel_rank,
+        resumable=False,
     )
 
 
@@ -957,10 +996,11 @@ def test_dp_a_prefix_cache_reset_forgets_what_the_engines_were_sent():
     _snapshot(client, [0, 0, 0.0], [0, 0, 0.0], [0, 1, 0.0])
     utility_calls = []
 
-    async def call_utility_async(method, *args):
+    async def call_utility_all_async(method, *args):
         utility_calls.append((method, args))
+        return [True] * len(client.core_engines)
 
-    client.call_utility_async = call_utility_async
+    client.call_utility_all_async = call_utility_all_async
     asyncio.run(
         core_client.DPLBAsyncMPClient.reset_prefix_cache_async(
             client, reset_running_requests=True

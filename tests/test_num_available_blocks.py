@@ -107,6 +107,40 @@ def test_default_branch_no_sliding(cfg):
     assert n == 2080
 
 
+def test_sizing_leaves_the_hook_of_a_model_without_mamba_layers_alone(cfg):
+    """Sizing calls ``get_kv_cache_spec`` for the hybrid admission floor, and
+    for the ``MambaSpec`` pool only when vLLM resolved a Mamba cache config
+    (``cache_config.mamba_block_size``), the field the platform's
+    ``MambaSpec`` detection reads too. The hook of any other class runs
+    later, in ``TTWorker.get_kv_cache_spec``."""
+    from vllm_tt_plugin.worker import get_num_available_blocks_tt
+
+    cfg.cache_config.mamba_block_size = None
+
+    class ModelWithHook:
+        _HYBRID_KV_CACHE_GROUPS_ENABLED = False
+
+        @staticmethod
+        def get_max_tokens_all_users(**kwargs):
+            return 131_072
+
+        @staticmethod
+        def get_kv_cache_spec(config):
+            raise AssertionError("sizing called get_kv_cache_spec")
+
+    with (
+        patch("vllm_tt_plugin.worker.ttnn.get_arch_name", return_value="wormhole_b0"),
+        patch(
+            "vllm_tt_plugin.worker.get_model_architecture",
+            return_value=(ModelWithHook, "arch"),
+        ),
+    ):
+        n = get_num_available_blocks_tt(cfg, cfg.device_config.num_devices)
+
+    # The budget plus one 64-token block of output reservation per request.
+    assert n == (131_072 + 64 * 32) // 64
+
+
 def test_lane_mode_kv_shape_matches_per_lane_standard_dp(cfg):
     """Enabling single-process lanes must not change ``num_blocks``.
 
@@ -361,12 +395,23 @@ def _unresolved_layout_cache_config(block_size: int):
 
 
 @pytest.mark.parametrize(
-    ("batch", "in_flight", "expected"),
-    [(1, 1024, 32966), (32, 1024, 36904), (1, 512, 32902), (1, 4096, 33350)],
+    ("batch", "in_flight", "lookahead", "expected"),
+    [
+        (1, 1024, 0, 32966),
+        (32, 1024, 0, 36904),
+        (1, 512, 0, 32902),
+        (1, 4096, 0, 33350),
+        # Multi-module MTP lookahead: upstream keeps 3 extra tokens in each
+        # sliding window, one more block per sliding-window group.
+        (1, 1024, 4, 32970),
+    ],
 )
-def test_hybrid_pool_covers_upstream_admission(batch, in_flight, expected):
+def test_hybrid_pool_covers_upstream_admission(batch, in_flight, lookahead, expected):
     """Real upstream grouping/planning must admit the unchanged full context."""
-    from vllm.v1.core.kv_cache_utils import get_kv_cache_configs
+    from vllm.v1.core.kv_cache_planning import (
+        get_global_kv_cache_groups,
+        get_kv_cache_configs,
+    )
     from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -378,6 +423,7 @@ def test_hybrid_pool_covers_upstream_admission(batch, in_flight, expected):
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(
             model="hybrid-test",
+            supports_kv_cache_grouping=False,
             max_model_len=1048576,
             original_max_model_len=1048576,
             get_sliding_window=lambda: 513,
@@ -386,7 +432,9 @@ def test_hybrid_pool_covers_upstream_admission(batch, in_flight, expected):
             max_num_seqs=batch, disable_hybrid_kv_cache_manager=False
         ),
         parallel_config=SimpleNamespace(
-            data_parallel_size=1, decode_context_parallel_size=1
+            data_parallel_size=1,
+            tensor_parallel_size=1,
+            decode_context_parallel_size=1,
         ),
         # As at init_device on vLLM 0.29+: the engine core resolves the KV
         # cache layout only afterwards, so the real config still raises here.
@@ -394,6 +442,7 @@ def test_hybrid_pool_covers_upstream_admission(batch, in_flight, expected):
         attention_config=SimpleNamespace(hisparse_config=None),
         additional_config={},
         speculative_config=None,
+        num_prefill_lookahead_tokens=lookahead,
         kv_transfer_config=None,
         max_in_flight_tokens=in_flight,
     )
@@ -436,7 +485,9 @@ def test_hybrid_pool_covers_upstream_admission(batch, in_flight, expected):
     cfg.cache_config.kv_cache_layout = KVCacheLayout.LBNHC.name
     cfg.cache_config.num_gpu_blocks_override = blocks
     available = _available_kv_cache_memory_bytes_for_num_blocks(cfg, specs, blocks)
-    [planned] = get_kv_cache_configs(cfg, [specs], [available])
+    [planned] = get_kv_cache_configs(
+        cfg, [specs], [available], get_global_kv_cache_groups(cfg, [specs])
+    )
     assert planned.num_blocks == blocks
     assert len(planned.kv_cache_groups) == 5
     assert cfg.model_config.max_model_len == 1048576
@@ -448,7 +499,9 @@ def test_hybrid_pool_covers_upstream_admission(batch, in_flight, expected):
             cfg, specs, 32898
         )
         with pytest.raises(ValueError, match="larger than the available"):
-            get_kv_cache_configs(cfg, [specs], [old_available])
+            get_kv_cache_configs(
+                cfg, [specs], [old_available], get_global_kv_cache_groups(cfg, [specs])
+            )
 
         # Auto-fit retains the original fixed budget; it must not expand to
         # the checkpoint's advertised context before upstream fits it.
@@ -467,6 +520,7 @@ def test_hybrid_pool_floor_skips_a_hook_that_returns_none():
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(
             model="hybrid-test",
+            supports_kv_cache_grouping=False,
             max_model_len=8192,
             original_max_model_len=8192,
             get_sliding_window=lambda: None,

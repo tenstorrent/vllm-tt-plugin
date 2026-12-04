@@ -4,11 +4,13 @@
 
 import threading
 from collections import deque
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import CachedRequestData
 
 from vllm_tt_plugin.async_decode import (
@@ -52,6 +54,7 @@ def _decode_input(
         perform_device_sampling=device_sampling,
         decode_layout_changed=layout_changed,
         block_tables_per_group=[torch.tensor([[page, 0]], dtype=torch.int32)],
+        mamba_state=None,
         # A verify can never use resident inputs: its candidate block is
         # assembled from this step's drafts. Default None, so every test here
         # is about the plain decode unless it says otherwise.
@@ -92,6 +95,7 @@ def _submission_input(
         block_tables=page_table,
         block_tables_per_group=[page_table],
         block_tables_per_layer=None,
+        mamba_state=None,
         unpadded_batch_size=1,
         tt_sampling_params=_sampling_params(),
         perform_device_sampling=device_sampling,
@@ -160,12 +164,12 @@ def _submit(controller, *, spec_mode=None, layout_changed=False):
     )
 
 
-def _cached_reqs(req_ids, *, context_phase=(), resumed=()):
+def _cached_reqs(req_ids, *, context_phase=()):
     req_ids = list(req_ids)
     context_phase = set(context_phase)
     return CachedRequestData(
         req_ids=req_ids,
-        resumed_req_ids=set(resumed),
+        resumed_req_ids=set(),
         new_token_ids=[[] for _ in req_ids],
         all_token_ids={},
         new_block_ids=[None for _ in req_ids],
@@ -218,6 +222,41 @@ def test_page_table_only_refresh_is_overlap_safe():
     assert not plan.reload_inputs
     assert plan.reload_page_table
     assert plan.overlap_safe
+
+
+def test_a_mamba_state_change_alone_reloads_the_page_tables():
+    """``mamba_state`` is a page-table input.
+
+    In mamba_cache_mode ``align`` a decode that crosses into a new block-table
+    column reads its start state from the old column's block and writes the
+    new one. On the next decode the start block is the new one, while the
+    block tables are the same as before: the model must still reload.
+    """
+    from vllm_tt_plugin.mamba_state import MambaGroupState, MambaStepState
+
+    def with_state(start: int):
+        model_input = _decode_input(page=7)
+        model_input.mamba_state = MambaStepState(
+            groups=(
+                MambaGroupState(
+                    layer_names=("model.layers.0.linear_attn",),
+                    windows=torch.tensor([[12]], dtype=torch.int32),
+                    start_blocks=torch.tensor([start], dtype=torch.int32),
+                ),
+            )
+        )
+        return model_input
+
+    controller = _controller()
+    _commit(controller, with_state(start=11))
+
+    plan = _commit(controller, with_state(start=12))
+    assert not plan.reload_inputs
+    assert plan.reload_page_table
+
+    steady = _commit(controller, with_state(start=12))
+    assert not steady.reload_inputs
+    assert not steady.reload_page_table
 
 
 def test_a_verify_always_reloads_its_inputs():
@@ -618,7 +657,16 @@ def test_submit_decode_delivers_page_table_only_refresh():
     assert calls[1]["reset_sampling_state"] is False
 
 
-def test_v0_preserves_host_to_device_overlap_predicate():
+@pytest.mark.parametrize("deferred_grammar", [False, True])
+def test_v0_preserves_host_to_device_overlap_predicate(deferred_grammar):
+    """Check how legacy and version-1 models decide whether decode can overlap.
+
+    For a device-sampled step, compare a previous host-sampled step with a
+    previous device-sampled step, with and without deferred grammar sampling.
+    The legacy predicate keeps its existing result, while version 1 rejects
+    host-to-device transitions and a captured plan that requires input reload.
+    """
+    # region Prepare shared runner settings and a device-sampled decode input
     common_runner = dict(
         async_decode_scheduling=True,
         parallel_config=SimpleNamespace(data_parallel_size=1),
@@ -628,6 +676,7 @@ def test_v0_preserves_host_to_device_overlap_predicate():
         prompt_lens=None,
         perform_device_sampling=True,
         decode_layout_changed=False,
+        defer_device_sampling=deferred_grammar,
         spec_mode=None,
         grammar_bitmask=[None],
         prompt_tokens=None,
@@ -636,15 +685,22 @@ def test_v0_preserves_host_to_device_overlap_predicate():
         bad_words_token_ids_list=[{}],
         max_num_logprobs=[None],
         block_tables_per_group=[torch.zeros((1, 1), dtype=torch.int32)],
+        mamba_state=None,
     )
+    # endregion
 
+    # region Check the legacy predicate after host sampling
     v0 = TTAsyncDecodeController(
         SimpleNamespace(model=SimpleNamespace(), **common_runner)
     )
     v0._decode_chain_valid = True
     v0._previous_device_sampling = False
-    assert v0.can_use_steady_decode_fast_path(model_input)
+    assert v0.can_use_steady_decode_fast_path(model_input), (
+        "Legacy overlap eligibility should retain its existing host-to-device behavior."
+    )
+    # endregion
 
+    # region Check version 1 rejects a host-to-device transition
     v1 = TTAsyncDecodeController(
         SimpleNamespace(
             model=SimpleNamespace(
@@ -656,7 +712,26 @@ def test_v0_preserves_host_to_device_overlap_predicate():
     )
     v1._decode_chain_valid = True
     v1._previous_device_sampling = False
-    assert not v1.can_use_steady_decode_fast_path(model_input)
+    assert not v1.can_use_steady_decode_fast_path(model_input), (
+        "Version 1 should reject overlap when the previous step sampled on the host."
+    )
+    # endregion
+
+    # region Check version 1 allows a device-to-device continuation
+    v1._previous_device_sampling = True
+    assert v1.can_use_steady_decode_fast_path(model_input), (
+        "Version 1 should allow overlap when both steps sample on device."
+    )
+    # endregion
+
+    # region Check the captured reload plan overrides apparently steady state
+    # Submission has already committed controller state when its sampling tail
+    # runs. Eligibility must still respect commands captured before that commit.
+    assert not v1.can_use_steady_decode_fast_path(
+        model_input,
+        reload_plan=TTDecodeReloadPlan(True, False, True, True),
+    ), "A captured plan requiring input reload should still prevent overlap."
+    # endregion
 
 
 def test_failed_deferred_readback_is_terminal():
@@ -799,6 +874,7 @@ def test_transition_applies_drained_token_before_host_authoritative_reload():
             req_ids=["request"],
             req_id_to_index={"request": 0},
             submit_time_ns=1,
+            request_states=(request_state,),
         ),
         completion_time_ns=2,
     )
@@ -847,65 +923,148 @@ def test_scheduler_context_phase_distinguishes_chunked_prefill_from_decode():
     input_batch.no_penalties = True
     input_batch.no_allowed_token_ids = True
     input_batch.sampling = SimpleNamespace(
-        bad_words_token_ids={}, has_active_logitsprocs=lambda: False
+        bad_words_token_ids={},
+        logprob_token_ids={},
+        has_active_logitsprocs=lambda: False,
     )
     input_batch.max_num_logprobs = None
-    runner.model_config = SimpleNamespace(logits_processors=[])
     runner.check_perform_device_sampling = lambda **kwargs: True
     assert controller.steady_decode_scheduler_invariants_met(
         scheduler_output, decode_layout_changed=False
     )
 
 
-def test_scheduler_prediction_rejects_every_front_packed_layout_transition():
+@pytest.mark.parametrize("structured_signal", ["none", "request", "pending"])
+def test_scheduler_prediction_rejects_every_front_packed_layout_transition(
+    structured_signal: str,
+) -> None:
+    """Check which scheduled batches may overlap an earlier token readback.
+
+    Start with two requests that keep their batch rows, using either plain
+    sampling or structured output, then change the batch or sampling needs.
+    Check that unchanged device-sampled decode can overlap, while layout
+    changes, prefill work and sampling that requires the host must wait.
+    """
+    # region Prepare two requests and a controller continuing device sampling
     req_ids = ["a", "b"]
     input_batch = SimpleNamespace(
         req_id_to_index={"a": 0, "b": 1},
         no_penalties=True,
         no_allowed_token_ids=True,
         sampling=SimpleNamespace(
-            bad_words_token_ids={}, has_active_logitsprocs=lambda: False
+            bad_words_token_ids={},
+            logprob_token_ids={},
+            has_active_logitsprocs=lambda: False,
         ),
         max_num_logprobs=None,
     )
     runner = SimpleNamespace(
-        model=SimpleNamespace(decode_input_update_contract=1),
+        model=SimpleNamespace(
+            decode_input_update_contract=1,
+            model_capabilities={"supports_async_decode": True},
+        ),
         input_batch=input_batch,
-        requests={req_id: SimpleNamespace(sampling_params=None) for req_id in req_ids},
-        model_config=SimpleNamespace(logits_processors=[]),
+        requests={
+            req_id: SimpleNamespace(
+                sampling_params=SamplingParams(
+                    structured_outputs=(
+                        StructuredOutputsParams(choice=["yes", "no"])
+                        if structured_signal != "none"
+                        else None
+                    )
+                )
+            )
+            for req_id in req_ids
+        },
         _decode_layout_changed_since_last_decode=False,
-        check_perform_device_sampling=lambda **kwargs: True,
+        sample_on_device_mode="decode_only",
+        seeded_sampling_policy="auto",
+        num_devices=1,
+        tt_data_parallel_size=1,
+        supports_device_grammar=True,
+        supports_topk_logprobs=False,
+    )
+    runner.check_perform_device_sampling = partial(
+        TTModelRunner.check_perform_device_sampling, runner
     )
     controller = TTAsyncDecodeController(runner)
     controller._decode_chain_valid = True
     controller._previous_device_sampling = True
+    # endregion
 
+    # region Define a helper to describe the next scheduled batch
     def output(ids, *, context=(), resumed=(), scheduled_counts=None):
+        # The V2 scheduler output delivers a resume as a new request.
         ids = list(ids)
         return SimpleNamespace(
             num_scheduled_tokens=scheduled_counts or {req_id: 1 for req_id in ids},
-            scheduled_new_reqs=[],
+            scheduled_new_reqs=[SimpleNamespace(req_id=req_id) for req_id in resumed],
             scheduled_cached_reqs=_cached_reqs(
-                ids, context_phase=context, resumed=resumed
+                [req_id for req_id in ids if req_id not in resumed],
+                context_phase=context,
             ),
-            pending_structured_output_tokens=False,
+            pending_structured_output_tokens=structured_signal == "pending",
         )
 
-    assert controller.steady_decode_scheduler_invariants_met(output(req_ids))
-    assert not controller.steady_decode_scheduler_invariants_met(output(["a"]))
+    # endregion
+
+    # region Check an unchanged batch can overlap
+    assert controller.steady_decode_scheduler_invariants_met(output(req_ids)), (
+        "The same two requests in the same rows should remain eligible for overlap."
+    )
+    # endregion
+
+    # region Check requests leaving, joining or resuming prevent overlap
+    assert not controller.steady_decode_scheduler_invariants_met(output(["a"])), (
+        "Removing a request should prevent overlap with the previous batch."
+    )
     assert not controller.steady_decode_scheduler_invariants_met(
         output(["a", "b", "c"])
-    )
+    ), "Adding a request should prevent overlap with the previous batch."
     assert not controller.steady_decode_scheduler_invariants_met(
         output(req_ids, resumed=["b"])
-    )
+    ), "Resuming a request should prevent overlap even if request IDs are unchanged."
+    # endregion
+
+    # region Distinguish prefill work from decode scheduling several tokens
     assert not controller.steady_decode_scheduler_invariants_met(
         output(req_ids, context=["b"])
-    )
-    # A speculative decode may schedule several tokens and remains decode work.
+    ), "A request in its prefill phase should prevent decode overlap."
     assert controller.steady_decode_scheduler_invariants_met(
         output(req_ids, scheduled_counts={"a": 1, "b": 4})
+    ), "Scheduling several decode tokens alone should not classify a step as prefill."
+    # endregion
+
+    # region Check structured output needs device grammar support to overlap
+    runner.supports_device_grammar = False
+    assert controller.steady_decode_scheduler_invariants_met(output(req_ids)) is (
+        structured_signal == "none"
+    ), (
+        "Without device grammar support, only plain sampling should remain "
+        "eligible for overlap."
     )
+    # endregion
+
+    # region Check even logprobs=0 prevents overlap
+    runner.supports_device_grammar = True
+    input_batch.max_num_logprobs = 0
+    assert not controller.steady_decode_scheduler_invariants_met(output(req_ids)), (
+        "Requesting logprobs=0 should still prevent overlap."
+    )
+    # endregion
+
+    # region Check a pending grammar flag without structured requests prevents overlap
+    input_batch.max_num_logprobs = None
+    if structured_signal != "none":
+        for req in runner.requests.values():
+            req.sampling_params = None
+        pending_only = output(req_ids)
+        pending_only.pending_structured_output_tokens = True
+        assert not controller.steady_decode_scheduler_invariants_met(pending_only), (
+            "A pending grammar flag without a scheduled structured request "
+            "should prevent overlap."
+        )
+    # endregion
 
 
 def test_contract_v1_receives_commands_without_legacy_reset():
@@ -1056,7 +1215,11 @@ def test_contract_v0_sync_mode_is_informational_once(monkeypatch):
     assert "synchronous scheduling" in infos[0][0]
 
 
-def _completed_step(token: int, runner_output=None) -> CompletedDecodeStep:
+def _completed_step(
+    token: int, runner_output=None, request_state=None
+) -> CompletedDecodeStep:
+    """A completed step submitted for ``request_state``, the runner's state of
+    request "request" at submission."""
     return CompletedDecodeStep(
         sampled_token_ids=torch.tensor([[token]], dtype=torch.int32),
         logprobs=None,
@@ -1064,6 +1227,7 @@ def _completed_step(token: int, runner_output=None) -> CompletedDecodeStep:
             req_ids=["request"],
             req_id_to_index={"request": 0},
             submit_time_ns=1,
+            request_states=(request_state,),
         ),
         completion_time_ns=2,
         runner_output=runner_output,
@@ -1102,7 +1266,7 @@ def test_finished_async_result_updates_neither_runner_nor_published_output():
     )
     runner = _async_apply_runner(request_state)
     controller = TTAsyncDecodeController(runner)
-    completed = _completed_step(7, runner_output)
+    completed = _completed_step(7, runner_output, request_state)
 
     controller.apply_completed_decode_step(
         completed,
@@ -1125,13 +1289,17 @@ def test_ordinary_preemption_or_resume_keeps_inflight_token(lifecycle):
     scheduler_output = SimpleNamespace(
         finished_req_ids=set(),
         preempted_req_ids={"request"} if lifecycle == "preempted" else set(),
+        # The V2 scheduler output delivers a resume as a new request.
+        scheduled_new_reqs=(
+            [SimpleNamespace(req_id="request")] if lifecycle == "resumed" else []
+        ),
         scheduled_cached_reqs=_cached_reqs(
-            ["request"], resumed=["request"] if lifecycle == "resumed" else []
+            [] if lifecycle == "resumed" else ["request"]
         ),
     )
 
     controller.apply_completed_decode_step(
-        _completed_step(7, runner_output),
+        _completed_step(7, runner_output, request_state),
         suppress_output_req_ids=controller.suppressed_output_req_ids(scheduler_output),
     )
 
@@ -1143,12 +1311,38 @@ def test_only_finished_result_ids_are_suppressed_from_scheduler_output():
     scheduler_output = SimpleNamespace(
         finished_req_ids={"finished"},
         preempted_req_ids={"preempted"},
-        scheduled_cached_reqs=_cached_reqs(["resumed"], resumed=["resumed"]),
+        scheduled_new_reqs=[SimpleNamespace(req_id="resumed")],
+        scheduled_cached_reqs=_cached_reqs([]),
     )
 
     assert TTAsyncDecodeController.suppressed_output_req_ids(scheduler_output) == {
         "finished"
     }
+
+
+def test_a_result_submitted_before_a_rebuild_is_published_but_not_applied():
+    """A request listed in ``scheduled_new_reqs`` while a decode for it is still
+    in flight gets a new cached state: a resumable streaming-input request with
+    its next chunk (vLLM drops the in-flight token, ``drop_stale_output``), or a
+    resume (vLLM already put the token in ``prefill_token_ids``). Applying the
+    late token to the new state would add a token vLLM does not have."""
+    submitted_for = SimpleNamespace(output_token_ids=[])
+    runner = _async_apply_runner(submitted_for)
+    controller = TTAsyncDecodeController(runner)
+    runner_output = SimpleNamespace(
+        req_id_to_index={"request": 0}, sampled_token_ids=[[7]]
+    )
+    runner._completed_decode_steps.append(
+        _completed_step(7, runner_output, submitted_for)
+    )
+    rebuilt = SimpleNamespace(output_token_ids=[])
+    runner.requests["request"] = rebuilt
+
+    controller.apply_ready_completed_decode_steps()
+
+    assert rebuilt.output_token_ids == []
+    assert submitted_for.output_token_ids == []
+    assert runner_output.sampled_token_ids == [[7]], "vLLM still sees the output"
 
 
 def test_forced_reset_skips_only_newest_counted_runner_state_frames():
@@ -1160,7 +1354,8 @@ def test_forced_reset_skips_only_newest_counted_runner_state_frames():
         for token in (5, 6, 7)
     ]
     runner._completed_decode_steps.extend(
-        _completed_step(token, output) for token, output in zip((5, 6, 7), outputs)
+        _completed_step(token, output, request_state)
+        for token, output in zip((5, 6, 7), outputs)
     )
 
     controller.apply_ready_completed_decode_steps(
@@ -1234,7 +1429,7 @@ def test_step_resolved_during_apply_stays_pending_until_drained():
     runner_output = SimpleNamespace(
         req_id_to_index={"request": 0}, sampled_token_ids=[[7]]
     )
-    completed = _completed_step(7, runner_output)
+    completed = _completed_step(7, runner_output, request_state)
     # The step's completion goes through the real output path: ensure_finalized
     # runs _get_output_impl, whose enqueue_completed_decode_step is followed by
     # the event set.
@@ -1280,6 +1475,7 @@ def test_forced_reset_discard_count_requires_all_stale_frames():
         _completed_step(
             7,
             SimpleNamespace(req_id_to_index={"request": 0}, sampled_token_ids=[[7]]),
+            request_state,
         )
     )
 

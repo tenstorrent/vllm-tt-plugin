@@ -36,10 +36,8 @@ def _lane_batch(num_lanes=1, per_lane=5):
         num_lanes=num_lanes,
         per_lane=per_lane,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN * num_lanes * per_lane,
         vocab_size=VOCAB,
         block_sizes=[BLOCK],
-        kernel_block_sizes=[BLOCK],
     )
 
 
@@ -440,10 +438,12 @@ def test_submit_prefill_forwards_plan_empty_slots_to_model():
         prompt_lens=[1],
         input_positions=torch.zeros((1,), dtype=torch.int32),
         block_tables_per_layer=None,
+        mamba_state=None,
         stage_inputs=None,
         multi_modal_kwargs={},
         perform_device_sampling=False,
         prefill_empty_slots=[4],
+        prefill_next_token_ids=None,
     )
 
     # Multi-lane batch (len > 1) so the empty-slots path is exercised; the
@@ -451,6 +451,44 @@ def test_submit_prefill_forwards_plan_empty_slots_to_model():
     TTModelRunner.submit_prefill(runner, model_input, [2, 2])
 
     assert captured["empty_slots"] == [4]
+
+
+def test_submit_prefill_forwards_next_token_ids_only_when_built():
+    captured: list[dict] = []
+
+    class FakeModel:
+        def prefill_forward(self, **kwargs):
+            captured.append(kwargs)
+            return object()
+
+    runner = SimpleNamespace(
+        kv_caches=object(),
+        trace_mode="none",
+        request_specific_rope=False,
+        supports_stage_outputs=False,
+        model=FakeModel(),
+        async_decode=SimpleNamespace(note_prefill_submitted=lambda: None),
+    )
+    model_input = SimpleNamespace(
+        input_tokens=torch.zeros((1, 1), dtype=torch.int32),
+        block_tables=torch.zeros((1, 1), dtype=torch.int32),
+        prompt_lens=[1],
+        input_positions=torch.zeros((1,), dtype=torch.int32),
+        block_tables_per_layer=None,
+        mamba_state=None,
+        stage_inputs=None,
+        multi_modal_kwargs={},
+        perform_device_sampling=False,
+        prefill_empty_slots=[0],
+        prefill_next_token_ids=None,
+    )
+
+    TTModelRunner.submit_prefill(runner, model_input, [1])
+    model_input.prefill_next_token_ids = torch.tensor([7], dtype=torch.int64)
+    TTModelRunner.submit_prefill(runner, model_input, [1])
+
+    assert "next_token_ids" not in captured[0]
+    assert captured[1]["next_token_ids"].tolist() == [7]
 
 
 def _sampling_params(rows=2):
@@ -495,6 +533,7 @@ def test_submit_decode_forwards_slot_remap_to_model(perform_device_sampling):
         block_tables=torch.zeros((2, 1), dtype=torch.int32),
         input_positions=torch.zeros((2,), dtype=torch.int32),
         block_tables_per_layer=None,
+        mamba_state=None,
         unpadded_batch_size=2,
         tt_sampling_params=_sampling_params(),
         perform_device_sampling=perform_device_sampling,
@@ -550,6 +589,7 @@ def test_async_lane_decode_uses_batch_extraction():
         req_ids=["req-4"],
         req_id_to_index={"req-4": 0},
         submit_time_ns=123,
+        request_states=(None,),
     )
     model_input = object()
 
