@@ -1891,6 +1891,14 @@ class TTScheduler(AsyncScheduler):
             count("skip_full")
             return
         head = self.waiting.peek_request()
+        if getattr(self, "_policy", None) is not None and self._step_requests == 1:
+            # (the switching policy decides which waiting request the next prefill step admits (srpt: not necessarily the head): pre-bind that one;
+            #  coordinator 12-04 ~07:50Z: both pre-bind kinds follow the policy's choice)
+            got = self._pick_by_policy([], sum(1 for r in self.running if not r.is_prefill_chunk), True, self._step_seq + 1, dict(self._step_stamp), dry=True)
+            if got is None or not got[1]:
+                count("skip_policy_none")
+                return
+            head = got[0]
         rid = head.request_id
         if (
             head.num_computed_tokens > 0

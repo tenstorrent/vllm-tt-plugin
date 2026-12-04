@@ -297,3 +297,36 @@ def test_preunpark_on_the_decode_step_before_a_switch_to_a_parked_partial(monkey
             break
     assert emitted, "no pre-unpark"
     assert all(a == b for a, b in served_next) and s._prebind_stats.get("preunpark_emitted", 0) == len(emitted)
+
+
+def test_prebind_follows_the_policy_pick_under_srpt(monkeypatch, peek):
+    """coordinator 12-04 ~07:50Z: under srpt the request pre-bind targets the policy's waiting pick (the shortest remaining prefill), not the queue head; the
+    next prefill step admits that request on the pre-bind's plan (one plan_hit)"""
+    monkeypatch.setenv("TT_PREFILL_PREBIND", "1")
+    monkeypatch.setenv("TT_PREFILL_STEP_PICK", "srpt")
+    s = _sched(prefill_step_tokens=UNIT, caching=True, prefix_cache_hit_policy="model")
+    assert s._policy is not None and s._policy.pick == "srpt" and s._prebind_on
+    s.add_request(_req("R0", 5000, tok=53))
+    _run_until_decoding(s, "R0")
+    s.finish_requests(["R0"], RequestStatus.FINISHED_ABORTED)
+    s.add_request(_req("D", 200, max_tokens=10_000))
+    _run_until_decoding(s, "D")
+    peek.published.update({"RLONG": 4096, "RSHORT": 4096})
+    s.add_request(_req("A", 2 * UNIT, tok=59))
+    s.add_request(_req("RLONG", 20000, tok=53))
+    s.add_request(_req("RSHORT", 5000, tok=53))
+    from .test_prefill_step_unit import _commit
+
+    got, admitted = None, None
+    for _ in range(20):
+        out = s.schedule()
+        pb = get_tt_pone_prebind(out)
+        sched = dict(out.num_scheduled_tokens)
+        _commit(s, out)
+        if pb and got is None:
+            got = pb
+        if got and any(r in sched for r in ("RLONG", "RSHORT")):
+            admitted = [r for r in ("RLONG", "RSHORT") if r in sched][0]
+            break
+    assert got is not None and got[0][0] == "RSHORT", got  # (srpt's pick, not the head RLONG)
+    assert admitted == "RSHORT" and peek.plans["RSHORT"] == 1 and s._prebind_stats.get("used") == 1
