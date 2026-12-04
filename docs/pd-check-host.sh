@@ -260,10 +260,10 @@ try:
     import ttnn
 
     api = getattr(ttnn, "experimental", None)
-    if all(hasattr(api, f) for f in ("export_dram_bank_dmabuf", "release_dram_bank_address_range")):
-        say("PASS", "ttnn.experimental has export_dram_bank_dmabuf and release_dram_bank_address_range")
+    if hasattr(api, "DramBankDmabuf"):
+        say("PASS", "ttnn.experimental has DramBankDmabuf")
     else:
-        say("FAIL", "ttnn.experimental lacks export_dram_bank_dmabuf; build a tt-metal that has tt-metal#68101")
+        say("FAIL", "ttnn.experimental lacks DramBankDmabuf; build a tt-metal that has tt-metal#68101")
 except Exception as e:  # any import failure means the environment is not usable
     say("FAIL", f"import ttnn failed: {type(e).__name__}: {e}")
 
