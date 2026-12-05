@@ -14,6 +14,8 @@ These tests drive the front-packed ``TTModelRunner._update_states`` and the
 lane-DP ``TTLaneInputBatch.apply_step_plan``.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
@@ -23,6 +25,7 @@ import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
 from tests.test_lane_input_batch import _lane_batch, _plan, _step_output
 from tests.test_stage_inputs import _run_prefill, _runner, _step
 from vllm_tt_plugin.input_batch import build_cached_request_state
+from vllm_tt_plugin.model_runner import TTModelRunner
 
 PROMPT = [11, 12, 13, 14]
 GENERATED = [21, 22, 23]
@@ -365,3 +368,96 @@ def test_lane_request_scheduled_as_new_on_its_own_row_drops_its_old_row_state():
     assert b.req_id_to_index == {"a": 0}
     assert 0 not in b.sampling.generators
     assert b.num_tokens[0] == len(PROMPT) + 2
+
+
+# --------------------------------------------------------------------------
+# A held history the scheduler disagrees with
+# --------------------------------------------------------------------------
+
+# The runner still holds a trailing token (99) that the scheduler did not keep.
+HELD_OUTPUT = [31, 32, 99]
+SCHEDULED_OUTPUT = [31, 32]
+SCHEDULED_HISTORY = PROMPT + SCHEDULED_OUTPUT
+
+
+def test_a_resume_replays_the_schedulers_history_not_a_stale_held_token():
+    """The resume record, not the held state, decides the replayed history.
+
+    A held ``99`` kept as history would make ``num_tokens`` one longer than
+    the scheduled replay, so the last chunk would be taken for an intermediate
+    one and never sample.
+    """
+    runner = _runner(supports_stage_inputs=False)
+    runner._update_states(
+        _step(new=[_record("a", PROMPT)], scheduled={"a": len(PROMPT)})
+    )
+    runner.requests["a"].output_token_ids.extend(HELD_OUTPUT)
+    runner._update_states(_step(preempted={"a"}))
+    resume = _step(
+        new=[_record("a", PROMPT, generated=SCHEDULED_OUTPUT, block_ids=([1],))],
+        scheduled={"a": len(SCHEDULED_HISTORY)},
+    )
+    runner._update_states(resume)
+    model_input = runner._prepare_model_inputs(resume, None)
+    batch = runner.input_batch
+    row = batch.req_id_to_index["a"]
+    assert runner.requests["a"].output_token_ids == SCHEDULED_OUTPUT
+    assert batch.num_tokens[row] == len(SCHEDULED_HISTORY)
+    assert model_input.input_tokens[0, : len(SCHEDULED_HISTORY)].tolist() == (
+        SCHEDULED_HISTORY
+    )
+    assert model_input.intermediate_prefill_mask.tolist() == [False]
+
+
+def _lane_runner(batch, requests) -> SimpleNamespace:
+    """The runner fields a non-speculating lane prefill build reads."""
+    runner = SimpleNamespace(
+        max_num_blocks_per_req=batch.block_table.block_tables[0].max_num_blocks_per_req,
+        _block_tables_per_layer=lambda _: None,
+        check_perform_device_sampling=lambda **_: True,
+        _output_tokens_per_step=1,
+        _num_speculative_tokens=0,
+        model_config=SimpleNamespace(is_multimodal_model=False),
+        requests=requests,
+        supports_prefill_next_token_ids=False,
+    )
+    for name in (
+        "_spec_decode_rows",
+        "_decode_device_sampled",
+        "_reset_spec_state_for_prefill",
+        "_spec_grammar_rows_per_request",
+    ):
+        setattr(runner, name, getattr(TTModelRunner, name).__get__(runner))
+    return runner
+
+
+def test_lane_resume_replays_the_schedulers_history_not_a_stale_held_token():
+    b = _lane_batch(num_lanes=1, per_lane=2)
+    requests: dict = {}
+    b.apply_step_plan(
+        _step_output(new_reqs=[_record("a", PROMPT), _record("b", [5, 6])]),
+        _plan({"a": 0, "b": 1}, capacity=2),
+        requests,
+        {},
+    )
+    requests["a"].output_token_ids.extend(HELD_OUTPUT)
+    b.apply_step_plan(
+        _step_output(preempted=["a"]),
+        _plan({"b": 1}, is_decode=True, capacity=2),
+        requests,
+        {},
+    )
+
+    resume = _step_output(
+        new_reqs=[_record("a", PROMPT, generated=SCHEDULED_OUTPUT, block_ids=([7],))]
+    )
+    resume.num_scheduled_tokens = {"a": len(SCHEDULED_HISTORY)}
+    resume.total_num_scheduled_tokens = len(SCHEDULED_HISTORY)
+    plan = _plan({"a": 0}, capacity=2)
+    b.apply_step_plan(resume, plan, requests, {})
+    model_input = b.build_model_input(_lane_runner(b, requests), resume, None, plan)
+
+    assert requests["a"].output_token_ids == SCHEDULED_OUTPUT
+    assert b.num_tokens[0] == len(SCHEDULED_HISTORY)
+    assert model_input.input_tokens.tolist() == [SCHEDULED_HISTORY]
+    assert model_input.intermediate_prefill_mask.tolist() == [False]
