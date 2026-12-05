@@ -100,7 +100,6 @@ def _output(req_ids: list[str], token_ids: list[list[int]]) -> ModelRunnerOutput
     """Return a completed output in the supplied request order."""
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={req_id: row for row, req_id in enumerate(req_ids)},
         sampled_token_ids=token_ids,
         logprobs=None,
         prompt_logprobs_dict={},
