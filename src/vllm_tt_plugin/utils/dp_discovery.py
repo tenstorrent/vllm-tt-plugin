@@ -184,9 +184,12 @@ def _discover_standard_dp_visible_device_groups(
     Notes
     -----
     This helper requires a live TT runtime and submesh creation support. It runs
-    under the launcher's ``TT_VISIBLE_DEVICES`` and names each group's chips in
-    the form that value uses (see ``_visible_device_ids``), so a worker bound to
-    the group opens the same chips.
+    under the launcher's ``TT_VISIBLE_DEVICES`` so a worker bound to a returned
+    group opens the same chips: on hosts with ethernet-attached chips
+    (``_card_aligned_device_groups``) each card is always named by its full PCI
+    address, and on PCIe-only hosts (``_visible_device_ids``) chips use
+    host-wide integer ids when ``TT_VISIBLE_DEVICES`` is unset or lists only
+    integers and full PCI addresses otherwise.
 
     Examples
     --------

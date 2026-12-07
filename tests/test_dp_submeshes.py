@@ -9,6 +9,7 @@ pins the shared policy so the two cannot drift apart silently.
 """
 
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -259,7 +260,10 @@ def _umd_selection(visible: str | None) -> list[str]:
     if visible is None:
         return P150X8_CARDS
     selected = set()
-    for entry in visible.split(","):
+    for raw_entry in visible.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
         if entry.isdecimal():
             selected.add(P150X8_CARDS[int(entry)])
         else:
@@ -268,7 +272,11 @@ def _umd_selection(visible: str | None) -> list[str]:
 
 
 def _pcie_cluster(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, addresses: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    addresses: list[str],
+    *,
+    submesh_device_ids: Sequence[Sequence[int]] | None = None,
 ) -> list:
     """P150 cards as UMD numbers them in this process: every chip on its own PCIe
     link, as chips 0 to n-1 at ``addresses``. Returns the meshes discovery opens.
@@ -279,6 +287,14 @@ def _pcie_cluster(
         def create_submeshes(self, mesh_shape):
             super().create_submeshes(mesh_shape)
             shape = tuple(mesh_shape)
+            if submesh_device_ids is not None:
+                return [
+                    SimpleNamespace(
+                        shape=shape,
+                        get_device_ids=lambda ids=tuple(ids): ids,
+                    )
+                    for ids in submesh_device_ids
+                ]
             size = shape[0] * shape[1]
             return [
                 SimpleNamespace(
@@ -319,6 +335,12 @@ def _inherit(monkeypatch: pytest.MonkeyPatch, visible: str | None) -> None:
         pytest.param(None, 2, ["0,1,2,3", "4,5,6,7"], id="whole-host"),
         pytest.param("2,3", 2, ["2", "3"], id="integer-subset"),
         pytest.param("3,1", 2, ["1", "3"], id="unsorted-integers"),
+        pytest.param(
+            " 3 , 1 , 3 ,",
+            2,
+            ["1", "3"],
+            id="whitespace-and-duplicate-integers",
+        ),
         pytest.param("0,1,4,5", 2, ["0,1", "4,5"], id="integer-gap"),
         pytest.param(
             _cards(*range(8)),
@@ -351,12 +373,35 @@ def test_pcie_groups_keep_the_operators_selection(
     assert groups == [(group, (1, len(group.split(",")))) for group in expected]
 
 
+def test_pcie_groups_remap_non_sequential_submesh_device_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Each local chip id returned by ``submesh.get_device_ids()`` is mapped by
+    index through ``_visible_device_ids`` in submesh order, not sliced
+    sequentially.
+    """
+    visible = "0,1,4,5"
+    _inherit(monkeypatch, visible)
+    _pcie_cluster(
+        monkeypatch,
+        tmp_path,
+        _umd_selection(visible),
+        submesh_device_ids=[[3, 1], [2, 0]],
+    )
+
+    groups = dp_discovery._discover_standard_dp_visible_device_groups("P150", 2)
+
+    assert groups == [("5,1", (1, 2)), ("4,0", (1, 2))]
+
+
 @pytest.mark.parametrize(
     ("visible", "num_chips", "descriptor", "error"),
     [
         pytest.param(
             "2,3,4", 2, _umd_selection("2,3"), "selects chips", id="count-mismatch"
         ),
+        pytest.param("", 2, _umd_selection("2,3"), "selects chips", id="empty-string"),
         pytest.param(
             _cards(2, 3), 2, _umd_selection("2"), r"no PCI address", id="no-address"
         ),
