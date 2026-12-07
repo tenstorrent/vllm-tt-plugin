@@ -50,7 +50,7 @@ vllm-router learns that P pushes from P's first answer (`"transfer_mode": "push"
 | Models | Llama-3.1-8B-Instruct, TP=1 and TP=4 | MLA models (DeepSeek) and models with Mamba or GDN state: refused at server start. Models with more than one KV cache group. Any other model passes the start checks if it has one KV cache group, but has not run |
 | Chunk-by-chunk push | When the KV block size divides `prefill_chunk_alignment` (128 tokens by default) | Otherwise the server logs `NixlPushConnector sends each request's KV in one write when its prefill ends, not chunk by chunk: <reason>` and sends the KV after the prefill |
 | Topology | 1 P to 1 D, 2 P to 1 D, 1 P to 2 D, the same chip count on P and D | Data parallelism (standard or lane): refused at server start. Different chip counts on P and D (`tt_kv_parts`): not run. Pipeline parallelism: refused |
-| Software | vLLM 0.33.0, vllm-router 0.1.17 | vLLM 0.34 and later |
+| Software | vLLM 0.34.0, vllm-router 0.1.17 | Other vLLM versions |
 | Same everything on P and D | The same mode, model, KV block size, tt-metal, plugin and NIXL commits | A different KV block size: D refuses P in the handshake |
 
 ## Host requirements
@@ -73,7 +73,7 @@ Every P and D host needs all of these. `bash docs/pd-check-host.sh` checks each 
 
 The first two steps are the normal plugin install, at the commits that have the P/D code. Step 3 adds the P/D parts. Do steps 1 to 4 on every P and D host, or once on a shared file system.
 
-1. **tt-metal with the dma-buf export** ([tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101)). Follow tt-metal's [INSTALLING.md](https://github.com/tenstorrent/tt-metal/blob/main/INSTALLING.md) to build from source, at this commit and with Python 3.12 (vLLM 0.33 needs it):
+1. **tt-metal with the dma-buf export** ([tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101)). Follow tt-metal's [INSTALLING.md](https://github.com/tenstorrent/tt-metal/blob/main/INSTALLING.md) to build from source, at this commit and with Python 3.12 (vLLM 0.34 needs it):
 
    ```bash
    git clone https://github.com/tenstorrent/tt-metal.git && cd tt-metal
@@ -88,7 +88,7 @@ The first two steps are the normal plugin install, at the commits that have the 
 
    ```bash
    git clone https://github.com/tenstorrent/vllm-tt-plugin.git vllm-tt-plugin-pd && cd vllm-tt-plugin-pd
-   git fetch origin 7fd1296c57b90ad93dbd75f103ca7c9e9c9e1515 && git checkout FETCH_HEAD
+   git fetch origin 5c7c6d3f63265b06d249d479a20d68d48f3ac998 && git checkout FETCH_HEAD
    source docs/install-vllm-tt.sh
    ```
 
@@ -233,7 +233,7 @@ In push mode, D fails a request whose KV does not arrive within `push_registrati
 | Component | Location today | Commit | Planned location |
 |---|---|---|---|
 | tt-metal: `ttnn.experimental.DramBankDmabuf` | [tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101) | `8378231dd3259a0e25836ac2933188b8ca4c4b0f` | tenstorrent/tt-metal `main` |
-| vllm-tt-plugin: KV layout, DRAM regions, NIXL registration, chunked push | [tenstorrent/vllm-tt-plugin#377](https://github.com/tenstorrent/vllm-tt-plugin/pull/377) on [#369](https://github.com/tenstorrent/vllm-tt-plugin/pull/369) | `7fd1296c57b90ad93dbd75f103ca7c9e9c9e1515` | this repository, `main` |
+| vllm-tt-plugin: KV layout, DRAM regions, NIXL registration, chunked push | [tenstorrent/vllm-tt-plugin#377](https://github.com/tenstorrent/vllm-tt-plugin/pull/377) on [#369](https://github.com/tenstorrent/vllm-tt-plugin/pull/369) | `5c7c6d3f63265b06d249d479a20d68d48f3ac998` | this repository, `main` |
 | NIXL 1.5.0 with dma-buf memory in its UCX backend, and the UCX 1.23.0 patch | [lingjunwenTT/nixl](https://github.com/lingjunwenTT/nixl/tree/tt/dmabuf-1.5.0-rebuild) | `252e5f4886ba4be404194c76cbb0d4c73fbab5ae` | a Tenstorrent repository, tagged |
 | UCX | release tarball 1.23.0, downloaded by the NIXL build | | unchanged |
 | vllm-router | PyPI | 0.1.17 | unchanged |

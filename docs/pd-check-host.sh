@@ -246,10 +246,10 @@ say("INFO", f"Python {sys.version.split()[0]}")
 v = version("vllm")
 if v is None:
     say("FAIL", "vLLM is not installed: source docs/install-vllm-tt.sh")
-elif v.startswith("0.33."):
+elif v.startswith("0.34."):
     say("PASS", f"vLLM {v}")
 else:
-    say("FAIL", f"vLLM {v}: P/D is tested with vLLM 0.33.0 only")
+    say("FAIL", f"vLLM {v}: the P/D commits need vLLM 0.34.0")
 
 if find("vllm_tt_plugin.kv_push") is None:
     say("FAIL", "this vllm_tt_plugin has no P/D code (vllm_tt_plugin.kv_push); install the P/D plugin commit")
