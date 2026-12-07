@@ -69,6 +69,7 @@ from vllm_tt_plugin.input_batch import (
     build_cached_request_state,
     clone_torch_generator,
     drop_unbounded_top_k_top_p,
+    full_vocab_device_batch,
     log_prefill_chunks,
     prefill_next_token_ids,
 )
@@ -4675,7 +4676,21 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             needs_unbounded_or_larger_k = (temperature != 0) & (
                 (top_k < 1) | (top_k > max_top_k)
             )
-            if needs_unbounded_or_larger_k.any():
+            # A model with the exact full-vocabulary device sampler takes
+            # unbounded rows too, when the whole batch fits that path.
+            if needs_unbounded_or_larger_k.any() and not (
+                self.model.model_capabilities.get(
+                    "supports_device_full_vocab_sampling", False
+                )
+                and full_vocab_device_batch(
+                    temperature,
+                    top_k,
+                    sampling.top_p[rows],
+                    sampling.seed[rows],
+                    self.vocab_size,
+                    has_logprobs=input_batch.max_num_logprobs is not None,
+                )
+            ):
                 return False
         if not input_batch.no_penalties and not self.model.model_capabilities.get(
             "supports_device_penalties", True

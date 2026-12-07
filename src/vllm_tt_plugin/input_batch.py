@@ -283,6 +283,32 @@ def drop_unbounded_top_k_top_p(
     return top_k, top_p
 
 
+def full_vocab_device_batch(
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    seed: torch.Tensor,
+    vocab_size: int,
+    *,
+    has_logprobs: bool,
+) -> bool:
+    """Whether a model's exact full-vocabulary device sampler takes these rows.
+
+    The full-vocab path of tt-metal's TTSampling (capability
+    ``supports_device_full_vocab_sampling``) samples a batch exactly when every
+    row is greedy (temperature 0 or top_k 1) or has no top-k / top-p filter
+    (top_k normalized to ``vocab_size``, top_p 1), no row carries a request
+    seed and no logprobs are requested. Any other batch keeps the device's
+    bounded top-k sampler, so its unbounded rows must go to the host. Mirrors
+    ``batch_route`` in tt-metal ``models/common/sampling/full_vocab.py``.
+    """
+    if has_logprobs or bool((seed != SEED_NONE_SENTINEL).any()):
+        return False
+    greedy = (temperature == 0) | (top_k == 1)
+    unbounded = ((top_k < 1) | (top_k >= vocab_size)) & (top_p == 1.0)
+    return bool((greedy | unbounded).all())
+
+
 class SamplingInputBatch:
     # Default values for padding sampling parameters in decode mode.
     DEFAULTS = {
