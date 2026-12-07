@@ -12,7 +12,6 @@ from dataclasses import dataclass, fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-import regex as re
 import torch
 import ttnn
 from vllm.config import VllmConfig, set_current_vllm_config
@@ -74,6 +73,7 @@ from vllm_tt_plugin.input_batch import (
     prefill_next_token_ids,
 )
 from vllm_tt_plugin.kv_connector import KVConnectorModelRunnerMixin
+from vllm_tt_plugin.kv_layout import parse_layer_index
 from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
@@ -92,7 +92,10 @@ from vllm_tt_plugin.pooling import execute_pooling_step, supported_pooling_tasks
 from vllm_tt_plugin.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from vllm_tt_plugin.sample.metadata import SamplingMetadata
 from vllm_tt_plugin.spec_accept import accept_sampled_drafts, spec_sampling_inputs
-from vllm_tt_plugin.spec_admission import method_requirements
+from vllm_tt_plugin.spec_admission import (
+    method_requirements,
+    resolve_speculative_method,
+)
 from vllm_tt_plugin.spec_chain import (
     ChainPlan,
     chained_rows,
@@ -132,29 +135,6 @@ if TYPE_CHECKING:
 import numpy as np
 
 logger = init_tt_logger(__name__)
-
-# Matches the upstream attention-layer naming convention used by registered
-# vLLM models (e.g. "model.language_model.layers.5.self_attn") as well as
-# bare "layers.5" forms used in TT spec hooks. The first capture group is
-# the integer layer index.
-_LAYER_NAME_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
-
-
-def _parse_layer_index(layer_name: str) -> int:
-    """Extract the integer layer index from a layer name.
-
-    Used to map ``KVCacheGroupSpec.layer_names`` back to model-side layer
-    indices when distributing per-group KV cache shapes across the
-    layer-indexed allocator. The hook author is expected to follow the
-    ``...layers.<idx>...`` convention.
-    """
-    match = _LAYER_NAME_RE.search(layer_name)
-    if match is None:
-        raise ValueError(
-            f"Could not parse a layer index from layer name '{layer_name}'. "
-            "TT spec hooks must use the '...layers.<idx>...' naming convention."
-        )
-    return int(match.group(1))
 
 
 @dataclass(frozen=True)
@@ -358,7 +338,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         self._spec_plan = spec_plan
         self._num_speculative_tokens = spec_plan.effective_k if spec_plan else 0
         self._spec_method = (
-            str(vllm_config.speculative_config.method) if spec_plan else None
+            resolve_speculative_method(vllm_config.speculative_config)
+            if spec_plan
+            else None
         )
         # A model that also serves a narrow [B, 1] decode lets a step on which
         # no request carries drafts run as the ordinary decode it is, which is
@@ -801,7 +783,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             mapping: list[int | None] = [None] * num_layers
             for g_idx, group in enumerate(kv_cache_groups):
                 for layer_name in group.layer_names:
-                    idx = _parse_layer_index(layer_name)
+                    idx = parse_layer_index(layer_name)
                     if not 0 <= idx < num_layers:
                         raise ValueError(
                             f"Layer index {idx} parsed from '{layer_name}' is "
@@ -914,8 +896,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         """
         if self._layer_to_group_idx is None:
             return None
-        result = [block_tables_per_group[g] for g in self._layer_to_group_idx]
-        # Pad to the warmup shape ``[max_batch, max_num_blocks_per_req]``.
+        # Pad each group's table to the warmup shape
+        # ``[max_batch, max_num_blocks_per_req]``.
         # The model side (``Transformer._page_tables_to_ttnn``) allocates
         # *persistent* ttnn device tensors at this shape during warmup so
         # captured traces can be replayed against stable device addresses;
@@ -924,22 +906,23 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # tables push their content into those buffers. Padding rows with
         # zeros is harmless — the kernel only reads up to each layer's
         # active block count.
+        # The layers of one kv_cache_group get one padded tensor, as they
+        # share ``bt`` when no padding is needed: the read-only, one object
+        # per group contract of ``TTModelInput.block_tables_per_layer``.
         max_batch = self.tt_max_batch_size
         target_shape = (max_batch, self.max_num_blocks_per_req)
-        padded = []
-        for bt in result:
-            if bt is None:
-                padded.append(None)
-                continue
-            if bt.shape == target_shape:
-                padded.append(bt)
+        padded_by_group: dict[int, torch.Tensor | None] = {}
+        for g in set(self._layer_to_group_idx):
+            bt = block_tables_per_group[g]
+            if bt is None or bt.shape == target_shape:
+                padded_by_group[g] = bt
                 continue
             full = torch.zeros(target_shape, dtype=bt.dtype)
             rows = min(bt.shape[0], target_shape[0])
             cols = min(bt.shape[1], target_shape[1])
             full[:rows, :cols] = bt[:rows, :cols]
-            padded.append(full)
-        return padded
+            padded_by_group[g] = full
+        return [padded_by_group[g] for g in self._layer_to_group_idx]
 
     def _build_per_layer_specs(
         self, kv_cache_config: KVCacheConfig, num_layers: int
@@ -981,7 +964,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             ] * num_layers
             for layer_name, layer_spec in spec.kv_cache_specs.items():
                 assert isinstance(layer_spec, AttentionSpec)
-                idx = _parse_layer_index(layer_name)
+                idx = parse_layer_index(layer_name)
                 if not 0 <= idx < num_layers:
                     raise ValueError(
                         f"Layer index {idx} parsed from '{layer_name}' is out "
@@ -1024,7 +1007,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                         f"KVCacheTensor.layers names layer '{layer_name}' "
                         "but it doesn't appear in any kv_cache_group"
                     )
-                idx = _parse_layer_index(layer_name)
+                idx = parse_layer_index(layer_name)
                 if not 0 <= idx < num_layers:
                     raise ValueError(
                         f"Layer index {idx} parsed from '{layer_name}' is "
@@ -1742,8 +1725,19 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         (``TTModelInput.perform_device_sampling``, handed down by the proposer),
         and the step that verifies it decides again over its own rows
         (``_spec_decode_rows``).
+
+        A request with a control a device token mask carries
+        (``_needs_token_mask``) is speculable under the mask on a launch whose
+        verifies can carry one (``spec_masks_on_device``): the step that
+        verifies it is a token-masked ``argmax_ids`` verify, which samples on
+        the device, and that step decides again over its own rows
+        (``_decode_mask_sampled``). A request the mask cannot certify
+        (logprobs, a penalty, ``mask_may_allow_nothing``) publishes nothing.
         """
-        if tokens and self._request_is_speculable(req_id, device_sampled):
+        masked = spec_masks_on_device(self) and self._needs_token_mask(req_id)
+        if tokens and self._request_is_speculable(
+            req_id, device_sampled or masked, masked
+        ):
             self._proposed_draft_token_ids[req_id] = list(tokens)
         else:
             self._proposed_draft_token_ids.pop(req_id, None)
@@ -1788,10 +1782,20 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # device commits under the same greedy / spec_ids_are_sampled rules),
         # so it stands in for ``argmax_ids`` wherever that would be chosen, and
         # a model offering it has asked for it: the device's commit may span
-        # more tokens than the drafts the runner sent.
+        # more tokens than the drafts the runner sent. Not on a step whose
+        # verify carries a device token mask: the mask reaches the model at
+        # ``sample_tokens``, after the forward, and a ``fused_sample`` verify
+        # accepts inside the forward. Such a step is one deferred, unchained
+        # ``argmax_ids`` verify, which ``spec_masks_on_device`` requires the
+        # plan to offer.
+        if masked and ACCEPT_MODE_ARGMAX_IDS not in modes:
+            raise RuntimeError(
+                "a step whose verify carries a device token mask is an "
+                f"argmax_ids verify, and this launch's plan offers {modes}"
+            )
         id_mode = (
             ACCEPT_MODE_FUSED_SAMPLE
-            if ACCEPT_MODE_FUSED_SAMPLE in modes
+            if ACCEPT_MODE_FUSED_SAMPLE in modes and not masked
             else ACCEPT_MODE_ARGMAX_IDS
         )
         if ACCEPT_MODE_LOGITS not in modes:
@@ -1836,9 +1840,12 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         argmax or asks for more than ids: a grammar, an allowlist, a bad word
         or a pending ``min_tokens`` rules out the token the unfiltered argmax
         might be, and logprobs need the logits themselves. Admission refuses
-        all of these on a launch without ``logits``, so in practice they only
-        make ``_spec_mode_for_step`` pick ``logits`` on a launch that serves
-        both modes.
+        all of these on a launch without ``logits``, except the four a device
+        token mask carries on a launch whose verifies can carry one
+        (``masked`` below), and a grammar on a launch with narrow decode; a
+        step that cannot carry the mask runs as the ordinary decode
+        (``_step_verifies``). On a launch that also serves ``logits`` they
+        make ``_spec_mode_for_step`` pick ``logits``.
 
         ``masked`` is True for a step whose ``argmax_ids`` verify carries a
         device token mask (``_decode_mask_sampled``: a model declaring
@@ -2451,7 +2458,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         in every column: token 0 and position -1, no drafts, a count of 1. That
         covers a lane slot holding a request the step did not schedule, whose
         plain decode would carry its real last token: a plain decode of such a
-        row is idempotent (the same token at the same position), but a verify
+        row is idempotent (the same token at the same position; a slot whose
+        request still has prefill work is not, and
+        ``TTLaneInputBatch._build_decode_input`` already sends it as a gap),
+        but a verify
         or a proposal is not, because a drafter keeping a session per slot
         would advance a request the step commits nothing for, and the position
         is the one thing that marks a row as owned by no request. So on a
@@ -2718,13 +2728,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             # comparison dispatched every post-first block step as prompt
             # work, re-encoding the entire session per canvas: quadratic
             # prefill and decode never ran.
-            row = input_batch.req_id_to_index[req_id]
-            # ``num_computed_tokens`` is the scheduler's pre-step snapshot.
-            num_computed = input_batch.num_computed_tokens_cpu[row]
-            return (
-                num_computed < input_batch.num_prompt_tokens[row]
-                or num_computed + self._output_tokens_per_step
-                < input_batch.num_tokens[row]
+            return input_batch.has_prefill_work(
+                input_batch.req_id_to_index[req_id], self._output_tokens_per_step
             )
 
         # A "prefill" step can contain:
@@ -3455,6 +3460,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             # Prefill reorders against the per-lane request capacity.
             lane_total = lane_batch.max_num_reqs
             tt_out = self.submit_prefill(model_input, model_input.unpadded_batch_size)
+            lane_batch.note_prefill_completed(
+                scheduled_rows, model_input.intermediate_prefill_mask
+            )
             tt_log_probs = None
             assert isinstance(
                 model_input.tt_sampling_params.enable_log_probs, torch.Tensor
@@ -4342,7 +4350,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         """
         return ModelRunnerOutput(
             req_ids=list(row_req_ids),
-            req_id_to_index={req: idx for idx, req in enumerate(row_req_ids)},
             sampled_token_ids=[list(prefix) for prefix in prefixes],
             logprobs=logprobs,
             prompt_logprobs_dict=dict.fromkeys(row_req_ids, None),
@@ -4533,7 +4540,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None,
         intermediate_mask: np.ndarray,
-        req_id_to_index: dict[str, int] | None = None,
         defer_state_apply: bool = False,
     ) -> ModelRunnerOutput:
         """Build a prefill output with intermediate rows suppressed.
@@ -4571,11 +4577,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         runner_output = ModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index=(
-                dict(req_id_to_index)
-                if req_id_to_index is not None
-                else {req_id: idx for idx, req_id in enumerate(req_ids)}
-            ),
             sampled_token_ids=sampled_token_id_lists,
             logprobs=logprobs,
             prompt_logprobs_dict=dict.fromkeys(req_ids, None),
@@ -5254,7 +5255,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None = None,
         req_ids: list[str] | None = None,
-        req_id_to_index: dict[str, int] | None = None,
         stage_outputs: dict[str, TTStageFrame] | None = None,
     ) -> ModelRunnerOutput:
         num_reqs = len(req_ids) if req_ids is not None else self.input_batch.num_reqs
@@ -5262,11 +5262,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             list(req_ids)
             if req_ids is not None
             else list(self.input_batch.req_ids[:num_reqs])
-        )
-        output_req_id_to_index = (
-            dict(req_id_to_index)
-            if req_id_to_index is not None
-            else {req_id: idx for idx, req_id in enumerate(output_req_ids)}
         )
         sampled_token_ids = _coerce_output_block(
             sampled_token_ids, num_reqs, self._tt_committed_width(sampled_token_ids)
@@ -5285,7 +5280,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         output = ModelRunnerOutput(
             req_ids=output_req_ids,
-            req_id_to_index=output_req_id_to_index,
             sampled_token_ids=sampled_token_id_lists,
             logprobs=logprobs,
             prompt_logprobs_dict=prompt_logprobs_dict,
@@ -5439,7 +5433,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None = None,
         req_ids: list[str] | None = None,
-        req_id_to_index: dict[str, int] | None = None,
         stage_outputs: dict[str, TTStageFrame] | None = None,
     ):
         """Apply sampled tokens to runner state and build `ModelRunnerOutput`.
@@ -5455,7 +5448,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             sampled_token_ids=sampled_token_ids,
             logprobs=logprobs,
             req_ids=req_ids,
-            req_id_to_index=req_id_to_index,
             stage_outputs=stage_outputs,
         )
 
@@ -5480,7 +5472,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 logprobs=None,
                 context=SubmittedStepContext(
                     req_ids=list(req_ids),
-                    req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
                     submit_time_ns=now,
                     request_states=tuple(self.requests.get(rid) for rid in req_ids),
                 ),
@@ -5494,14 +5485,12 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         sampled_token_ids: torch.Tensor,
         logprobs: LogprobsLists | None = None,
         req_ids: list[str] | None = None,
-        req_id_to_index: dict[str, int] | None = None,
     ) -> ModelRunnerOutput:
         assert req_ids is not None, "deferred synchronous output needs request IDs"
         runner_output = self._build_runner_output(
             sampled_token_ids=sampled_token_ids,
             logprobs=logprobs,
             req_ids=req_ids,
-            req_id_to_index=req_id_to_index,
         )
         self._enqueue_deferred_state_apply(sampled_token_ids, req_ids, runner_output)
         return runner_output

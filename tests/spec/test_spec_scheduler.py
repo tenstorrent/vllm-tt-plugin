@@ -63,10 +63,8 @@ def _scheduler(
     # and the placeholders are the lookahead reservation.
     scheduler.scheduler_config = SimpleNamespace(async_scheduling=async_scheduling)
     scheduler.num_sampled_tokens_per_step = 1
-    scheduler.use_v2_model_runner = False
-    scheduler.pp_size = 1
+    scheduler.decode_stagger = 1
     scheduler.current_step = 0
-    scheduler._spec_token_placeholders = [-1] * num_spec_tokens
     # Read only on the block-output rail, which speculation cannot combine with.
     scheduler._is_block_output_model = False
     return scheduler

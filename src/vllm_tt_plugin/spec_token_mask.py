@@ -44,7 +44,7 @@ import numpy as np
 import torch
 
 from vllm_tt_plugin.spec_admission import SUPPORTS_SPEC_DEVICE_MASK
-from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS, ACCEPT_MODE_FUSED_SAMPLE
+from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS
 
 WORD_BITS = 32
 
@@ -333,8 +333,10 @@ def mask_may_allow_nothing(
     is at risk too, because its grammar can narrow to the tokens the other
     controls rule out (a finished JSON value allows the end of sequence only,
     which a pending ``min_tokens`` bans). Such a row is not masked on the
-    device; its step verifies in ``logits`` mode, whose host walk handles it as
-    an ordinary step would.
+    device: on a plan with ``logits`` its step verifies in ``logits`` mode,
+    whose host walk handles it as an ordinary step would, and on a plan
+    without ``logits`` its step runs as the ordinary decode
+    (``model_runner._step_verifies``), which applies its controls on the host.
     """
     banned = {int(word[-1]) for word in bad_words if word}
     if min_tokens_pending:
@@ -347,23 +349,44 @@ def mask_may_allow_nothing(
     return len(banned) >= vocab_size
 
 
-def spec_masks_on_device(runner: Any) -> bool:
-    """Whether a decode step of ``runner`` may verify under a device token mask.
+def spec_masks_offered(
+    *,
+    declared: bool,
+    accept_modes: Collection[str],
+    sample_on_device_mode: str | None,
+    lane_mode: bool,
+) -> bool:
+    """Whether a launch's verifies can carry a device token mask.
 
-    The model declares ``supports_spec_device_mask``, the launch speculates
-    with an ``argmax_ids`` verify that ``fused_sample`` does not stand in for,
-    the step is front-packed (a lane-DP verify keeps its token controls on the
-    host) and the launch samples on the device.
+    The model declares ``supports_spec_device_mask``, the plan offers
+    ``argmax_ids`` (beside ``fused_sample`` or not: a masked step asks for
+    ``argmax_ids``, ``TTModelRunner._spec_mode_for_step``), the launch samples
+    on the device, and it runs no TT lanes (a lane-DP verify keeps its token
+    controls on the host). The one rule behind ``spec_masks_on_device`` in the
+    engine and ``TTPlatform._reject_unsupported_speculative_request`` at
+    admission.
     """
-    capabilities = getattr(getattr(runner, "model", None), "model_capabilities", None)
-    modes = getattr(runner, "_spec_accept_modes", ())
     return bool(
-        (capabilities or {}).get(SUPPORTS_SPEC_DEVICE_MASK, False) is True
-        and getattr(runner, "_num_speculative_tokens", 0)
-        and ACCEPT_MODE_ARGMAX_IDS in modes
-        and ACCEPT_MODE_FUSED_SAMPLE not in modes
-        and not getattr(runner, "_is_lane_mode", False)
-        and getattr(runner, "sample_on_device_mode", None) is not None
+        declared
+        and ACCEPT_MODE_ARGMAX_IDS in accept_modes
+        and sample_on_device_mode is not None
+        and not lane_mode
+    )
+
+
+def spec_masks_on_device(runner: Any) -> bool:
+    """Whether a decode step of ``runner`` may verify under a device token mask:
+    the launch speculates and its verifies can carry one
+    (``spec_masks_offered``)."""
+    capabilities = getattr(getattr(runner, "model", None), "model_capabilities", None)
+    return bool(
+        getattr(runner, "_num_speculative_tokens", 0)
+        and spec_masks_offered(
+            declared=(capabilities or {}).get(SUPPORTS_SPEC_DEVICE_MASK) is True,
+            accept_modes=getattr(runner, "_spec_accept_modes", ()),
+            sample_on_device_mode=getattr(runner, "sample_on_device_mode", None),
+            lane_mode=getattr(runner, "_is_lane_mode", False),
+        )
     )
 
 
@@ -429,6 +452,7 @@ __all__ = [
     "mask_may_allow_nothing",
     "mask_words",
     "pack_allowed_ids",
+    "spec_masks_offered",
     "spec_masks_on_device",
     "static_token_mask",
     "step_static_token_mask",

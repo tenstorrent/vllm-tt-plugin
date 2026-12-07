@@ -206,14 +206,22 @@ device:
 - structured prefill;
 - logprobs, including `logprobs=0`;
 - row-sharded sampling (`sampling_dp > 1`);
-- speculative decoding: a `logits` verify applies the grammar on the host, and
-  a launch whose model serves only `argmax_ids` rejects structured requests at
-  admission. A model declaring `supports_spec_device_mask` takes the grammar
-  on its `argmax_ids` verifies through its own deferred call instead
+- speculative verify steps: a `logits` verify applies the grammar on the host,
+  and a model declaring `supports_spec_device_mask` takes the grammar on its
+  `argmax_ids` verifies (also on a plan that offers `fused_sample`) through
+  its own deferred call instead
   ([SPEC_DECODE_CONTRACT.md, section 4j](SPEC_DECODE_CONTRACT.md#4j-token-masked-verifies-supports_spec_device_mask));
 - block-output models;
 - host-only options (`min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`,
   `min_tokens`, custom logits processors).
+
+A speculating launch whose SpecPlan has no `logits` accept mode (`argmax_ids`
+or `fused_sample` only) refuses structured requests at admission unless the
+plan keeps `supports_narrow_decode`. Such a launch verifies a structured
+request only under a device token mask (`supports_spec_device_mask`); every
+other step it shares is an ordinary decode, which follows sections 2-4. The
+plugin's tests do not cover narrow decode together with
+`supports_device_grammar`.
 
 ## 6. Reusing the ttt_compat implementation
 

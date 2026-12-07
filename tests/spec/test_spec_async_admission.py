@@ -229,24 +229,15 @@ def _build_config(
 # region Why the V2 pin matters
 
 
-def test_the_v1_model_runner_refuses_an_explicitly_async_speculating_launch(
-    checkpoint, monkeypatch
-):
-    """Upstream's V1-only refusal, reproduced, so the tests below show that the
-    V2 model runner is what admits the model-owned drafter.
+def test_the_v1_model_runner_env_var_is_rejected_upstream(checkpoint, monkeypatch):
+    """vLLM 0.34 removed Model Runner V1 and rejects ``VLLM_USE_V2_MODEL_RUNNER=0``
+    in ``Platform.validate_environ``."""
+    from vllm.platforms import current_platform
 
-    vLLM resolves asynchronous scheduling before it calls
-    ``TTPlatform.check_and_update_config``, so this refusal comes before the
-    plugin's own refusal of a V1 launch.
-    """
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
 
-    with pytest.raises(Exception) as excinfo:
-        _build_config(checkpoint, async_scheduling=True)
-
-    assert "Async scheduling is not supported by the V1 model runner" in str(
-        excinfo.value
-    )
+    with pytest.raises(ValueError, match="VLLM_USE_V2_MODEL_RUNNER"):
+        current_platform.validate_environ(None)
 
 
 # endregion Why the V2 pin matters
@@ -284,13 +275,18 @@ def test_the_launch_keeps_async_through_the_automatic_selection(checkpoint):
 def test_the_method_and_the_sentinel_survive_construction(checkpoint):
     """Neither is rewritten on the way through.
 
-    A launch whose method came out as something else would be driving a
-    different proposer, and the sentinel is what says nothing is meant to be
-    imported from that path.
+    A registered custom speculative method is stored in ``custom_method``
+    (with ``method`` set to its ``base_method``, ``None``), and the sentinel
+    is what says nothing is meant to be imported from that path.
     """
+    from vllm_tt_plugin.spec_admission import resolve_speculative_method
+
     config = _build_config(checkpoint, async_scheduling=True)
 
-    assert config.speculative_config.method == MODEL_OWNED_DRAFT_METHOD
+    assert config.speculative_config.custom_method == MODEL_OWNED_DRAFT_METHOD
+    assert resolve_speculative_method(config.speculative_config) == (
+        MODEL_OWNED_DRAFT_METHOD
+    )
     assert config.speculative_config.model == MODEL_OWNED_DRAFT_SENTINEL
 
 

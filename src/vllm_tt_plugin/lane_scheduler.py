@@ -128,9 +128,7 @@ def merge_lane_scheduler_outputs(
     Each field is combined according to its kind: list fields are concatenated
     in lane order, per-request dicts are merged (request IDs are globally
     unique, so keys never collide), set fields are unioned, and booleans are
-    OR-ed. ``num_common_prefix_blocks`` is the elementwise max across lanes,
-    since the gathered batch must reserve the largest common prefix any lane
-    needs.
+    OR-ed.
 
     Block IDs carried in ``scheduled_cached_reqs`` / ``scheduled_new_reqs`` are
     lane-local and may repeat across lanes; this is intentional — each lane
@@ -150,7 +148,6 @@ def merge_lane_scheduler_outputs(
     num_scheduled_tokens: dict[str, int] = {}
     scheduled_spec_decode_tokens: dict[str, list[int]] = {}
     scheduled_encoder_inputs: dict[str, list[int]] = {}
-    num_common_prefix_blocks: list[int] = []
     finished_req_ids: set[str] = set()
     free_encoder_mm_hashes: list[str] = []
     preempted_req_ids: set[str] | None = None
@@ -163,14 +160,12 @@ def merge_lane_scheduler_outputs(
         scheduled_new_reqs.extend(out.scheduled_new_reqs)
         # ``CachedRequestData`` is a struct-of-arrays (parallel ``req_ids`` /
         # ``new_token_ids`` / ``new_block_ids`` / ... lists); concatenate each
-        # list so the merged object stays internally consistent. The V2
-        # scheduler output leaves ``resumed_req_ids`` and ``all_token_ids``
-        # empty, so they are not merged. An idle lane returns a
-        # ``CachedRequestData.make_empty()`` struct (all-empty arrays), so the
-        # ``num_reqs > 0`` guard just skips lanes that would contribute nothing
-        # -- it is a clarity/efficiency skip, not a correctness guard
-        # (``make_empty()`` builds a fresh object each call, so there is no
-        # shared instance to protect).
+        # list so the merged object stays internally consistent. An idle lane
+        # returns a ``CachedRequestData.make_empty()`` struct (all-empty
+        # arrays), so the ``num_reqs > 0`` guard just skips lanes that would
+        # contribute nothing -- it is a clarity/efficiency skip, not a
+        # correctness guard (``make_empty()`` builds a fresh object each call,
+        # so there is no shared instance to protect).
         lane_cached = out.scheduled_cached_reqs
         if lane_cached.num_reqs > 0:
             cached.req_ids.extend(lane_cached.req_ids)
@@ -181,23 +176,6 @@ def merge_lane_scheduler_outputs(
         num_scheduled_tokens.update(out.num_scheduled_tokens)
         scheduled_spec_decode_tokens.update(out.scheduled_spec_decode_tokens)
         scheduled_encoder_inputs.update(out.scheduled_encoder_inputs)
-        # Take the elementwise max so the merged batch reserves enough common
-        # prefix blocks for the most demanding lane. All lanes share one
-        # ``kv_cache_config`` and so report one entry per KV cache group, making
-        # the per-lane lists equal length; ``strict=True`` turns any mismatch
-        # into an error instead of silently dropping the extra groups.
-        if out.num_common_prefix_blocks:
-            if not num_common_prefix_blocks:
-                num_common_prefix_blocks = list(out.num_common_prefix_blocks)
-            else:
-                num_common_prefix_blocks = [
-                    max(a, b)
-                    for a, b in zip(
-                        num_common_prefix_blocks,
-                        out.num_common_prefix_blocks,
-                        strict=True,
-                    )
-                ]
         finished_req_ids |= out.finished_req_ids
         free_encoder_mm_hashes.extend(out.free_encoder_mm_hashes)
         # A lane can preempt a running request under its own KV pressure. Union
@@ -229,7 +207,6 @@ def merge_lane_scheduler_outputs(
         total_num_scheduled_tokens=total_num_scheduled_tokens,
         scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
         scheduled_encoder_inputs=scheduled_encoder_inputs,
-        num_common_prefix_blocks=num_common_prefix_blocks,
         finished_req_ids=finished_req_ids,
         free_encoder_mm_hashes=free_encoder_mm_hashes,
         preempted_req_ids=preempted_req_ids,
@@ -428,7 +405,7 @@ class TTLaneCoordinator(SchedulerInterface):
         if not manager.prefix_cache_lookup_enabled(request):
             return 0
         hit = manager.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            request.block_hashes, request.get_max_cache_hit_length()
         )
         return int(hit[1])
 
@@ -447,7 +424,11 @@ class TTLaneCoordinator(SchedulerInterface):
         sched = self.lanes[lane]
         waiting = sum(
             self._uncached_tokens.get(req.request_id, req.num_tokens)
-            for queue in (sched.kv_holding_waiting, sched.waiting)
+            for queue in (
+                sched.kv_holding_waiting,
+                sched.waiting,
+                sched.async_kv_waiting,
+            )
             for req in queue
             if self._waiting_request_is_ready(sched, req)
         )
@@ -784,9 +765,9 @@ class TTLaneCoordinator(SchedulerInterface):
             return {}
 
         # Each lane scheduler processes only its own SchedulerOutput. The merged
-        # model_runner_output is passed through unchanged: its req_id_to_index
-        # spans all lanes and the per-request dicts are keyed by (globally
-        # unique) request ID, and the base update loop is driven by the lane's
+        # model_runner_output is passed through unchanged: its req_ids span all
+        # lanes and the per-request dicts are keyed by (globally unique) request
+        # ID, and the base update loop is driven by the lane's
         # num_scheduled_tokens, so a lane only ever touches its own requests.
         per_lane_outputs: list[dict[int, EngineCoreOutputs]] = [
             sched.update_from_output(lane_output, model_runner_output)
@@ -848,11 +829,11 @@ class TTLaneCoordinator(SchedulerInterface):
         for sched, lane_output in zip(self.lanes, state.lane_outputs, strict=True):
             sched.update_draft_token_ids_in_output(draft_token_ids, lane_output)
             # The lane scheduler rebinds each request's draft list in its own
-            # output (trimmed to the reservation, grammar-filtered, padded with
-            # -1) and sets its ``num_invalid_spec_tokens``. The merged output,
-            # which ``get_grammar_bitmask`` reads for the candidate positions,
-            # still holds the placeholder lists the merge copied, so carry the
-            # lane's view over; the lane's keys are a subset of the merged ones.
+            # output (trimmed to the reservation, padded with -1) and sets its
+            # ``num_invalid_spec_tokens``. The merged output, which
+            # ``get_grammar_bitmask`` reads for the candidate positions, still
+            # holds the placeholder lists the merge copied, so carry the lane's
+            # view over; the lane's keys are a subset of the merged ones.
             for req_id, drafts in lane_output.scheduled_spec_decode_tokens.items():
                 if req_id in merged_drafts:
                     merged_drafts[req_id] = drafts

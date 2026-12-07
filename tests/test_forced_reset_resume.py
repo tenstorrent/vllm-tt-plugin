@@ -198,7 +198,6 @@ class _Harness:
             out,
             ModelRunnerOutput(
                 req_ids=list(model_input.row_req_ids),
-                req_id_to_index={r: i for i, r in enumerate(model_input.row_req_ids)},
                 sampled_token_ids=sampled,
                 logprobs=None,
                 prompt_logprobs_dict={},

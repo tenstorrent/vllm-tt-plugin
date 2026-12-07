@@ -40,7 +40,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 import torch
 from vllm.config import (
@@ -67,7 +66,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
-from vllm.v1.worker import mamba_utils
+from vllm.v1.worker.cpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from tests.test_mamba_kv_cache import (
     _kv_cache_config,
@@ -298,16 +297,15 @@ class StateLedger:
 
 
 class UpstreamAlignRunner:
-    """The Mamba bookkeeping of upstream's GPU model runner in mode ``align``.
+    """The Mamba bookkeeping of upstream's V2 model state in mode ``align``.
 
-    Calls upstream ``preprocess_mamba`` and records, instead of copying, the
-    block-table columns of each copy it makes before the forward: the column
-    of the request's state after its last step (the running column plus the
-    accepted-token bias), and the column of the step's window column 0.
-    ``mamba_state_idx`` is the map upstream keeps across steps.
+    Drives upstream ``MambaHybridModelState.add_request`` and
+    ``preprocess_state`` to advance ``_mamba_state_idx`` across steps, and adds
+    the speculative accepted-token bias ``max(count - 1, 0)`` applied by
+    ``preprocess_mamba_align_fused_kernel`` on GPU.
 
     Each step is handed the runner's accepted counts. Upstream's post-step
-    ``postprocess_mamba_align_gpu`` would also copy a reached block-boundary
+    ``postprocess_mamba_fused_kernel`` would also copy a reached block-boundary
     state into the block of its own column and then reset the count to 1 when
     that column is the running one; the TT runner reads the same state from
     window column ``count - 1`` instead, and vLLM keeps no decode-reached
@@ -316,12 +314,45 @@ class UpstreamAlignRunner:
 
     def __init__(self, kv_cache_config, group_indices) -> None:
         self.kv_cache_config = kv_cache_config
-        self.mamba_state_idx: dict[str, int] = {}
-        self.copy_bufs = SimpleNamespace(
-            mamba_group_ids=list(group_indices),
-            mamba_spec=kv_cache_config.kv_cache_groups[group_indices[0]].kv_cache_spec,
-            offset=0,
+        mamba_spec = kv_cache_config.kv_cache_groups[group_indices[0]].kv_cache_spec
+        self._block_size = mamba_spec.block_size
+        self._req_slots: dict[str, int] = {}
+        self._next_slot = 0
+        max_reqs = 256
+        layer_names = [
+            name
+            for g in group_indices
+            for name in getattr(kv_cache_config.kv_cache_groups[g], "layer_names", ())
+        ]
+        state = MambaHybridModelState.__new__(MambaHybridModelState)
+        state.vllm_config = SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                static_forward_context={
+                    name: SimpleNamespace(kv_cache=()) for name in layer_names
+                }
+            )
         )
+        state.cache_config = SimpleNamespace(
+            mamba_cache_mode="align", mamba_block_size=self._block_size
+        )
+        state.device = torch.device("cpu")
+        state.max_num_reqs = max_reqs
+        state.rope_state = None
+        state._align_mode = True
+        state._mamba_state_idx = torch.zeros(max_reqs, dtype=torch.int32)
+        state._mamba_group_ids = list(group_indices)
+        state._mamba_spec = mamba_spec
+        state._mamba_state_copy_funcs = {mamba_spec.mamba_type: ()}
+        self._state = state
+        self._num_groups = len(kv_cache_config.kv_cache_groups)
+
+    def _slot(self, req_id: str) -> int:
+        slot = self._req_slots.get(req_id)
+        if slot is None:
+            slot = self._next_slot
+            self._next_slot += 1
+            self._req_slots[req_id] = slot
+        return slot
 
     def columns(self, scheduler_output, row_req_ids, requests, counts):
         """Request id -> (source column, window column 0) of the step.
@@ -330,46 +361,76 @@ class UpstreamAlignRunner:
         tokens. Without a copy the step reads window column ``count - 1``, and
         a request at position 0 reads nothing (source -1).
         """
-        copied: dict[str, tuple[int, int]] = {}
+        for req_id in scheduler_output.finished_req_ids:
+            self._req_slots.pop(req_id, None)
+        for req_id in scheduler_output.preempted_req_ids or ():
+            self._req_slots.pop(req_id, None)
+        for new_req in scheduler_output.scheduled_new_reqs:
+            slot = self._slot(new_req.req_id)
+            self._state.add_request(slot, new_req)
 
-        def record(_bufs, _config, _funcs, _groups, src, dst, bias, req_state, _ctx):
-            copied[req_state.req_id] = (src + bias, dst)
+        if not row_req_ids:
+            return {}
 
-        with (
-            patch.object(mamba_utils, "collect_mamba_copy_meta", record),
-            patch.object(mamba_utils, "do_mamba_copy_block", lambda _bufs: None),
-        ):
-            mamba_utils.preprocess_mamba(
-                scheduler_output,
-                self.kv_cache_config,
-                SimpleNamespace(enable_prefix_caching=True),
-                self.mamba_state_idx,
-                SimpleNamespace(
-                    req_ids=list(row_req_ids),
-                    num_accepted_tokens_cpu=np.array(
-                        [counts[r] for r in row_req_ids], np.int32
-                    ),
-                ),
-                {
-                    r: SimpleNamespace(
-                        req_id=r,
-                        num_computed_tokens=requests[r].num_computed_tokens,
-                        block_ids=requests[r].block_ids,
-                    )
-                    for r in row_req_ids
-                },
-                {},
-                {},
-                self.copy_bufs,
-            )
-        result = {}
         for r in row_req_ids:
-            running = self.mamba_state_idx[r]
-            if r in copied:
-                result[r] = copied[r]
+            if r not in self._req_slots:
+                slot = self._slot(r)
+                self._state.add_request(
+                    slot,
+                    SimpleNamespace(
+                        num_computed_tokens=requests[r].num_computed_tokens
+                    ),
+                )
+
+        slots = [self._slot(r) for r in row_req_ids]
+        prev = {
+            r: int(self._state._mamba_state_idx[s]) for r, s in zip(row_req_ids, slots)
+        }
+        num_computed = torch.zeros(self._state.max_num_reqs, dtype=torch.int32)
+        q_starts = [0]
+        for r, s in zip(row_req_ids, slots):
+            num_computed[s] = requests[r].num_computed_tokens
+            q_starts.append(q_starts[-1] + scheduler_output.num_scheduled_tokens[r])
+        input_batch = SimpleNamespace(
+            num_reqs=len(row_req_ids),
+            idx_mapping=torch.tensor(slots, dtype=torch.int64),
+            query_start_loc=torch.tensor(q_starts, dtype=torch.int32),
+        )
+        block_tables = tuple(
+            torch.tensor(
+                [
+                    requests[r].block_ids[g] if g < len(requests[r].block_ids) else [0]
+                    for r in row_req_ids
+                ],
+                dtype=torch.int32,
+            )
+            if all(
+                len(requests[r].block_ids[g])
+                == len(requests[row_req_ids[0]].block_ids[g])
+                for r in row_req_ids
+            )
+            else torch.zeros(
+                (
+                    len(row_req_ids),
+                    max(len(requests[r].block_ids[g]) for r in row_req_ids),
+                ),
+                dtype=torch.int32,
+            )
+            for g in range(self._num_groups)
+        )
+        self._state.preprocess_state(
+            input_batch, block_tables, self.kv_cache_config, num_computed
+        )
+
+        result = {}
+        for r, s in zip(row_req_ids, slots):
+            running = int(self._state._mamba_state_idx[s])
+            src_off = max(counts[r] - 1, 0)
+            if prev[r] >= 0 and prev[r] != running:
+                result[r] = (prev[r] + src_off, running)
             else:
                 started = requests[r].num_computed_tokens > 0
-                result[r] = (running + counts[r] - 1 if started else -1, running)
+                result[r] = (running + src_off if started else -1, running)
         return result
 
 
@@ -430,7 +491,10 @@ class _Harness:
                 supports_narrow_decode=narrow_decode,
             )
             cfg.speculative_config = SimpleNamespace(
-                method=spec_method,
+                method=None if spec_method == MODEL_OWNED_DRAFT_METHOD else spec_method,
+                custom_method=(
+                    spec_method if spec_method == MODEL_OWNED_DRAFT_METHOD else None
+                ),
                 num_speculative_tokens=num_speculative_tokens,
                 use_eagle=lambda: False,
                 use_eagle_block_drop=lambda: False,
@@ -722,7 +786,7 @@ class _Harness:
         }
         cached = out.scheduled_cached_reqs
         computed.update(zip(cached.req_ids, cached.num_computed_tokens))
-        fresh = {new.req_id for new in out.scheduled_new_reqs} | cached.resumed_req_ids
+        fresh = {new.req_id for new in out.scheduled_new_reqs}
         attention = self.runner._mamba_groups.attention_group_index
         rows = []
         for row, req_id in enumerate(row_req_ids):
@@ -902,7 +966,6 @@ class _Harness:
             )
         return ModelRunnerOutput(
             req_ids=list(row_req_ids),
-            req_id_to_index={r: i for i, r in enumerate(row_req_ids)},
             sampled_token_ids=sampled,
             logprobs=None,
             prompt_logprobs_dict={},

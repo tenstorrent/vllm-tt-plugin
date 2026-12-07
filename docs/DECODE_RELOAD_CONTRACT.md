@@ -90,6 +90,8 @@ resumed request's state in its scheduler-owned destination slot. Lane-DP keeps
 live decode rows stable, so merely omitting a live request from a prefill step
 does not constitute a layout change.
 
+During lane decode, `TTLaneInputBatch` keeps requests with incomplete prefill or replay at position `-1`, with token `0` and zero page tables. `TTLaneInputBatch` retains prefill status across scheduler omission; an omitted ordinary decoder keeps its own page tables even if completed output has advanced beyond its computed-token snapshot. Prefill submission invalidates resident inputs, and row ownership changes invalidate the layout, so the next decode reloads inactive positions together with zero page tables. A page-table-only refresh must not turn a row inactive while its device position remains active.
+
 A remap describes only continuing ownership: new slot `i` takes existing state
 from old slot `j`. It has no "new request / no predecessor" sentinel. When a
 newly admitted request takes a slot formerly owned by another request, prefill
