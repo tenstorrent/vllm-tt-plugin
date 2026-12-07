@@ -4,9 +4,10 @@
 """Native CPU sampling for the host sampler that ``create_host_sampler`` builds.
 
 ``TTTopKTopPSampler`` keeps vLLM's top-k/top-p results with less host work:
-an unseeded batch whose rows all have a small ``top_k`` samples from each
-row's largest logits instead of sorting the vocabulary, and seeded rows use
-bounded, speculative noise prepared on worker threads.
+unseeded rows with a small ``top_k`` sample from each row's ``top_k + 64``
+largest logits, unseeded rows without an active ``top_k`` and with ``top_p < 1``
+sample from the 1,024 largest logits whenever they provably cover ``top_p``,
+and seeded rows use bounded, speculative noise prepared on worker threads.
 """
 
 import os
@@ -30,9 +31,17 @@ from vllm_tt_plugin.sample.topk_topp_sampler import (
 # Candidates taken past a row's top_k, so that ties at the k-th largest logit
 # usually stay inside them.
 _TOP_K_CANDIDATE_MARGIN = 64
-# The largest top_k sampled from candidates; a batch with a larger top_k
+# The largest top_k sampled from candidates; a row with a larger finite top_k
 # sorts the vocabulary.
 _TOP_K_CANDIDATE_MAX_K = 1024
+# Largest logits read before sorting the whole vocabulary for unseeded top-p
+# rows without an active top_k.
+_TOP_P_CANDIDATES = 1024
+# Minimum vocabulary size for attempting top-p candidate selection.
+_TOP_P_MIN_VOCAB = 4096
+# Safety margin around 1 - p so float32 differences between logsumexp-based
+# candidate sums and full-vocabulary softmax+cumsum never flip a boundary cut.
+_TOP_P_BOUNDARY_TOL = 1e-4
 
 
 @dataclass
@@ -77,12 +86,13 @@ class TTTopKTopPSampler(TopKTopPSampler):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Sample one token per row under vLLM's top-k/top-p semantics.
 
-        A batch without seeded rows samples from top-k candidates when
-        ``_top_k_candidates`` accepts it, drawing its noise from the global
-        torch generator as vLLM does for unseeded rows. A batch whose rows
-        all carry distinct CPU generators samples through
-        ``_sample_seeded``. Every other batch takes vLLM's
-        ``TopKTopPSampler.forward_native``.
+        A batch without seeded rows routes through ``_sample_unseeded``, which
+        samples small ``top_k`` rows from ``_top_k_candidates`` and unseeded
+        ``top_p``-only rows from ``_top_p_candidates`` with per-row fallback to
+        vLLM's full-vocabulary path, drawing noise from the global torch
+        generator as vLLM does for unseeded rows. A batch whose rows all carry
+        distinct CPU generators samples through ``_sample_seeded``. Every other
+        batch takes vLLM's ``TopKTopPSampler.forward_native``.
 
         Parameters
         ----------
@@ -103,12 +113,9 @@ class TTTopKTopPSampler(TopKTopPSampler):
             that a ``processed_*`` ``logprobs_mode`` asks for, else ``None``.
         """
         if not generators:
-            candidates = self._top_k_candidates(logits, k, p)
-            if candidates is not None:
-                values, ids = candidates
-                probs = values.softmax(dim=-1, dtype=torch.float32)
-                picked = random_sample(probs, {}, self.use_fp64_gumbel)
-                return ids.gather(1, picked.unsqueeze(1)).squeeze(1), None
+            sampled = self._sample_unseeded(logits, k, p)
+            if sampled is not None:
+                return sampled, None
         batch, vocab = logits.shape
         if (
             logits.device.type != "cpu"
@@ -124,6 +131,197 @@ class TTTopKTopPSampler(TopKTopPSampler):
         # generator itself, and verify its complete state before reusing noise.
         with self._sampling_lock:
             return self._sample_seeded(logits, generators, k, p)
+
+    def _sample_candidates(
+        self, values: torch.Tensor, ids: torch.Tensor
+    ) -> torch.Tensor:
+        """Draw one token per row from masked candidate logits and token ids."""
+        probs = values.softmax(dim=-1, dtype=torch.float32)
+        picked = random_sample(probs, {}, self.use_fp64_gumbel)
+        return ids.gather(1, picked.unsqueeze(1)).squeeze(1)
+
+    def _sample_unseeded(
+        self,
+        logits: torch.Tensor,
+        k: torch.Tensor | None,
+        p: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Sample unseeded CPU rows through top-k and top-p candidate paths.
+
+        Parameters
+        ----------
+        logits : torch.Tensor
+            Host logits after temperature, float32 ``[B, V]``.
+        k : torch.Tensor or None
+            Per-row ``top_k``, integer ``[B]``, or ``None`` without top-k.
+        p : torch.Tensor or None
+            Per-row ``top_p``, float32 ``[B]``, or ``None`` without top-p.
+
+        Returns
+        -------
+        torch.Tensor or None
+            Sampled token ids ``[B]`` when at least one row uses a candidate
+            fast path (falling back per row to ``super().forward_native`` for
+            remaining rows), or ``None`` when the entire batch must run the
+            full-vocabulary path.
+        """
+        batch, vocab = logits.shape
+        if (
+            logits.device.type != "cpu"
+            or batch == 0
+            or self.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        ):
+            return None
+
+        if (
+            k is not None
+            and int(k.min()) >= 1
+            and int(k.max()) <= _TOP_K_CANDIDATE_MAX_K
+        ):
+            candidates = self._top_k_candidates(logits, k, p)
+            if candidates is not None:
+                return self._sample_candidates(*candidates)
+            return None
+
+        if k is None:
+            if p is None or vocab < _TOP_P_MIN_VOCAB:
+                return None
+            top_p = self._top_p_candidates(logits, p)
+            if top_p is None:
+                return None
+            values, ids, exact = top_p
+            if not exact.any():
+                return None
+            if exact.all():
+                return self._sample_candidates(values, ids)
+            tokens = torch.empty(batch, dtype=torch.long)
+            tokens[exact] = self._sample_candidates(values[exact], ids[exact])
+            rest = ~exact
+            tokens[rest] = super().forward_native(logits[rest], {}, None, p[rest])[0]
+            return tokens
+
+        small_k = (k >= 1) & (k <= _TOP_K_CANDIDATE_MAX_K)
+        top_p_only = (
+            (k >= vocab) & (p >= 0.0) & (p < 1.0)
+            if p is not None and vocab >= _TOP_P_MIN_VOCAB
+            else torch.zeros(batch, dtype=torch.bool)
+        )
+        if not (small_k.any() or top_p_only.any()):
+            return None
+
+        tokens = torch.empty(batch, dtype=torch.long)
+        done = torch.zeros(batch, dtype=torch.bool)
+
+        if small_k.any():
+            sub_p = None if p is None else p[small_k]
+            candidates = self._top_k_candidates(logits[small_k], k[small_k], sub_p)
+            if candidates is not None:
+                tokens[small_k] = self._sample_candidates(*candidates)
+                done[small_k] = True
+
+        if p is not None and top_p_only.any():
+            top_p = self._top_p_candidates(logits[top_p_only], p[top_p_only])
+            if top_p is not None:
+                values, ids, exact = top_p
+                if exact.any():
+                    top_p_rows = top_p_only.nonzero().squeeze(1)[exact]
+                    tokens[top_p_rows] = self._sample_candidates(
+                        values[exact], ids[exact]
+                    )
+                    done[top_p_rows] = True
+
+        if not done.any():
+            return None
+        if not done.all():
+            rest = ~done
+            tokens[rest] = super().forward_native(
+                logits[rest], {}, k[rest], None if p is None else p[rest]
+            )[0]
+        return tokens
+
+    def _top_p_candidates(
+        self,
+        logits: torch.Tensor,
+        p: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Filter unseeded top-p rows (without top-k) from their largest logits.
+
+        Parameters
+        ----------
+        logits : torch.Tensor
+            Host logits after temperature, float32 ``[B, V]``. Not modified.
+        p : torch.Tensor
+            Per-row ``top_p``, float32 ``[B]``.
+
+        Returns
+        -------
+        tuple of torch.Tensor or None
+            ``(values, ids, exact)`` where ``values`` and ``ids`` have shape
+            ``[B, C]`` with ``C = min(V, _TOP_P_CANDIDATES)`` in ascending
+            logit order after vLLM's ``top_p`` mask (removed tokens hold
+            ``-inf``), and ``exact`` is a bool mask ``[B]`` marking rows whose
+            top-p set lies provably inside the candidates with no float32
+            ambiguity at ``1 - p``. ``None`` when the batch cannot use top-p
+            candidates.
+
+        Notes
+        -----
+        Full-vocabulary ``logsumexp`` gives the exact full-vocabulary
+        probability of each candidate without sorting the vocabulary. Reversing
+        the ``C`` largest candidates into ascending order and starting their
+        cumulative sum from the outside tail mass reproduces vLLM's ascending
+        ``probs_sum <= 1 - p`` test. A row is marked ``exact`` only when
+        ``0 <= p < 1``, the outside tail plus the smallest candidate stay below
+        ``1 - p - _TOP_P_BOUNDARY_TOL`` (or all outside logits are ``-inf``),
+        and no finite non-maximum candidate lies within ``_TOP_P_BOUNDARY_TOL``
+        of ``1 - p``. When the top-p cut falls inside a group of equal logits,
+        both paths keep the same number of tied tokens with the same logits and
+        probabilities, though which tied ids stay depends on sort tie order.
+        """
+        if (
+            logits.device.type != "cpu"
+            or logits.shape[0] == 0
+            or logits.shape[1] < _TOP_P_MIN_VOCAB
+            or self.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        ):
+            return None
+        vocab = logits.shape[1]
+        count = min(_TOP_P_CANDIDATES, vocab)
+        if count == vocab:
+            return None
+
+        p_f32 = p.float()
+        p_valid = (p_f32 >= 0.0) & (p_f32 < 1.0)
+        if not p_valid.any():
+            return None
+
+        values_desc, ids_desc = logits.topk(count, dim=-1)
+        values_desc_f32 = values_desc.float()
+        full_lse = logits.float().logsumexp(dim=-1)
+        probs_desc = (values_desc_f32 - full_lse.unsqueeze(1)).exp()
+        tail_prob = (1.0 - probs_desc.sum(dim=-1)).clamp_min(0.0)
+
+        values_asc = values_desc_f32.flip(dims=(-1,))
+        ids_asc = ids_desc.flip(dims=(-1,))
+        probs_asc = probs_desc.flip(dims=(-1,))
+        probs_sum = tail_prob.unsqueeze(1) + probs_asc.cumsum(dim=-1)
+
+        threshold = (1.0 - p_f32).unsqueeze(1)
+        finite = torch.isfinite(full_lse)
+        outside_neg_inf = values_desc_f32[:, -1] == float("-inf")
+        tail_dropped = outside_neg_inf | (
+            probs_sum[:, 0] <= threshold[:, 0] - _TOP_P_BOUNDARY_TOL
+        )
+        ambiguous = (
+            torch.isfinite(values_asc[:, :-1])
+            & ((probs_sum[:, :-1] - threshold).abs() <= _TOP_P_BOUNDARY_TOL)
+        ).any(dim=-1)
+        exact = finite & p_valid & tail_dropped & ~ambiguous
+
+        top_p_mask = probs_sum <= threshold
+        top_p_mask[:, -1] = False
+        values_asc = values_asc.masked_fill(top_p_mask, float("-inf"))
+        return values_asc, ids_asc, exact
 
     def _top_k_candidates(
         self,
