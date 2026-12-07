@@ -48,6 +48,7 @@ from vllm_tt_plugin.async_decode import (
 )
 from vllm_tt_plugin.config import (
     get_tt_data_parallel_size,
+    get_tt_decode_output_budgets,
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
     get_tt_per_lane_max_num_seqs,
@@ -70,6 +71,7 @@ from vllm_tt_plugin.input_batch import (
     apply_cached_req_state_update,
     build_cached_request_state,
     clone_torch_generator,
+    decode_output_budgets,
     drop_unbounded_top_k_top_p,
     log_prefill_chunks,
     prefill_next_token_ids,
@@ -378,6 +380,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         self.supports_prefill_next_token_ids = get_tt_supports_prefill_next_token_ids(
             vllm_config
         )
+        # MODEL_CAPABILITIES.md: a decode also hands the model each row's
+        # remaining output tokens.
+        self.decode_output_budgets = get_tt_decode_output_budgets(vllm_config)
         self.supports_stage_outputs = get_tt_supports_stage_outputs(vllm_config)
         self.supports_device_grammar = is_tt_device_grammar_preload_eligible(
             vllm_config,
@@ -2907,6 +2912,13 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             prefill_empty_slots=prefill_empty_slots,
             intermediate_prefill_mask=intermediate_prefill_mask,
             prefill_next_token_ids=next_token_ids,
+            output_budgets=(
+                None
+                if is_prompt
+                else decode_output_budgets(
+                    self, row_req_ids, int(input_tokens.shape[0])
+                )
+            ),
             defer_device_sampling=defer_device_sampling,
             structured_output_req_ids=structured_output_req_ids,
             grammar_row_req_ids=tuple(row_req_ids)

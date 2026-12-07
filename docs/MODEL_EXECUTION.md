@@ -115,6 +115,7 @@ request-specific RoPE.
 | `slot_remap` | When present, destination slot `i` reads previous slot `slot_remap[i]`. Supplied for both host and device sampling. See [state ownership](MODEL_LIFECYCLE.md#request-state). |
 | `sampling_params` | Supplied for immediate device sampling; absent for host sampling and deferred grammar sampling. |
 | `prompt_tokens`, `output_tokens` | Supplied together when device sampling needs token history for penalties. Histories use `-1` padding. |
+| `output_budgets` | Only for a model declaring `decode_output_budgets` ([MODEL_CAPABILITIES.md](MODEL_CAPABILITIES.md)): int32 tensor `[B]`, the output tokens each row's request may still produce, -1 on an inactive row and for a request without a limit. |
 
 The [decode reload contract](DECODE_RELOAD_CONTRACT.md) specifies
 `decode_input_update_contract`, `reload_inputs`, `reload_page_table`,
@@ -217,7 +218,12 @@ to `None` and pads decode sampling rows with neutral defaults.
 force device sampling. `TTModelRunner.check_perform_device_sampling` selects
 one sampling path for the submitted batch. Ordinary adapters must return
 logits when the plugin selects host sampling, including for unsupported
-device controls. The [capability reference](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)
+device controls. An adapter that has no logits declares `greedy_tokens_only`
+and returns one-hot logits of its greedy token on such a step: the request
+parameters that need real logits are then refused at admission, and a
+temperature is answered with the greedy token
+([requests of a model without logits](MODEL_CAPABILITIES.md#requests-of-a-model-without-logits)).
+The [capability reference](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)
 lists admission and fallback rules. Block-output requests have separate
 restrictions because host sampling cannot construct a multi-token block.
 
@@ -258,6 +264,110 @@ Sources: `submit_prefill`, `check_perform_device_sampling`, and
 `_get_output_tokens` in [model_runner.py](../src/vllm_tt_plugin/model_runner.py);
 `submit_decode`, `finalize_decode`, and `complete_deferred_device_sampling` in
 [async_decode.py](../src/vllm_tt_plugin/async_decode.py).
+
+## Model-scheduled serving
+
+A model that declares `schedules_device_steps`
+([MODEL_CAPABILITIES.md](MODEL_CAPABILITIES.md)) is not driven through
+`prefill_forward` and `decode_forward`. It owns everything the device does:
+its request queues, its KV store and prefix reuse, which request is prefilled
+next, which requests decode in a pass and on which rows, and its own drafts.
+vLLM keeps the HTTP side, the chat template and tokenizer, the parsers,
+streaming, a request's stop conditions and its life cycle.
+
+The path answers with the model's greedy tokens. No logits reach the host and
+the plugin applies none of a request's sampling settings, so
+`TTPlatform.validate_request` refuses, with a 400 that names the parameter,
+what only logits on the host could serve: `logprobs`, `logprob_token_ids`,
+structured output, `logit_bias`, `bad_words`, `allowed_token_ids`, a non-zero
+`min_tokens`, the penalties and `n` other than 1. `temperature`, `top_p`,
+`top_k`, `min_p` and `seed` are accepted and not applied; the server's log
+names each such parameter the first time a sampled request carries it
+([requests of a model without logits](MODEL_CAPABILITIES.md#requests-of-a-model-without-logits)).
+
+Each engine step is one call:
+
+```python
+outcome = model.serve_step(arrivals, departures)
+```
+
+| Argument | Meaning |
+|---|---|
+| `arrivals` | One `StepArrival` per request the model has not seen, in arrival order, each handed over exactly once: `request_id`, `prompt_token_ids` (the scheduler's list: read it, do not change it), `max_tokens` (the output limit vLLM enforces), `eos_token_id` (the token that ends the request for vLLM; `None` with `ignore_eos`), `sampling_params` and `arrival_time`. A request arrives at the first step after vLLM received it, while fewer than `max_num_seqs` requests are in the model's hands. |
+| `departures` | Ids of the requests vLLM ended since the previous step: at their limit, on a stop token or a stop string, by an abort, or because the model reported an error. A request the model already ended itself is among them too. The model frees whatever it still holds for each id. |
+
+The model runs at most what it decides to run in one step, typically one device
+pass, and returns an object with these attributes:
+
+| Attribute | Meaning |
+|---|---|
+| `tokens` | `request_id -> token ids` the step committed for that request, in order. Several tokens are allowed; a request without an entry got none this step (it is being prefilled, waits, or has no row). vLLM appends them one by one under its own stop checks and drops what follows a stop. |
+| `cached_tokens` | `request_id -> prompt tokens the model served from its own store`, reported once per request, no later than the step that returns its first token. It becomes the request's `prompt_tokens_details.cached_tokens`. |
+| `errors` | `request_id -> reason` for requests the model cannot serve. The scheduler ends each with finish reason `error`. |
+| `limits` | Optional. `request_id -> output limit` for requests the model serves with fewer output tokens than their `max_tokens`, reported in the step the request arrives. The scheduler lowers the request's limit to it before it appends the step's tokens, so vLLM ends the request there with finish reason `length`. Hy4-preview's loop reports its default for a request that names no limit ([what to expect from the scheduler](hy4-preview.md#what-to-expect-from-the-scheduler)). |
+| `idle` | True when nothing ran on the device. The runner then waits half a millisecond before the engine asks again. |
+| `started` | Optional. Ids of the requests whose first device pass ran in this step. A model that has the attribute holds a request without running it until then: the request counts as waiting in vLLM's statistics, and its `SCHEDULED` event carries the time that step began. A request that returns tokens has started whatever was reported. Without the attribute a request starts when it arrives. |
+
+Rules the model must keep:
+
+- A request's end is vLLM's. The model may stop producing for a request at its
+  `max_tokens`, or at a lower limit it reported in `limits`, and should hand
+  vLLM the `eos_token_id` it stops on so that vLLM
+  ends the request there too. A stop only vLLM knows reaches the model as a
+  departure at the next step, so the model may have run one pass more for it.
+- Tokens returned for a request vLLM has already ended are ignored.
+- `serve_step` is called from the thread that built the model. The engine reads
+  its input queue only between two steps. A model that queues its next device
+  pass before `serve_step` returns can define `set_pending_input_probe(probe)`:
+  the runner hands it a zero-argument callable that is true while a request or
+  an abort waits in the engine's queues.
+- The engine steps only while a request is live. A model that must do work of
+  its own on its stepping thread, such as an order another thread gave it, can
+  define `set_step_request(request_step)`: the runner hands it a zero-argument
+  callable, safe from any thread, that asks for a `serve_step` with no
+  arrivals even when no request is live.
+- An exception out of `serve_step` ends the engine: the model serves nothing
+  after it. `TTModelScheduledWorker.execute_model` first releases the model
+  (`release_persistent_capture`) and closes the mesh on the stepping thread,
+  and then lets the exception reach vLLM, whose API server reports unhealthy
+  and exits. vLLM alone would tell the API server first and tear the worker
+  down afterwards, while the API server already signals the engine process. If
+  that release fails, the engine stays up and answers every request with an
+  error until it is stopped. A model that can go on after a failure must catch
+  it and report the affected requests in `errors` instead.
+- The model builds and captures its own programs when it is constructed;
+  the optional `warmup_serve_steps()` is called where an ordinary adapter is
+  warmed up. `release_persistent_capture` is called at shutdown as for every
+  adapter.
+
+A model that declares `device_step_engine` instead is served on the same path
+with the plugin's own serving loop in the model's place: the runner wraps the
+built engine in `vllm_tt_plugin.hy4.vllm_loop.ServingLoop`, and that object is
+the `serve_step` model of this section. The engine's contract is
+[HY4_SERVING_INTERFACE.md](HY4_SERVING_INTERFACE.md).
+
+vLLM keeps every request of such a model in its running list from arrival, so
+the scheduler corrects the statistics it hands to vLLM's metrics
+(`TTModelScheduledScheduler.make_stats`):
+
+| vLLM metric | What it shows on this path |
+|---|---|
+| `vllm:num_requests_waiting` | requests the model holds that have not had their first device pass (`started`); for a model without `started`, only requests beyond `max_num_seqs` |
+| `vllm:num_requests_running` | requests that have had a device pass and have not ended. Not the rows of a pass: a request that waits for further prefill passes or for a decode row is among them |
+| `vllm:request_queue_time_seconds` | from the request's arrival in the engine to its first device pass (the `SCHEDULED` event) |
+| `vllm:request_prefill_time_seconds` | from the first device pass to the first token, the model's waits between them included |
+| `vllm:prefix_cache_queries`, `vllm:prefix_cache_hits` | per admitted request its prompt tokens and the tokens the model reported in `cached_tokens` |
+| `vllm:kv_cache_usage_perc` | 0: the model's store is not vLLM's block pool |
+
+The model's own breakdown (which queue a request waits in, rows in use, the
+store's frames and evictions) does not pass through vLLM's metrics: vLLM's
+statistics object has no field for it, and the model lives in the engine
+process while `/metrics` is served by the API server. Hy4-preview's loop serves
+it on its own port ([what to expect from the scheduler](hy4-preview.md#what-vllms-metrics-show)).
+
+Sources: [model_scheduled.py](../src/vllm_tt_plugin/model_scheduled.py),
+[config.py](../src/vllm_tt_plugin/config.py), and
+[platform.py](../src/vllm_tt_plugin/platform.py).
 
 ## Adapter sketches: DP=1 and lane-DP
 

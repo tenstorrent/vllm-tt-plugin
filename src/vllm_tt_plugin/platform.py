@@ -21,14 +21,17 @@ from vllm_tt_plugin.config import (
     get_tt_config,
     get_tt_data_parallel_size,
     get_tt_decode_interleave_config,
+    get_tt_greedy_tokens_only,
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
+    get_tt_schedules_device_steps,
     get_tt_seeded_sampling_policy,
     get_tt_spec_plan,
     is_tt_adaptive_block_output_model,
     is_tt_block_output_model,
     require_tt_output_tokens_per_step,
     resolve_tt_scheduler_cls,
+    resolve_tt_schedules_device_steps,
     resolve_tt_supports_stage_outputs,
     store_tt_adaptive_block_max_prompt_tokens,
     store_tt_adaptive_block_output,
@@ -39,6 +42,8 @@ from vllm_tt_plugin.config import (
     store_tt_supports_device_grammar,
     tt_requests_cannot_resume,
     uses_tt_lane_coordinator,
+    validate_and_store_tt_decode_output_budgets,
+    validate_and_store_tt_greedy_tokens_only,
     validate_and_store_tt_supports_prefill_next_token_ids,
     validate_and_store_tt_supports_stage_inputs,
     validate_tt_kv_transfer_config,
@@ -763,6 +768,43 @@ def _install_api_lifespan_gc_patch() -> None:
         app_module.lifespan = lifespan
 
 
+def _install_tt_model_scheduled_engine_patch() -> None:
+    """Give a model that schedules its own device steps its two engine hooks.
+
+    ``EngineCoreProc`` reads its input queue only between steps, and steps only
+    while its scheduler reports requests. A model that queues its next device
+    pass before it returns from a step would queue it past a request or an
+    abort that arrived while the step ran; and a model with an order of its own
+    to carry out could not get a step while no request is live. The busy loop
+    publishes a probe of the engine's two queues and a wake of its input queue
+    for the runner of its process (``model_scheduled.publish_engine_hooks``)
+    and withdraws both when the loop ends.
+    """
+    from vllm.v1.engine import EngineCoreRequestType
+    from vllm.v1.engine.core import EngineCoreProc
+
+    original = EngineCoreProc.run_busy_loop
+    if getattr(original, "_tt_model_scheduled_engine_patch", False):
+        return
+
+    @wraps(original)
+    def run_busy_loop(self):
+        from vllm_tt_plugin.model_scheduled import publish_engine_hooks
+
+        input_queue, aborts_queue = self.input_queue, self.aborts_queue
+        publish_engine_hooks(
+            lambda: not (input_queue.empty() and aborts_queue.empty()),
+            lambda: input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None)),
+        )
+        try:
+            return original(self)
+        finally:
+            publish_engine_hooks(None, None)
+
+    run_busy_loop._tt_model_scheduled_engine_patch = True
+    EngineCoreProc.run_busy_loop = run_busy_loop
+
+
 def _install_torch_accelerator_cleanup_patch() -> None:
     """Make process-wide cache release safe with TT's CPU-only Torch runtime.
 
@@ -1123,6 +1165,81 @@ def _pin_v1_model_runner() -> None:
             f"{_V2_MODEL_RUNNER_ENV} or set it to 0."
         )
     os.environ[_V2_MODEL_RUNNER_ENV] = "0"
+
+
+def _parameters_needing_host_logits(params: "SamplingParams") -> list[str]:
+    """Name the request parameters only the model's logits on the host can serve.
+
+    Two kinds, in the order of vLLM's sampler (``vllm/v1/sample/sampler.py``),
+    which the plugin's host sampler runs: what reports the distribution
+    (``logprobs``, with ``logprobs=0`` and a chat request's ``top_logprobs``,
+    and ``logprob_token_ids``), and what is applied to the logits before the
+    greedy choice, so that it changes the token of a greedy request too
+    (structured output, ``logit_bias``, ``bad_words``, ``allowed_token_ids``,
+    ``min_tokens`` and the three penalties). ``n`` other than 1 is named as
+    well: every copy of a greedy answer is the same.
+
+    Returns
+    -------
+    list[str]
+        One entry per such parameter the request carries, with its value
+        where the value is short; empty for a request a greedy answer serves.
+    """
+    named = []
+    if params.logprobs is not None:
+        named.append(f"logprobs={params.logprobs!r}")
+    if getattr(params, "logprob_token_ids", None) is not None:
+        named.append("logprob_token_ids")
+    if getattr(params, "structured_outputs", None) is not None:
+        named.append("structured_outputs")
+    if params.logit_bias:
+        named.append("logit_bias")
+    if params.bad_words:
+        named.append("bad_words")
+    if params.allowed_token_ids:
+        named.append("allowed_token_ids")
+    if params.min_tokens:
+        named.append(f"min_tokens={params.min_tokens!r}")
+    for name, neutral in (
+        ("presence_penalty", 0.0),
+        ("frequency_penalty", 0.0),
+        ("repetition_penalty", 1.0),
+    ):
+        if getattr(params, name) != neutral:
+            named.append(f"{name}={getattr(params, name)!r}")
+    if params.n != 1:
+        named.append(f"n={params.n!r}")
+    return named
+
+
+def _sampling_controls_not_applied(params: "SamplingParams") -> list[str]:
+    """Name the controls of the random draw a greedy answer leaves unapplied.
+
+    ``temperature`` when the request samples, and with it a ``top_p``,
+    ``top_k`` or ``min_p`` that filters the draw and a ``seed`` that would
+    select it. A request at temperature 0 names nothing: vLLM resets its
+    filters, and a seed changes nothing about a greedy answer.
+
+    Returns
+    -------
+    list[str]
+        The parameter names, without values, so that a warning keyed on a name
+        is said once whatever the values are.
+    """
+    from vllm.sampling_params import SamplingType
+
+    if params.sampling_type == SamplingType.GREEDY:
+        return []
+    named = ["temperature"]
+    if params.top_p != 1.0:
+        named.append("top_p")
+    if params.top_k not in (0, -1):
+        named.append("top_k")
+    if params.min_p != 0.0:
+        named.append("min_p")
+    if params.seed is not None:
+        named.append("seed")
+    return named
 
 
 def _neutralize_model_owned_sampling(params) -> list[str]:
@@ -1719,6 +1836,23 @@ def register_tt_models(register_test_models=False) -> None:
     for arch in ("TTGlm5NextForConditionalGeneration", "TTGlm5NextForCausalLM"):
         _register_model_if_missing(ModelRegistry, arch, _glm53_target)
 
+    # Hy4-preview (tt-metal models/experimental/hy4_preview): the prefill
+    # stack, the paged pool and the fused decode model on the 32 chips of a
+    # Blackhole Galaxy. The registered class is the device engine: it declares
+    # ``device_step_engine`` and the plugin's serving loop (vllm_tt_plugin.hy4)
+    # schedules its steps, which is the form docs/hy4-preview.md measures. The
+    # older adapter, which takes vLLM's KV blocks as its pool frames
+    # (generator_vllm_engine:HYV4EngineForCausalLM), is selected with
+    # TT_MODEL_CLASS_OVERRIDES. vLLM registers the checkpoint's bare
+    # HYV4ForCausalLM itself (its own hy_v4 config and model), so the
+    # TT-prefixed name is the one that selects the tt-metal class.
+    _register_model_if_missing(
+        ModelRegistry,
+        "TTHYV4ForCausalLM",
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_board:"
+        "HYV4BoardEngine",
+    )
+
     # DiffusionGemma registers above the builtin-map switch: one complete
     # 256-token canvas per model step. Upstream owns the bare
     # DiffusionGemmaForBlockDiffusion registration; the plugin registers the
@@ -2181,6 +2315,13 @@ class TTPlatform(Platform):
             model_class, "model_capabilities", None
         )
 
+        # Before the scheduler is paired below: a model that schedules its own
+        # device steps names the worker that serves it.
+        if resolve_tt_schedules_device_steps(
+            vllm_config, model_capabilities, model_class
+        ):
+            _install_tt_model_scheduled_engine_patch()
+
         # Rewrites scheduler_config; nothing between here and the closing
         # ``verify_max_model_len`` reads the fields it touches.
         _apply_chunked_prefill_policy(vllm_config, model_capabilities, model_class)
@@ -2311,6 +2452,28 @@ class TTPlatform(Platform):
         validate_and_store_tt_supports_prefill_next_token_ids(
             vllm_config, model_capabilities, model_class
         )
+        validate_and_store_tt_decode_output_budgets(
+            vllm_config, model_capabilities, model_class
+        )
+        if validate_and_store_tt_greedy_tokens_only(
+            vllm_config, model_capabilities, model_class
+        ):
+            # What validate_request refuses per request has two ways around
+            # it; both are closed at launch, as for a speculating launch.
+            what = (
+                f"Model {model_class.__module__}.{model_class.__name__} "
+                "declares model_capabilities['greedy_tokens_only']"
+            )
+            if getattr(model_config, "logits_processors", None):
+                raise ValueError(
+                    f"{what}: it returns no logits for --logits-processors to work on"
+                )
+            if bool(int(os.environ.get("VLLM_USE_RUST_FRONTEND", "0"))):
+                raise ValueError(
+                    f"{what} and requires the Python frontend: the Rust "
+                    "frontend bypasses the TT request validation; unset "
+                    "VLLM_USE_RUST_FRONTEND"
+                )
         if is_diffusion_gemma and not is_block_output_model:
             raise ValueError(
                 "DiffusionGemma must declare output_tokens_per_step > 1 "
@@ -2853,6 +3016,87 @@ class TTPlatform(Platform):
         )
 
     @classmethod
+    def _reject_unsupported_model_scheduled_request(cls, params) -> None:
+        """Refuse what a model that schedules its own device steps cannot serve.
+
+        Such a model returns token ids and nothing else: no logits reach the
+        host, and the plugin applies none of a request's sampling settings.
+        The plugin's own serving loop (``hy4.vllm_loop.ServingLoop``, a
+        ``device_step_engine``) takes a request's tokens, its output limit and
+        its end token, and decodes greedily. The path therefore answers with
+        the model's greedy tokens (``_admit_greedy_answer``): what needs
+        logits on the host is refused, and a temperature is accepted, not
+        applied, and said in the log.
+        """
+        vllm_config = _tt_request_vllm_config.get()
+        if vllm_config is None:
+            vllm_config = cls._resolve_tt_admission_handle()
+        if vllm_config is None or not get_tt_schedules_device_steps(vllm_config):
+            return
+        cls._admit_greedy_answer(params, "schedules its own device steps")
+
+    @classmethod
+    def _reject_unsupported_greedy_only_request(cls, params) -> None:
+        """Refuse what a model without logits cannot serve.
+
+        A model declaring ``greedy_tokens_only`` answers a step the plugin
+        samples on the host with one-hot logits of its own greedy token, so
+        the request is answered with the model's greedy tokens
+        (``_admit_greedy_answer``; docs/MODEL_CAPABILITIES.md).
+        """
+        vllm_config = _tt_request_vllm_config.get()
+        if vllm_config is None:
+            vllm_config = cls._resolve_tt_admission_handle()
+        if vllm_config is None or not get_tt_greedy_tokens_only(vllm_config):
+            return
+        cls._admit_greedy_answer(params, "returns its greedy tokens and no logits")
+
+    @classmethod
+    def _admit_greedy_answer(cls, params, model: str) -> None:
+        """Admit a request that the model's greedy tokens answer, or refuse it.
+
+        Shared by the two launches whose model hands the host no logits.
+        Refused: ``_parameters_needing_host_logits``, which a greedy answer
+        would leave out without saying so. Accepted and not applied:
+        ``_sampling_controls_not_applied``. Clients commonly send a
+        temperature, and a request without one takes the launch's default, so
+        refusing it would turn away ordinary requests; the greedy token is a
+        draw every such setting allows. The server's log
+        says it the first time each such parameter is seen, once a process
+        and parameter (``warning_once``), not once a request.
+
+        Parameters
+        ----------
+        params : SamplingParams
+            The request's own parameters, launch defaults included.
+        model : str
+            What the model is, as the refusal and the warning name it: the
+            words after "by a model that".
+
+        Raises
+        ------
+        VLLMValidationError
+            Naming every refused parameter of the request (HTTP 400).
+        """
+        from vllm.exceptions import VLLMValidationError
+
+        unsupported = _parameters_needing_host_logits(params)
+        if unsupported:
+            raise VLLMValidationError(
+                f"Not supported on {cls.device_name} by a model that {model}: "
+                f"{', '.join(unsupported)}"
+            )
+        for name in _sampling_controls_not_applied(params):
+            logger.warning_once(
+                "A request's %s is not applied on %s by a model that %s: such "
+                "requests are answered with the model's greedy tokens. Said "
+                "once for this parameter.",
+                name,
+                cls.device_name,
+                model,
+            )
+
+    @classmethod
     def _reject_unsupported_speculative_request(cls, params) -> None:
         """Refuse a request this launch cannot serve faithfully at all.
 
@@ -2984,6 +3228,8 @@ class TTPlatform(Platform):
 
         if isinstance(params, SamplingParams):
             cls._reject_unsupported_speculative_request(params)
+            cls._reject_unsupported_model_scheduled_request(params)
+            cls._reject_unsupported_greedy_only_request(params)
 
         block_contract = cls._get_block_output_contract()
         if not isinstance(params, SamplingParams) or block_contract is None:

@@ -19,6 +19,12 @@ def register() -> None:
 
     register_tt_models_from_plugin()
     register_parsers()
+    # ``--tokenizer-mode hy4_incremental`` and the stream detokenizer's prefix
+    # (hy4/vllm_renderer.py): here, so that the API server's process knows the
+    # mode before it builds its renderer.
+    from vllm_tt_plugin.hy4 import vllm_renderer
+
+    vllm_renderer.register()
 
 
 def platform_plugin() -> str | None:

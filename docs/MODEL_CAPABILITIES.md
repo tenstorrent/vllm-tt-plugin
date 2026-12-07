@@ -57,6 +57,9 @@ Sources: [platform.py](../src/vllm_tt_plugin/platform.py),
 | `supports_prefix_caching` | `False` | Permits vLLM automatic prefix caching. The platform disables requested prefix caching when this declaration is false. The platform rejects `supports_prefix_caching=True` together with `output_tokens_per_step > 1`. |
 | `confirms_prefix_cache_hits` | `False` | Declares `confirm_prefix_cache_hit(token_ids, mm_items, num_computed_tokens) -> int`: the number of cached tokens the model will serve from its own prefix records for vLLM's longest block-hash hit of `num_computed_tokens` tokens (0 = none, at most the proposal); the scheduler floors the answer to its block size and trims the hit to it before committing the request. `token_ids` is the request's `all_token_ids`, a read-only sequence view, not a list and not a copy, of the tokens the hit was hashed over: the prompt, followed by the output of a request resumed from preemption, whose hit can run past the prompt. The view is valid only during the call. `mm_items` is one `(identifier, offset, length, modality)` per multimodal item. The scheduler calls the hook on every attempt to admit a waiting request with a non-empty hit, before the request waits for the prefill alignment grid and before its KV blocks are allocated. One request can therefore be asked many times, a request that was asked may never be scheduled, and the hook receives no request identity and no abort notice. It must be pure and idempotent: nothing it holds for an answer can be released through the plugin. `TTWorker.load_model` publishes the loaded model's method for the scheduler of its process and `TTWorker.shutdown` withdraws it; the scheduler holds it weakly, so the model does not outlive its mesh. The platform rejects a non-boolean value, and rejects the declaration without `supports_prefix_caching=True`, without the method, with an executor other than uniproc, on single-process lane-DP, whose lanes would share one confirmer, and with a KV connector (`--kv-transfer-config`), whose external tokens would extend the hit past the confirmed one. |
 | `prefill_next_token_ids` | `False` | Declares that `prefill_forward` takes `next_token_ids`: an int64 tensor with one entry per row, the row's token at position `prompt_lens[i]` when its chunk is intermediate (the first token of the request's next chunk) and -1 when the chunk ends the scheduled sequence. `tokens` stops at the step's largest chunk end, so a lone intermediate row's next token is otherwise not passed. A model whose drafter fills its cache during prefill needs it for each chunk's last position: an MTP or EAGLE position `p` takes the token at `p + 1`, as vLLM's own drafters take a partial prefill's next prompt token. The platform rejects a non-boolean value. Without the declaration the keyword is never passed. |
+| `decode_output_budgets` | `False` | Declares that `decode_forward` takes `output_budgets`: an int32 tensor with one entry per row, the output tokens the row's request may still produce (its `max_tokens` minus its output so far, read from the host state the step's tokens and positions are built from), and -1 on a row that carries no request or whose request has no limit. An ordinary decode and a verify carry it alike; a prefill does not. A model that deals rows or draft depth among its requests, or that must not write past a request's end, reads it; the plugin's own accounting does not change. Under async decode overlap the host state, and so the value, can be one step behind the device. The platform rejects a non-boolean value. Without the declaration the keyword is never passed. |
+| `schedules_device_steps` | `False` | Declares `serve_step(arrivals, departures)`: the model keeps its own request queues, KV store, prefix reuse and row layout and decides each device pass itself, and the plugin calls `serve_step` once per engine step instead of `prefill_forward` and `decode_forward` ([model-scheduled serving](MODEL_EXECUTION.md#model-scheduled-serving)). The platform pairs a declaring model with `TTModelScheduledWorker`, `TTModelScheduledScheduler` and `TTModelScheduledRunner`: vLLM plans no KV block for it, admits every request at once up to `max_num_seqs`, and neither chunks, caches nor preempts. The platform rejects a non-boolean value, a declaring class without `serve_step`, `--speculative-config` (the model owns its drafts), data parallelism, a KV connector, an executor other than uniproc, asynchronous scheduling, and a `--worker-cls` that does not derive from `TTModelScheduledWorker`. The path answers with the model's greedy tokens: no logits reach the host and the plugin applies none of a request's sampling settings (each request's `SamplingParams` are still handed to the model). Requests with `logprobs`, `logprob_token_ids`, structured output, `logit_bias`, `bad_words`, `allowed_token_ids`, a non-zero `min_tokens`, a penalty or `n` other than 1 are refused with a 400 that names the parameter; `temperature`, `top_p`, `top_k`, `min_p` and `seed` are accepted, not applied, and named once in the server's log ([requests of a model without logits](#requests-of-a-model-without-logits)). Without the declaration nothing of this path is reached. |
+| `device_step_engine` | `False` | Declares that the model is a device ENGINE: it defines the device steps of [HY4_SERVING_INTERFACE.md](HY4_SERVING_INTERFACE.md) (`copy_in`, `prefill_pass`, `copy_out`, `copy_pool`, `write_tables`, `decode_pass`, `close`, and optionally verify blocks, the walk and its own switches) and chooses between none of them. The plugin's own serving loop (`vllm_tt_plugin.hy4`) schedules them: the runner wraps the built engine in `hy4.vllm_loop.ServingLoop`, whose `serve_step` is then served exactly as a `schedules_device_steps` model's (the same worker, scheduler and runner, the same refusals). The platform rejects a non-boolean value, a class that lacks one of the required steps, and a class that declares both this and `schedules_device_steps`. This is how tencent/Hy4-preview is served. |
 | `output_tokens_per_step` | `1` | Declares the committed output width. The platform requires an integer at least 1 and rejects Boolean values. A value above 1 selects block-output execution. Contract-based speculation instead uses `output_tokens_per_step=1` and an admitted `SpecPlan`. |
 | `tt_adaptive_block_output` | `False` | Allows an eligible solo decode to commit a block and requires batched decode to use the ordinary one-token path. The platform rejects this declaration unless `output_tokens_per_step > 1`. Adaptive block output relaxes the plain block-output concurrency, data-parallel, executor, async-scheduling, and device-sampling restrictions described below. |
 | `tt_adaptive_block_max_prompt_tokens` | `0` | Limits prompts eligible for an adaptive block session. `0` means no declared limit. Requests with longer prompts use one-token decoding throughout their lifetime. The platform converts the value with `int`, rejects negative values, and rejects a nonzero value without `tt_adaptive_block_output`. The model must apply the same prompt-length limit as the scheduler. |
@@ -86,6 +89,7 @@ Sources: [platform.py](../src/vllm_tt_plugin/platform.py),
 | `supports_sample_on_device` | `False` | Permits the requested `sample_on_device_mode`. The platform rejects any non-`None` sampling mode when this declaration is false. Runtime sampling requirements can still select host sampling. |
 | `max_device_top_k` | `None` | Bounds stochastic device sampling. `TTModelRunner.check_perform_device_sampling` selects host sampling when any selected sampling row has nonzero temperature and `top_k < 1` or `top_k > max_device_top_k`. Greedy rows do not trigger this restriction. The platform rejects any non-`None` value on a block-output model. The plugin does not otherwise validate the numeric type or range of `max_device_top_k`; model authors must supply the actual supported bound. |
 | `supports_device_penalties` | `True` | Permits device sampling with active penalties. When this declaration is false and `InputBatch.no_penalties` is false, `TTModelRunner.check_perform_device_sampling` selects host sampling. The default preserves the existing behavior of model implementations that predate this declaration. |
+| `greedy_tokens_only` | `False` | Declares that the model has its own greedy token of a step and no logits. On a step the plugin samples on the host it returns one-hot logits of that token, so nothing on the host can report the model's distribution or change its choice. `TTPlatform.validate_request` refuses, with a 400 that names them, the request parameters that would need it: `logprobs` (including `logprobs=0` and a chat request's `top_logprobs`), `logprob_token_ids`, structured output, `logit_bias`, `bad_words`, `allowed_token_ids`, a non-zero `min_tokens`, `presence_penalty`, `frequency_penalty`, `repetition_penalty` and `n` other than 1. `temperature`, `top_p`, `top_k`, `min_p` and `seed` are accepted and not applied: the request is answered with the model's greedy tokens, and the server's log names each such parameter once. The platform rejects a non-boolean value, and rejects a declaring model with `--logits-processors` or with the Rust frontend, which bypasses request validation. See [requests of a model without logits](#requests-of-a-model-without-logits). |
 | `supports_device_grammar` | `False` | Declares that decode sampling accepts vLLM's packed grammar bitmask after forward. The platform rejects a non-boolean value, a `True` value without `supports_sample_on_device`, and a `True` value on a block-output model. `TTModelRunner` keeps host grammar sampling without a `sample_on_device_mode`, when tracing without model warmup, or when the loaded model has no compatible sampler. Structured prefill remains host-sampled. The [device grammar contract](DEVICE_GRAMMAR_CONTRACT.md) lists what the model must implement. |
 | `supports_async_decode` | `False` | Declares split decode submission/readback and the resident-input behavior specified by `DECODE_RELOAD_CONTRACT.md`. The platform warns and disables requested async scheduling when this declaration is false. `TTAsyncDecodeController.plan_decode_reload` also reads this declaration when deciding whether ordinary device-sampled traced decode may reuse resident inputs. |
 | `spec_ids_are_sampled` | `False` | Declares that an `argmax_ids` verify of a device-sampled step returns the device sampler's draws (one per candidate column for a drafted row, the plain decode's draw for an undrafted one), so `TTModelRunner._request_is_argmax_certifiable` certifies sampled requests on such steps and the proposer offers them drafts (a penalised request stays uncertifiable: the draws carry no penalty history). On a model that also serves `logits`, the device draws take precedence over the host `logits` walk on a device-sampled step. Validated at config time as a boolean; `True` requires `supports_sample_on_device`. See [SPEC_DECODE_CONTRACT.md](SPEC_DECODE_CONTRACT.md) sections 1 and 4d. |
@@ -130,6 +134,63 @@ Sources: [platform.py](../src/vllm_tt_plugin/platform.py),
 [model_runner.py](../src/vllm_tt_plugin/model_runner.py),
 [async_decode.py](../src/vllm_tt_plugin/async_decode.py), and
 [DECODE_RELOAD_CONTRACT.md](DECODE_RELOAD_CONTRACT.md).
+
+### Requests of a model without logits
+
+A model that declares `greedy_tokens_only` computes its choice on the device
+and has nothing else to hand the host. The plugin still samples some steps on
+the host: a prefill step that carries an intermediate chunk, and any step with
+a request `TTModelRunner.check_perform_device_sampling` keeps off the device
+sampler, which for a model that also declares `max_device_top_k=1` is every
+request with a non-zero temperature and a `top_k` other than 1. On those steps
+the model returns logits that are a one-hot of its greedy token. What the host
+would do with them, in the order of vLLM's sampler
+(`vllm/v1/sample/sampler.py`), which the plugin's host sampler runs:
+
+| Request parameter | On one-hot logits | At admission |
+|---|---|---|
+| `logprobs`, `top_logprobs`, `logprob_token_ids` | Reports 0 for the token and one floor value for every other token: numbers that read as log probabilities and are not the model's. | Refused |
+| structured output, `allowed_token_ids`, `bad_words`, `min_tokens`, `logit_bias` | Applied to the logits before the greedy choice. A mask that excludes the model's token leaves a tie between all the others, and a bias cannot move the choice. | Refused |
+| `presence_penalty`, `frequency_penalty`, `repetition_penalty` | Applied before the greedy choice too: a penalty changes the token of a greedy request, and cannot change a one-hot. | Refused |
+| `n` other than 1 | Every copy is the same greedy answer. | Refused |
+| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Shape the random draw. The greedy token is never excluded and holds all the probability, so the draw returns it. | Accepted; the answer is the model's greedy tokens, and the log says so |
+
+The refusal is a `VLLMValidationError` (HTTP 400) for that request alone; it
+names every refused parameter the request carries, and the server keeps
+serving. The defaults a launch gives its requests count as the request's own:
+a `generation_config.json` that sets a penalty has to be overridden with
+`--override-generation-config`.
+
+A temperature is not refused because ordinary requests carry one: clients
+commonly send it, and a request that sends none takes the launch's default,
+which is the checkpoint's own sampling temperature unless the launch overrides
+it. The greedy token is a draw every such setting allows. The response does not say
+that the request was answered greedily, so the model's guide has to, and the
+server's log does: the first time a sampled request carries `temperature`,
+`top_p`, `top_k`, `min_p` or `seed`, one warning names that parameter, once a
+process and parameter and not once a request. A request at temperature 0 says
+nothing: its filters are reset by vLLM and a seed changes nothing about a
+greedy answer.
+
+A model-scheduled launch
+([model-scheduled serving](MODEL_EXECUTION.md#model-scheduled-serving))
+hands the host token ids and no logits at all, and is admitted by the same
+rule: the same parameters refused, the same ones accepted and named in the
+log, each under the path's own wording ("by a model that schedules its own
+device steps"). `prompt_logprobs` is refused for every model on TT, before
+either rule.
+
+A speculating launch of a model that serves no `logits` accept mode already
+refuses `logprobs`, structured output, `allowed_token_ids`, `bad_words`,
+`min_tokens` and `logit_bias`; `greedy_tokens_only` gives the same answer on a
+launch without speculation and adds the penalties and `n`.
+
+Sources: `_admit_greedy_answer`, `_parameters_needing_host_logits` and
+`_sampling_controls_not_applied` in
+[platform.py](../src/vllm_tt_plugin/platform.py),
+`build_merged_sampling_metadata` in
+[input_batch.py](../src/vllm_tt_plugin/input_batch.py), and
+[host_sampler.py](../src/vllm_tt_plugin/host_sampler.py).
 
 ## Device setup capability
 
@@ -249,6 +310,10 @@ Sources: [spec_decode.py](../src/vllm_tt_plugin/spec_decode.py),
 `get_kv_cache_spec` opts a model into hybrid KV-cache layouts.
 `release_request`, `release_persistent_capture`, and
 `note_state_slots_moved` define model state ownership and cleanup.
+`serve_step` and the optional `set_pending_input_probe` and `set_step_request`
+belong to a model that declares `schedules_device_steps`; a model that declares
+`device_step_engine` defines the engine's steps instead and the plugin's
+`hy4.vllm_loop.ServingLoop` implements `serve_step` around it.
 `spec_plan` declares speculative feasibility, and `propose_draft_tokens`
 implements model-owned proposal. `pop_stage_outputs` is consumed only with
 `supports_stage_outputs`. Adding a similarly named dictionary key

@@ -207,6 +207,14 @@ class TTModelInput:
     # when the row is intermediate, -1 otherwise. ``None`` otherwise.
     prefill_next_token_ids: torch.Tensor | None = None
 
+    # Decode only, for a model declaring
+    # ``model_capabilities["decode_output_budgets"]``: int32 ``[rows]``, the
+    # output tokens row i's request may still produce (its ``max_tokens``
+    # minus its output so far, as the host held them when the step was built),
+    # -1 on a row that carries no request or whose request has no limit.
+    # ``None`` otherwise.
+    output_budgets: torch.Tensor | None = None
+
     # Request id per live forward row. A prefill build can drop rows, so
     # forward row order is not recoverable from the persistent batch;
     # sample-time consumers must resolve rows through this. A lane decode

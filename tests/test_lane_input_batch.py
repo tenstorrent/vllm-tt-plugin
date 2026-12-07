@@ -1103,6 +1103,65 @@ def test_lane_top_k_uses_rows_in_submitted_step(scheduled_top_k, is_decode):
         assert result.input_tokens.tolist() == [[1, 2, 3]]
 
 
+@pytest.mark.parametrize("declared", [False, True])
+def test_lane_decode_output_budgets_are_by_slot(declared):
+    """``decode_output_budgets`` in lane mode: one entry per slot of the merged
+    decode batch, -1 on an empty slot; nothing without the declaration."""
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    from vllm_tt_plugin.lane_scheduler import TTStepPlan
+    from vllm_tt_plugin.model_runner import TTModelRunner
+
+    batch = _lane_batch(num_lanes=2, per_lane=2, with_custom=False)
+    first = _make_req("first", [1, 2, 3], [7, 8], dict(temperature=0.0, max_tokens=9))
+    other = _make_req("other", [4, 5], [6], dict(temperature=0.0, max_tokens=1))
+    row = _add_to_lane(batch, first, lane=0)
+    other_row = _add_to_lane(batch, other, lane=1)
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = {"first": 1, "other": 1}
+    output.total_num_scheduled_tokens = 2
+    plan = TTStepPlan(
+        is_decode=True,
+        capacity=4,
+        scheduled_req_ids=("first", "other"),
+        scheduled_rows=(row, other_row),
+        input_rows=tuple(range(4)),
+        req_id_to_row={"first": row, "other": other_row},
+        batch_size_per_dp=(1, 1),
+        prefill_empty_slots=None,
+    )
+    runner = SimpleNamespace(
+        input_batch=batch,
+        sample_on_device_mode=None,
+        seeded_sampling_policy="auto",
+        num_devices=4,
+        tt_data_parallel_size=2,
+        model=SimpleNamespace(model_capabilities={}),
+        model_config=SimpleNamespace(is_multimodal_model=False, logits_processors=[]),
+        max_num_blocks_per_req=MAX_MODEL_LEN // BLOCK,
+        _decode_layout_changed_since_last_decode=False,
+        _output_tokens_per_step=1,
+        _block_tables_per_layer=lambda _: None,
+        requests={"first": first, "other": other},
+        supports_prefill_next_token_ids=False,
+        decode_output_budgets=declared,
+    )
+    _without_speculation(runner)
+    runner.check_perform_device_sampling = (
+        lambda **kwargs: TTModelRunner.check_perform_device_sampling(runner, **kwargs)
+    )
+
+    result = batch.build_model_input(runner, output, None, plan)
+
+    if not declared:
+        assert result.output_budgets is None
+        return
+    expected = [-1] * 4
+    expected[row], expected[other_row] = 9 - 2, 0
+    assert result.output_budgets.dtype == torch.int32
+    assert result.output_budgets.tolist() == expected
+
+
 @pytest.mark.parametrize(
     "is_decode,precompacted", [(False, False), (True, False), (True, True)]
 )

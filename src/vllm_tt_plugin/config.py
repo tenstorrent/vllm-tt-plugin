@@ -15,6 +15,24 @@ logger = init_tt_logger(__name__)
 TT_WORKER_CLS = "vllm_tt_plugin.worker.TTWorker"
 TT_SCHEDULER_CLS = "vllm_tt_plugin.scheduler.TTScheduler"
 TT_LANE_SCHEDULER_CLS = "vllm_tt_plugin.lane_scheduler.TTLaneCoordinator"
+# The worker and scheduler of a model that declares
+# ``model_capabilities["schedules_device_steps"]``; see model_scheduled.py.
+TT_MODEL_SCHEDULED_WORKER_CLS = "vllm_tt_plugin.model_scheduled.TTModelScheduledWorker"
+TT_MODEL_SCHEDULED_SCHEDULER_CLS = (
+    "vllm_tt_plugin.model_scheduled.TTModelScheduledScheduler"
+)
+# What a model class that declares ``model_capabilities["device_step_engine"]``
+# defines: the steps the plugin's serving loop (vllm_tt_plugin.hy4) drives. The
+# contract is docs/HY4_SERVING_INTERFACE.md.
+TT_DEVICE_STEP_ENGINE_METHODS = (
+    "copy_in",
+    "prefill_pass",
+    "copy_out",
+    "copy_pool",
+    "write_tables",
+    "decode_pass",
+    "close",
+)
 
 
 def _extract_tt_config(
@@ -65,6 +83,9 @@ _SPEC_PLAN_KEY = "_tt_spec_plan"
 _SUPPORTS_STAGE_INPUTS_KEY = "_tt_supports_stage_inputs"
 _SUPPORTS_STAGE_OUTPUTS_KEY = "_tt_supports_stage_outputs"
 _SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY = "_tt_supports_prefill_next_token_ids"
+_DECODE_OUTPUT_BUDGETS_KEY = "_tt_decode_output_budgets"
+_GREEDY_TOKENS_ONLY_KEY = "_tt_greedy_tokens_only"
+_SCHEDULES_DEVICE_STEPS_KEY = "_tt_schedules_device_steps"
 
 
 def get_tt_data_parallel_size(vllm_config: "VllmConfig") -> int:
@@ -380,6 +401,204 @@ def validate_and_store_tt_supports_prefill_next_token_ids(
         additional = {}
         vllm_config.additional_config = additional
     additional[_SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY] = supported
+
+
+def get_tt_decode_output_budgets(vllm_config: "VllmConfig") -> bool:
+    """Return whether decode passes each row's remaining output tokens to the model."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_DECODE_OUTPUT_BUDGETS_KEY, False))
+
+
+def validate_and_store_tt_decode_output_budgets(
+    vllm_config: "VllmConfig",
+    model_capabilities: dict | None,
+    model_class: type,
+) -> None:
+    """Validate ``decode_output_budgets`` and store it on the vLLM config.
+
+    Raises
+    ------
+    ValueError
+        If the declaration is not a boolean.
+    """
+    declared = (model_capabilities or {}).get("decode_output_budgets", False)
+    if not isinstance(declared, bool):
+        raise ValueError(
+            f"Model {model_class.__module__}.{model_class.__name__} must declare "
+            "model_capabilities['decode_output_budgets'] as a boolean, got "
+            f"{declared!r}"
+        )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_DECODE_OUTPUT_BUDGETS_KEY] = declared
+
+
+def get_tt_greedy_tokens_only(vllm_config: "VllmConfig") -> bool:
+    """Return whether the launch's model has its greedy tokens and no logits."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_GREEDY_TOKENS_ONLY_KEY, False))
+
+
+def validate_and_store_tt_greedy_tokens_only(
+    vllm_config: "VllmConfig",
+    model_capabilities: dict | None,
+    model_class: type,
+) -> bool:
+    """Validate ``greedy_tokens_only`` and store it on the vLLM config.
+
+    Returns
+    -------
+    bool
+        The declaration, for the launch checks ``TTPlatform`` hangs on it.
+
+    Raises
+    ------
+    ValueError
+        If the declaration is not a boolean.
+    """
+    declared = (model_capabilities or {}).get("greedy_tokens_only", False)
+    if not isinstance(declared, bool):
+        raise ValueError(
+            f"Model {model_class.__module__}.{model_class.__name__} must declare "
+            "model_capabilities['greedy_tokens_only'] as a boolean, got "
+            f"{declared!r}"
+        )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_GREEDY_TOKENS_ONLY_KEY] = declared
+    return declared
+
+
+def get_tt_schedules_device_steps(vllm_config: "VllmConfig") -> bool:
+    """Return whether the launch is served one ``serve_step`` per engine step.
+
+    True for a model that schedules its own device steps and for a device
+    engine the plugin's serving loop schedules (``device_step_engine``).
+    """
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_SCHEDULES_DEVICE_STEPS_KEY, False))
+
+
+def resolve_tt_schedules_device_steps(
+    vllm_config: "VllmConfig",
+    model_capabilities: dict | None,
+    model_class: type,
+) -> bool:
+    """Validate the two step-serving declarations, store the result, pair the worker.
+
+    ``schedules_device_steps``: the model defines ``serve_step`` and chooses
+    every device pass itself. ``device_step_engine``: the model is a device
+    engine (docs/HY4_SERVING_INTERFACE.md) and the plugin's serving loop
+    (``vllm_tt_plugin.hy4``) chooses; the runner wraps it in that loop, whose
+    ``serve_step`` is then served the same way.
+
+    Either is served by ``TTModelScheduledWorker``: a launch that names no
+    worker, or the default TT worker, gets it; a launch that names another
+    worker keeps it only if that worker derives from it.
+
+    Raises
+    ------
+    ValueError
+        If a declaration is not a boolean, both are made, the class lacks
+        ``serve_step`` (or, for an engine, one of
+        ``TT_DEVICE_STEP_ENGINE_METHODS``), or the launch is one the path does
+        not serve: speculative decoding (the model owns its drafts), data
+        parallelism, a KV connector, an executor other than uniproc, or a
+        worker that is not a model-scheduled one.
+    """
+    name = f"{model_class.__module__}.{model_class.__name__}"
+    declared = (model_capabilities or {}).get("schedules_device_steps", False)
+    if not isinstance(declared, bool):
+        raise ValueError(
+            f"Model {name} must declare "
+            "model_capabilities['schedules_device_steps'] as a boolean, got "
+            f"{declared!r}"
+        )
+    # The other way onto the same path: the model is a device engine and the
+    # plugin's own serving loop (vllm_tt_plugin.hy4) schedules its steps.
+    engine = (model_capabilities or {}).get("device_step_engine", False)
+    if not isinstance(engine, bool):
+        raise ValueError(
+            f"Model {name} must declare "
+            "model_capabilities['device_step_engine'] as a boolean, got "
+            f"{engine!r}"
+        )
+    if declared and engine:
+        raise ValueError(
+            f"Model {name} declares both model_capabilities"
+            "['schedules_device_steps'] and ['device_step_engine']: either the "
+            "model or the plugin's serving loop chooses the device steps"
+        )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_SCHEDULES_DEVICE_STEPS_KEY] = declared or engine
+    if not (declared or engine):
+        return False
+
+    if engine:
+        what = f"Model {name} declares model_capabilities['device_step_engine']"
+        missing = [
+            step
+            for step in TT_DEVICE_STEP_ENGINE_METHODS
+            if not callable(getattr(model_class, step, None))
+        ]
+        if missing:
+            raise ValueError(
+                f"{what} and must define the engine's steps "
+                f"(docs/HY4_SERVING_INTERFACE.md); missing: {', '.join(missing)}"
+            )
+    else:
+        what = f"Model {name} declares model_capabilities['schedules_device_steps']"
+        if not callable(getattr(model_class, "serve_step", None)):
+            raise ValueError(f"{what} and must define serve_step(arrivals, departures)")
+    if vllm_config.speculative_config is not None:
+        raise ValueError(
+            f"{what}: the model owns its drafts and their verification, so "
+            "--speculative-config is not accepted"
+        )
+    parallel_config = vllm_config.parallel_config
+    lanes = get_tt_data_parallel_size(vllm_config)
+    if parallel_config.data_parallel_size != 1 or lanes != 1:
+        raise ValueError(
+            f"{what} and is served by one engine on one mesh; got "
+            f"data_parallel_size={parallel_config.data_parallel_size}, "
+            f"TT lanes={lanes}"
+        )
+    if vllm_config.kv_transfer_config is not None:
+        raise ValueError(
+            f"{what} and owns its KV store; --kv-transfer-config is not accepted"
+        )
+    backend = parallel_config.distributed_executor_backend
+    if backend not in (None, "uni"):
+        raise ValueError(
+            f"{what} and returns each step's results to the scheduler of its "
+            f"own process; distributed_executor_backend={backend!r} is not "
+            "accepted"
+        )
+    worker_cls = parallel_config.worker_cls
+    if worker_cls in ("auto", TT_WORKER_CLS):
+        parallel_config.worker_cls = TT_MODEL_SCHEDULED_WORKER_CLS
+    elif worker_cls != TT_MODEL_SCHEDULED_WORKER_CLS:
+        from vllm.utils.import_utils import resolve_obj_by_qualname
+
+        scheduled_worker = resolve_obj_by_qualname(TT_MODEL_SCHEDULED_WORKER_CLS)
+        named = (
+            resolve_obj_by_qualname(worker_cls)
+            if isinstance(worker_cls, str)
+            else worker_cls
+        )
+        if not issubclass(named, scheduled_worker):
+            raise ValueError(
+                f"{what} and needs a worker derived from "
+                f"{TT_MODEL_SCHEDULED_WORKER_CLS!r}; got worker {worker_cls!r}"
+            )
+    return True
 
 
 def get_tt_supports_stage_outputs(vllm_config: "VllmConfig") -> bool:
