@@ -12,7 +12,7 @@ On TT, P/D uses vLLM's own NIXL connectors with `"kv_buffer_device": "tt"`:
 Three Tenstorrent pieces make the direct transfer possible:
 
 - tt-kmd 2.10.0 or later exports each DRAM bank of a card as a dma-buf, a file descriptor that an RDMA network card can register.
-- tt-metal gives that dma-buf to Python (`ttnn.experimental.DramBankDmabuf`).
+- tt-metal gives that dma-buf to Python (`ttnn._ttnn.operations.experimental.DramBankDmabuf`, private while its API may still change).
 - NIXL's Tenstorrent build, with UCX 1.23.0 and a small UCX patch, registers dma-buf memory with the network card.
 
 > **Status: experimental, not merged.** The P/D code is not yet on the `main` branches of tt-metal and vllm-tt-plugin, and NIXL's Tenstorrent build is not yet in a Tenstorrent repository. This page installs them from where they are today ([Code locations](#code-locations)). Push mode with these commits has not run on our hardware yet ([Tested configurations](#tested-configurations)).
@@ -77,7 +77,7 @@ The first two steps are the normal plugin install, at the commits that have the 
 
    ```bash
    git clone https://github.com/tenstorrent/tt-metal.git && cd tt-metal
-   git fetch origin 8378231dd3259a0e25836ac2933188b8ca4c4b0f && git checkout FETCH_HEAD
+   git fetch origin 6e8f42724731b28afe4a9296f6f0373e76094188 && git checkout FETCH_HEAD
    git submodule update --init --recursive
    ./create_venv.sh --python-version 3.12 --force
    ./build_metal.sh
@@ -88,7 +88,7 @@ The first two steps are the normal plugin install, at the commits that have the 
 
    ```bash
    git clone https://github.com/tenstorrent/vllm-tt-plugin.git vllm-tt-plugin-pd && cd vllm-tt-plugin-pd
-   git fetch origin 5c7c6d3f63265b06d249d479a20d68d48f3ac998 && git checkout FETCH_HEAD
+   git fetch origin efb38f683b844a3a5f5086b8991e289d4dff221c && git checkout FETCH_HEAD
    source docs/install-vllm-tt.sh
    ```
 
@@ -115,7 +115,7 @@ The first two steps are the normal plugin install, at the commits that have the 
    python -m pytest ~/.cache/vllm-tt-pd/nixl/test/python/test_tt_dmabuf.py
    ```
 
-   At the NIXL commit above, the test still calls `ttnn.cluster.export_dram_bank_dmabuf`, which tt-metal#68101 replaced with the class `ttnn.experimental.DramBankDmabuf`, so it fails with an `AttributeError` until NIXL's Tenstorrent build has [tenstorrent/nixl#3](https://github.com/tenstorrent/nixl/pull/3).
+   At the NIXL commit above, the test still calls `ttnn.cluster.export_dram_bank_dmabuf`, which tt-metal#68101 replaced with the class `ttnn._ttnn.operations.experimental.DramBankDmabuf`, so it fails with an `AttributeError`. The test in [tenstorrent/nixl#4](https://github.com/tenstorrent/nixl/pull/4) uses the class.
 
 A later `pip install nixl`, for example by another package, replaces the Tenstorrent build with the stock one. Then run step 3 again; `pd-check-host.sh` detects this case.
 
@@ -232,8 +232,8 @@ In push mode, D fails a request whose KV does not arrive within `push_registrati
 
 | Component | Location today | Commit | Planned location |
 |---|---|---|---|
-| tt-metal: `ttnn.experimental.DramBankDmabuf` | [tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101) | `8378231dd3259a0e25836ac2933188b8ca4c4b0f` | tenstorrent/tt-metal `main` |
-| vllm-tt-plugin: KV layout, DRAM regions, NIXL registration, chunked push | [tenstorrent/vllm-tt-plugin#377](https://github.com/tenstorrent/vllm-tt-plugin/pull/377) on [#369](https://github.com/tenstorrent/vllm-tt-plugin/pull/369) | `5c7c6d3f63265b06d249d479a20d68d48f3ac998` | this repository, `main` |
+| tt-metal: `ttnn._ttnn.operations.experimental.DramBankDmabuf` | [tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101) | `6e8f42724731b28afe4a9296f6f0373e76094188` | tenstorrent/tt-metal `main` |
+| vllm-tt-plugin: KV layout, DRAM regions, NIXL registration, chunked push | [tenstorrent/vllm-tt-plugin#377](https://github.com/tenstorrent/vllm-tt-plugin/pull/377) on [#369](https://github.com/tenstorrent/vllm-tt-plugin/pull/369) | `efb38f683b844a3a5f5086b8991e289d4dff221c` | this repository, `main` |
 | NIXL 1.5.0 with dma-buf memory in its UCX backend, and the UCX 1.23.0 patch | [lingjunwenTT/nixl](https://github.com/lingjunwenTT/nixl/tree/tt/dmabuf-1.5.0-rebuild) | `252e5f4886ba4be404194c76cbb0d4c73fbab5ae` | a Tenstorrent repository, tagged |
 | UCX | release tarball 1.23.0, downloaded by the NIXL build | | unchanged |
 | vllm-router | PyPI | 0.1.17 | unchanged |

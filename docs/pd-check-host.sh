@@ -259,11 +259,11 @@ else:
 try:
     import ttnn
 
-    api = getattr(ttnn, "experimental", None)
+    api = getattr(getattr(getattr(ttnn, "_ttnn", None), "operations", None), "experimental", None)
     if hasattr(api, "DramBankDmabuf"):
-        say("PASS", "ttnn.experimental has DramBankDmabuf")
+        say("PASS", "ttnn._ttnn.operations.experimental has DramBankDmabuf")
     else:
-        say("FAIL", "ttnn.experimental lacks DramBankDmabuf; build a tt-metal that has tt-metal#68101")
+        say("FAIL", "ttnn._ttnn.operations.experimental lacks DramBankDmabuf; build a tt-metal that has tt-metal#68101")
 except Exception as e:  # any import failure means the environment is not usable
     say("FAIL", f"import ttnn failed: {type(e).__name__}: {e}")
 
