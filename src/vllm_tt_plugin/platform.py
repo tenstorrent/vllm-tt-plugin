@@ -923,8 +923,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         ------
         NotImplementedError
             For a worker with a CPU buffer, MLA, Mamba state, pipeline
-            parallelism, kernel blocks smaller than vLLM's, or regions tracked
-            by layer name.
+            parallelism, or kernel blocks smaller than vLLM's.
         """
         if not isinstance(kv_caches, KVDramLayout):
             return upstream(self, kv_caches)
@@ -935,7 +934,6 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             or self._has_mamba
             or self.pp_size != 1
             or self._physical_blocks_per_logical_kv_block != 1
-            or self._tracks_region_layers()
         ):
             raise NotImplementedError(
                 "KV in TT card DRAM is transferred directly only with "
@@ -972,7 +970,6 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         # One record per region, in the order both servers list them.
         base_addresses: list[int] = []
         self._ssm_region_indices = []
-        self._scratch_region_indices = []
         self._ple_block_len = None
         self._ple_region_index = None
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
@@ -988,13 +985,18 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                 self._region_is_mla.append(False)
         # Each address names its card's bank, so one device ID serves all.
         self.device_id = 0
+        # Descriptor IDs are listed per cache group, in region order.
+        self._group_region_indices = [
+            [r for r, g in enumerate(self.region_group_ids) if g == group] or None
+            for group in range(len(self.kv_cache_config.transfer_groups))
+        ]
         self._head_sharded_draft_regions = self._get_head_sharded_draft_regions()
         self.kv_caches_base_addr[self.engine_id][self.tp_rank] = base_addresses
         self.num_regions = len(base_addresses)
         self.region_mem_types = [self.nixl_memory_type] * self.num_regions
-        self._uses_region_group_mapping = len(set(self.region_group_ids)) > 1
         self._mixed_mem_types = False
-        self._set_region_layers([])
+        # A region holds one layer's K or V; handshakes pair regions by layer.
+        self._set_region_layers([[name] for name in self.region_names])
         self._packed_member_layouts = {}
         self.num_descs = sum(self.region_num_blocks)
         self._skip_dram_xfer = False
@@ -1019,9 +1021,6 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         self.dst_num_blocks[self.engine_id] = self.num_blocks
         self.dst_region_num_blocks[self.engine_id] = self.region_num_blocks
         self.dst_region_group_ids[self.engine_id] = self.region_group_ids
-        self.dst_uses_region_group_mapping[self.engine_id] = (
-            self._uses_region_group_mapping
-        )
         self.dst_region_mem_types[self.engine_id] = self.region_mem_types
 
         self.src_xfer_handles_by_block_size[self.block_size], self.src_blocks_data = (
@@ -1048,6 +1047,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
             region_members=self.region_members,
+            layer_group_ids={name: group_by_layer[name] for name in layout.regions},
             packed_member_layouts={},
         )
         self.xfer_handshake_metadata = base_worker.NixlHandshakePayload(

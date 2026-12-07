@@ -420,14 +420,16 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
         """
         assert self.transfer_topo is not None
         info = self.transfer_topo.get_engine_info(engine_id)
+        # Pair k writes local region pairs.local[k] into the decode server's
+        # region pairs.remote[k], at the blocks of cache group pairs.group[k].
+        pairs = self._dst_pairs[engine_id]
         local_descs = self._compute_desc_ids(
             block_ids=(local,),
             dst_num_blocks=self.dst_num_blocks[self.engine_id],
             block_size_ratio=None,
             physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
             region_num_blocks=self.dst_region_num_blocks[self.engine_id],
-            region_group_ids=self.region_group_ids,
-            uses_region_group_mapping=self._uses_region_group_mapping,
+            pairs=(pairs.local, pairs.group),
         )
         remote_descs = self._compute_desc_ids(
             block_ids=(remote,),
@@ -435,8 +437,7 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
             block_size_ratio=None,
             physical_blocks_per_logical=info.remote_physical_blocks_per_logical,
             region_num_blocks=self.dst_region_num_blocks[engine_id],
-            region_group_ids=self.dst_region_group_ids[engine_id],
-            uses_region_group_mapping=self.dst_uses_region_group_mapping[engine_id],
+            pairs=(pairs.remote, pairs.group),
         )
         handle = self.nixl_wrapper.make_prepped_xfer(
             "WRITE",

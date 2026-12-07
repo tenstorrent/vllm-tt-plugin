@@ -1168,7 +1168,7 @@ def _prefill_step(scheduler, request, blocks: list[int], *, first_step: bool):
         len(blocks) * BLOCK_SIZE,
         request.num_prompt_tokens - request.num_computed_tokens,
     )
-    new, cached = [], SimpleNamespace(req_ids=[], new_block_ids=[], resumed_req_ids=[])
+    new, cached = [], SimpleNamespace(req_ids=[], new_block_ids=[])
     if first_step:
         scheduler.update_state_after_alloc(request, None, 0)
         new = [SimpleNamespace(req_id=request.request_id, block_ids=(blocks,))]
