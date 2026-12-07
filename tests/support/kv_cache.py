@@ -106,8 +106,9 @@ class Cluster(NamedTuple):
     banks
         By ttnn device ID, what ``ttnn.cluster.get_dram_bank_table`` returns.
     dmabufs
-        By ``(device ID, bank ID)``, each ``ttnn.experimental.DramBankDmabuf``
-        created and not yet closed.
+        By ``(device ID, bank ID)``, each
+        ``ttnn._ttnn.operations.experimental.DramBankDmabuf`` created and not
+        yet closed.
     """
 
     cards: dict[int, int]
@@ -116,7 +117,7 @@ class Cluster(NamedTuple):
 
 
 class FakeDramBankDmabuf:
-    """One bank's ``ttnn.experimental.DramBankDmabuf``, faked.
+    """One bank's ``ttnn._ttnn.operations.experimental.DramBankDmabuf``, faked.
 
     Parameters
     ----------
@@ -208,5 +209,7 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Cluster:
         size = cluster.banks[device_id][bank_id]["bank_size"]
         return FakeDramBankDmabuf(cluster.dmabufs, device_id, bank_id, size)
 
-    monkeypatch.setattr(ttnn.experimental, "DramBankDmabuf", export, raising=False)
+    monkeypatch.setattr(
+        ttnn._ttnn.operations.experimental, "DramBankDmabuf", export, raising=False
+    )
     return cluster

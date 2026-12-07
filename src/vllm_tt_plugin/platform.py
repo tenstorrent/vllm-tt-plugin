@@ -853,6 +853,29 @@ def _install_tt_nixl_chunked_push_patch() -> None:
     connector.NixlPushConnectorWorker = ChunkedPushWorker
 
 
+def _dram_bank_dmabuf_class() -> type:
+    """tt-metal's ``DramBankDmabuf``, which exports one DRAM bank as a dma-buf.
+
+    ttnn keeps the class private, under ``ttnn._ttnn``, while its API may
+    still change.
+
+    Raises
+    ------
+    RuntimeError
+        When this tt-metal build has no ``DramBankDmabuf``.
+    """
+    import ttnn
+
+    try:
+        return ttnn._ttnn.operations.experimental.DramBankDmabuf
+    except AttributeError:
+        raise RuntimeError(
+            "KV in TT card DRAM needs a tt-metal build with "
+            "ttnn._ttnn.operations.experimental.DramBankDmabuf, which exports a "
+            "DRAM bank as a dma-buf; this tt-metal has none."
+        ) from None
+
+
 def _install_tt_nixl_dram_registration_patch() -> None:
     """Let the NIXL connector worker register KV that is in card DRAM.
 
@@ -866,7 +889,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
     upstream's and works from those records.
 
     NIXL names memory by an address in the process, and card DRAM has none. For
-    each bank, ``ttnn.experimental.DramBankDmabuf`` exports a dma-buf, a file
+    each bank, tt-metal's ``DramBankDmabuf`` exports a dma-buf, a file
     descriptor a network card can register, and reserves an address that names
     byte 0 of the bank. The address range cannot be accessed: it only names
     the bank. The patched method registers each bank with NIXL at that
@@ -940,14 +963,12 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                 '"kv_buffer_device": "tt", for attention layers, without '
                 "pipeline parallelism."
             )
-        import ttnn
+        dram_bank_dmabuf = _dram_bank_dmabuf_class()
 
         # By (card, bank ID): the bank's exported dma-buf.
         devices = {card: device for device, card in card_by_device().items()}
         self.tt_dram_banks = {
-            (card, addr >> 32): ttnn.experimental.DramBankDmabuf(
-                devices[card], addr >> 32
-            )
+            (card, addr >> 32): dram_bank_dmabuf(devices[card], addr >> 32)
             for addr, _, card in layout.banks
         }
         num_blocks = self.kv_cache_config.num_blocks

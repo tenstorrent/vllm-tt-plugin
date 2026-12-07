@@ -20,6 +20,7 @@ Put this directory's parent on ``PYTHONPATH`` to use it:
 """
 
 from enum import Enum
+from types import SimpleNamespace
 
 
 def _no_device(name):
@@ -112,11 +113,14 @@ class _Cluster:
 cluster = _Cluster()
 
 
-class _Experimental:
-    DramBankDmabuf = staticmethod(_no_device("experimental.DramBankDmabuf"))
+class _PrivateExperimental:
+    DramBankDmabuf = staticmethod(
+        _no_device("_ttnn.operations.experimental.DramBankDmabuf")
+    )
 
 
-experimental = _Experimental()
+# ttnn keeps DramBankDmabuf private, under its compiled module.
+_ttnn = SimpleNamespace(operations=SimpleNamespace(experimental=_PrivateExperimental()))
 
 get_arch_name = _no_device("get_arch_name")
 get_num_devices = _no_device("get_num_devices")

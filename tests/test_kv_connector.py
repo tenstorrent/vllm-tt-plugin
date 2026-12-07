@@ -809,6 +809,20 @@ class TestNixlConnectorOnTT:
             with pytest.raises(OSError):
                 os.fstat(fd)
 
+    def test_a_tt_metal_without_dram_bank_dmabuf_is_refused(
+        self, fake_nixl, cluster, monkeypatch
+    ):
+        import ttnn
+
+        monkeypatch.delattr(ttnn._ttnn.operations.experimental, "DramBankDmabuf")
+        connector = _nixl_connector()
+        try:
+            with pytest.raises(RuntimeError, match="DramBankDmabuf"):
+                connector.register_kv_caches(_dram_layout([0]))
+            assert cluster.dmabufs == {}
+        finally:
+            connector.shutdown()
+
     def test_a_decode_worker_reads_each_region_from_the_prefill_cards(
         self, fake_nixl, cluster
     ):
