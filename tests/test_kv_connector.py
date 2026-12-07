@@ -1539,3 +1539,35 @@ class TestChunkedPushCleanup:
 
         assert results.finished_sending == {PREFILL_REQUEST}
         _wait_for(lambda: worker._pushes == {})
+
+
+def test_ids_the_dropped_release_pass_drained_reach_the_connector():
+    """The connector hears of a request the dropped async release pass drained.
+
+    A held decode of A is followed by an abort of A and a prompt B too large for
+    the free blocks. The release pass drains A's ID, the prefill pass schedules
+    nothing, and no decode runs, so ``schedule`` returns the prefill pass with
+    the release pass's cleanup added to it.
+    """
+    scheduler = _real_scheduler(
+        output_width=1,
+        async_scheduling=True,
+        num_blocks=2,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="FakeKVConnector",
+            kv_connector_module_path=__name__,
+            kv_role="kv_both",
+        ),
+    )
+    scheduler.add_request(_request(8, request_id="A"))
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(prefill, _block_runner_output(prefill, [7]))
+    scheduler.schedule()  # The decode of A stays held.
+    scheduler.finish_requests({"A"}, RequestStatus.FINISHED_ABORTED)
+    scheduler.add_request(_request(8, request_id="B", prompt_length=2 * BLOCK_SIZE))
+
+    step = scheduler.schedule()
+
+    assert step.total_num_scheduled_tokens == 0
+    assert step.finished_req_ids == {"A"}
+    assert scheduler.connector.finished_requests == {"A"}
