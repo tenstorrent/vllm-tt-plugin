@@ -27,6 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.front_packed import BLOCK_SIZE
 from tests.test_block_request_validation import (
     ARModel,
     TTPlatform,
@@ -34,7 +35,6 @@ from tests.test_block_request_validation import (
     _patch_model_resolution,
 )
 from tests.test_stage_inputs import (
-    BLOCK_SIZE,
     _new_request,
     _run_prefill,
     _runner,
@@ -92,6 +92,7 @@ def _cached_new_request(req_id, prompt, num_computed_tokens):
     """A new request the scheduler found ``num_computed_tokens`` of in the cache."""
     request = _new_request(req_id)
     request.prompt_token_ids = list(prompt)
+    request.prefill_token_ids = list(prompt)
     request.num_computed_tokens = num_computed_tokens
     blocks = -(-len(prompt) // BLOCK_SIZE)
     request.block_ids = (list(range(1, blocks + 1)),)
@@ -228,6 +229,7 @@ def test_lane_dp_prefill_gets_the_same_cached_prefix_inputs():
             check_perform_device_sampling=lambda **_: True,
             _output_tokens_per_step=1,
             model_config=SimpleNamespace(is_multimodal_model=False),
+            supports_prefill_next_token_ids=False,
             requests=requests,
         )
     )
