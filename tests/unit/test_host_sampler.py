@@ -16,9 +16,10 @@ from typing import NamedTuple
 
 import pytest
 import torch
-from vllm.v1.sample.ops.topk_topp_sampler import TopKTopPSampler, apply_top_k_top_p
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from vllm_tt_plugin.host_sampler import TTTopKTopPSampler
+from vllm_tt_plugin.sample.topk_topp_sampler import TopKTopPSampler
 
 
 @pytest.fixture(autouse=True)
