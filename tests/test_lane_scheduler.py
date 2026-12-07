@@ -13,10 +13,13 @@ import collections
 from types import SimpleNamespace
 
 import pytest
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_tt_plugin.lane_scheduler import (
     TTLaneCoordinator,
@@ -56,6 +59,7 @@ class FakeLane:
     ):
         self.waiting = [object()] * waiting
         self.kv_holding_waiting = [object()] * kv_holding_waiting
+        self.async_kv_waiting = []
         self.running = [
             SimpleNamespace(is_prefill_chunk=False) for _ in range(running)
         ] + [
@@ -572,23 +576,19 @@ def test_lanes_record_request_events_and_leave_stats_to_the_coordinator():
 
 
 def test_merge_combines_nonempty_lane_outputs():
-    # Two lanes each scheduling a cached (decode) request, plus new requests,
-    # preemption/invalid-spec reported by only one lane, and per-lane common
-    # prefix block counts.
+    # Two lanes each scheduling a cached (decode) request, plus new requests
+    # and preemption/invalid-spec reported by only one lane.
     lane0 = SchedulerOutput.make_empty()
     lane0.scheduled_new_reqs = ["new-a"]
     lane0.scheduled_cached_reqs = CachedRequestData(
         req_ids=["a"],
-        resumed_req_ids=set(),
         new_token_ids=[[11]],
-        all_token_ids={},
         new_block_ids=[([0],)],
         num_computed_tokens=[1],
         num_output_tokens=[1],
     )
     lane0.num_scheduled_tokens = {"a": 1}
     lane0.total_num_scheduled_tokens = 1
-    lane0.num_common_prefix_blocks = [2, 1]
     lane0.finished_req_ids = {"fin-0"}
     lane0.free_encoder_mm_hashes = ["h0"]
     lane0.preempted_req_ids = {"pre-0"}
@@ -599,16 +599,13 @@ def test_merge_combines_nonempty_lane_outputs():
     lane1.scheduled_new_reqs = ["new-b", "new-c"]
     lane1.scheduled_cached_reqs = CachedRequestData(
         req_ids=["b"],
-        resumed_req_ids=set(),
         new_token_ids=[[22]],
-        all_token_ids={},
         new_block_ids=[([0],)],
         num_computed_tokens=[5],
         num_output_tokens=[2],
     )
     lane1.num_scheduled_tokens = {"b": 1}
     lane1.total_num_scheduled_tokens = 1
-    lane1.num_common_prefix_blocks = [1, 3]
     lane1.finished_req_ids = {"fin-1"}
     lane1.free_encoder_mm_hashes = ["h1"]
     # lane1 reports no preemption and no invalid spec tokens.
@@ -628,8 +625,6 @@ def test_merge_combines_nonempty_lane_outputs():
     # Scheduled-token dicts merged; total recomputed from the merged dict.
     assert merged.num_scheduled_tokens == {"a": 1, "b": 1}
     assert merged.total_num_scheduled_tokens == 2
-    # Elementwise max across the (equal-length) per-lane prefix-block lists.
-    assert merged.num_common_prefix_blocks == [2, 3]
     # Finished unioned, free-encoder hashes extended.
     assert merged.finished_req_ids == {"fin-0", "fin-1"}
     assert merged.free_encoder_mm_hashes == ["h0", "h1"]
@@ -651,23 +646,6 @@ def test_merge_preserves_none_for_absent_optional_fields():
 
     assert merged.preempted_req_ids is None
     assert merged.num_invalid_spec_tokens is None
-
-
-def test_merge_raises_on_mismatched_common_prefix_block_counts():
-    # Lanes share one kv_cache_config, so their num_common_prefix_blocks lists
-    # must be equal length (one entry per KV cache group). A mismatch is an
-    # upstream bug; the merge must raise, not silently drop the extra groups.
-    lane0 = SchedulerOutput.make_empty()
-    lane0.num_common_prefix_blocks = [2, 1]
-    lane1 = SchedulerOutput.make_empty()
-    lane1.num_common_prefix_blocks = [1, 3, 5]
-
-    try:
-        merge_lane_scheduler_outputs([lane0, lane1])
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("expected ValueError on mismatched group counts")
 
 
 def test_schedule_attaches_runner_step_plan_with_stable_rows():
@@ -841,12 +819,11 @@ class FakeKVCacheManager:
         self.coordinator = self
         self.lookups = 0
 
-    def prefix_cache_lookup_enabled(self, request):
-        return self.enable_caching and not request.skip_reading_prefix_cache
+    prefix_cache_lookup_enabled = KVCacheManager.prefix_cache_lookup_enabled
 
     def find_longest_cache_hit(self, block_hashes, max_cache_hit_length):
         self.lookups += 1
-        hit = min(self._cached.get(block_hashes, 0), max_cache_hit_length)
+        hit = min(self._cached.get(block_hashes[0].decode(), 0), max_cache_hit_length)
         return ((), hit, 0)
 
 
@@ -858,15 +835,21 @@ def _lane_with_cache(waiting=0, running=0, **cached):
     return lane
 
 
-def _request(request_id, num_tokens=4096, prefix="", skip_reading_prefix_cache=False):
-    # ``block_hashes`` stands in for the prompt's block-hash list; the fake
-    # manager keys its cache on it.
-    return SimpleNamespace(
+def _request(
+    request_id: str,
+    num_tokens: int = 4096,
+    prefix: str = "",
+    skip_reading_prefix_cache: bool = False,
+) -> Request:
+    """Build a vLLM request with a known block hash for lane routing."""
+    return Request(
         request_id=request_id,
-        block_hashes=prefix or request_id,
-        num_tokens=num_tokens,
-        skip_reading_prefix_cache=skip_reading_prefix_cache,
-        status=RequestStatus.WAITING,
+        prompt_token_ids=[1] * num_tokens,
+        sampling_params=SamplingParams(
+            skip_reading_prefix_cache=skip_reading_prefix_cache
+        ),
+        pooling_params=None,
+        block_hashes=[BlockHash((prefix or request_id).encode())],
     )
 
 
@@ -962,6 +945,15 @@ def test_requests_that_skip_the_prefix_cache_read_are_load_routed():
     assert _lane_of(coordinator, request) == 0
 
 
+def test_lane_routing_counts_only_the_permitted_prefix() -> None:
+    """A positive cache-hit limit caps the prefill savings on a lane."""
+    coordinator = _routing_coordinator([_lane_with_cache(), _lane_with_cache(doc=3968)])
+    request = _request("q", prefix="doc")
+    request.prefix_cache_hit_limit = 256
+    assert _lane_of(coordinator, request) == 1
+    assert coordinator._uncached_tokens["q"] == 4096 - 256
+
+
 def test_finished_requests_drop_their_queued_prefill_record():
     finishing = FakeLane(pending_finished={"q"})
     finishing.kv_cache_manager = FakeKVCacheManager()
@@ -1026,7 +1018,7 @@ def test_a_prefix_cache_reset_drops_the_admission_time_estimates():
     victim = _request("victim", num_tokens=4096, prefix="doc")
     assert _lane_of(coordinator, victim) == 0
     assert coordinator._uncached_tokens["victim"] == 128
-    victim.num_tokens = 4097  # one generated token before the reset
+    victim.append_output_token_ids(7)
     assert coordinator.reset_prefix_cache(reset_running_requests=True) is True
     assert all(lane.reset_calls == [(True, False)] for lane in lanes)
     # The victim recomputes its whole prompt: 4097 tokens ahead, not 128.

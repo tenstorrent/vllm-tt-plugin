@@ -22,7 +22,8 @@ adapter must provide.
 The setup, execution, and lifecycle pages describe the common interface.
 The capability, reload, and speculative references define their respective
 extensions. [Scheduling](SCHEDULING.md) explains plugin orchestration;
-the [README](../README.md) provides installation and launch instructions.
+[Installation](INSTALLATION.md) and [Serving](SERVING.md) provide installation
+and launch instructions.
 
 ## Ownership and call order
 
@@ -43,6 +44,57 @@ storage, device execution, and any model-specific state.
 6. In front-packed execution, `TTModelRunner` reports request-state moves and
    releases to optional model hooks. `TTWorker.shutdown` releases persistent
    captures before mesh close.
+
+## KV connectors
+
+KV connector support on TT is experimental. `--kv-transfer-config` is
+supported without data parallelism, for a model that declares
+`supports_prefix_caching`: a request that loads KV from a connector resumes its
+prefill after that KV, as after a prefix-cache hit, and a model without that
+resume would compute on KV or state that never arrived. `NixlConnector` is
+refused at launch: its NIXL agent must register the KV in TT DRAM, which the
+plugin does not do yet.
+
+### KV transfer layout
+
+A connector that moves KV between servers needs to know where each layer's KV
+is on the chips. The model's KV transfer layout says it: per layer name in
+`kv_cache_config`, the paged device tensors (parts) that hold a block of that
+layer, the bytes of one block of a part on one chip, and which chips hold which
+shard of it. Block `b` of a part is bytes `[b * block_bytes, (b + 1) *
+block_bytes)` of each chip's buffer. A shard held by several chips is the same
+bytes on each of them, so a transfer reads it from the first and writes it to
+all of them. A transferred block of a layer is its parts' blocks in order, each
+part shard after shard.
+
+A model declares its layout with an optional method:
+
+```python
+def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+    # layer name -> [(device tensor, block_bytes, shards), ...]
+    # shards: per shard, the mesh device indices (row-major) holding it
+    return {
+        "model.layers.0.self_attn": [(k0, k_bytes, [[0], [1]]), (v0, v_bytes, [[0], [1]])],
+        ...
+    }
+```
+
+It must describe every layer name in `kv_cache_config` and may use any part
+structure: K and V, one MLA latent, heads split or copied over any mesh shape.
+Without the method, the plugin derives the layout of a `[k, v]` pair per
+attention layer (`kv_caches` in layer-index order, layer
+`model.layers.<idx>...` is entry `idx`, and no two layer names share an entry), each cache
+`[num_blocks, heads, block_size, head_size]` per chip, with `num_blocks` from
+`kv_cache_config` and `block_size` and `head_size` from the layer's spec, in
+TILE layout of bfloat16, float32, bfloat8_b or bfloat4_b, with the heads either
+split evenly over the chips or copied to every chip. A split is taken to put
+heads `[i * heads, (i + 1) * heads)` on chip `i` in row-major mesh order: the
+cache does not record which heads a chip holds, so a model that splits them in
+another order needs the method. `default_kv_layout` refuses anything else;
+such a model needs the method.
+
+A model class without a `get_kv_cache_spec` hook gets one layer name per
+attention layer, `model.layers.<idx>.self_attn`, all with the default spec.
 
 ## Minimum implementation
 
@@ -153,7 +205,13 @@ device-sampled step whose rows carry a grammar, `allowed_token_ids`,
 | `sample_deferred_decode(payload, sampling_params=..., grammar_bitmask=..., num_valid_drafts=...)` | `sample_tokens` | Validates, then draws every column of a row the mask `int32 [rows, 1+K, ceil(V/32)]` constrains from the masked target (a greedy row: the masked argmax), and returns the unread `VerifyOutput` that `decode_forward(..., read_from_device=False)` returns for a verify. `num_valid_drafts` is at most the submitted counts. |
 
 `read_decode_output` and `process_decode_output_host` then read the
-`VerifyOutput` as for any verify. The mask, the rows it covers and the
+`VerifyOutput` as for any verify. The plan must offer `argmax_ids`; on a
+plan that also offers `fused_sample`, a masked step is this unchained
+`argmax_ids` verify, which the host walks, and the next step's
+`accepted_counts` come from that walk. A masked verify may also follow a
+`fused_sample` verify that committed past its drafts, with `accepted_counts`
+from that commit (up to `1 + K`), so a model offering both modes accepts
+that order. The mask, the rows it covers and the
 runner's routing are in
 [SPEC_DECODE_CONTRACT.md, section 4j](SPEC_DECODE_CONTRACT.md#4j-token-masked-verifies-supports_spec_device_mask).
 Source: [spec_token_mask.py](../src/vllm_tt_plugin/spec_token_mask.py).

@@ -232,7 +232,6 @@ def _prefilled(scheduler: TTScheduler, prompt_len: int) -> Request:
         prefill,
         ModelRunnerOutput(
             req_ids=[request.request_id],
-            req_id_to_index={request.request_id: 0},
             sampled_token_ids=[[7]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -357,7 +356,6 @@ def test_a_commit_past_the_scheduled_drafts_keeps_the_counts_whole(num_drafts):
         step,
         ModelRunnerOutput(
             req_ids=[request.request_id],
-            req_id_to_index={request.request_id: 0},
             sampled_token_ids=[list(committed)],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -408,7 +406,6 @@ def test_a_commit_past_the_drafts_under_a_queued_step_is_refused(committed):
 
     output = ModelRunnerOutput(
         req_ids=[request.request_id],
-        req_id_to_index={request.request_id: 0},
         sampled_token_ids=[list(committed)],
         logprobs=None,
         prompt_logprobs_dict={},

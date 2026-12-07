@@ -105,7 +105,6 @@ def plan_chain(
         return None, "mode"
     if (
         scheduler_output.scheduled_new_reqs
-        or scheduler_output.scheduled_cached_reqs.resumed_req_ids
         or scheduler_output.preempted_req_ids
         or get_tt_forced_reset_discard_counts(scheduler_output)
         or scheduler_output_has_prefill_work(scheduler_output)

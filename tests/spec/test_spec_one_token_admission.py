@@ -270,6 +270,8 @@ def _scheduler(kv_cache_config: KVCacheConfig) -> TTScheduler:
 
 
 class _CacheConfig(SimpleNamespace):
+    enable_extensible_kv_cache: bool = False
+
     def get_resolved_kv_cache_layout(self):
         return KVCacheLayout[self.kv_cache_layout]
 
@@ -316,7 +318,8 @@ def _runner_config() -> SimpleNamespace:
         attention_config=SimpleNamespace(hisparse_config=None),
         additional_config={},
         speculative_config=SimpleNamespace(
-            method=MODEL_OWNED_DRAFT_METHOD,
+            method=None,
+            custom_method=MODEL_OWNED_DRAFT_METHOD,
             num_speculative_tokens=K,
             use_eagle=lambda: False,
         ),

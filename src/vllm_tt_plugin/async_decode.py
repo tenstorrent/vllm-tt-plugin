@@ -33,6 +33,7 @@ from vllm_tt_plugin.spec_decode import (
     PLACEHOLDER_TOKEN_ID,
     VerifyOutput,
 )
+from vllm_tt_plugin.spec_token_mask import spec_masks_on_device
 from vllm_tt_plugin.stage_outputs import TTStageFrame, pop_tt_stage_outputs
 from vllm_tt_plugin.structured_output import (
     has_scheduled_structured_outputs,
@@ -233,7 +234,6 @@ class SubmittedStepContext:
     """Immutable snapshot of the host state associated with one decode submit."""
 
     req_ids: list[str]
-    req_id_to_index: dict[str, int]
     submit_time_ns: int
     # The runner's ``CachedRequestState`` of each request in ``req_ids`` at
     # submission, in the same order.
@@ -745,21 +745,15 @@ class TTAsyncDecodeController:
     ) -> SubmittedStepContext:
         """Snapshot the submitted requests for deferred async state apply.
 
-        ``req_ids`` is the merged output order: the lane path passes its
-        scheduled slots' requests (sparse rows), so the index map is built from
-        their position. ``None`` takes the condensed front-packed batch, whose
-        ``req_id_to_index`` already equals that position map.
+        Lane batches pass their scheduled request IDs in merged output order.
+        Front-packed batches use their current request order.
         """
         runner = self.runner
         if req_ids is None:
             num_reqs = runner.input_batch.num_reqs
             req_ids = list(runner.input_batch.req_ids[:num_reqs])
-            req_id_to_index = dict(runner.input_batch.req_id_to_index)
-        else:
-            req_id_to_index = {rid: i for i, rid in enumerate(req_ids)}
         return SubmittedStepContext(
             req_ids=req_ids,
-            req_id_to_index=req_id_to_index,
             submit_time_ns=time.perf_counter_ns(),
             request_states=tuple(runner.requests.get(rid) for rid in req_ids),
         )
@@ -1103,59 +1097,41 @@ class TTAsyncDecodeController:
         self.prune_finished_async_events()
         completed_steps = self.drain_completed_decode_steps()
         suppressed = set(suppress_output_req_ids or ())
-        discard_counts = forced_reset_discard_counts or {}
+        # A forced reset discards each request's newest published frames.
+        # Identify them before applying any older, accepted frame.
+        remaining = Counter(forced_reset_discard_counts)
+        discard_by_step: dict[int, set[str]] = {}
+        if remaining:
+            for index in reversed(range(len(completed_steps))):
+                output = completed_steps[index].runner_output
+                if output is None:
+                    continue
+                discard_by_step[index] = {
+                    req_id
+                    for req_id, tokens in zip(
+                        output.req_ids, output.sampled_token_ids, strict=True
+                    )
+                    if tokens and remaining[req_id] > 0
+                }
+                remaining.subtract(discard_by_step[index])
 
-        # Results are ordered from oldest to newest. vLLM accepted the older
-        # results before the reset. The discard count applies to the newest
-        # results that were in flight during the reset.
-        remaining_results: Counter[str] = Counter()
-        for completed in completed_steps:
-            if completed.runner_output is None:
-                continue
-            for req_id in completed.context.req_ids:
-                req_idx = completed.runner_output.req_id_to_index.get(req_id)
-                if (
-                    req_idx is not None
-                    and completed.runner_output.sampled_token_ids[req_idx]
-                ):
-                    remaining_results[req_id] += 1
-
-        missing = {
-            req_id: count - remaining_results[req_id]
-            for req_id, count in discard_counts.items()
-            if remaining_results[req_id] < count
-        }
+        missing = {req_id: count for req_id, count in remaining.items() if count > 0}
         if missing:
             raise RuntimeError(
                 "Not enough completed outputs for the forced-reset discard "
                 f"counts: {missing}"
             )
 
-        for completed in completed_steps:
-            published_req_ids: set[str] = set()
-            if completed.runner_output is not None:
-                for req_id in completed.context.req_ids:
-                    req_idx = completed.runner_output.req_id_to_index.get(req_id)
-                    if (
-                        req_idx is not None
-                        and completed.runner_output.sampled_token_ids[req_idx]
-                    ):
-                        published_req_ids.add(req_id)
-            forced_reset_req_ids = {
-                req_id
-                for req_id in published_req_ids
-                if 0 < remaining_results[req_id] <= discard_counts.get(req_id, 0)
-            }
+        for index, completed in enumerate(completed_steps):
             self.apply_completed_decode_step(
                 completed,
                 suppress_output_req_ids=suppressed,
                 skip_state_req_ids=(
                     suppressed
-                    | forced_reset_req_ids
+                    | discard_by_step.get(index, set())
                     | completed.context.rebuilt_req_ids(self.runner.requests)
                 ),
             )
-            remaining_results.subtract(published_req_ids)
 
     def apply_completed_decode_steps_before_build(
         self, scheduler_output: SchedulerOutput
@@ -1234,8 +1210,9 @@ class TTAsyncDecodeController:
         if not runner._pending_async_steps:
             return False
         scheduled = scheduler_output.num_scheduled_tokens
+        masked = spec_masks_on_device(runner)
         if runner._spec_supports_narrow_decode and not all(
-            runner._request_is_speculable(req_id, device_sampled=True)
+            runner._request_is_speculable(req_id, device_sampled=True, masked=masked)
             for req_id in scheduled
         ):
             # ``_step_verifies`` sends such a step as the ordinary decode,
@@ -1249,7 +1226,10 @@ class TTAsyncDecodeController:
             # the device. Reading it as speculable drains before a verify
             # that may come; reading it as plain would build that verify over
             # the outstanding step. On every other model the flag changes
-            # nothing (``_request_is_argmax_certifiable``).
+            # nothing (``_request_is_argmax_certifiable``). ``masked`` errs the
+            # same way: on a launch whose verifies can carry a device token
+            # mask, a row with a token control is speculable on a step whose
+            # verify carries one (``_decode_mask_sampled``).
             return False
         drafts = scheduler_output.scheduled_spec_decode_tokens
         for req_id in scheduled:
@@ -1372,7 +1352,6 @@ class TTAsyncDecodeController:
             sampled_token_ids=completed.sampled_token_ids,
             logprobs=completed.logprobs,
             req_ids=completed.context.req_ids,
-            req_id_to_index=completed.context.req_id_to_index,
         )
 
     def apply_completed_decode_step(
@@ -1396,10 +1375,10 @@ class TTAsyncDecodeController:
                 "mutating a published runner output is only ordered correctly "
                 "under the batch-queue step loop"
             )
-            for req_id in suppressed:
-                req_idx = completed.runner_output.req_id_to_index.get(req_id)
-                if req_idx is not None:
-                    completed.runner_output.sampled_token_ids[req_idx] = []
+            if suppressed:
+                for row, req_id in enumerate(completed.runner_output.req_ids):
+                    if req_id in suppressed:
+                        completed.runner_output.sampled_token_ids[row] = []
         if isinstance(completed, CompletedSpecDecodeStep):
             # The commit and the next proposal, on the engine thread, for the
             # step whose acceptance was walked at completion. The lifecycle

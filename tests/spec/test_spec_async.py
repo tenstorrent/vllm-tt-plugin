@@ -57,7 +57,11 @@ from vllm_tt_plugin.scheduler import (
     get_tt_forced_reset_discard_counts,
     set_tt_forced_reset_discard_counts,
 )
-from vllm_tt_plugin.spec_decode import ACCEPT_MODE_FUSED_SAMPLE, PLACEHOLDER_TOKEN_ID
+from vllm_tt_plugin.spec_decode import (
+    ACCEPT_MODE_ARGMAX_IDS,
+    ACCEPT_MODE_FUSED_SAMPLE,
+    PLACEHOLDER_TOKEN_ID,
+)
 
 from .deterministic_target import (
     TARGET_VOCAB_SIZE,
@@ -499,9 +503,7 @@ def _scheduler_output(
     scheduled = [spec[0] for spec in new] + list(resumed) + list(decoding)
     output.scheduled_cached_reqs = CachedRequestData(
         req_ids=list(decoding),
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in decoding],
-        all_token_ids={},
         new_block_ids=[None for _ in decoding],
         num_computed_tokens=[_computed_tokens(runner, req_id) for req_id in decoding],
         num_output_tokens=[
@@ -1182,7 +1184,7 @@ def test_one_step_commits_zero_partial_and_full_acceptance_apart():
     _drain(runner, "none", "part", "full")
 
     for req_id, tokens in expected.items():
-        row = output.req_id_to_index[req_id]
+        row = output.req_ids.index(req_id)
         assert output.sampled_token_ids[row] == tokens, req_id
         assert runner.requests[req_id].output_token_ids == tokens, req_id
         assert runner._req_accepted_counts[req_id] == len(tokens), req_id
@@ -2066,6 +2068,39 @@ def test_a_sampled_row_keeps_the_overlap_whatever_the_greedy_row_proposed():
         ), "a verify of a sampled row was built over the outstanding step"
     finally:
         model.model_capabilities = declared
+    # A row with a token control is speculable on a step whose verify carries
+    # a device token mask, so on a launch whose verifies can carry one
+    # (``supports_spec_device_mask``) the proposal makes the next step a verify
+    # as well.
+    params = runner.requests["s"].sampling_params
+    saved_allowed = params.allowed_token_ids
+    unset = object()
+    launch = {
+        "_spec_accept_modes": (ACCEPT_MODE_ARGMAX_IDS,),
+        "sample_on_device_mode": "decode_only",
+        "vocab_size": TARGET_VOCAB_SIZE,
+    }
+    saved = {name: getattr(runner, name, unset) for name in launch}
+    params.allowed_token_ids = list(range(0, TARGET_VOCAB_SIZE, 2))
+    model.model_capabilities = {
+        **declared,
+        "spec_ids_are_sampled": True,
+        "supports_spec_device_mask": True,
+    }
+    for name, value in launch.items():
+        setattr(runner, name, value)
+    try:
+        assert runner.async_decode.must_drain_pending_async_steps(
+            steady_decode_candidate=True, scheduler_output=scheduler_output
+        ), "a token-masked verify was built over the outstanding step"
+    finally:
+        model.model_capabilities = declared
+        params.allowed_token_ids = saved_allowed
+        for name, value in saved.items():
+            if value is unset:
+                delattr(runner, name)
+            else:
+                setattr(runner, name, value)
 
     model.release()
     outstanding.get_output()

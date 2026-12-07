@@ -194,7 +194,7 @@ def _step(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
     )
     output = runner._finish_front_packed_sync(grammar, fwd=fwd)
     committed = {
-        req_id: list(output.sampled_token_ids[output.req_id_to_index[req_id]])
+        req_id: list(output.sampled_token_ids[output.req_ids.index(req_id)])
         for req_id in req_ids
     }
     return committed, _logprobs_by_request(output, committed)
@@ -207,7 +207,7 @@ def _logprobs_by_request(output, committed):
     by_request = {}
     for req_id, tokens in committed.items():
         sliced = output.logprobs.slice_request(
-            output.req_id_to_index[req_id], len(tokens)
+            output.req_ids.index(req_id), len(tokens)
         )
         by_request[req_id] = [
             (
@@ -739,36 +739,54 @@ def test_take_draft_token_ids_hands_back_only_a_verify_s_structured_drafts():
     _finish(model, runner, wrapper, "j", "g")
 
 
-@pytest.mark.parametrize("handoff", [True, False], ids=["deferred", "immediate"])
-def test_an_asynchronous_structured_row_follows_its_grammar(handoff):
+@pytest.mark.parametrize(
+    "narrow, handoff",
+    [(False, True), (False, False), (True, True), (True, False)],
+    ids=["deferred", "immediate", "narrow-deferred", "narrow-immediate"],
+)
+def test_an_asynchronous_structured_row_follows_its_grammar(narrow, handoff):
     """Greedy under the grammar, so the output is exact either way.
 
     Handed over, the bitmask holds a row per drafted column and right drafts
     are accepted. Not handed over, the bitmask was filled from placeholders,
     so the row walks as if it had no drafts and commits one token a step.
+
+    ``narrow``: a launch serving only ``argmax_ids`` with narrow decode never
+    verifies the structured row. Every step it shares with a drafted greedy
+    neighbor is the ordinary decode, which applies its grammar from row 0 of
+    its bitmask, and each row commits one token.
     """
     model, runner = _async_runner()
+    if narrow:
+        runner._spec_accept_modes = (ACCEPT_MODE_ARGMAX_IDS,)
+        runner._spec_supports_narrow_decode = True
     params = SamplingParams(temperature=0.0, structured_outputs=_structured())
-    async_sampled._admit(runner, ("j", 3, params))
+    specs = [("j", 3, params)]
+    if narrow:
+        specs.append(("g", 21, SamplingParams(temperature=0.0)))
+    async_sampled._admit(runner, *specs)
+    rows = [req_id for req_id, _, _ in specs]
     expected = _grammar_chain(runner, "j", 40)
     widths = []
     while len(runner.requests["j"].output_token_ids) < 30:
         done = len(runner.requests["j"].output_token_ids)
-        wrapper, _ = _submit_async(
-            runner,
-            "j",
-            proposals={"j": expected[done : done + DRAFT_LEN]},
-            handoff=handoff,
-        )
-        output = _finish(model, runner, wrapper, "j")
-        widths.append(len(output.sampled_token_ids[output.req_id_to_index["j"]]))
+        proposals = {"j": expected[done : done + DRAFT_LEN]}
+        if narrow:
+            proposals["g"] = async_sampled._drafts(runner, "g")
+        wrapper, _ = _submit_async(runner, *rows, proposals=proposals, handoff=handoff)
+        output = _finish(model, runner, wrapper, *rows)
+        widths.append(len(output.sampled_token_ids[output.req_ids.index("j")]))
 
     assert runner.requests["j"].output_token_ids[:30] == expected[:30]
-    assert set(model.verify_modes) == {ACCEPT_MODE_LOGITS}
-    if handoff:
-        assert max(widths) == DRAFT_LEN + 1
-    else:
+    if narrow:
+        assert model.verify_modes == []
         assert set(widths) == {1}
+    else:
+        assert set(model.verify_modes) == {ACCEPT_MODE_LOGITS}
+        if handoff:
+            assert max(widths) == DRAFT_LEN + 1
+        else:
+            assert set(widths) == {1}
 
 
 def test_an_asynchronous_structured_row_rejects_the_drafts_its_grammar_forbids():
@@ -831,7 +849,7 @@ def test_asynchronous_logprobs_equal_the_synchronous_path_s():
             runner, "s", drafts={"s": async_sampled._drafts(runner, "s")}
         )
         output = _finish(model, runner, wrapper, "s")
-        committed = {"s": output.sampled_token_ids[output.req_id_to_index["s"]]}
+        committed = {"s": output.sampled_token_ids[output.req_ids.index("s")]}
         deferred_logprobs.extend(_logprobs_by_request(output, committed)["s"])
 
     sync_runner = _runner()

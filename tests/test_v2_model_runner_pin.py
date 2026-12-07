@@ -1,173 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
-"""The TT backend runs only vLLM's V2 model-runner contract.
+"""Tests for TT's model-runner feature refusals and custom speculator setup.
 
-The TT runner reads only the V2 scheduler output, where a request resumed after
-preemption arrives in ``scheduled_new_reqs``. Left unset, upstream selects V1 on
-a host without Triton, so these tests guard both halves of the pin: that the
-plugin writes it, and that upstream still honors the knob the plugin writes.
+vLLM 0.34 removed the V1 model runner and ``custom_class`` as a built-in
+speculative method; TT now registers ``custom_class`` as a custom speculator
+and refuses engine and request options that ``TTModelRunner`` does not
+implement.
 """
 
-import os
 from types import SimpleNamespace
 
 import pytest
 import vllm  # noqa: F401
 
-from vllm_tt_plugin.platform import _V2_MODEL_RUNNER_ENV, _pin_v2_model_runner
 
-
-def test_pin_sets_the_env_var_when_unset():
-    os.environ.pop(_V2_MODEL_RUNNER_ENV, None)
-
-    _pin_v2_model_runner()
-
-    assert os.environ[_V2_MODEL_RUNNER_ENV] == "1"
-
-
-def test_pin_is_idempotent():
-    os.environ[_V2_MODEL_RUNNER_ENV] = "1"
-
-    _pin_v2_model_runner()
-
-    assert os.environ[_V2_MODEL_RUNNER_ENV] == "1"
-
-
-@pytest.mark.parametrize("requested", ["0", "00", "false"])
-def test_pin_refuses_a_value_vllm_does_not_read_as_v2(requested):
-    os.environ[_V2_MODEL_RUNNER_ENV] = requested
-
-    with pytest.raises(ValueError, match="does not select vLLM's V2 model runner"):
-        _pin_v2_model_runner()
-
-
-@pytest.mark.parametrize("requested", ["1", "01", "2"])
-def test_pin_accepts_every_value_vllm_reads_as_v2(requested):
-    import vllm.envs as envs
-
-    os.environ[_V2_MODEL_RUNNER_ENV] = requested
-    assert envs.VLLM_USE_V2_MODEL_RUNNER is True
-
-    _pin_v2_model_runner()
-
-    assert os.environ[_V2_MODEL_RUNNER_ENV] == "1"
-
-
-def test_upstream_still_honors_the_v2_env_knob():
-    """Fail loudly if upstream renames the knob or changes how it parses it.
-
-    Either change would silently un-pin the backend, which is the whole failure
-    mode this module exists to prevent.
-    """
-    import vllm.envs as envs
-
-    os.environ[_V2_MODEL_RUNNER_ENV] = "1"
-    assert envs.VLLM_USE_V2_MODEL_RUNNER is True
-
-    os.environ[_V2_MODEL_RUNNER_ENV] = "0"
-    assert envs.VLLM_USE_V2_MODEL_RUNNER is False
-
-
-def test_the_pin_defeats_the_upstream_default_for_any_config():
-    """``use_v2_model_runner`` must consult the env before the Triton and
-    architecture defaults, which pick V1 on a host without Triton.
-
-    Calling the property on a minimal config object proves the env check
-    short-circuits ahead of model and hardware config checks.
-    """
-    from vllm.config import VllmConfig
-
-    os.environ[_V2_MODEL_RUNNER_ENV] = "1"
-
-    cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
-    assert VllmConfig.use_v2_model_runner.fget(cfg) is True
-
-
-def _config(*, method=None, executor_backend=None, pipeline_parallel_size=1):
-    """The fields vLLM 0.33's ``_get_v2_model_runner_unsupported_features``
-    reads, set to what a TT config has, with its real method bound."""
-    from vllm.config import VllmConfig
-
-    cfg = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_size=pipeline_parallel_size,
-            distributed_executor_backend=executor_backend,
-            use_ubatching=False,
-        ),
-        speculative_config=(
-            None
-            if method is None
-            else SimpleNamespace(method=method, parallel_drafting=False)
-        ),
-    )
-    cfg._get_v2_model_runner_unsupported_features = (
-        lambda: VllmConfig._get_v2_model_runner_unsupported_features(cfg)
-    )
-    return cfg
-
-
-def test_upstream_still_names_the_model_owned_drafter_as_the_patch_expects():
-    """Fail loudly if upstream stops refusing ``custom_class`` under V2 or renames
-    the refusal: the patch would then filter nothing, or the TODO on it could be
-    acted on."""
-    from vllm.config import VllmConfig
-
-    from vllm_tt_plugin.platform import _UPSTREAM_V2_SPEC_METHOD_REFUSALS
-
-    refusals = VllmConfig._get_v2_model_runner_unsupported_features(
-        _config(method="custom_class")
+def test_model_owned_drafter_is_registered_as_custom_speculative_method():
+    """``register_tt_speculative_methods`` registers ``MODEL_OWNED_DRAFT_METHOD``
+    idempotently so ``SpeculativeConfig`` accepts it in vLLM 0.34+."""
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        get_custom_speculator_config_class,
+        registered_speculative_methods,
     )
 
-    assert refusals == ["speculative method 'custom_class'"]
-    assert set(refusals) == _UPSTREAM_V2_SPEC_METHOD_REFUSALS
-
-
-def test_upstream_accepts_the_ngram_drafter_under_v2():
-    """The patch filters no ``ngram`` refusal, so an upstream refusal of
-    ``ngram`` under V2 would stop every TT n-gram config."""
-    from vllm.config import VllmConfig
-
-    assert (
-        VllmConfig._get_v2_model_runner_unsupported_features(_config(method="ngram"))
-        == []
+    from vllm_tt_plugin.spec_admission import (
+        MODEL_OWNED_DRAFT_METHOD,
+        MODEL_OWNED_DRAFT_SENTINEL,
+        register_tt_speculative_methods,
     )
 
+    register_tt_speculative_methods()
+    register_tt_speculative_methods()
 
-def test_a_tt_v2_config_with_the_model_owned_drafter_validates():
-    from vllm.config import VllmConfig
-
-    from vllm_tt_plugin.platform import _install_tt_v2_model_runner_validation_patch
-
-    with pytest.raises(ValueError, match="custom_class"):
-        VllmConfig._validate_v2_model_runner(_config(method="custom_class"))
-
-    _install_tt_v2_model_runner_validation_patch()
-
-    VllmConfig._validate_v2_model_runner(_config(method="custom_class"))
-
-
-def test_every_other_v2_refusal_still_raises():
-    from vllm.config import VllmConfig
-
-    from vllm_tt_plugin.platform import _install_tt_v2_model_runner_validation_patch
-
-    _install_tt_v2_model_runner_validation_patch()
-
-    with pytest.raises(
-        ValueError,
-        match=(
-            "^Model Runner V2 does not yet support: "
-            "pipeline parallelism with external_launcher$"
-        ),
-    ):
-        VllmConfig._validate_v2_model_runner(
-            _config(
-                method="custom_class",
-                executor_backend="external_launcher",
-                pipeline_parallel_size=2,
-            )
-        )
+    assert MODEL_OWNED_DRAFT_METHOD in registered_speculative_methods()
+    config_cls = get_custom_speculator_config_class(MODEL_OWNED_DRAFT_METHOD)
+    assert config_cls is not None
+    assert config_cls.base_method is None
+    assert config_cls.speculator_class == MODEL_OWNED_DRAFT_SENTINEL
 
 
 @pytest.mark.parametrize(
@@ -184,9 +53,7 @@ def test_every_other_v2_refusal_still_raises():
     ],
 )
 def test_options_tt_does_not_implement_under_v2_are_refused(path, value, option):
-    """vLLM refuses trace replay and the sampling mask under V1 only, and
-    selects V2 for watermarking and HiSparse whatever the pin says.
-    TTModelRunner implements none of these, so none may pass."""
+    """TTModelRunner implements none of these options, so none may pass."""
     from vllm_tt_plugin.platform import _refuse_unimplemented_v2_features
 
     config = SimpleNamespace(
@@ -217,9 +84,8 @@ def test_options_tt_does_not_implement_under_v2_are_refused(path, value, option)
     ],
 )
 def test_a_request_for_a_scoring_or_replay_feature_is_refused(request_field):
-    """vLLM accepts ``prompt_logprob_token_ids`` under V2, and
-    ``trace_decode_token_ids`` under either runner; TTModelRunner returns
-    neither, so the request is refused instead of answered without them."""
+    """TTModelRunner returns none of these fields, so the request is refused
+    instead of answered without them."""
     from vllm.exceptions import VLLMValidationError
     from vllm.sampling_params import SamplingParams
 
