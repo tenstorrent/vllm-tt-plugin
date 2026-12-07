@@ -146,11 +146,12 @@ class TTTopKTopPSampler(TopKTopPSampler):
         Returns
         -------
         tuple of torch.Tensor or None
-            ``(values, ids)``, both ``[B, C]`` with ``C = min(V, max(k) + 64)``:
+            ``(values, ids)``, both ``[B, C]`` with ``C = max(k) + 64 < V``:
             each row's ``C`` largest logits after vLLM's ``apply_top_k_top_p``
             (removed tokens hold ``-inf``), and their token ids. ``None`` when
             the batch must sort the vocabulary: no ``k``, a ``k`` above 1024,
-            a ``processed_*`` ``logprobs_mode`` (its scores cover the whole
+            ``max(k) + 64 >= V`` (candidates cover the whole vocabulary), a
+            ``processed_*`` ``logprobs_mode`` (its scores cover the whole
             vocabulary), or a row whose last candidate still reaches its k-th
             largest logit.
 
@@ -179,12 +180,13 @@ class TTTopKTopPSampler(TopKTopPSampler):
         if top_k > _TOP_K_CANDIDATE_MAX_K:
             return None
         vocab = logits.shape[1]
-        count = min(vocab, top_k + _TOP_K_CANDIDATE_MARGIN)
+        count = top_k + _TOP_K_CANDIDATE_MARGIN
+        if count >= vocab:
+            return None
         values, ids = logits.topk(count, dim=-1)
-        if count < vocab:
-            kth = values.gather(1, k.long().sub(1).unsqueeze(1)).squeeze(1)
-            if bool((values[:, -1] >= kth).any()):
-                return None
+        kth = values.gather(1, k.long().sub(1).unsqueeze(1)).squeeze(1)
+        if bool((values[:, -1] >= kth).any()):
+            return None
         return apply_top_k_top_p(values, k, p), ids
 
     def _sample_seeded(self, logits, generators, k, p):

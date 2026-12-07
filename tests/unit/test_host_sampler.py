@@ -146,18 +146,22 @@ class FullPathCase(NamedTuple):
         ``top_k + 64``.
     logprobs_mode : str
         The sampler's ``logprobs_mode``.
+    vocab : int
+        Vocabulary size of the batch.
     """
 
     top_k: list[int] | None
     seeded_rows: tuple[int, ...] = ()
     tie_width: int = 0
     logprobs_mode: str = "raw_logprobs"
+    vocab: int = 8000
 
 
 FULL_PATH_CASES = {
     "partly_seeded": FullPathCase([20, 20], seeded_rows=(1,)),
     "no_top_k": FullPathCase(None),
     "top_k_above_1024": FullPathCase([20, 1025]),
+    "candidates_cover_vocab": FullPathCase([20, 20], vocab=84),
     "tie_past_candidates": FullPathCase([20, 20], tie_width=200),
     "processed_logits": FullPathCase([20, 20], logprobs_mode="processed_logits"),
     "processed_logprobs": FullPathCase([20, 20], logprobs_mode="processed_logprobs"),
@@ -168,10 +172,18 @@ FULL_PATH_CASES = {
     "case", FULL_PATH_CASES.values(), ids=list(FULL_PATH_CASES.keys())
 )
 def test_batches_outside_the_bounds_match_the_full_path_exactly(case):
-    logits = _logits(2, 8000, scale=3.0, seed=1)
+    logits = _logits(2, case.vocab, scale=3.0, seed=1)
     logits[0, : case.tie_width] = 50.0
     k = None if case.top_k is None else torch.tensor(case.top_k, dtype=torch.int32)
     p = torch.full((2,), 0.9)
+
+    if not case.seeded_rows:
+        assert (
+            TTTopKTopPSampler(case.logprobs_mode)._top_k_candidates(
+                logits.clone(), k, p
+            )
+            is None
+        )
 
     def sample(sampler):
         torch.manual_seed(11)
