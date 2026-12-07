@@ -29,7 +29,7 @@ and links to the capability, speculative-decode, and input-reload contracts.
 |   +-- model_runner.py      # TT model execution bridge
 |   +-- scheduler.py         # TT scheduling policy
 |   +-- lane_scheduler.py    # Single-process multi-lane (lane-DP) coordinator
-|   +-- launcher.py          # retained tt-run / MPI launcher (not hooked by vLLM 0.33.0)
+|   +-- launcher.py          # retained tt-run / MPI launcher (not hooked by vLLM 0.34.0)
 |   +-- loader.py            # TT model loader
 |   +-- input_batch.py       # TT input-batch representation
 |   +-- async_decode.py      # Decode overlap helpers
@@ -51,12 +51,12 @@ If testing a specific model, check the
 [TT-Metal LLMs table](https://github.com/tenstorrent/tt-metal?tab=readme-ov-file#llms)
 for the appropriate tt-metal and vLLM commits.
 
-The plugin requires Python `>=3.11,<3.14`; vLLM 0.33.0 requires 3.11 or newer.
+The plugin requires Python `>=3.11,<3.14`; vLLM 0.34.0 requires 3.11 or newer.
 tt-metal's Ubuntu 24.04 environment (Python 3.12) qualifies. The Ubuntu 22.04
 default `python3` (3.10) does not: on Python 3.10, use the `compat/vllm-0.31.0`
 tag (vLLM 0.31.0) as described below.
 
-The installation script builds vLLM `0.33.0` from source with
+The installation script builds vLLM `0.34.0` from source with
 `VLLM_TARGET_DEVICE=empty`.
 
 To install against older supported vLLM versions `X.Y.Z` instead (e.g., `0.25.1`),
@@ -159,8 +159,6 @@ clear error before anything reaches the device:
 - Prefix caching is enabled only for models that declare TT support for it.
 - Async decode overlap is enabled only for models that declare the capability.
 - Multi-host MPI data parallelism is not supported.
-- vLLM's V1 model runner. The plugin implements only the V2 model-runner
-  contract and pins `VLLM_USE_V2_MODEL_RUNNER=1`; any other value is refused.
 
 These are TT runtime characteristics, not vLLM plugin API limitations.
 

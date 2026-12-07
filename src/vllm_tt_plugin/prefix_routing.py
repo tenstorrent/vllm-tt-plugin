@@ -239,7 +239,7 @@ def _dp_mirror(client: Any) -> PrefixCacheMirror | None:
 def skips_prefix_cache_read(request: Any) -> bool:
     """Whether the engine will skip the prefix-cache lookup for ``request``.
 
-    ``Request.get_skip_reading_prefix_cache``'s rule, applied to the
+    ``Request.get_prefix_cache_hit_limit``'s rule, applied to the
     ``EngineCoreRequest`` the router sees: the sampling parameters' flag when
     set (``SamplingParams`` sets it for ``prompt_logprobs``, whose output
     would be short of a cached prefix), else the pooling parameters', else

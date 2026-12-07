@@ -79,7 +79,7 @@ def test_a_logits_verify_samples_only_after_its_readback_completes():
     output = wrapper.get_output()
 
     assert not torch.equal(_generator(runner, "s").get_state(), untouched)
-    committed = output.sampled_token_ids[output.req_id_to_index["s"]]
+    committed = output.sampled_token_ids[output.req_ids.index("s")]
     assert 1 <= len(committed) <= DRAFT_LEN + 1
     assert runner.requests["s"].output_token_ids == []
 
@@ -309,7 +309,7 @@ def test_a_condensed_sampled_row_takes_its_own_late_result():
 
     assert runner.input_batch.req_id_to_index == {"b": 0}, "condense did not move it"
     committed = runner.requests["b"].output_token_ids
-    assert committed == published.sampled_token_ids[published.req_id_to_index["b"]]
+    assert committed == published.sampled_token_ids[published.req_ids.index("b")]
 
     sync_runner = sync_harness._runner(SampledTarget())
     sync_harness._add_request(sync_runner, "s", SEEDED, first_token=5)

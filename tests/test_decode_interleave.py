@@ -232,6 +232,7 @@ def _scheduler(*, running=(), waiting=0, mode=TTSchedulingMode.DEFAULT, **tt_key
             SimpleNamespace(status=RequestStatus.WAITING, num_output_placeholders=0)
         )
     scheduler.kv_holding_waiting = create_request_queue(scheduler.policy)
+    scheduler.async_kv_waiting = create_request_queue(scheduler.policy)
     scheduler.running = list(running)
     scheduler.max_num_running_reqs = 8
     scheduler.max_num_active_reqs = 8

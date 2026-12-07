@@ -33,7 +33,7 @@ does not describe or install the full serving stack.
 | vLLM, Transformers, and vLLM's common requirements | [install script](install-vllm-tt.sh), subject to [dependency overrides](vllm-overrides.txt) |
 | `torchvision` and `numba` | Install script, at explicit pins |
 | `PyYAML` and `regex` | Plugin runtime requirements in [pyproject.toml](../pyproject.toml), also supplied by vLLM's common requirements |
-| `cloudpickle` | vLLM's common requirements; used by the retained MPI launcher, which upstream vLLM 0.33.0 does not hook into |
+| `cloudpickle` | vLLM's common requirements; used by the retained MPI launcher, which upstream vLLM 0.34.0 does not hook into |
 | `qwen-vl-utils` | Optional `examples` extra |
 | Test and lint tools | Optional `dev` extra; see the [testing guide](../tests/README.md) |
 

@@ -146,9 +146,7 @@ def _new_request(req_id: str, first_token: int) -> NewRequestData:
 def _empty_cached() -> CachedRequestData:
     return CachedRequestData(
         req_ids=[],
-        resumed_req_ids=set(),
         new_token_ids=[],
-        all_token_ids={},
         new_block_ids=[],
         num_computed_tokens=[],
         num_output_tokens=[],
@@ -159,9 +157,7 @@ def _cached_for(runner, req_ids) -> CachedRequestData:
     """Running requests; a running request carries no new blocks here."""
     return CachedRequestData(
         req_ids=list(req_ids),
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in req_ids],
-        all_token_ids={},
         new_block_ids=[None for _ in req_ids],
         num_computed_tokens=[
             int(runner.requests[req_id].num_computed_tokens) for req_id in req_ids

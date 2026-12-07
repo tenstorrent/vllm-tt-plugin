@@ -31,7 +31,7 @@ from vllm_tt_plugin.config import (
 
 def _speculative(vllm_config, *, method="ngram", requested_k=7):
     vllm_config.speculative_config = SimpleNamespace(
-        method=method, num_speculative_tokens=requested_k
+        method=method, custom_method=None, num_speculative_tokens=requested_k
     )
     vllm_config.diffusion_config = None
     vllm_config.parallel_config.distributed_executor_backend = None

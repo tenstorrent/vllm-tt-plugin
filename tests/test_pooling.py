@@ -117,7 +117,6 @@ def test_each_request_is_prefilled_alone_with_its_audio():
     )
 
     assert out.req_ids == ["a", "b"]
-    assert out.req_id_to_index == {"a": 0, "b": 1}
     assert [o.shape for o in out.pooler_output] == [(3, 3), (2, 3)]
     tokens, lens, kwargs = model.calls[0]
     assert tokens.tolist() == [[7, 8, 9]] and lens == [3]

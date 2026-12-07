@@ -61,7 +61,7 @@ def get_tt_seeded_sampling_policy(
 # additional_config -- deliberately outside the user "tt" namespace -- so they
 # never collide with user config and read as platform-derived state rather than
 # user input. Every value here stays JSON-encodable, because
-# VllmConfig.compute_hash calls json.dumps over the whole dictionary.
+# VllmConfig.compile_factors hashes the whole dictionary via json.dumps.
 # Written by store_tt_lane_count, store_tt_output_tokens_per_step and
 # store_tt_spec_plan; read by get_tt_data_parallel_size,
 # get_tt_output_tokens_per_step and get_tt_spec_plan.
@@ -649,8 +649,8 @@ def store_tt_spec_plan(vllm_config: "VllmConfig", plan: "SpecPlan | None") -> No
     """Store the admitted speculative plan, or ``None`` for no speculation.
 
     Stored as a plain dictionary because every other key in
-    ``additional_config`` is JSON-encodable and ``VllmConfig.compute_hash``
-    calls ``json.dumps`` over the whole dictionary.
+    ``additional_config`` is JSON-encodable and ``VllmConfig.compile_factors``
+    hashes the whole dictionary via ``json.dumps``.
     """
     from dataclasses import asdict
 
