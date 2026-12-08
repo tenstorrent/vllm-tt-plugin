@@ -23,6 +23,8 @@ from typing import NamedTuple, Protocol, Sequence
 
 from vllm_tt_plugin.hy4.config import ServeConfig
 
+FRAME_TOKENS = 8192  # positions of one frame (store.FRAME_TOKENS; the store imports nothing of this module)
+
 
 class Block(NamedTuple):
     """A conversation's rows of one decode pass (fused/mtp/plan.py: a verify block). ``rows[0]`` runs the last
@@ -92,12 +94,48 @@ class Engine(Protocol):
     # def pass_cost(self, live_rows: int) -> float
     #     Seconds of a pass with that many rows in use: what the scheduler weighs a further row against.
 
+    # ---- optional: the host tier (an engine that has it says so with ``host_frames`` > 0) -------------------------
+    # host_frames: int    frames of host memory behind the pool (store.KvStore(host_frames=))
+    # def host_push(self, pairs: Sequence[tuple]) -> None
+    #     (pool frame, host frame) pairs: the frames of a conversation that leaves the pool, copied to host memory.
+    # def host_pull(self, pairs: Sequence[tuple]) -> None
+    #     (host frame, pool frame) pairs: the frames of a conversation that comes back.
+    #     Both are called with a slice of a job's pairs (whole frames) between two passes, never while a pass is in
+    #     flight; the loop measures them in busy_s["host"].
+    # def host_cost(self, frames: int, pull: bool) -> float
+    #     The engine's estimate of a push (pull) of that many frames, in seconds: what the loop sizes its slices by
+    #     (without it: ServeConfig.host_cost).
+    # def host_same(self, pairs: Sequence[tuple]) -> None
+    #     (pool frame, host frame) pairs the store frees while it keeps their rows only in the host frames (a clean
+    #     prefix): a content model asserts that the two hold the same rows (store.KvStore(on_clean=)).
+
+    # ---- optional: the disk tier behind the host tier (``disk_frames`` > 0; needs the host tier) -----------------
+    # disk_frames: int    frames of the disk tier (store.KvStore(disk_frames=))
+    # def disk_start(self, kind: str, pairs: Sequence[tuple]) -> int
+    #     kind "spill": (host frame, disk frame) pairs; "load": (disk frame, host frame) pairs. Returns a ticket at
+    #     once. The work runs on host threads and uses no chip. Raises on a pair that cannot be (a books error).
+    # def disk_poll(self) -> list
+    #     [(ticket, None or error text)] ended since the last call; never blocks. A ticket is reported only when no
+    #     host thread is inside any part of its job, whatever its result.
+    # def disk_abort(self, ticket: int) -> None
+    #     The job's parts that have not started are skipped; the ticket still ends (disk_poll).
+    # def disk_notify(self, fn) -> None
+    #     fn() is called from any thread when a job ends (the loop wakes then instead of polling).
+
 
 # What an engine may offer beyond ``Engine`` (docs/HY4_SERVING_INTERFACE.md, "optional"); the loop asks with
 # getattr / hasattr and serves without each of them.
 OPTIONAL_STEPS = (
     "decode_blocks",  # verify blocks (with max_block, pass_cost)
     "pass_cost",
+    "host_push",  # the host tier (with host_frames)
+    "host_pull",
+    "host_cost",
+    "host_same",
+    "disk_start",  # the disk tier (with disk_frames)
+    "disk_poll",
+    "disk_abort",
+    "disk_notify",
     "drop_flight",  # the walk: a pass queued ahead (with walk, in_flight, walk_stats)
     "walk_stats",
     "set_grid",  # the prefill grid on a cleared store
@@ -127,6 +165,19 @@ class EmulatedEngine:
         self.busy_s = {"prefill": 0.0, "decode": 0.0, "copy": 0.0, "tables": 0.0}
         self.count = {"prefill": 0, "decode": 0, "copy_in": 0, "copy_out": 0, "copy_pool": 0, "tables": 0}
         self.frames_copied = 0
+        # the host tier: frames of host memory behind the pool (0: none), what moved and for how long
+        self.host_frames = int(cfg.host_tokens) // FRAME_TOKENS
+        if self.host_frames:
+            self.busy_s["host"] = 0.0
+            self.count.update(host_push=0, host_pull=0)
+        self.frames_pushed = self.frames_pulled = 0
+        # the disk tier: frames of disk behind the host tier (0: none); a job is due at its start + its cost and
+        # takes no device time (not in busy_s)
+        self.disk_frames = int(cfg.disk_tokens) // FRAME_TOKENS if self.host_frames else 0
+        self.count.update(disk_spill=0, disk_load=0)
+        self.frames_spilled = self.frames_loaded = 0
+        self._tickets = 0
+        self._due = {}  # ticket -> (time it ends, error)
         self._last_end = 0.0
         self.late_s = 0.0  # how much later than start + cost the operations ended, in all
         self.tables_written = None
@@ -177,6 +228,45 @@ class EmulatedEngine:
         self.count["copy_pool"] += 1
         self.frames_copied += len(pairs)
         self._spend("copy", self.cfg.copy_cost(len(pairs), out=False))
+
+    def host_push(self, pairs) -> None:
+        self.count["host_push"] += 1
+        self.frames_pushed += len(pairs)
+        self._spend("host", self.cfg.host_cost(len(pairs), pull=False))
+
+    def host_pull(self, pairs) -> None:
+        self.count["host_pull"] += 1
+        self.frames_pulled += len(pairs)
+        self._spend("host", self.cfg.host_cost(len(pairs), pull=True))
+
+    def host_cost(self, frames: int, pull: bool) -> float:
+        return self.cfg.host_cost(frames, pull)
+
+    def disk_start(self, kind: str, pairs) -> int:
+        assert kind in ("spill", "load") and pairs and self.disk_frames, (kind, pairs)
+        load = kind == "load"
+        for a, b in pairs:
+            disk, host = (a, b) if load else (b, a)
+            assert 0 <= int(disk) < self.disk_frames and 0 <= int(host) < self.host_frames, (kind, pairs)
+        self.count["disk_load" if load else "disk_spill"] += 1
+        if load:
+            self.frames_loaded += len(pairs)
+        else:
+            self.frames_spilled += len(pairs)
+        self._tickets += 1
+        self._due[self._tickets] = (time.perf_counter() + self.cfg.scaled(self.cfg.disk_cost(len(pairs), load)), None)
+        return self._tickets
+
+    def disk_poll(self) -> list:
+        now = time.perf_counter()
+        out = [(t, err) for t, (end, err) in self._due.items() if end <= now]
+        for t, _ in out:
+            del self._due[t]
+        return out
+
+    def disk_abort(self, ticket: int) -> None:
+        if ticket in self._due:
+            self._due[ticket] = (0.0, "aborted")
 
     def prefill_pass(self, start: int, end: int, ids) -> None:
         assert start % self.grid == 0 and 0 < end - start <= self.chunk and end <= len(ids), (start, end, len(ids))

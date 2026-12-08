@@ -5,13 +5,17 @@
 decode rows, and the choice of the next atomic pass (``policy.py``). Everything that touches the engine, the
 ``KvStore`` or the ``PrefixIndex`` runs on this thread; other threads only ``submit`` and ``cancel``.
 
-A request's states:  kv (waits for room in the pool)  ->  prefill (needs chunk passes)  ->  ready (prefilled,
-waits for a decode row)  ->  decode (bound to a row)  ->  done.
+A request's states:  kv (waits for room in the pool)  ->  [restore (its rows come back from the host tier)]  ->
+prefill (needs chunk passes)  ->  ready (prefilled, waits for a decode row)  ->  decode (bound to a row)  ->  done.
 A request in decode may be PARKED for a while (``Scheduler._park``): bound as before, no row of the pass.
+
+The KV tiers' device work (the store's push and pull jobs) runs in slices of whole frames between passes, within a
+budget of device time before each pass (``_tier_budget``, ``_tier_step``); none runs while a pass is in flight.
 """
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import threading
 import time
@@ -71,6 +75,29 @@ def max_pool_frames(draft_layer: bool = False) -> int:
     return (UNMAPPED - 1) // frame + 1
 
 
+STALL_MS = (1, 2, 5, 8, 12, 20, 50, 100, float("inf"))  # upper bounds of the tier stall histograms
+RESTORE_MS = (10, 30, 100, 300, 1000, 3000, float("inf"))  # ... of the restore histogram
+RETURN_GAP_S = (1, 3, 10, 30, 100, 300, 1000, float("inf"))  # ... of the return gaps (seconds)
+RETURN_TIERS = {  # store.state of a returning conversation -> the tier it was found in
+    "pool": "pool", "pushing": "pool", "pulling": "pool", "host": "host", "spilling": "host", "disk": "disk",
+    "loading": "disk", "none": "lost",
+}  # fmt: skip
+
+
+class Hist:
+    """Counts by upper bound (milliseconds, or the unit the caller adds in) and the largest value seen."""
+
+    def __init__(self, bounds):
+        self.bounds, self.counts, self.max = bounds, [0] * len(bounds), 0.0
+
+    def add(self, ms: float) -> None:
+        self.counts[bisect.bisect_left(self.bounds, ms)] += 1
+        self.max = max(self.max, ms)
+
+    def describe(self) -> dict:
+        return {"hist": {str(b): n for b, n in zip(self.bounds, self.counts)}, "max": round(self.max, 3)}
+
+
 def common_prefix(a: np.ndarray, b: np.ndarray) -> int:
     n = min(len(a), len(b))
     if n == 0:
@@ -122,6 +149,25 @@ class Request:
         self.park_since = self.park_hold = None
         self.parks = 0
         self.parked_s = 0.0
+        # the KV tiers (H3): t_tier, when the request's current uninterrupted wait for a tier began (set by the first
+        # refusal of the store that is not for pool room, cleared by one for pool room and when the request is not
+        # reached behind a held line: Scheduler._tier_clock); patience_bound, its last refusal was a wait that only
+        # patience ends ("tier" or "host" while patient: Scheduler._patience_at); load_waited, the request has waited
+        # for a load of its conversation (counted once)
+        self.t_tier = None
+        self.patience_bound = False
+        self.load_waited = False
+        # counted once: fork_waited, a fork from it waited for its source (pulled back, loaded); fork_missed, it shared
+        # a start with a conversation whose rows were in no tier; returned, its return gap was recorded;
+        # patience_out, it ran out of patience (H3) and was tried without it
+        self.fork_waited = self.fork_missed = self.returned = self.patience_out = False
+        # the host tier: job, the pull of its conversation's rows it waits for in state "restore"; popped_prompt,
+        # the conversation's stored prompt, given back if it is cancelled there; t_grant, restore_s: its admission
+        # and how long its rows took to come back
+        self.job = None
+        self.popped_prompt = None
+        self.t_grant = None
+        self.restore_s = None
         self.t_submit = time.perf_counter()
         self.t_admit = self.t_pf_start = self.t_ready = self.t_bound = self.t_first = self.t_done = None
         self.chunk = 4096
@@ -145,15 +191,38 @@ class Scheduler:
         # store and workbench); the emulated one takes the configuration's
         self.max_context = min(cfg.max_context, getattr(engine, "max_context", cfg.max_context))
         pool_frames = getattr(engine, "pool_frames", None)
+        # the host tier: frames of host memory behind the pool that the engine pushes evicted conversations to
+        # (store.KvStore(host_frames=)); 0: an eviction drops the rows
+        self.host_frames = int(getattr(engine, "host_frames", 0) or 0)
+        assert not self.host_frames or (hasattr(engine, "host_push") and hasattr(engine, "host_pull")), engine
+        # the disk tier behind it: frames host threads spill parked conversations to and load them back from
+        # (store.KvStore(disk_frames=)); its jobs are handed to the engine by _tier_io
+        self.disk_frames = int(getattr(engine, "disk_frames", 0) or 0)
+        assert not self.disk_frames or (
+            self.host_frames and hasattr(engine, "disk_start") and hasattr(engine, "disk_poll")
+        ), engine
+        self._tickets: dict = {}  # ticket -> job id
+        self._ticket_of: dict = {}  # job id -> ticket
         # where a prefill may restart: the engine's grid (a continued conversation re-does keep % grid tokens)
         self.grid = int(getattr(engine, "grid", 0) or cfg.chunk)
+        tiers = dict(
+            host_frames=self.host_frames,
+            disk_frames=self.disk_frames,
+            host_low_frames=int(cfg.host_low_tokens) // FRAME_TOKENS or None,
+            disk_jobs=cfg.disk_jobs,
+            retain=cfg.host_retain,
+            # (an engine that can compare a freed pool frame with the host frame that keeps its rows: a content model)
+            on_clean=getattr(engine, "host_same", None),
+            clean_frames=int(cfg.pool_clean_tokens) // FRAME_TOKENS,
+            disk_retain=cfg.disk_retain,
+        )
         if pool_frames is None:
             # what a row's table can address (an engine with verify blocks: frames with the draft layer's slot)
             drafts = hasattr(engine, "decode_blocks") and getattr(engine, "max_block", 1) > 1
             budget = min(cfg.kv_tokens, max_pool_frames(drafts) * FRAME_TOKENS)
-            self.store = KvStore.for_budget(budget, rows=cfg.rows, on_evict=self._evicted, grid=self.grid)
+            self.store = KvStore.for_budget(budget, rows=cfg.rows, on_evict=self._evicted, grid=self.grid, **tiers)
         else:
-            self.store = KvStore(int(pool_frames), rows=cfg.rows, on_evict=self._evicted, grid=self.grid)
+            self.store = KvStore(int(pool_frames), rows=cfg.rows, on_evict=self._evicted, grid=self.grid, **tiers)
         self.index = ChainIndex(cfg.chunk)
         self.prompts = {}  # key -> ids of the prompt whose rows are valid in the pool
         self._keys = 0
@@ -161,6 +230,7 @@ class Scheduler:
         self._wake = threading.Event()
         self._stop = False
         self.wait_kv = deque()
+        self.restoring = []  # admitted requests whose pull is not done (state "restore")
         self.pfq = []
         self.ready = deque()
         self.rows = [None] * cfg.rows
@@ -168,8 +238,21 @@ class Scheduler:
         self._tables_written = self.store.table_version
         self._admit_seq = 0
         self._kv_dirty = True
+        self._changes_seen = self.store.changes  # (_kv_pending: the store's changes the last admission saw)
+        # (_kv_pending: the earliest time a request the last admission tried runs out of patience; None: none can)
+        self._patience_at = None
         self._decode_since_prefill = 0
         self._prefill_since_decode = 0
+        # tier moves: device seconds of them before a decode pass (a prefill pass) while a row was bound, per pass
+        # that had any; per restored request, its grant to its place in the prefill queue or among the ready ones
+        self.tier_stall = Hist(STALL_MS)
+        self.tier_stall_prefill = Hist(STALL_MS)
+        self.restore_hist = Hist(RESTORE_MS)
+        self._tier_ran = False
+        # the working set at the grain of conversations: per returning conversation, the seconds since its last
+        # request ended, by the tier it was found in (RETURN_TIERS); _ended: key -> when its last request ended
+        self.return_gap = {tier: Hist(RETURN_GAP_S) for tier in ("pool", "host", "disk", "lost")}
+        self._ended = {}
         # a file (line buffered) or None: one line BEFORE every device call of a prefill pass, so that after a device
         # timeout the last line names the call that did not come back (the server opens <out>/prefill_passes.log)
         self.pass_log = None
@@ -212,9 +295,13 @@ class Scheduler:
             "prefill_tokens": 0, "prefill_passes": 0, "decode_passes": 0, "rows_served": 0, "table_writes": 0,
             "swaps": 0, "forks": 0, "new": 0, "continued": 0, "after_eviction": 0, "kv_waits": 0, "rebinds": 0,
             "idle_s": 0.0, "draft_rows": 0, "drafts_accepted": 0, "layouts": 0, "stale_rows": 0,
-            "parks": 0, "park_changes": 0, "parked_s": 0.0, "kv_passed": 0, "prefill_aged": 0,
+            "parks": 0, "park_changes": 0, "parked_s": 0.0, "kv_passed": 0, "prefill_aged": 0, "load_waits": 0,
+            "fork_waits": 0, "fork_missed": 0, "patience_out": 0,
         }  # fmt: skip
         self.thread = threading.Thread(target=self._run, name="device-owner", daemon=True)
+        if self.disk_frames and hasattr(engine, "disk_notify"):
+            # (the end of a disk job wakes the loop; through self, because the vLLM adapter replaces _wake later)
+            engine.disk_notify(lambda: self._wake.set())
 
     # ---- other threads -------------------------------------------------------------------------------------------
     def start(self) -> None:
@@ -225,7 +312,7 @@ class Scheduler:
         requests still in flight are then ended with an error."""
         self.thread = threading.current_thread()
         self._run()
-        for req in list(self._incoming) + list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+        for req in list(self._incoming) + list(self.wait_kv) + list(self.restoring) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
             req.emit(None, "error: the server is stopping")
 
     def request_stop(self) -> None:
@@ -236,7 +323,7 @@ class Scheduler:
         self._stop = True
         self._wake.set()
         self.thread.join(timeout=30)
-        for req in list(self._incoming) + list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+        for req in list(self._incoming) + list(self.wait_kv) + list(self.restoring) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
             req.emit(None, "error: the server is stopping")  # so that no HTTP handler waits for ever
 
     def submit(self, req: Request) -> None:
@@ -261,9 +348,18 @@ class Scheduler:
             wall_s=wall, engine_s=dict(e.busy_s), engine_count=dict(e.count), frames_copied=e.frames_copied,
             engine_late_s=getattr(e, "late_s", 0.0),
             loop_s=wall - busy - self.c["idle_s"], waiting_kv=len(self.wait_kv), waiting_prefill=len(self.pfq),
+            waiting_restore=len(self.restoring), tier_jobs=len(self.store.device_jobs()),
+            tier_stall_ms=self.tier_stall.describe(), tier_stall_prefill_ms=self.tier_stall_prefill.describe(),
+            restore_ms=self.restore_hist.describe(),
+            tiers=self._tier_stats(),
             waiting_row=len(self.ready), rows_bound=sum(r is not None for r in self.rows),
             prefill_grid=self.grid,
             kv_used_tokens=self.store.used_tokens, kv_capacity_tokens=self.store.capacity_tokens,
+            host_used_tokens=self.store.host_used_tokens, host_capacity_tokens=self.store.host_capacity_tokens,
+            host_conversations=self.store.host_conversations,
+            disk_used_tokens=self.store.disk_used_tokens, disk_capacity_tokens=self.store.disk_capacity_tokens,
+            disk_conversations=self.store.disk_conversations, disk_jobs=len(self._tickets),
+            disk_state="none" if self.store.disk is None else "on" if self.store.disk_off is None else f"off: {self.store.disk_off}",
             kv_conversations=sum(1 for c in self.store.conversations.values() if c.frames),
             store=vars(self.store.stats).copy(), policy=self.policy.describe(), queue=self.queue,
             block_max=self.block_max, rows_in_passes=getattr(e, "rows_in_passes", None),
@@ -287,6 +383,46 @@ class Scheduler:
             out["pass_probes"] = e.probe_summary()
         return out
 
+    def _tier_stats(self) -> dict:
+        """stats()["tiers"]: the host and disk tiers' books, the moves between the pool and the host tier, the
+        histograms of the stalls they cost and of the restores, the return gaps, and the waits for a tier
+        (tier_stats.py makes /metrics lines and a run's paragraph from it)."""
+        st, s, e = self.store, self.store.stats, self.engine
+        jobs = st.device_jobs()
+        disk_io = e.disk_stats() if self.disk_frames and hasattr(e, "disk_stats") else {}
+        in_pool = [c for c in st.conversations.values() if c.frames and c.job is None]
+        return dict(
+            host=dict(
+                capacity_tokens=st.host_capacity_tokens, used_tokens=st.host_used_tokens,
+                conversations=st.host_conversations,
+                # (positions of conversations in the pool that the host tier also holds: their clean prefixes)
+                clean_prefix_tokens=sum(c.host_cached for c in in_pool),
+                overflow=s.host_overflow, overflow_tokens=s.host_overflow_tokens,
+            ),
+            disk=dict(
+                capacity_tokens=st.disk_capacity_tokens, used_tokens=st.disk_used_tokens,
+                conversations=st.disk_conversations,
+                state="none" if st.disk is None else "on" if st.disk_off is None else f"off: {st.disk_off}",
+                jobs=len(self._tickets),
+                mode=disk_io.get("mode", "none" if st.disk is None else "emulated"),
+                bytes_written=disk_io.get("bytes_written", 0), bytes_read=disk_io.get("bytes_read", 0),
+                aborted=s.disk_spills_aborted, full=s.disk_full,
+            ),
+            moves=dict(
+                pushed_frames=self.c.get("host_pushed_frames", 0), pulled_frames=self.c.get("host_pulled_frames", 0),
+                push_s=self.c.get("host_push_s", 0.0), pull_s=self.c.get("host_pull_s", 0.0),
+                jobs_queued=len(jobs), jobs_urgent=sum(1 for j in jobs if j.urgent),
+                aborted=s.host_restores_aborted + s.host_pushes_aborted,
+                walk_host_move=self.c.get("walk_host_move", 0),
+            ),
+            tier_stall_ms=self.tier_stall.describe(), tier_stall_prefill_ms=self.tier_stall_prefill.describe(),
+            restore_ms=self.restore_hist.describe(),
+            return_gap_s={tier: h.describe() for tier, h in self.return_gap.items()},
+            # tier: reserve calls that waited for a spill (H1) or for their victims' pushes; io: begin calls that
+            # waited for a load; patience: requests that ran out of patience (H3) and were tried without it
+            waits=dict(tier=s.tier_waits + s.push_waits, push=s.push_waits, io=s.io_waits, patience=self.c["patience_out"]),
+        )  # fmt: skip
+
     # ---- the device thread ---------------------------------------------------------------------------------------
     def _run(self) -> None:
         try:
@@ -296,7 +432,7 @@ class Scheduler:
 
             self.fatal = traceback.format_exc()
             print(self.fatal, flush=True)
-            for req in list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+            for req in list(self.wait_kv) + list(self.restoring) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
                 req.emit(None, "error: the device thread stopped")
 
     def set_policy(self, name: str, k: Optional[int] = None, max_wait_s: Optional[float] = None, queue: Optional[str] = None) -> None:
@@ -352,8 +488,12 @@ class Scheduler:
         self.clear_store()
 
     def _apply_clear(self) -> None:
-        if any(r is not None for r in self.rows) or self.pfq or self.ready or self.wait_kv or self.bench is not None:
+        if any(r is not None for r in self.rows) or self.pfq or self.ready or self.wait_kv or self.restoring:
             return  # (requests in flight: when they are done)
+        if self.bench is not None:
+            return
+        if self._tickets:
+            return  # (disk jobs in flight: when they have ended)
         for conv in list(self.store.conversations.values()):
             if conv.pins or conv.row is not None:
                 return
@@ -362,6 +502,7 @@ class Scheduler:
             self.store.forget(key)
         self.index = ChainIndex(self.cfg.chunk)
         self.prompts = {}
+        self._ended = {}
         self._clear_asked = False
         self._kv_dirty = True
         if self._grid_next is not None:  # (set_grid: with the store empty; the engine first: its own check)
@@ -377,14 +518,45 @@ class Scheduler:
             self._wake.clear()
             if self._turn() == pol.IDLE:
                 t0 = time.perf_counter()
-                self._wake.wait(timeout=0.5)
+                # (disk jobs in flight or queued: their end is looked for every 5 ms, or at once with disk_notify)
+                self._wake.wait(timeout=0.005 if self._tickets or self.store.take_io() else 0.5)
                 self.c["idle_s"] += time.perf_counter() - t0
         self._rest()
+
+    def _tier_io(self) -> None:
+        """The disk tier's jobs, no device call: finished tickets into the books, new spills planned, queued jobs
+        started, aborts passed on. Called from _turn only (an exception of disk_start is a books error: it ends
+        the loop, it is not one request's error), and a job is marked running only once disk_start returned."""
+        if not self.disk_frames:
+            return
+        for ticket, error in self.engine.disk_poll():
+            job_id = self._tickets.pop(ticket)
+            self._ticket_of.pop(job_id, None)
+            self.store.io_done(job_id, error)
+        self.store.plan_spills()
+        for job in self.store.take_io():
+            ticket = self.engine.disk_start(job.kind, job.pairs)
+            self.store.io_started(job)
+            self._tickets[ticket], self._ticket_of[job.id] = job.id, ticket
+        for job_id in self.store.take_aborted():
+            if job_id in self._ticket_of and hasattr(self.engine, "disk_abort"):
+                self.engine.disk_abort(self._ticket_of[job_id])
+
+    def _kv_pending(self) -> bool:
+        """May a request waiting for room fit now? Something arrived or ended (_kv_dirty), the store changed since
+        the last admission (frames given back, a job ended), or a request the last admission tried and refused a
+        wait for a tier while patient has waited tier_patience_s for it (H3: it is tried once more, without). Only
+        requests the last admission reached count (_patience_at): one behind a held line is not tried again, so its
+        clock must not keep this True turn after turn."""
+        if self._kv_dirty or self.store.changes != self._changes_seen:
+            return True
+        return self._patience_at is not None and time.perf_counter() >= self._patience_at
 
     def _turn(self) -> str:
         """One iteration of the loop: what arrived, the orders of other threads, the admission, the policy's choice
         and AT MOST ONE pass on the device. Returns what it ran (policy.PREFILL / DECODE; IDLE: nothing to run)."""
         self._take_incoming()
+        self._tier_io()
         if self._walk and self.engine.in_flight:
             # (a decode pass is queued ahead of this loop: it is the next device call, as it is. Cancels, the
             # admission (a copy inside the pool is a device call), a clear and the policy wait one iteration)
@@ -403,8 +575,26 @@ class Scheduler:
             self.park, self._park_next = self._park_next, None
         self._drop_cancelled()
         self._admit()
+        self._tier_io()
+        if not self.wait_kv:  # (nobody waits for room: the evictions' pushes in flight become write-behind)
+            self.store.relax()
+        # (write-behind: the next idle conversation from the least recently used made clean in the host tier, by a
+        # push that runs only in the "other jobs" budget of _tier_budget)
+        self.store.plan_writeback()
+        restoring = len(self.restoring)
+        self._restored()
         view = self._view()
         what = self.policy.choose(view)
+        bound = any(r is not None for r in self.rows)
+        spent = self._tier_step(*self._tier_budget(what))
+        if spent and bound:
+            if what == pol.DECODE:
+                self.tier_stall.add(1e3 * spent)
+            elif what == pol.PREFILL:
+                self.tier_stall_prefill.add(1e3 * spent)
+        # (a pull that ended in this slice: its request into the prefill queue or among the ready ones before the
+        # pass, which binds it if it is a decode pass)
+        self._restored()
         if what == pol.PREFILL:
             self._prefill_pass()
         elif what == pol.DECODE:
@@ -412,7 +602,87 @@ class Scheduler:
                 self._decode_pass_walk()
             else:
                 self._decode_pass()
+        elif self._tier_ran or len(self.restoring) != restoring:
+            return pol.TIER  # (no pass, but the tiers moved: the loop goes on without its idle wait)
         return what
+
+    def _tier_budget(self, what: str) -> tuple:
+        """(device seconds for urgent jobs, device seconds for the others) before the pass ``what``. None: no limit.
+        The second is a bound on all moves of the turn (urgent ones included): the others run only in what the
+        urgent ones left of it.
+          host_slice_s <= 0:          urgent: whole; others: whole when nothing runs (IDLE), else none
+          a row bound, DECODE:        host_slice_s; others: with the walk what is left of it, without none
+          a row bound, PREFILL:       host_slice_prefill_s; others: what is left of it
+          no row bound:               host_slice_idle_s (the urgent work is needed before anyone's first token);
+                                      others: none while any request waits (line, restore, prefill, ready), else
+                                      host_slice_prefill_s"""
+        cfg = self.cfg
+        if cfg.host_slice_s <= 0:
+            return None, (None if what == pol.IDLE else 0.0)
+        if any(r is not None for r in self.rows):
+            if what == pol.PREFILL:
+                return cfg.host_slice_prefill_s, cfg.host_slice_prefill_s
+            return cfg.host_slice_s, (cfg.host_slice_s if self._walk else 0.0)
+        waiting = self.wait_kv or self.restoring or self.pfq or self.ready
+        return cfg.host_slice_idle_s, (0.0 if waiting else cfg.host_slice_prefill_s)
+
+    def _tier_step(self, urgent_s, other_s) -> float:
+        """Slices of the store's queued pushes and pulls within the budgets (``_tier_budget``), urgent jobs first.
+        A slice is the most whole frames whose estimated cost (``engine.host_cost``, else ``cfg.host_cost``) fits
+        what is left of the budget; an urgent job advances by one frame a turn at least. Returns the device seconds
+        spent (the engine's busy_s["host"] around each call; an engine that reports none, as an emulated one with
+        every latency at zero: the estimate)."""
+        self._tier_ran = False
+        if not self.host_frames:
+            return 0.0
+        jobs = self.store.device_jobs()
+        if not jobs:
+            return 0.0
+        e = self.engine
+        cost = getattr(e, "host_cost", None) or self.cfg.host_cost
+        spent = 0.0
+        for job in jobs:
+            limit = urgent_s if job.urgent else other_s
+            pull = job.kind == "pull"
+            rest = len(job.pairs) - job.done
+            if limit is None:
+                n = rest
+            else:
+                n = 0
+                while n < rest and spent + cost(n + 1, pull) <= limit:
+                    n += 1
+                if n == 0 and job.urgent and not self._tier_ran:
+                    n = 1
+            if n == 0:
+                continue
+            pairs = job.pairs[job.done : job.done + n]
+            before = e.busy_s.get("host", 0.0)
+            if pull:
+                e.host_pull(pairs)
+            else:
+                e.host_push(pairs)
+            took = e.busy_s.get("host", 0.0) - before
+            took = took if took > 0 else cost(n, pull)
+            spent += took
+            self._tier_ran = True
+            self.store.job_progress(job, n)
+            name = "host_pulled_frames" if pull else "host_pushed_frames"
+            self.c[name] = self.c.get(name, 0) + n
+            name = "host_pull_s" if pull else "host_push_s"
+            self.c[name] = self.c.get(name, 0.0) + took
+            self.c["host_slices"] = self.c.get("host_slices", 0) + 1
+        return spent
+
+    def _restored(self) -> None:
+        """Requests whose pull is done leave ``restoring`` for the prefill queue or the ready ones."""
+        if not self.restoring:
+            return
+        now = time.perf_counter()
+        for req in [r for r in self.restoring if r.job.state == "done"]:
+            self.restoring.remove(req)
+            req.restore_s = now - req.t_grant
+            self.restore_hist.add(1e3 * req.restore_s)
+            self._enqueue(req)
 
     def _rest(self) -> None:
         if self._walk and self.engine.in_flight:  # (stopped with a pass queued ahead: the device at rest before the close)
@@ -436,7 +706,7 @@ class Scheduler:
 
             self.fatal = traceback.format_exc()
             print(self.fatal, flush=True)
-            for req in list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+            for req in list(self.wait_kv) + list(self.restoring) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
                 req.emit(None, "error: the device thread stopped")
             raise
 
@@ -445,7 +715,7 @@ class Scheduler:
         self._stop = True
         if self.fatal is None:
             self._rest()
-        for req in list(self._incoming) + list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+        for req in list(self._incoming) + list(self.wait_kv) + list(self.restoring) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
             req.emit(None, "error: the server is stopping")
 
     def _view(self) -> pol.View:
@@ -485,7 +755,19 @@ class Scheduler:
     def _drop_cancelled(self) -> None:
         for req in [q for q in self.wait_kv if q.cancelled]:
             self.wait_kv.remove(req)
+            self.store.unwant(req.rid)
             self._finish(req, "cancelled", cached=None)
+        for req in [q for q in self.restoring if q.cancelled]:
+            self.restoring.remove(req)
+            if req.job.state != "done":  # (A1: its rows stay in the host tier, the conversation as it was)
+                self.store.abort(req.key)
+                if req.popped_prompt is not None:
+                    self.prompts[req.key] = req.popped_prompt
+                if req.kind == "fork":  # (a fork's destination holds nothing now: forgotten, as a failed new one)
+                    self.store.forget(req.key)
+                self._finish(req, "cancelled", cached=None, end=False)
+            else:
+                self._finish(req, "cancelled", cached=req.shared)  # (as from the prefill queue)
         for req in [q for q in self.pfq if q.cancelled]:
             self.pfq.remove(req)
             if self.bench is req:
@@ -504,7 +786,22 @@ class Scheduler:
         self.prompts.pop(conv.key, None)  # the chain stays in the index: a later prompt is counted as prefilled again
 
     def _resolve(self, req: Request):
-        """Which conversation of the store the request continues. Returns False when it has to wait."""
+        """Which conversation of the store the request continues. Returns False when it has to wait for room (also
+        while its victims' pushes run: the store's two-phase eviction), "tier" when it waits for a job of its
+        conversation (a load; a fork's source being pulled back: it does not hold the line). No device call: the
+        tier moves the books queue run in slices between passes (_tier_step)."""
+        return self._resolve_books(req)
+
+    def _resolve_books(self, req: Request):
+        # (the conversation a waiting request wants is kept in the host and disk tiers: store.want; a request with
+        # patience may wait for a tier, one without takes the lossy way: store H3)
+        self.store.unwant(req.rid)
+        now = time.perf_counter()
+        patient = req.t_tier is None or now - req.t_tier < self.cfg.tier_patience_s
+        if not patient and not req.patience_out:  # (H3: tried once more without patience; counted once a request)
+            req.patience_out = True
+            self.c["patience_out"] += 1
+        req.patience_bound = False
         if req.chain is None:
             req.chain = block_chain(req.ids, self.cfg.chunk)
         key, shared, stored_blocks = self.index.match_chain(req.chain)
@@ -512,39 +809,52 @@ class Scheduler:
         total = req.n + req.max_new
         if conv is not None and conv.pins == 0 and conv.row is None and shared // self.cfg.chunk >= stored_blocks:
             # the next turn of a stored conversation (or of one an eviction dropped: the store counts the re-prefill)
+            if not req.returned:  # (the working set: how long it was away, and in which tier it was found)
+                req.returned = True
+                ended = self._ended.get(key)
+                if ended is not None:
+                    self.return_gap[RETURN_TIERS[self.store.state(key)]].add(now - ended)
             known = self.prompts.get(key)
             exact = common_prefix(known, req.ids) if known is not None else shared
-            grant = self.store.begin(key, total, shared_prefix=exact)
+            grant = self.store.begin(key, total, shared_prefix=exact, patient=patient)
             if grant is None:
-                return False
+                self._tier_clock(req, patient, now)
+                self.store.want(key, req.rid)
+                return "tier" if self.store.pending(key) is not None else False
             req.kind = "evicted" if grant.reprefill else "continue"
             req.key, req.shared, req.restart = key, grant.keep, grant.restart
-            self.prompts.pop(key, None)
+            req.job = grant.job
+            req.popped_prompt = self.prompts.pop(key, None)
             return True
         self._keys += 1
         new_key = self._keys
-        if conv is not None and conv.frames and conv.cached >= self.cfg.chunk and shared >= self.cfg.chunk:
-            # shares a start with a conversation that goes on (or is in flight): copy the shared frames
-            conv.pins += 1  # the source must not be evicted to make room for its own copy's request
-            try:
-                pairs = self.store.fork(key, new_key, shared)
-                if pairs is None:
-                    self._keys -= 1
-                    return False
-                grant = self.store.begin(new_key, total)
-                if grant is None:
-                    self.store.evict(new_key)
-                    self.store.forget(new_key)
-                    self._keys -= 1
-                    return False
-            finally:
-                conv.pins -= 1
-            if pairs:
+        if conv is not None and self.store.cached(key) >= self.cfg.chunk and shared >= self.cfg.chunk:
+            # shares a start with a conversation that goes on, is in flight, or is in the host or disk tier: copy the
+            # shared frames (inside the pool, or by a pull from the source's host frames: grant.job). The store
+            # protects the source itself, and reserves the whole request at the fork (begin then takes no frame)
+            pairs = self.store.fork(key, new_key, shared, total=total, patient=patient)
+            if pairs is None:
+                self._tier_clock(req, patient, now)
+                self._keys -= 1
+                self.store.want(key, req.rid)
+                pending = self.store.pending(key)
+                if self.store.refused in ("pull", "load", "host") and not req.fork_waited:
+                    req.fork_waited = True
+                    self.c["fork_waits"] += 1
+                return "tier" if pending is not None else False
+            grant = self.store.begin(new_key, total, patient=patient)
+            assert grant is not None, f"fork {new_key}: begin after a fork that reserved the request"
+            if pairs:  # (into free frames: a frame a push still reads is its victim's until the push is done)
                 self.engine.copy_pool(pairs)
+            req.job = grant.job  # (a fork from the host tier: its pull, followed in state restore)
             req.kind = "fork"
         else:
-            grant = self.store.begin(new_key, total, shared_prefix=0)
+            if key is not None and shared >= self.cfg.chunk and not req.fork_missed:
+                req.fork_missed = True  # (it shares a start with a known conversation whose rows are in no tier)
+                self.c["fork_missed"] += 1
+            grant = self.store.begin(new_key, total, shared_prefix=0, patient=patient)
             if grant is None:
+                self._tier_clock(req, patient, now)
                 if new_key in self.store.conversations:
                     self.store.forget(new_key)
                 self._keys -= 1
@@ -553,30 +863,57 @@ class Scheduler:
         req.key, req.shared, req.restart = new_key, grant.keep, grant.restart
         return True
 
+    def _tier_clock(self, req: Request, patient: bool, now: float) -> None:
+        """H3's clock after the store refused the request (store.refused says why): a refusal for pool room ends a
+        tier wait (the clock stops); any other starts one if none runs. patience_bound: patience is what ends this
+        wait ("tier": a spill for host room, H1; "host": a load waits for host room); a load queued or in flight
+        ends by itself."""
+        why = self.store.refused
+        if why is None or why == "room":
+            req.t_tier, req.patience_bound = None, False
+            return
+        if req.t_tier is None:
+            req.t_tier = now
+        req.patience_bound = patient and why in ("tier", "host")
+
     def _admit(self) -> None:
         """Room in the store for the waiting requests, in the order they arrived. A request that does not fit now
         (``_resolve``: nothing is evicted for it and nothing changes) stays where it is in the line and the requests
         behind it are tried, so a small request does not wait behind a large one. Not for ever: once a waiting
         request has waited ``max_wait_s`` since it was submitted nothing is admitted past it, and the frames that
         the requests in flight give back are its own."""
-        if not self._kv_dirty:
+        if not self._kv_pending():
             return
         now = time.perf_counter()
         waiting = False  # a request ahead in the line does not fit now
-        for req in list(self.wait_kv):
+        patience_at = None  # (_kv_pending: the earliest end of patience among the requests tried here)
+        line = list(self.wait_kv)
+        for i, req in enumerate(line):
             try:
                 ok = self._resolve(req)
             except ValueError as e:  # more frames than the pool or a row's table has
                 self.wait_kv.remove(req)
+                self.store.unwant(req.rid)
                 self.c["rejected"] += 1
                 req.state = "done"
                 req.emit(None, f"error: {e}")
                 continue
-            if not ok:
+            if ok is not True and req.patience_bound:
+                end = req.t_tier + self.cfg.tier_patience_s
+                patience_at = end if patience_at is None else min(patience_at, end)
+            if ok == "tier":  # (its conversation is being loaded: it waits without holding the line)
+                if not req.load_waited:
+                    req.load_waited = True
+                    self.c["load_waits"] += 1
+                continue
+            if ok is False:
                 if not waiting:
                     self.c["kv_waits"] += 1
                 waiting = True
                 if now - req.t_submit >= self.max_wait_s:
+                    # (nothing behind it is tried: those wait for the line now, not for a tier; H3's clock stops)
+                    for behind in line[i + 1 :]:
+                        behind.t_tier, behind.patience_bound = None, False
                     break
                 continue
             self.wait_kv.remove(req)
@@ -592,12 +929,23 @@ class Scheduler:
             self.c[{"new": "new", "continue": "continued", "fork": "forks", "evicted": "after_eviction"}[req.kind]] += 1
             self.c["prompt_tokens"] += req.n
             self.c["prefill_tokens"] += req.n - req.pf_pos
-            if req.pf_pos < req.n:
-                req.state = "prefill"
-                self.pfq.append(req)
+            req.t_grant = req.t_admit
+            if req.job is not None and req.job.state != "done":  # (its rows come back from the host tier first)
+                req.state = "restore"
+                self.restoring.append(req)
             else:
-                self._to_ready(req)
+                self._enqueue(req)
         self._kv_dirty = False
+        self._changes_seen = self.store.changes
+        self._patience_at = patience_at
+
+    def _enqueue(self, req: Request) -> None:
+        """An admitted request whose rows are in the pool: into the prefill queue, or ready for a row."""
+        if req.pf_pos < req.n:
+            req.state = "prefill"
+            self.pfq.append(req)
+        else:
+            self._to_ready(req)
 
     # ---- prefill -------------------------------------------------------------------------------------------------
     def _to_ready(self, req: Request) -> None:
@@ -871,6 +1219,8 @@ class Scheduler:
         tokens are walked)? Only if the loop's next device call would be a decode pass on the same rows whatever
         this pass's ids are. Returns (yes, why not). Decided before the read from what does not depend on the ids:
           - nothing is pending that the loop handles before a pass (see _walk_still; an admission that may succeed);
+          - no tier move is waited for (a request in restore, an urgent push or pull: "move"): slices run only
+            between host-written passes;
           - the next _decode_pass would bind no request and write no table (the layout stays);
           - the policy chooses DECODE behind this pass, with the counters as this pass leaves them (policy.Capped's
             cap on consecutive prefill passes is the same choose(): a pass queued ahead is a decode pass, it cannot
@@ -888,7 +1238,9 @@ class Scheduler:
         microseconds of the pass."""
         if not self._walk_still():
             return False, "policy"
-        if self._kv_dirty and self.wait_kv:
+        if self.restoring or self.store.device_jobs(urgent=True):
+            return False, "move"  # (tier moves someone waits for run between host-written passes)
+        if self._kv_pending() and self.wait_kv:
             return False, "policy"
         if self._tables_written != self.store.table_version:
             return False, "leave"
@@ -934,7 +1286,8 @@ class Scheduler:
           3. Counters: c["walk_host_<why>"]: decode passes the host wrote, by why the pass before did not queue
              them (join: a request was bound; leave: one ended or was cancelled; park: the set of parked requests
              changed, or could have, and nothing else did (_park); prefill: a prefill pass ran in between; probe;
-             ending; policy: anything else the loop had to see first; first), c["walk_ahead"]:
+             ending; move: tier moves someone waits for; policy: anything else the loop had to see first; first),
+             c["walk_ahead"]:
              passes that ran queued ahead, c["walk_dropped"]: passes queued ahead that ran for nobody."""
         e = self.engine
         flight = e.in_flight
@@ -1101,17 +1454,20 @@ class Scheduler:
             first += w
 
     # ---- the end of a request ------------------------------------------------------------------------------------
-    def _finish(self, req: Request, reason: str, cached: Optional[int]) -> None:
+    def _finish(self, req: Request, reason: str, cached: Optional[int], end: bool = True) -> None:
+        """``end`` False: the store's books of the request were undone already (a pull aborted in state restore)."""
         req.t_done = time.perf_counter()
         req.state = "done"
-        if req.key is not None:
+        if req.key is not None and end:
             self.store.end(req.key, cached=cached, trim=self.cfg.trim)
             if cached == req.n:  # the prompt's rows are valid: the next turn can continue it
                 self.prompts[req.key] = req.ids
                 self.index.register_chain(req.key, req.chain)
+                self._ended[req.key] = req.t_done
             elif req.kind in ("new", "fork"):  # a conversation nothing can find: give its frames back
                 self.store.evict(req.key)
                 self.store.forget(req.key)
+                self._ended.pop(req.key, None)
         self._kv_dirty = True
         self.c["cancelled" if reason == "cancelled" else "done"] += 1
         self.c["tokens"] += req.generated
@@ -1132,4 +1488,5 @@ class Scheduler:
             "decode_passes": req.passes_decode, "parks": req.parks, "parked_s": round(req.parked_s, 6),
             "admit": rel(req.t_admit), "pf_start": rel(req.t_pf_start), "ready": rel(req.t_ready),
             "bound": rel(req.t_bound), "first": rel(req.t_first), "done": rel(req.t_done), "host": req.host,
+            "restore": None if req.restore_s is None else round(req.restore_s, 6),
         }  # fmt: skip

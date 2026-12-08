@@ -45,6 +45,7 @@ from vllm_tt_plugin.hy4.config import ServeConfig
 from vllm_tt_plugin.hy4.engine import EmulatedEngine
 from vllm_tt_plugin.hy4.prompt import PromptEncoder
 from vllm_tt_plugin.hy4.scheduler import Request, Scheduler
+from vllm_tt_plugin.hy4.tier_stats import metric_lines
 
 FILLER = (
     "This text is filler from an emulated decode step and carries no meaning. The serving loop behind it is "
@@ -331,6 +332,7 @@ class Server:
             ("kv_conversations", s["kv_conversations"], "gauge"), ("kv_evictions_total", s["store"]["evictions"], "counter"),
         ]:  # fmt: skip
             lines += [f"# TYPE hy4_serve_{name} {kind}", f"hy4_serve_{name} {value}"]
+        lines += metric_lines(s)  # (the KV tiers: tier_stats.py)
         return web.Response(text="\n".join(lines) + "\n", content_type="text/plain")
 
     async def _periodic(self):

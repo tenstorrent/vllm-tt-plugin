@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 PREFILL, DECODE, IDLE = "prefill", "decode", "idle"
+TIER = "tier"  # (Scheduler._turn: no pass ran, but tier moves did; the loop goes on without its idle wait)
 
 
 @dataclass

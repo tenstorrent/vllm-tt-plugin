@@ -133,6 +133,47 @@ class ServeConfig:
     copy_out_s: float = 0.00263
     copy_per_frame_s: float = 0.000085
     table_write_s: float = 0.0036  # the two L1 frame tables, per change of binding or mapping
+    # The host tier (store.KvStore(host_frames=); tt-metal: fused/kv_store/park.py): tokens of host memory behind the
+    # pool that an evicted conversation is parked in (0: none, an eviction drops the rows). The emulated engine's;
+    # the device's engine says its own (BoardEngine.host_frames). A push or a pull is bound by the chips' PCIe links
+    # (28 of 32 are x1): fixed + per frame, measured on 32 chips at once (12 frames 58 / 56 ms, 64 frames 309 / 297);
+    # the fixed part through the model (plan write, launch, wait) about 1 ms an operation (log kvp_be_L78_1).
+    host_tokens: float = 0.0
+    host_move_s: float = 0.001
+    host_push_per_frame_s: float = 0.00482
+    host_pull_per_frame_s: float = 0.00464
+    # The moves run in slices of whole frames between passes (Scheduler._tier_budget): device seconds of moves a
+    # request waits for before a decode pass while a row is bound (0: every move runs whole, before the pass that
+    # follows it), before a prefill pass (and of write-behind on an idle device), and a turn while no row is bound.
+    host_slice_s: float = 0.006
+    host_slice_prefill_s: float = 0.060
+    host_slice_idle_s: float = 0.25
+    # a conversation back in the pool keeps the clean prefix of its host copy (store.KvStore(retain=)): its next
+    # eviction pushes only what its turn wrote
+    host_retain: bool = True
+    # write-behind (store.KvStore(clean_frames=), plan_writeback): tokens of the least recently used idle conversations
+    # in the pool kept clean in the host tier by pushes nobody waits for, so that an eviction frees its victims'
+    # frames without device time (0: off); those pushes run only in the time no request waits for (_tier_budget)
+    pool_clean_tokens: float = 393216
+    # The disk tier behind the host tier (store.KvStore(disk_frames=); tt-metal: fused/kv_store/disk.py): tokens of
+    # disk frames that host threads spill parked conversations to and load them back from (0: none). The emulated
+    # engine's; the device's engine says its own (BoardEngine.disk_frames). A spill or a load takes no device time:
+    # fixed + per frame of 479 MB at 6.4 GB/s written, 7.2 GB/s read (a probe on /mnt/data, O_DIRECT).
+    disk_tokens: float = 0.0
+    disk_io_s: float = 0.002
+    disk_write_per_frame_s: float = 0.075
+    disk_read_per_frame_s: float = 0.067
+    # the spill-behind mark: tokens of host frames kept free or freeable at once (0: the store's default,
+    # max(32, host frames / 8) frames)
+    host_low_tokens: float = 0.0
+    disk_jobs: int = 2  # spills at a time (loads are not counted)
+    # a conversation back from the disk tier keeps the clean prefix of its disk copy (store.KvStore(disk_retain=)): its
+    # next spill writes only what its turns changed
+    disk_retain: bool = True
+    # H3: a request whose current wait for a tier has lasted this long (counted from the first refusal that is not
+    # for pool room, reset by one for pool room: Scheduler._tier_clock) no longer waits for a tier where a lossy way
+    # exists (a spill to make host room becomes an eviction with loss, a load that waits for room is dropped)
+    tier_patience_s: float = 30.0
     time_scale: float = 1.0  # every emulated latency is multiplied by this (0: tests)
     # An operation that the loop starts within this long of the previous one's end counts as started AT that end
     # (the host's work between two passes overlaps the device's, as with a queued launch); 0: it starts when called.
@@ -220,6 +261,14 @@ class ServeConfig:
 
     def copy_cost(self, frames: int, out: bool) -> float:
         return (self.copy_out_s if out else self.copy_in_s) + self.copy_per_frame_s * frames
+
+    def host_cost(self, frames: int, pull: bool) -> float:
+        """Seconds of a push to (pull from) the host tier of ``frames`` frames, all 32 chips at once."""
+        return self.host_move_s + (self.host_pull_per_frame_s if pull else self.host_push_per_frame_s) * frames
+
+    def disk_cost(self, frames: int, load: bool) -> float:
+        """Seconds of a spill to (load from) the disk tier of ``frames`` frames, on host threads."""
+        return self.disk_io_s + (self.disk_read_per_frame_s if load else self.disk_write_per_frame_s) * frames
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=1)

@@ -92,6 +92,11 @@ tt-metal holds them against its own address arithmetic
 | `walk: bool`, `in_flight: bool`, `drop_flight()`, `walk_stats()`, `ahead_refused` | the walk on the device. `decode_blocks(blocks, ahead=f)`: `f` is a zero-argument function the engine calls **behind the pass's read**; if it is true the engine queues the next decode pass ahead and `in_flight` becomes true. While `in_flight`, the loop's next device call is `decode_blocks` again (the pass as it was queued) or `drop_flight()` (it ran for nobody). `ahead_refused`: why the engine did not queue ahead although asked |
 | `work_area_built`, `work_area(when)` | the model's allocator books: what the build found, and the books read again (`when`: `"asked"` or `"shutdown"`; no device program). Shown by `/stats` as `work_area` |
 | `model_switch(query) -> dict or None` | the model's own switches behind `POST /admin/model` (whatever is not the loop's `park_rows`, `prefill_grid`, `reasoning_split`): a mapping of strings in, what is in force out; `None`: no model on a device |
+| `host_frames: int`, `host_push(pairs)`, `host_pull(pairs)` | the host tier: frames of host memory behind the pool, read and written by the chips. `host_push`: `(pool frame, host frame)` pairs, frames of a conversation that leaves the pool (or, written behind, one that stays); `host_pull`: `(host frame, pool frame)` pairs, frames of one that comes back (or the shared start of a fork, read from the host frames of the parked conversation it forks). Both copy: the source stays as it was. The loop calls them with a slice of a job's pairs (whole frames) between two passes, within a budget of device time a pass (`host_slice_s`, `host_slice_prefill_s`, `host_slice_idle_s`), and measures them in `busy_s["host"]`. Device calls like the others |
+| `host_cost(frames, pull) -> float` | the engine's estimate, in seconds, of a push (`pull` false) or pull of that many frames: what the loop sizes its slices by (without it: the configuration's `host_move_s` + `host_push_per_frame_s` / `host_pull_per_frame_s` a frame). `BoardEngine` learns a fixed and a per-frame part from its own calls |
+| `host_same(pairs)` | `(pool frame, host frame)` pairs the store frees while it keeps their rows only in those host frames (a clean prefix of a conversation that was pulled back and did not write them): an engine whose model can compare frames (the scripted pool) asserts that the two hold the same rows. The loop hands it to the store as `on_clean` |
+| `disk_frames: int`, `disk_start(kind, pairs) -> ticket`, `disk_poll()`, `disk_abort(ticket)`, `disk_notify(fn)` | the disk tier behind the host tier (needs `host_frames`): host threads copy host frames to disk frames and back, no chip takes part. `disk_start("spill", [(host frame, disk frame)])` / `disk_start("load", [(disk frame, host frame)])` returns a ticket at once and raises on a pair that cannot be (a books error: the loop ends). `disk_poll()`: `[(ticket, None or error text)]` ended since the last call, never blocks. `disk_abort(ticket)`: the job's parts that have not started are skipped; the ticket still ends. `disk_notify(fn)`: `fn()` is called from any thread when a job ends (the loop wakes then) |
+| `disk_stats() -> dict` | the disk tier's own figures (`mode`: `direct` / `buffered`, `bytes_written`, `bytes_read`, ...), shown by `/stats` in `tiers.disk` (without it: `mode` "emulated", the byte counts 0) |
 | `last: dict`, `late_s`, `rows_in_passes`, `block_rows`, `accepted`, `clock`, `probes`, `probe_summary()`, `probe_every`, `probe_replays` | measurements shown by `/stats` |
 
 ### Construction
@@ -106,6 +111,11 @@ tt-metal holds them against its own address arithmetic
   `initialize_vllm_model(hf_config, mesh_device, max_batch_size, max_seq_len, ...)`
   returns the built engine on the mesh the plugin opened. The plugin's runner
   wraps it in `hy4.vllm_loop.ServingLoop`.
+- The KV tiers are the model's arguments (`host_frames`, `disk_frames`,
+  `disk_dir`, `disk_workers`, `disk_direct`); the engine reports what it built
+  as `host_frames` / `disk_frames`, and the loop sizes its store's tiers by
+  them. The model checks the free huge pages and the disk directory before it
+  builds anything ([hy4-preview.md](hy4-preview.md#more-conversations-than-the-pool-holds)).
 
 ## What the loop promises an engine
 
@@ -123,6 +133,27 @@ tt-metal holds them against its own address arithmetic
   prefill passes run back to back as long as the queue has work.
   `prefill_first` is refused off the mock.
 - The loop reads no model state except through the members above.
+- No row that is live in a pass has a table that names a frame a host tier move
+  writes, and no tier move runs while a pass is in flight. A conversation with a
+  push or pull in flight is bound to no row; a request whose rows are being
+  pulled back waits in the state `restore` and joins the prefill queue (or the
+  ready ones) when its pull is done.
+- A victim's pool frames stay its own until its push is done (two-phase
+  eviction): a frame a push still reads is never handed to anyone else.
+- A host frame is handed to a disk job only after the device move that wrote it
+  has returned, and a pull has read its host frames before they are handed to a
+  load.
+
+## What an engine promises the loop
+
+- A disk job's ticket is reported by `disk_poll` only when no host thread is in
+  any part of that job, whatever its result: a job's first error is its result,
+  its parts that have not started are skipped, and the parts that have started
+  are awaited (the same for `disk_abort` and for the engine's close). So when the
+  loop gives a job's frames to someone else, nothing still writes or reads them.
+- A load whose bytes differ from what its spill wrote ends with an error (a
+  checksum of every part); the loop then prefills the conversation again. Rows
+  that failed a check are never served.
 
 ## What vLLM adds around the loop
 

@@ -375,12 +375,155 @@ ended: every request is answered with an error, the log says so, and one
 SIGTERM stops the launch the ordinary way. The standalone server keeps its own
 behaviour in every case: errors and `/health` 503 until it is stopped.
 
+## More conversations than the pool holds
+
+Without a tier, a conversation that has to leave the pool loses its rows and is
+prefilled again when it returns. With the KV tiers it is kept instead:
+
+- the **host tier**: host memory behind the pool, pinned for the chips in 1 GiB
+  huge pages. The chips push a leaving conversation's frames there and pull them
+  back when it returns (about 5 ms a frame of 8,192 positions over the 32 chips).
+  The loop runs these moves in slices of whole frames between passes, so a
+  decoding row waits at most `host_slice_s` (one frame by default) for them; a
+  conversation that came back keeps its unchanged frames in the host tier (its
+  clean prefix), and its next eviction pushes only what changed.
+- the **disk tier** behind it: host threads copy parked conversations from host
+  memory to one file (spill) and back (load); no chip takes part. Spills run
+  behind (the least recently used parked conversations, ahead of need), so the
+  host tier usually frees room by giving up a copy that is also on disk. A
+  request for a conversation on disk only waits for its load without holding
+  the admission line, then pulls it back as from the host tier. Every part is
+  checked against a checksum on load; a failed load is prefilled again.
+- A fork from a parked conversation pulls the shared start from its host frames.
+  Write-behind (`pool_clean_tokens`) keeps the least recently used idle
+  conversations clean in the host tier, so that most evictions need no push.
+
+### Flags
+
+The model's arguments (`HY4_VLLM_MODEL_ARGS`; `--engine-arg` of the standalone
+server; read in tt-metal):
+
+| Argument | Env | Meaning |
+|---|---|---|
+| `host_frames` | `HY4_HOST_FRAMES` | frames of the host tier (0: none). Rounded up to whole regions |
+| `disk_frames` | `HY4_DISK_FRAMES` | frames of the disk tier (0: none; needs `host_frames`) |
+| `disk_dir` | `HY4_DISK_DIR` | the disk tier's directory |
+| `disk_workers` | `HY4_DISK_WORKERS` | load threads (8); spills use half as many |
+| `disk_direct` | `HY4_DISK_DIRECT` | `O_DIRECT` when the file system allows it (true) |
+
+The loop's settings (`HY4_VLLM_SERVE`; `--set` of the standalone server;
+`ServeConfig` fields):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `host_slice_s` | 0.006 | tier moves a turn before a decode pass while a row is bound (0: every move whole) |
+| `host_slice_prefill_s` | 0.060 | the same before a prefill pass, and the slice of write-behind on an idle device |
+| `host_slice_idle_s` | 0.25 | tier moves a turn while no row is bound |
+| `host_retain` | true | keep a returned conversation's clean prefix in the host tier |
+| `pool_clean_tokens` | 393216 | write-behind target (48 frames; 0: off) |
+| `host_low_tokens` | 0 | spill-behind mark (0: the store's default, an eighth of the host tier, at least 32 frames, at most half) |
+| `disk_jobs` | 2 | spills at a time (loads are not counted) |
+| `disk_retain` | true | keep the disk copy of a conversation that came back; its next spill writes only what changed |
+| `tier_patience_s` | 30 | how long a request waits for a tier (a spill that makes host room) before the lossy way is taken |
+
+```bash
+export HY4_VLLM_MODEL_ARGS='{..., "host_frames": 284, "disk_frames": 2000, "disk_dir": "/path/to/kv_disk"}'
+export HY4_VLLM_SERVE='{..., "host_slice_s": 0.006}'
+# the standalone server through tt-metal's launch script:
+serve_engine_board.sh <log> 18760 <the form's arguments> --engine-arg host_frames=284 \
+    --engine-arg disk_frames=2000 --engine-arg disk_dir=/path/to/kv_disk --set host_slice_s=0.006
+```
+
+### Sizing
+
+A frame of the serving form (the draft layer's slot included) is 14,968,832
+bytes a chip, 479 MB over the 32 chips, in host memory and on disk alike. A
+region is one 1 GiB huge page a chip and holds 71 frames (72 without the draft
+layer); every chip pins the same number of regions, at most 16 (a chip has 16
+outbound PCIe windows):
+
+| Regions a chip | Host memory | Host frames | Positions |
+|---|---|---|---|
+| 1 | 32 GiB | 71 | 0.58 M |
+| 2 | 64 GiB | 142 | 1.16 M |
+| 4 | 128 GiB | 284 | 2.33 M |
+| 7 | 224 GiB | 497 | 4.07 M |
+| 16 | 512 GiB | 1,136 | 9.31 M |
+
+**With a disk tier, give the host tier at least twice the longest
+conversation** (256 frames at 1,048,576 positions: 4 regions a chip). A
+returning conversation's own host copy and the rows of the conversations it
+pushes out of the pool must fit in the host tier together; when they cannot,
+those victims lose their rows at once (counted as `overflow`) rather than wait
+for a spill that cannot make the room. The model logs a warning at launch when a
+disk tier stands behind a smaller host tier.
+
+The disk tier needs 479 MB a frame (2,000 frames: 958 GB, 16.4 M positions); the
+file is sparse, and only frames that were written take blocks.
+
+### Before the launch
+
+- **Huge pages.** The host tier takes free 1 GiB huge pages, 32 a region (one a
+  chip): `/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages` must count
+  at least `32 x regions`. Raising the pool
+  (`echo N > .../nr_hugepages`) needs root and may fail on a fragmented host;
+  the launch does not do it.
+- **Checks before the build.** The model refuses to build (within seconds,
+  before the many minutes of the build) when the regions exceed 16, when fewer
+  huge pages are free than the plan needs (the message names the shortfall),
+  and when the disk directory cannot be made, is not writable, is in use by
+  another server (its `LOCK`), or its file system has less room than the tier
+  (`HY4_DISK_OVERCOMMIT=1` skips the room).
+- **The disk directory** holds `LOCK` (held for the server's life, never
+  removed), `stamp.json` (the model, the frame layout and the code that wrote
+  the file) and `frames.bin`. A clean stop removes `frames.bin` and
+  `stamp.json`. A killed server leaves both, with real blocks for every frame
+  it wrote; the next start in the same directory reports and removes the file
+  unread. Nothing removes the file of a directory that is never used again.
+  A file is never read by another process: the tier does not outlive the
+  server.
+
+### What `/stats` and `/metrics` show
+
+`/stats` (the admin port's under `vllm serve`) has a block `tiers`:
+
+- `host`: `capacity_tokens`, `used_tokens`, `conversations` (parked),
+  `clean_prefix_tokens` (positions of conversations in the pool that the host
+  tier also holds), `overflow`, `overflow_tokens`;
+- `disk`: `capacity_tokens`, `used_tokens`, `conversations` (on disk only),
+  `state` (`on`, `none`, `off: <error>` after three failed spills in a row),
+  `jobs` (in flight), `mode` (`direct`, `buffered`), `bytes_written`,
+  `bytes_read`, `aborted`, `full`;
+- `moves`: `pushed_frames`, `pulled_frames`, `push_s`, `pull_s` (device time),
+  `jobs_queued`, `jobs_urgent`, `aborted`, `walk_host_move` (passes the host
+  wrote instead of queueing them ahead, because of tier work);
+- `tier_stall_ms`, `tier_stall_prefill_ms`: device time of tier moves before a
+  decode (prefill) pass while a row was bound, as a histogram and its maximum;
+  `restore_ms`: per restored request, its grant to its first place in the
+  prefill queue or among the ready ones; `return_gap_s`: per returning
+  conversation, the time since its last request ended, by the tier it was found
+  in (`pool`, `host`, `disk`, `lost`);
+- `waits`: `tier` (waits for a spill or for victims' pushes), `io` (for a load),
+  `patience` (requests that ran out of `tier_patience_s`).
+
+The store's own counters are under `store` (`host_parks`, `host_restores`,
+`disk_spills`, `disk_loads`, `evicted_tokens`, `reprefill_tokens`,
+`host_overflow`, ...). `/metrics` adds the gauges
+`hy4_serve_host_used_tokens`, `hy4_serve_disk_used_tokens`,
+`hy4_serve_tier_jobs` and the counters `hy4_serve_kv_host_parks_total`,
+`hy4_serve_kv_host_restores_total`, `hy4_serve_kv_disk_spills_total`,
+`hy4_serve_kv_disk_loads_total`, `hy4_serve_kv_reprefill_tokens_total`,
+`hy4_serve_kv_lost_tokens_total` (positions given up), `hy4_serve_kv_host_overflow_total`
+and `hy4_serve_tier_move_seconds_total`. `summarize.py` and `analyze_run.py`
+print one paragraph a run of the same figures (`hy4/tier_stats.py`).
+
 ## Limits
 
 - A request's prompt and output together hold at most 1,048,576 positions
   (`--max-model-len`; a launch may set less, and the workbench shrinks with it).
-  The pool holds every conversation, stored ones included: 314 frames are
-  2,572,288 positions, about two and a half conversations of full length.
+  Without the KV tiers the pool holds every conversation, stored ones included:
+  314 frames are 2,572,288 positions, about two and a half conversations of
+  full length ([More conversations than the pool holds](#more-conversations-than-the-pool-holds)).
 - `--data-parallel-size 1` only; at most 8 running requests (`--max-num-seqs`).
 - Two running requests that share a full frame decode in separate passes of a
   step (the decode step takes a frame in one row's table only).

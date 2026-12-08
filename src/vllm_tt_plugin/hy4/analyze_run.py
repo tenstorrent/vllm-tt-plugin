@@ -16,6 +16,8 @@ client's record: the phase of every request, joined by X-Request-ID). Reports, f
   * a request's decode period (first token to last): tokens, the client's per-user figure (tokens after the first
     over the time after the first), and its STALL: the period less (tokens - 1) decode passes, i.e. the time its row
     stood while the device ran other requests' prefill passes, copies and tables;
+  * the KV tiers (a server with a host tier): parks, restores, spills, loads, positions lost and prefilled again,
+    overflow, seconds of moves and the stall and restore histograms (``tier_stats.paragraph``);
   * the measured costs as ``ServeConfig`` fields (``--config``: a file ``run_agentx.sh`` / ``server.py --config``
     and ``sim_blocks.py`` take), so that the emulated engine and the simulator run on this run's costs.
 """
@@ -26,6 +28,8 @@ import argparse
 import json
 import statistics
 from pathlib import Path
+
+from vllm_tt_plugin.hy4 import tier_stats
 
 
 def pct(a, q):
@@ -170,6 +174,9 @@ def analyze(run: Path, fit: bool = False) -> dict:
         "kv_tokens": float(b["kv_capacity_tokens"]),
         "max_context": int(json.load(open(run / "server" / "stats_final.json")).get("max_context", 786432)),
     }
+    # the KV tiers over the whole run (the counters of the last snapshot of the phase; None: no host tier)
+    out["tiers"] = tier_stats.summary(b)
+    out["tiers_paragraph"] = tier_stats.paragraph(b)
     out["prefill_fit"] = prefill_fit(reqs)
     if fit and out["prefill_fit"] is not None:  # (the pass by its real tokens and its context, not the run's mean)
         f = out["prefill_fit"]
@@ -195,6 +202,8 @@ if __name__ == "__main__":
     args = ap.parse_args()
     result = analyze(Path(args.run), fit=args.fit)
     print(json.dumps(result, indent=1))
+    if result["tiers_paragraph"]:
+        print(result["tiers_paragraph"])
     if args.json:
         Path(args.json).write_text(json.dumps(result, indent=1))
     if args.config:

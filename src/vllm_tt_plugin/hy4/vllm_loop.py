@@ -385,6 +385,7 @@ class Admin:
         self.port = port
 
     async def _metrics(self, request):
+        # (server.Server.metrics: the loop's counters and the KV tiers' lines, tier_stats.metric_lines)
         return await self.front.metrics(request)
 
     async def _on_start(self, app):

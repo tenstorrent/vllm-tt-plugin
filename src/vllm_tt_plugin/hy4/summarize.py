@@ -20,7 +20,7 @@ import statistics
 import sys
 from pathlib import Path
 
-from vllm_tt_plugin.hy4 import sim_policy
+from vllm_tt_plugin.hy4 import sim_policy, tier_stats
 from vllm_tt_plugin.hy4.config import ServeConfig
 
 workload = sim_policy.workload
@@ -165,6 +165,7 @@ def server_side(run: Path) -> dict:
         "host_max_ms": 1e3 * max(host, default=0), "host_incremental_p50_ms": 1e3 * pct(cont, 0.5) if cont else None,
         "host_whole_p50_ms": 1e3 * pct(whole, 0.5) if whole else None, "host_whole_n": len(whole),
         "host_total_s": s["host_s"], "encoder": s["encoder"],
+        "tiers": tier_stats.summary(s), "tiers_paragraph": tier_stats.paragraph(s),
     }  # fmt: skip
 
 
@@ -338,6 +339,8 @@ def main(argv=None):
               f"peak {s['peak_kv_tokens'] / 1e6:.2f} M in {s['peak_conversations']} conversations")  # fmt: skip
         print(f"          host per request p50 {s['host_p50_ms']:.1f} p90 {s['host_p90_ms']:.1f} max {s['host_max_ms']:.0f} ms "
               f"(incremental p50 {s['host_incremental_p50_ms'] or 0:.1f}, whole p50 {s['host_whole_p50_ms'] or 0:.0f} ms x {s['host_whole_n']}); {s['encoder']}")  # fmt: skip
+        if s["tiers_paragraph"]:
+            print(f"  server, {s['tiers_paragraph']}")
         for label, key in (("simulator's rules", "sim_rules"), ("loop's rules", "loop_rules")):
             r = sim[key]
             r["measured_vs_sim"] = tps / r["client_tokens_per_s"] - 1
