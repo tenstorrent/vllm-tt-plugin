@@ -32,38 +32,42 @@ if TYPE_CHECKING:
 def _loaded_block_ids(metadata: object) -> list[int] | None:
     """Local KV block IDs that the connector may write into card DRAM on this step.
 
-    Flattens block IDs across KV cache groups and recurses into
-    ``MultiKVConnectorMetadata.metadata`` when present. Returns ``None`` when
-    ``metadata`` (or any sub-connector metadata) does not carry NIXL load
-    fields or a ``loaded_block_ids()`` hook, signalling conservative full
-    invalidation to models with a local workbench cache.
+    Checks an explicit ``loaded_block_ids()`` hook first, then identifies
+    ``MultiKVConnectorMetadata`` and ``NixlConnectorMetadata`` by type (so a
+    custom connector with its own ``reqs_to_recv`` schema is never misread as
+    NIXL metadata). Flattens block IDs across KV cache groups. Returns ``None``
+    for unrecognized metadata to trigger conservative full invalidation.
     """
-    sub_metas = getattr(metadata, "metadata", None)
-    if isinstance(sub_metas, (tuple, list)):
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiKVConnectorMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    custom = getattr(metadata, "loaded_block_ids", None)
+    if callable(custom):
+        return [int(b) for b in custom()]
+    if isinstance(metadata, MultiKVConnectorMetadata):
         combined: list[int] = []
-        for sub in sub_metas:
+        for sub in metadata.metadata:
             sub_ids = _loaded_block_ids(sub)
             if sub_ids is None:
                 return None
             combined.extend(sub_ids)
         return combined
-    if hasattr(metadata, "reqs_to_recv") or hasattr(metadata, "push_registrations"):
+    if isinstance(metadata, NixlConnectorMetadata):
         ids: list[int] = []
-        reqs_to_recv = getattr(metadata, "reqs_to_recv", None)
-        if isinstance(reqs_to_recv, Mapping):
-            for req in reqs_to_recv.values():
+        if isinstance(metadata.reqs_to_recv, Mapping):
+            for req in metadata.reqs_to_recv.values():
                 for group_blocks in getattr(req, "local_block_ids", ()):
                     ids.extend(group_blocks)
-        push_regs = getattr(metadata, "push_registrations", None)
-        if isinstance(push_regs, Mapping):
-            for reg in push_regs.values():
+        if isinstance(metadata.push_registrations, Mapping):
+            for reg in metadata.push_registrations.values():
                 if isinstance(reg, Mapping):
                     for group_blocks in reg.get("local_block_ids", ()):
                         ids.extend(group_blocks)
         return ids
-    custom = getattr(metadata, "loaded_block_ids", None)
-    if callable(custom):
-        return [int(b) for b in custom()]
     return None
 
 

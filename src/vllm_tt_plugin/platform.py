@@ -354,7 +354,11 @@ def _apply_model_prefill_chunk_alignment(
         align = get_tt_prefill_chunk_alignment(vllm_config)
         from vllm_tt_plugin.scheduler import _validate_prefill_chunk_alignment
 
-        _validate_prefill_chunk_alignment(align, vllm_config.scheduler_config)
+        model_config = getattr(vllm_config, "model_config", None)
+        max_model_len = getattr(model_config, "max_model_len", None)
+        _validate_prefill_chunk_alignment(
+            align, vllm_config.scheduler_config, max_model_len=max_model_len
+        )
 
 
 def _renormalize_mamba_cache_config(vllm_config: "VllmConfig") -> None:
@@ -1067,7 +1071,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
 
         # One record per region, in the order both servers list them.
         base_addresses: list[int] = []
-        region_stripes: list[tuple[str, int]] = []
+        region_stripes: list[tuple[Any, ...]] = []
         self._ssm_region_indices = []
         self._ple_block_len = None
         self._ple_region_index = None
@@ -1094,11 +1098,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         self.tt_region_stripes = region_stripes
         dram_layout_digest = hashlib.sha256(
             json.dumps(
-                [
-                    self.region_names,
-                    self.block_len_per_layer,
-                    [[kind, unit] for kind, unit in region_stripes],
-                ],
+                [self.region_names, self.block_len_per_layer, region_stripes],
                 separators=(",", ":"),
             ).encode()
         ).hexdigest()[:16]
