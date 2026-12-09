@@ -970,7 +970,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         Raises
         ------
         NotImplementedError
-            For a worker with a CPU buffer, MLA, Mamba state, pipeline
+            For a worker with a CPU buffer, Mamba state, pipeline
             parallelism, or kernel blocks smaller than vLLM's.
         """
         if not isinstance(kv_caches, KVDramLayout):
@@ -978,7 +978,6 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         layout = kv_caches
         if (
             self.use_host_buffer
-            or self.use_mla
             or self._has_mamba
             or self.pp_size != 1
             or self._physical_blocks_per_logical_kv_block != 1
@@ -1013,8 +1012,10 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             tp_size=self.transfer_tp_size,
             block_size=self.block_size,
             engine_id=self.engine_id,
-            is_mla=False,
-            total_num_kv_heads=self.model_config.get_total_num_kv_heads(),
+            is_mla=self.use_mla,
+            total_num_kv_heads=(
+                1 if self.use_mla else self.model_config.get_total_num_kv_heads()
+            ),
             attn_backends=self.attn_backends,
             dcp_size=self.dcp_size,
             tensor_shape=None,
@@ -1039,7 +1040,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                 self.region_group_ids.append(group_by_layer[name])
                 self.region_names.append(name)
                 self.region_num_blocks.append(num_blocks)
-                self._region_is_mla.append(False)
+                self._region_is_mla.append(self.use_mla)
         # Each address names its card's bank, so one device ID serves all.
         self.device_id = 0
         # Descriptor IDs are listed per cache group, in region order.
@@ -1118,15 +1119,47 @@ def _install_tt_nixl_dram_registration_patch() -> None:
     upstream_add = worker_cls.add_remote_agent
 
     def add_remote_agent(self, nixl_agent_meta, *args, **kwargs):
-        if (
-            hasattr(self, "tt_dram_banks")
-            and nixl_agent_meta.block_size != self.block_size
-        ):
-            raise NotImplementedError(
-                "KV in TT card DRAM needs the same block size on both servers: "
-                f"local block size {self.block_size}, block size "
-                f"{nixl_agent_meta.block_size} on engine {nixl_agent_meta.engine_id}."
-            )
+        if hasattr(self, "tt_dram_banks"):
+            if nixl_agent_meta.block_size != self.block_size:
+                raise NotImplementedError(
+                    "KV in TT card DRAM needs the same block size on both servers: "
+                    f"local block size {self.block_size}, block size "
+                    f"{nixl_agent_meta.block_size} on engine "
+                    f"{nixl_agent_meta.engine_id}."
+                )
+            remote_names = nixl_agent_meta.region_names
+            if remote_names != self.region_names:
+                raise ValueError(
+                    "KV in TT card DRAM needs identical region_names on both "
+                    f"servers: local has {len(self.region_names)} regions, "
+                    f"engine {nixl_agent_meta.engine_id} has "
+                    f"{None if remote_names is None else len(remote_names)}."
+                )
+            remote_lens = nixl_agent_meta.block_lens
+            if remote_lens != self.block_len_per_layer:
+                mismatch = next(
+                    (
+                        (i, self.region_names[i], local_len, remote_len)
+                        for i, (local_len, remote_len) in enumerate(
+                            zip(self.block_len_per_layer, remote_lens)
+                        )
+                        if local_len != remote_len
+                    ),
+                    None,
+                )
+                detail = (
+                    f"first mismatch at region {mismatch[0]} ({mismatch[1]!r}): "
+                    f"local {mismatch[2]} bytes vs remote {mismatch[3]} bytes"
+                    if mismatch is not None
+                    else (
+                        f"local has {len(self.block_len_per_layer)} regions vs "
+                        f"remote {len(remote_lens)}"
+                    )
+                )
+                raise ValueError(
+                    "KV in TT card DRAM needs identical per-region block_lens on "
+                    f"both servers (engine {nixl_agent_meta.engine_id}): {detail}."
+                )
         return upstream_add(self, nixl_agent_meta, *args, **kwargs)
 
     add_remote_agent.upstream = upstream_add

@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -619,6 +620,9 @@ def _nixl_connector(
     block_size: int = BLOCK_SIZE,
     name: str = "NixlConnector",
     role: KVConnectorRole = KVConnectorRole.WORKER,
+    *,
+    use_mla: bool = False,
+    layer_name: str = LAYER_NAMES[1],
 ):
     """One side of a NIXL connector for one attention layer, as a server builds it.
 
@@ -634,16 +638,25 @@ def _nixl_connector(
     )
     vllm_config.cache_config.block_size = block_size
     model_config = vllm_config.model_config
-    spec = FullAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=model_config.get_total_num_kv_heads(),
-        head_size=model_config.get_head_size(),
-        dtype=model_config.dtype,
-    )
+    if use_mla:
+        model_config.model_arch_config.is_deepseek_mla = True
+        spec = MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=model_config.get_head_size(),
+            dtype=model_config.dtype,
+        )
+    else:
+        spec = FullAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=model_config.get_total_num_kv_heads(),
+            head_size=model_config.get_head_size(),
+            dtype=model_config.dtype,
+        )
     kv_cache_config = KVCacheConfig(
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec([LAYER_NAMES[1]], spec)],
+        kv_cache_groups=[KVCacheGroupSpec([layer_name], spec)],
     )
     # The platform config hook installs these in a server.
     _install_tt_nixl_single_rank_patch()
@@ -915,6 +928,206 @@ class TestNixlConnectorOnTT:
         finally:
             upstream.shutdown()
             ours.shutdown()
+
+    def test_mla_packed_pool_registers_and_handshakes_between_peers(
+        self, fake_nixl, cluster
+    ):
+        """MLA with one logical layer carrying packed latent + index parts."""
+        from tests.unit.test_kv_dram import FakeNdShardedCache
+
+        pool_name = "model.hy4.kv_pool"
+
+        def _hy4_layout(device_ids: list[int], latent_layers: int) -> KVDramLayout:
+            latent = FakeNdShardedCache(
+                frames=NUM_BLOCKS,
+                layers=latent_layers,
+                width=656,
+                page_size=704,
+                pages_per_shard=32,
+                chips=len(device_ids),
+                address=0x10000,
+            )
+            index = FakeNdShardedCache(
+                frames=NUM_BLOCKS,
+                layers=21,
+                width=128,
+                page_size=1088,
+                pages_per_shard=4,
+                chips=len(device_ids),
+                address=0x20000000,
+            )
+            latent.device_ids = index.device_ids = device_ids
+            shards = tuple((i,) for i in range(len(device_ids)))
+            layout = KVLayout(
+                {
+                    pool_name: (
+                        KVPart(latent, latent.block_bytes, shards),
+                        KVPart(index, index.block_bytes, shards),
+                    )
+                }
+            )
+            return kv_dram_layout(layout, NUM_BLOCKS)
+
+        prefill = _nixl_connector("kv_producer", use_mla=True, layer_name=pool_name)
+        decode = _nixl_connector("kv_consumer", use_mla=True, layer_name=pool_name)
+        sent = _hy4_layout([0, 1], latent_layers=78)
+        received = _hy4_layout([2, 3], latent_layers=78)
+        try:
+            prefill.register_kv_caches(sent)
+            decode.register_kv_caches(received)
+
+            p_worker = prefill.connector_worker
+            d_worker = decode.connector_worker
+            assert p_worker.transfer_topo.is_mla is True
+            assert d_worker.transfer_topo.is_mla is True
+            assert d_worker._region_is_mla == [True] * (2 * 2 * BANKS)
+            assert p_worker.compat_hash == d_worker.compat_hash
+
+            agent_name = d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert d_worker.nixl_wrapper.prepared[agent_name] == (
+                _rows(cluster, sent, reader=received),
+                "VRAM",
+            )
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
+    def test_handshake_refuses_mismatched_block_lens_before_any_descriptor(
+        self, fake_nixl, cluster
+    ):
+        """A 78-layer P and a 79-layer D (MTP) are refused on per-region block_lens."""
+        from tests.unit.test_kv_dram import FakeNdShardedCache
+
+        pool_name = "model.hy4.kv_pool"
+
+        def _hy4_layout(device_ids: list[int], latent_layers: int) -> KVDramLayout:
+            latent = FakeNdShardedCache(
+                frames=NUM_BLOCKS,
+                layers=latent_layers,
+                width=656,
+                page_size=704,
+                pages_per_shard=32,
+                chips=len(device_ids),
+                address=0x10000,
+            )
+            index = FakeNdShardedCache(
+                frames=NUM_BLOCKS,
+                layers=21,
+                width=128,
+                page_size=1088,
+                pages_per_shard=4,
+                chips=len(device_ids),
+                address=0x20000000,
+            )
+            latent.device_ids = index.device_ids = device_ids
+            shards = tuple((i,) for i in range(len(device_ids)))
+            layout = KVLayout(
+                {
+                    pool_name: (
+                        KVPart(latent, latent.block_bytes, shards),
+                        KVPart(index, index.block_bytes, shards),
+                    )
+                }
+            )
+            return kv_dram_layout(layout, NUM_BLOCKS)
+
+        prefill = _nixl_connector("kv_producer", use_mla=True, layer_name=pool_name)
+        decode = _nixl_connector("kv_consumer", use_mla=True, layer_name=pool_name)
+        try:
+            prefill.register_kv_caches(_hy4_layout([0], latent_layers=78))
+            decode.register_kv_caches(_hy4_layout([1], latent_layers=79))
+            d_worker = decode.connector_worker
+
+            with pytest.raises(ValueError, match="block_lens.*1779712.*1757184"):
+                d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert set(d_worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
+    def test_handshake_refuses_mismatched_region_names_before_any_descriptor(
+        self, fake_nixl, cluster
+    ):
+        prefill = _nixl_connector("kv_producer", layer_name="model.layers.0.self_attn")
+        decode = _nixl_connector("kv_consumer", layer_name="model.hy4.kv_pool")
+        try:
+            k0, v0 = _kv_caches(num_layers=1, heads=1, chips=1)[0]
+            k0.device_ids = v0.device_ids = [0]
+            k1, v1 = _kv_caches(num_layers=1, heads=1, chips=1)[0]
+            k1.device_ids = v1.device_ids = [1]
+            prefill.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout(
+                        {
+                            "model.layers.0.self_attn": (
+                                KVPart(k0, k0.block_bytes, ((0,),)),
+                                KVPart(v0, v0.block_bytes, ((0,),)),
+                            )
+                        }
+                    ),
+                    NUM_BLOCKS,
+                )
+            )
+            decode.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout(
+                        {
+                            "model.hy4.kv_pool": (
+                                KVPart(k1, k1.block_bytes, ((0,),)),
+                                KVPart(v1, v1.block_bytes, ((0,),)),
+                            )
+                        }
+                    ),
+                    NUM_BLOCKS,
+                )
+            )
+            d_worker = decode.connector_worker
+
+            with pytest.raises(ValueError, match="region_names"):
+                d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert set(d_worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
+
+def test_kv_connector_notifies_model_of_loaded_blocks(worker_connector):
+    """``note_kv_blocks_loaded`` receives local block IDs from pull and push loads."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    loaded: list[list[int]] = []
+
+    class NotifiedModel:
+        def note_kv_blocks_loaded(self, block_ids):
+            loaded.append(list(block_ids))
+
+    meta = NixlConnectorMetadata()
+    meta.add_new_req_to_recv(
+        "req-pull",
+        ([3, 7],),
+        {
+            "remote_block_ids": ([1, 2],),
+            "remote_engine_id": "p0",
+            "remote_request_id": "req-pull",
+            "remote_host": "127.0.0.1",
+            "remote_port": 5555,
+        },
+    )
+    meta.push_registrations["req-push"] = {"local_block_ids": ([9, 11],)}
+    meta.loads = {}
+
+    vllm_config = _real_scheduler(output_width=1).vllm_config
+    sched_out = SimpleNamespace(
+        kv_connector_metadata=meta,
+        has_sync_kv_loads=False,
+        finished_req_ids=set(),
+    )
+    model = NotifiedModel()
+
+    TTModelRunner.kv_connector_no_forward(sched_out, vllm_config, model=model)
+    assert loaded == [[3, 7, 9, 11]]
 
 
 def _changed_attributes(worker, register) -> set[str]:
