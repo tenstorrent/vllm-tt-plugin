@@ -96,12 +96,46 @@ upstream does. NIXL times a write until its end is polled, and a chunk write
 is polled when the prefill ends, so `vllm:nixl_xfer_time_seconds` reads too
 high for chunk writes.
 
-Restrictions: both servers must use the same KV block size, or the handshake
-refuses the peer (vLLM would cut a larger block into contiguous byte ranges,
-which do not hold whole token blocks in TT's tiled layout). The registration
-refuses MLA, Mamba state, pipeline parallelism, and kernel blocks smaller than
-vLLM's block. Data parallelism is refused at launch. The DRAM layout refuses
-the cases listed under "KV in DRAM banks" below.
+Restrictions: both servers must use the same KV block size, the same region
+names, and identical per-region `block_lens`, or the handshake refuses the peer
+before any descriptor is prepared (vLLM would cut a larger block into contiguous
+byte ranges, which do not hold whole token blocks in TT's tiled layout; a layer
+count difference such as 78 vs 79 MLA layers changes `block_lens`). The
+registration supports attention and MLA (`MLAAttentionSpec`), and refuses Mamba
+state, pipeline parallelism, and kernel blocks smaller than vLLM's block. Data
+parallelism is refused at launch. The DRAM layout refuses the cases listed
+under "KV in DRAM banks" below.
+
+### Packed multi-layer logical KV spec
+
+A model that keeps all layers packed into frame-major pool tensors (for example
+Hy4's packed MLA latent pool and packed DSA index-key pool) may declare a single
+logical KV layer in `get_kv_cache_spec` (such as `"model.hy4.kv_pool"` with
+`MLAAttentionSpec(block_size=8192, ...)`) and return all packed tensors under
+that layer name from `get_kv_transfer_layout`:
+
+```python
+def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+    return {
+        "model.hy4.kv_pool": [
+            (latent_pool, latent_frame_bytes_per_chip, shards),
+            (index_pool, index_frame_bytes_per_chip, shards),
+        ]
+    }
+```
+
+Upstream NIXL pairs repeated regions of one logical layer in list order, and
+`add_remote_agent` enforces exact `region_names` and per-region `block_lens`
+equality across peers.
+
+### External KV load notification
+
+A model that maintains a local scratch or workbench copy of KV blocks may
+define an optional `note_kv_blocks_loaded(self, block_ids)` method. Whenever a
+KV connector starts loading blocks into local card DRAM (`reqs_to_recv` in pull
+mode or `push_registrations` in push mode, including connector-only steps with
+no model forward), `TTModelRunner` calls `note_kv_blocks_loaded(block_ids)` so
+the model can invalidate any cached workbench state for those block IDs.
 
 ### KV transfer layout
 
@@ -150,19 +184,20 @@ NIXL's Tenstorrent build moves KV between the DRAM of two servers' cards,
 through a dma-buf of each DRAM bank. `kv_dram_layout` (`kv/dram.py`) turns the
 KV transfer layout into the byte ranges to move for `NixlConnector`, each named
 by its card (N of `/dev/tenstorrent/N`), DRAM bank and offset in the bank. ttnn
-deals the pages of a DRAM
-interleaved tensor round-robin over a chip's 8 DRAM banks, so when a part's
-block is a multiple of 8 pages on a chip, block `b` is one byte range in each
-bank. Per layer name, the result lists one
-region per bank for each shard of each part, in that order, and every bank that
-holds one. It refuses a tensor that is not DRAM interleaved, a shard copied to
-several chips (a pull reads one remote range into one local range), a chip that
-does not use all 8 banks (P100a and Bin6 Galaxy chips use 7), a chip that is
-not a PCIe card of the host, and blocks that are not whole pages in each bank
-or do not fit a bank. A server with fewer chips than the other server of a
-transfer passes `parts` (`"tt_kv_parts"`) equal to the other's shard count:
-with `parts=2`, a 1-chip server lists each range as the two halves that the
-chips of a 2-chip server hold.
+deals the pages of a DRAM interleaved tensor, or the ND shards of a DRAM
+`NdShardSpec` (`ROUND_ROBIN_1D`) tensor across all 8 DRAM banks, round-robin
+over a chip's 8 DRAM banks, so when a part's block is a multiple of 8 pages (or
+8 ND shards) on a chip, block `b` is one byte range in each bank. Per layer
+name, the result lists one region per bank for each shard of each part, in that
+order, and every bank that holds one. It refuses a tensor that is neither DRAM
+interleaved nor DRAM `NdShardSpec` (`ROUND_ROBIN_1D` over all 8 banks), a shard
+copied to several chips (a pull reads one remote range into one local range), a
+chip that does not use all 8 banks (P100a and Bin6 Galaxy chips use 7), a chip
+that is not a PCIe card of the host, and blocks that are not whole pages (or
+whole ND shards) in each bank or do not fit a bank. A server with fewer chips
+than the other server of a transfer passes `parts` (`"tt_kv_parts"`) equal to
+the other's shard count: with `parts=2`, a 1-chip server lists each range as
+the two halves that the chips of a 2-chip server hold.
 
 ## Minimum implementation
 
