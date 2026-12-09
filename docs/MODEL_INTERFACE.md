@@ -97,14 +97,16 @@ is polled when the prefill ends, so `vllm:nixl_xfer_time_seconds` reads too
 high for chunk writes.
 
 Restrictions: both servers must use the same KV block size, the same region
-names, and identical per-region `block_lens`, or the handshake refuses the peer
-before any descriptor is prepared (vLLM would cut a larger block into contiguous
-byte ranges, which do not hold whole token blocks in TT's tiled layout; a layer
-count difference such as 78 vs 79 MLA layers changes `block_lens`). The
-registration supports attention and MLA (`MLAAttentionSpec`), and refuses Mamba
-state, pipeline parallelism, and kernel blocks smaller than vLLM's block. Data
-parallelism is refused at launch. The DRAM layout refuses the cases listed
-under "KV in DRAM banks" below.
+names, identical per-region `block_lens`, and identical physical DRAM bank
+striping (`interleaved` page size or `nd_round_robin_1d` shard size), or the
+handshake refuses the peer before any descriptor is prepared (vLLM would cut a
+larger block into contiguous byte ranges, which do not hold whole token blocks
+in TT's tiled layout; a layer count difference such as 78 vs 79 MLA layers
+changes `block_lens`; different bank striping units place different pages at
+the same bank offset). The registration supports attention and MLA
+(`MLAAttentionSpec`), and refuses Mamba state, pipeline parallelism, and kernel
+blocks smaller than vLLM's block. Data parallelism is refused at launch. The
+DRAM layout refuses the cases listed under "KV in DRAM banks" below.
 
 ### Packed multi-layer logical KV spec
 
@@ -125,8 +127,8 @@ def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
 ```
 
 Upstream NIXL pairs repeated regions of one logical layer in list order, and
-`add_remote_agent` enforces exact `region_names` and per-region `block_lens`
-equality across peers.
+`add_remote_agent` enforces exact `region_names`, per-region `block_lens`, and
+bank striping equality across peers.
 
 ### External KV load notification
 
@@ -134,8 +136,22 @@ A model that maintains a local scratch or workbench copy of KV blocks may
 define an optional `note_kv_blocks_loaded(self, block_ids)` method. Whenever a
 KV connector starts loading blocks into local card DRAM (`reqs_to_recv` in pull
 mode or `push_registrations` in push mode, including connector-only steps with
-no model forward), `TTModelRunner` calls `note_kv_blocks_loaded(block_ids)` so
-the model can invalidate any cached workbench state for those block IDs.
+no model forward), `TTModelRunner` calls `note_kv_blocks_loaded(block_ids)`
+with the overwritten local block IDs. A custom connector whose metadata
+provides a `loaded_block_ids()` method reports its exact IDs; for an unknown
+custom metadata type, `TTModelRunner` passes `None` so the model can
+conservatively invalidate its cached workbench state.
+
+### Model prefill grid hook
+
+A model whose multi-token prefill continuations must start on a fixed token
+grid larger than the default 128-token alignment (for example Hy4's 4,096-token
+prefill grid) may define an optional classmethod
+`get_prefill_chunk_alignment(cls, vllm_config) -> int`. When present,
+`TTPlatform.check_and_update_config` defaults `tt.prefill_chunk_alignment` to
+that grid when unset, refuses explicit alignments that are not positive
+multiples of it, and refuses chunked-prefill step budgets below the resolved
+alignment at startup.
 
 ### KV transfer layout
 

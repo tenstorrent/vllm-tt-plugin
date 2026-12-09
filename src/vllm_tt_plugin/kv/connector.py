@@ -29,30 +29,44 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
 
-def _loaded_block_ids(metadata: object) -> list[int]:
-    """Local KV block IDs that the connector may write into card DRAM on this step."""
-    ids: list[int] = []
-    reqs_to_recv = getattr(metadata, "reqs_to_recv", None)
-    if isinstance(reqs_to_recv, Mapping):
-        for req in reqs_to_recv.values():
-            for group_blocks in getattr(req, "local_block_ids", ()):
-                ids.extend(group_blocks)
-    push_regs = getattr(metadata, "push_registrations", None)
-    if isinstance(push_regs, Mapping):
-        for reg in push_regs.values():
-            if isinstance(reg, Mapping):
-                for group_blocks in reg.get("local_block_ids", ()):
+def _loaded_block_ids(metadata: object) -> list[int] | None:
+    """Local KV block IDs that the connector may write into card DRAM on this step.
+
+    Returns ``None`` when ``metadata`` does not carry NIXL load fields or a
+    ``loaded_block_ids()`` hook, signalling conservative full invalidation to
+    models with a local workbench cache.
+    """
+    if hasattr(metadata, "reqs_to_recv") or hasattr(metadata, "push_registrations"):
+        ids: list[int] = []
+        reqs_to_recv = getattr(metadata, "reqs_to_recv", None)
+        if isinstance(reqs_to_recv, Mapping):
+            for req in reqs_to_recv.values():
+                for group_blocks in getattr(req, "local_block_ids", ()):
                     ids.extend(group_blocks)
-    return ids
+        push_regs = getattr(metadata, "push_registrations", None)
+        if isinstance(push_regs, Mapping):
+            for reg in push_regs.values():
+                if isinstance(reg, Mapping):
+                    for group_blocks in reg.get("local_block_ids", ()):
+                        ids.extend(group_blocks)
+        return ids
+    custom = getattr(metadata, "loaded_block_ids", None)
+    if callable(custom):
+        return [int(b) for b in custom()]
+    return None
 
 
 def _notify_model_kv_blocks_loaded(model: Any, metadata: object) -> None:
-    """Tell the model which local KV blocks a connector load may overwrite."""
+    """Tell the model which local KV blocks a connector load may overwrite.
+
+    Passes ``None`` for custom connectors whose metadata does not list loaded
+    block IDs so the model can conservatively invalidate any cached workbench.
+    """
     notify = getattr(model, "note_kv_blocks_loaded", None)
     if not callable(notify):
         return
     block_ids = _loaded_block_ids(metadata)
-    if block_ids:
+    if block_ids is None or block_ids:
         notify(block_ids)
 
 
