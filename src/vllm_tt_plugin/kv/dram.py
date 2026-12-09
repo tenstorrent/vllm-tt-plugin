@@ -82,17 +82,17 @@ class KVDramLayout(NamedTuple):
         Per PCIe card N, the open ``ttnn.MeshDevice`` owning that card's
         tensors, passed to ``DramBankDmabuf(mesh_device, device_id, bank_id)``.
     region_stripes
-        Per layer name, one ``(layout_kind, stripe_bytes)`` per region in
-        ``regions[name]`` naming the physical page-striping rule in each bank
-        (``("interleaved", page_bytes)`` or
-        ``("nd_round_robin_1d", shard_bytes)``). Peers must match so identical
-        byte counts cannot hide incompatible bank-to-page ordering.
+        Per layer name, one physical striping descriptor tuple per region in
+        ``regions[name]``: ``("interleaved", page_bytes)`` for interleaved
+        tensors, or ``("nd_round_robin_1d", shard_bytes, block_shape,
+        shard_shape, page_bytes)`` for ND-sharded tensors. Peers must match so
+        identical byte counts cannot hide incompatible bank-to-page ordering.
     """
 
     regions: dict[str, list[DramRegion]]
     banks: list[tuple[int, int, int]]
     mesh_by_card: dict[int, Any] | None = None
-    region_stripes: dict[str, list[tuple[str, int]]] | None = None
+    region_stripes: dict[str, list[tuple[Any, ...]]] | None = None
 
 
 def kv_dram_layout(
@@ -149,7 +149,7 @@ def kv_dram_layout(
     """
     cards = card_by_device()
     regions: dict[str, list[DramRegion]] = {}
-    region_stripes: dict[str, list[tuple[str, int]]] = {}
+    region_stripes: dict[str, list[tuple[Any, ...]]] = {}
     banks: dict[tuple[int, int], tuple[int, int, int]] = {}
     mesh_by_card: dict[int, Any] = {}
     for name, layer_parts in layout.layers.items():
@@ -211,14 +211,23 @@ def _grid_coords(grid: Any, orientation: Any) -> list[tuple[int, int]]:
     return coords
 
 
-def _nd_shard_bytes(name: str, part: KVPart, nd_spec: Any, num_blocks: int) -> int:
-    """Bytes of one ND shard dealt round-robin over all 8 DRAM banks.
+def _nd_shard_bytes(
+    name: str, part: KVPart, nd_spec: Any, num_blocks: int
+) -> tuple[int, tuple[int, ...], tuple[int, ...], int]:
+    """Shard size and per-block geometry for ``ROUND_ROBIN_1D`` over 8 DRAM banks.
 
     Verifies that every physical shard lies wholly inside one outer-dimension
     slice (``shard_shape[0] == 1``), each logical block consists of a whole
     number of complete outer-dimension slices (so no shard or bank range mixes
     neighboring logical blocks), and ``num_blocks`` logical blocks fit inside
     ``tensor.shape[0]``.
+
+    Returns
+    -------
+    tuple[int, tuple[int, ...], tuple[int, ...], int]
+        ``(shard_bytes, block_shape, shard_shape, page_size)`` where
+        ``block_shape`` is the per-chip shape of one logical block
+        ``(slices_per_block, *tensor.shape[1:])``.
 
     Raises
     ------
@@ -245,8 +254,8 @@ def _nd_shard_bytes(name: str, part: KVPart, nd_spec: Any, num_blocks: int) -> i
             f"{_DRAM_BANKS} DRAM banks {_DRAM_BANK_COORDS} in bank order."
         )
     tensor = part.tensor
-    shape = tuple(tensor.shape)
-    shard_shape = tuple(nd_spec.shard_shape)
+    shape = tuple(int(d) for d in tensor.shape)
+    shard_shape = tuple(int(s) for s in nd_spec.shard_shape)
     if (
         not shape
         or len(shape) != len(shard_shape)
@@ -271,7 +280,8 @@ def _nd_shard_bytes(name: str, part: KVPart, nd_spec: Any, num_blocks: int) -> i
             f"Layer {name}: {num_pages} buffer pages do not divide evenly over "
             f"{total_shards} ND shards."
         )
-    shard_bytes = pages_per_shard * int(tensor.buffer_aligned_page_size())
+    page_size = int(tensor.buffer_aligned_page_size())
+    shard_bytes = pages_per_shard * page_size
     shards_per_block, b_rest = divmod(part.block_bytes, shard_bytes)
     if b_rest or shards_per_block <= 0:
         raise ValueError(
@@ -291,12 +301,13 @@ def _nd_shard_bytes(name: str, part: KVPart, nd_spec: Any, num_blocks: int) -> i
             f"slices require {num_blocks * slices_per_block} slices, exceeding "
             f"tensor shape[0]={shape[0]}."
         )
-    return shard_bytes
+    block_shape = (slices_per_block, *shape[1:])
+    return shard_bytes, block_shape, shard_shape, page_size
 
 
 def _block_in_bank(
     name: str, part: KVPart, parts: int | None, num_blocks: int
-) -> tuple[int, int, tuple[str, int]]:
+) -> tuple[int, int, tuple[Any, ...]]:
     """Subparts per shard, bytes of a block in a bank, and physical stripe tag.
 
     Raises
@@ -318,13 +329,21 @@ def _block_in_bank(
     if config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED:
         unit_name = "pages"
         unit_bytes = part.tensor.buffer_aligned_page_size()
-        stripe_tag = ("interleaved", int(unit_bytes))
+        stripe_tag: tuple[Any, ...] = ("interleaved", int(unit_bytes))
     elif nd_spec is not None and config.memory_layout == (
         ttnn.TensorMemoryLayout.ND_SHARDED
     ):
         unit_name = "ND shards"
-        unit_bytes = _nd_shard_bytes(name, part, nd_spec, num_blocks)
-        stripe_tag = ("nd_round_robin_1d", int(unit_bytes))
+        unit_bytes, block_shape, shard_shape, page_size = _nd_shard_bytes(
+            name, part, nd_spec, num_blocks
+        )
+        stripe_tag = (
+            "nd_round_robin_1d",
+            int(unit_bytes),
+            block_shape,
+            shard_shape,
+            page_size,
+        )
     else:
         raise ValueError(
             f"Layer {name}: a {config.buffer_type} {config.memory_layout} tensor "

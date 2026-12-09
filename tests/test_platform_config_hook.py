@@ -291,11 +291,12 @@ def test_model_prefill_chunk_alignment_hook_sets_default_and_rejects_bad_budgets
         def get_prefill_chunk_alignment(cls, vllm_config):
             return 4096
 
-    def _cfg(mnbt: int, align=None, *, chunked: bool = True):
+    def _cfg(mnbt: int, align=None, *, chunked: bool = True, max_model_len: int = 8192):
         tt = {} if align is None else {"prefill_chunk_alignment": align}
         return SimpleNamespace(
             additional_config={"tt": tt},
             cache_config=SimpleNamespace(block_size=8192),
+            model_config=SimpleNamespace(max_model_len=max_model_len),
             scheduler_config=SimpleNamespace(
                 enable_chunked_prefill=chunked,
                 max_num_batched_tokens=mnbt,
@@ -310,12 +311,17 @@ def test_model_prefill_chunk_alignment_hook_sets_default_and_rejects_bad_budgets
     assert "prefill_chunk_alignment" not in ok_cfg.additional_config["tt"]
     assert get_tt_prefill_chunk_alignment(ok_cfg) == 4096
 
+    # Short-context launch where every prompt fits in one step is allowed.
+    short_cfg = _cfg(mnbt=2048, max_model_len=2048)
+    _apply_model_prefill_chunk_alignment(short_cfg, GridModel)
+    assert get_tt_prefill_chunk_alignment(short_cfg) == 4096
+
     # When chunked prefill is disabled, tt.prefill_chunk_alignment=0 is allowed.
     disabled_cfg = _cfg(mnbt=1024, align=0, chunked=False)
     _apply_model_prefill_chunk_alignment(disabled_cfg, GridModel)
     assert get_tt_prefill_chunk_alignment(disabled_cfg) == 0
 
-    # Step budget below the 4,096-token grid fails at startup.
+    # Step budget below both max_model_len and the 4,096-token grid fails at startup.
     with pytest.raises(ValueError, match="4096.*1024"):
         _apply_model_prefill_chunk_alignment(_cfg(mnbt=1024), GridModel)
 
