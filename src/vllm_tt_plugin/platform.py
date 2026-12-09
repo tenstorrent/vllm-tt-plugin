@@ -40,6 +40,7 @@ from vllm_tt_plugin.config import (
     store_tt_adaptive_block_output,
     store_tt_block_kv_extent_tokens,
     store_tt_lane_count,
+    store_tt_model_prefill_chunk_alignment,
     store_tt_output_tokens_per_step,
     store_tt_prefill_over_pending_spec,
     store_tt_spec_device_mask,
@@ -325,14 +326,15 @@ def _apply_model_prefill_chunk_alignment(
     vllm_config: "VllmConfig",
     model_class: type,
 ) -> None:
-    """Resolve and validate a model's required prefill grid at startup.
+    """Record and validate a model's required prefill grid at startup.
 
     A model class may define ``get_prefill_chunk_alignment(vllm_config) -> int``
     when multi-token prefill continuations require a grid larger than the
-    plugin's 128-token default (for example Hy4's 4,096-token grid). When
-    ``tt.prefill_chunk_alignment`` is unset, it defaults to that grid; when
-    set, it must be a positive multiple of it. With chunked prefill enabled,
-    step caps below the resolved alignment are rejected here before serving.
+    plugin's 128-token default (for example Hy4's 4,096-token grid). The grid
+    is stored under an internal top-level key (outside the user ``tt``
+    namespace) so ``get_tt_prefill_chunk_alignment`` uses it as the default and
+    divisor. With chunked prefill enabled, invalid explicit alignments and step
+    caps below the resolved alignment fail here before serving.
     """
     hook = getattr(model_class, "get_prefill_chunk_alignment", None)
     if not callable(hook):
@@ -347,25 +349,9 @@ def _apply_model_prefill_chunk_alignment(
             f"{model_class.__name__}.get_prefill_chunk_alignment() must return "
             f"a positive integer, got {required_grid!r}."
         )
-    tt_config = get_tt_config(vllm_config)
-    if "prefill_chunk_alignment" not in tt_config:
-        additional = getattr(vllm_config, "additional_config", None)
-        if not isinstance(additional, dict):
-            additional = {}
-            vllm_config.additional_config = additional
-        tt_section = additional.get("tt")
-        if not isinstance(tt_section, dict):
-            tt_section = {}
-            additional["tt"] = tt_section
-        tt_section["prefill_chunk_alignment"] = required_grid
-    align = get_tt_prefill_chunk_alignment(vllm_config)
-    if align == 0 or align % required_grid != 0:
-        raise ValueError(
-            f"additional_config['tt']['prefill_chunk_alignment']={align} is not "
-            f"a positive multiple of {model_class.__name__}'s required prefill "
-            f"grid {required_grid}."
-        )
+    store_tt_model_prefill_chunk_alignment(vllm_config, required_grid)
     if vllm_config.scheduler_config.enable_chunked_prefill:
+        align = get_tt_prefill_chunk_alignment(vllm_config)
         from vllm_tt_plugin.scheduler import _validate_prefill_chunk_alignment
 
         _validate_prefill_chunk_alignment(align, vllm_config.scheduler_config)
@@ -1120,6 +1106,15 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             f"{self.compat_hash}:tt_dram:{dram_layout_digest}".encode()
         ).hexdigest()
         self.tt_dram_backend_name = f"{self.backend_name}:tt_dram:{dram_layout_digest}"
+        logger.info(
+            "Registered TT card DRAM KV for NIXL: digest=%s regions=%d "
+            "layers=%d block_lens=%s stripes=%s",
+            dram_layout_digest,
+            len(self.region_names),
+            len(layout.regions),
+            sorted(set(self.block_len_per_layer)),
+            sorted(set(region_stripes)),
+        )
         # Each address names its card's bank, so one device ID serves all.
         self.device_id = 0
         # Descriptor IDs are listed per cache group, in region order.
@@ -1198,6 +1193,11 @@ def _install_tt_nixl_dram_registration_patch() -> None:
     upstream_add = worker_cls.add_remote_agent
 
     def add_remote_agent(self, nixl_agent_meta, *args, **kwargs):
+        # With default ``enforce_handshake_compat=True``, upstream's
+        # ``_nixl_handshake`` compares ``self.compat_hash`` (which mixes
+        # ``dram_layout_digest``) before reaching here. The checks below serve
+        # as the second guard when ``enforce_handshake_compat=False`` or when
+        # ``add_remote_agent`` is invoked directly.
         if hasattr(self, "tt_dram_banks"):
             if nixl_agent_meta.block_size != self.block_size:
                 raise NotImplementedError(
@@ -1208,11 +1208,32 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                 )
             remote_names = nixl_agent_meta.region_names
             if remote_names != self.region_names:
+                name_mismatch = (
+                    next(
+                        (
+                            (i, local_name, remote_name)
+                            for i, (local_name, remote_name) in enumerate(
+                                zip(self.region_names, remote_names)
+                            )
+                            if local_name != remote_name
+                        ),
+                        None,
+                    )
+                    if remote_names is not None
+                    else None
+                )
+                detail = (
+                    f"first mismatch at region {name_mismatch[0]}: "
+                    f"local {name_mismatch[1]!r} vs remote {name_mismatch[2]!r}"
+                    if name_mismatch is not None
+                    else (
+                        f"local has {len(self.region_names)} regions vs "
+                        f"remote {None if remote_names is None else len(remote_names)}"
+                    )
+                )
                 raise ValueError(
                     "KV in TT card DRAM needs identical region_names on both "
-                    f"servers: local has {len(self.region_names)} regions, "
-                    f"engine {nixl_agent_meta.engine_id} has "
-                    f"{None if remote_names is None else len(remote_names)}."
+                    f"servers (engine {nixl_agent_meta.engine_id}): {detail}."
                 )
             remote_lens = nixl_agent_meta.block_lens
             if remote_lens != self.block_len_per_layer:
