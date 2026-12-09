@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import copy
 import gc
+import hashlib
+import json
 import multiprocessing
 import os
 import sys
@@ -23,6 +26,7 @@ from vllm_tt_plugin.config import (
     get_tt_decode_interleave_config,
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
+    get_tt_prefill_chunk_alignment,
     get_tt_seeded_sampling_policy,
     get_tt_spec_device_mask,
     get_tt_spec_plan,
@@ -315,6 +319,56 @@ def _apply_chunked_prefill_policy(
         scheduler_config.max_num_batched_tokens,
         scheduler_config.long_prefill_token_threshold,
     )
+
+
+def _apply_model_prefill_chunk_alignment(
+    vllm_config: "VllmConfig",
+    model_class: type,
+) -> None:
+    """Resolve and validate a model's required prefill grid at startup.
+
+    A model class may define ``get_prefill_chunk_alignment(vllm_config) -> int``
+    when multi-token prefill continuations require a grid larger than the
+    plugin's 128-token default (for example Hy4's 4,096-token grid). When
+    ``tt.prefill_chunk_alignment`` is unset, it defaults to that grid; when
+    set, it must be a positive multiple of it. With chunked prefill enabled,
+    step caps below the resolved alignment are rejected here before serving.
+    """
+    hook = getattr(model_class, "get_prefill_chunk_alignment", None)
+    if not callable(hook):
+        return
+    required_grid = hook(vllm_config)
+    if (
+        isinstance(required_grid, bool)
+        or not isinstance(required_grid, int)
+        or required_grid <= 0
+    ):
+        raise ValueError(
+            f"{model_class.__name__}.get_prefill_chunk_alignment() must return "
+            f"a positive integer, got {required_grid!r}."
+        )
+    tt_config = get_tt_config(vllm_config)
+    if "prefill_chunk_alignment" not in tt_config:
+        additional = getattr(vllm_config, "additional_config", None)
+        if not isinstance(additional, dict):
+            additional = {}
+            vllm_config.additional_config = additional
+        tt_section = additional.get("tt")
+        if not isinstance(tt_section, dict):
+            tt_section = {}
+            additional["tt"] = tt_section
+        tt_section["prefill_chunk_alignment"] = required_grid
+    align = get_tt_prefill_chunk_alignment(vllm_config)
+    if align == 0 or align % required_grid != 0:
+        raise ValueError(
+            f"additional_config['tt']['prefill_chunk_alignment']={align} is not "
+            f"a positive multiple of {model_class.__name__}'s required prefill "
+            f"grid {required_grid}."
+        )
+    if vllm_config.scheduler_config.enable_chunked_prefill:
+        from vllm_tt_plugin.scheduler import _validate_prefill_chunk_alignment
+
+        _validate_prefill_chunk_alignment(align, vllm_config.scheduler_config)
 
 
 def _renormalize_mamba_cache_config(vllm_config: "VllmConfig") -> None:
@@ -1027,12 +1081,21 @@ def _install_tt_nixl_dram_registration_patch() -> None:
 
         # One record per region, in the order both servers list them.
         base_addresses: list[int] = []
+        region_stripes: list[tuple[str, int]] = []
         self._ssm_region_indices = []
         self._ple_block_len = None
         self._ple_region_index = None
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        stripes_by_layer = layout.region_stripes or {}
         for name in sorted(layout.regions, key=base_worker._region_sort_key):
-            for region in layout.regions[name]:
+            layer_regions = layout.regions[name]
+            layer_stripes = stripes_by_layer.get(name)
+            if layer_stripes is None or len(layer_stripes) != len(layer_regions):
+                raise ValueError(
+                    f"KVDramLayout.region_stripes for layer {name!r} is missing "
+                    "or does not match its regions."
+                )
+            for region, stripe in zip(layer_regions, layer_stripes):
                 bank = self.tt_dram_banks[region.card, region.addr >> 32]
                 base_addresses.append(bank.address + (region.addr & 0xFFFFFFFF))
                 self.block_len_per_layer.append(region.block_bytes)
@@ -1041,6 +1104,22 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                 self.region_names.append(name)
                 self.region_num_blocks.append(num_blocks)
                 self._region_is_mla.append(self.use_mla)
+                region_stripes.append(stripe)
+        self.tt_region_stripes = region_stripes
+        dram_layout_digest = hashlib.sha256(
+            json.dumps(
+                [
+                    self.region_names,
+                    self.block_len_per_layer,
+                    [[kind, unit] for kind, unit in region_stripes],
+                ],
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()[:16]
+        self.compat_hash = hashlib.sha256(
+            f"{self.compat_hash}:tt_dram:{dram_layout_digest}".encode()
+        ).hexdigest()
+        self.tt_dram_backend_name = f"{self.backend_name}:tt_dram:{dram_layout_digest}"
         # Each address names its card's bank, so one device ID serves all.
         self.device_id = 0
         # Descriptor IDs are listed per cache group, in region order.
@@ -1096,7 +1175,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             block_size=self.block_size,
             ssm_sizes=self._mamba_ssm_size,
             ple_block_len=None,
-            attn_backend_name=self.backend_name,
+            attn_backend_name=self.tt_dram_backend_name,
             physical_blocks_per_logical_kv_block=1,
             region_num_blocks=self.region_num_blocks,
             region_group_ids=self.region_group_ids,
@@ -1160,6 +1239,15 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                     "KV in TT card DRAM needs identical per-region block_lens on "
                     f"both servers (engine {nixl_agent_meta.engine_id}): {detail}."
                 )
+            if nixl_agent_meta.attn_backend_name != self.tt_dram_backend_name:
+                raise ValueError(
+                    "KV in TT card DRAM needs identical physical bank striping "
+                    f"on both servers (engine {nixl_agent_meta.engine_id}): "
+                    f"local {self.tt_dram_backend_name!r} vs remote "
+                    f"{nixl_agent_meta.attn_backend_name!r}."
+                )
+            nixl_agent_meta = copy.copy(nixl_agent_meta)
+            nixl_agent_meta.attn_backend_name = self.backend_name
         return upstream_add(self, nixl_agent_meta, *args, **kwargs)
 
     add_remote_agent.upstream = upstream_add
@@ -2046,6 +2134,7 @@ class TTPlatform(Platform):
         validate_and_store_tt_supports_prefill_resume_inside_kv_block(
             vllm_config, model_capabilities, model_class
         )
+        _apply_model_prefill_chunk_alignment(vllm_config, model_class)
         output_tokens_per_step = cls._resolve_output_tokens_per_step(model_class)
         if output_tokens_per_step > 1 and seeded_sampling_policy == "host":
             raise ValueError(

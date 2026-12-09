@@ -457,14 +457,17 @@ class TestNdShardedDram:
     def test_nd_sharded_refuses_block_not_multiple_of_8_shards(self, cluster):
         cache = FakeNdShardedCache(
             frames=2,
-            layers=2,
+            layers=1,
             width=128,
             page_size=1088,
             pages_per_shard=4,
         )
+        # 4 shards per dim-0 slice: 1 slice = 4 shards (dim-0 aligned, not /8 banks).
+        cache.shape = (2, 1, 128, 128)
+        cache.buffer_num_pages = lambda: 2 * 4 * 4
         with pytest.raises(ValueError, match="ND shards.*8 DRAM banks"):
             kv_dram_layout(
-                KVLayout({LAYER: (KVPart(cache, 3 * cache.shard_bytes, ((0,),)),)}),
+                KVLayout({LAYER: (KVPart(cache, 4 * cache.shard_bytes, ((0,),)),)}),
                 num_blocks=2,
             )
 
@@ -481,4 +484,54 @@ class TestNdShardedDram:
             kv_dram_layout(
                 KVLayout({LAYER: (KVPart(cache, cache.block_bytes, ((0,),)),)}),
                 num_blocks=2,
+            )
+
+    def test_nd_sharded_refuses_shard_spanning_multiple_logical_blocks(self, cluster):
+        """A shard with shard_shape[0] > 1 mixes two logical blocks in one bank."""
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=1,
+            width=32,
+            page_size=2048,
+            pages_per_shard=2,
+        )
+        cache.shape = (2, 16, 32, 32)
+        cache.shard_shape = (2, 1, 32, 32)
+        cache.buffer_num_pages = lambda: 32
+        with pytest.raises(ValueError, match="shard_shape\\[0\\]=2 != 1"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, 16 * 2048, ((0,),)),)}),
+                num_blocks=2,
+            )
+
+    def test_nd_sharded_refuses_block_not_aligned_to_dim0_slices(self, cluster):
+        """Each logical block must cover a whole number of complete dim-0 slices."""
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=1,
+            width=128,
+            page_size=1088,
+            pages_per_shard=4,
+        )
+        # 16 inner shards per dim-0 slice, but block_bytes claims only 8 shards.
+        cache.shape = (2, 2, 256, 128)
+        cache.buffer_num_pages = lambda: 2 * 16 * 4
+        with pytest.raises(ValueError, match="shards per dim-0 slice"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, 8 * cache.shard_bytes, ((0,),)),)}),
+                num_blocks=2,
+            )
+
+    def test_nd_sharded_refuses_num_blocks_exceeding_tensor_dim0(self, cluster):
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=2,
+            width=128,
+            page_size=1088,
+            pages_per_shard=4,
+        )
+        with pytest.raises(ValueError, match="exceeding tensor shape\\[0\\]=4"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, cache.block_bytes, ((0,),)),)}),
+                num_blocks=3,
             )

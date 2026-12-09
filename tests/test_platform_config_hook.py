@@ -273,3 +273,42 @@ def test_only_a_push_launch_builds_the_chunked_push_classes(
     assert (scheduler_cls is ChunkedPushScheduler) is chunked
     worker_cls = nixl_connector.NixlPushConnectorWorker
     assert (worker_cls is ChunkedPushWorker) is chunked
+
+
+def test_model_prefill_chunk_alignment_hook_sets_default_and_rejects_bad_budgets():
+    """``get_prefill_chunk_alignment`` defaults tt.prefill_chunk_alignment and
+    rejects step budgets or explicit alignments below the model's grid."""
+    from types import SimpleNamespace
+
+    from vllm_tt_plugin.config import get_tt_prefill_chunk_alignment
+    from vllm_tt_plugin.platform import _apply_model_prefill_chunk_alignment
+
+    class GridModel:
+        @classmethod
+        def get_prefill_chunk_alignment(cls, vllm_config):
+            return 4096
+
+    def _cfg(mnbt: int, align=None):
+        tt = {} if align is None else {"prefill_chunk_alignment": align}
+        return SimpleNamespace(
+            additional_config={"tt": tt},
+            cache_config=SimpleNamespace(block_size=8192),
+            scheduler_config=SimpleNamespace(
+                enable_chunked_prefill=True,
+                max_num_batched_tokens=mnbt,
+                max_num_scheduled_tokens=None,
+                long_prefill_token_threshold=0,
+            ),
+        )
+
+    ok_cfg = _cfg(mnbt=4096)
+    _apply_model_prefill_chunk_alignment(ok_cfg, GridModel)
+    assert get_tt_prefill_chunk_alignment(ok_cfg) == 4096
+
+    # Step budget below the 4,096-token grid fails at startup.
+    with pytest.raises(ValueError, match="4096.*1024"):
+        _apply_model_prefill_chunk_alignment(_cfg(mnbt=1024), GridModel)
+
+    # Explicit alignment that is not a multiple of 4,096 fails at startup.
+    with pytest.raises(ValueError, match="prefill_chunk_alignment.*128.*4096"):
+        _apply_model_prefill_chunk_alignment(_cfg(mnbt=4096, align=128), GridModel)

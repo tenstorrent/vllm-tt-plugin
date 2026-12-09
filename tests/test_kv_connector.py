@@ -1090,18 +1090,85 @@ class TestNixlConnectorOnTT:
             prefill.shutdown()
             decode.shutdown()
 
+    def test_handshake_refuses_different_page_striping_with_equal_block_lens(
+        self, fake_nixl, cluster
+    ):
+        """Interleaved 1-page striping vs ND 2-page striping have equal block_lens
+        but place different pages in each bank; the handshake must refuse them."""
+        from tests.unit.test_kv_dram import FakeNdShardedCache
+
+        layer = LAYER_NAMES[1]
+        # Interleaved producer: 16 pages/block of 2,048 B -> 4,096 B/bank.
+        interleaved = FakeKVCache(
+            blocks=NUM_BLOCKS,
+            heads=4,
+            chips=1,
+            block_size=64,
+            head_dim=64,
+            address=0x1000,
+        )
+        interleaved.buffer_aligned_page_size = lambda: 2048
+        interleaved.block_bytes = 16 * 2048
+        interleaved.device_ids = [0]
+        # ND-sharded consumer: 8 shards/block of 2 pages (4,096 B) -> 4,096 B/bank.
+        nd = FakeNdShardedCache(
+            frames=NUM_BLOCKS,
+            layers=1,
+            width=64,
+            page_size=2048,
+            pages_per_shard=2,
+            chips=1,
+            address=0x2000,
+        )
+        nd.device_ids = [1]
+        assert interleaved.block_bytes == nd.block_bytes
+
+        prefill = _nixl_connector("kv_producer", layer_name=layer)
+        decode = _nixl_connector("kv_consumer", layer_name=layer)
+        try:
+            prefill.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout(
+                        {
+                            layer: (
+                                KVPart(interleaved, interleaved.block_bytes, ((0,),)),
+                            )
+                        }
+                    ),
+                    NUM_BLOCKS,
+                )
+            )
+            decode.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout({layer: (KVPart(nd, nd.block_bytes, ((0,),)),)}),
+                    NUM_BLOCKS,
+                )
+            )
+            p_worker = prefill.connector_worker
+            d_worker = decode.connector_worker
+            assert p_worker.block_len_per_layer == d_worker.block_len_per_layer
+            assert p_worker.compat_hash != d_worker.compat_hash
+
+            with pytest.raises(ValueError, match="bank striping"):
+                d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert set(d_worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
 
 def test_kv_connector_notifies_model_of_loaded_blocks(worker_connector):
-    """``note_kv_blocks_loaded`` receives local block IDs from pull and push loads."""
+    """``note_kv_blocks_loaded`` receives local block IDs from pull and push loads,
+    and ``None`` for conservative invalidation on unknown custom metadata."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlConnectorMetadata,
     )
 
-    loaded: list[list[int]] = []
+    loaded: list[list[int] | None] = []
 
     class NotifiedModel:
         def note_kv_blocks_loaded(self, block_ids):
-            loaded.append(list(block_ids))
+            loaded.append(None if block_ids is None else list(block_ids))
 
     meta = NixlConnectorMetadata()
     meta.add_new_req_to_recv(
@@ -1128,6 +1195,15 @@ def test_kv_connector_notifies_model_of_loaded_blocks(worker_connector):
 
     TTModelRunner.kv_connector_no_forward(sched_out, vllm_config, model=model)
     assert loaded == [[3, 7, 9, 11]]
+
+    # Custom metadata without NIXL fields or loaded_block_ids() triggers None.
+    custom_out = SimpleNamespace(
+        kv_connector_metadata=FakeKVMetadata({"req-custom": [5]}),
+        has_sync_kv_loads=False,
+        finished_req_ids=set(),
+    )
+    TTModelRunner.kv_connector_no_forward(custom_out, vllm_config, model=model)
+    assert loaded == [[3, 7, 9, 11], None]
 
 
 def _changed_attributes(worker, register) -> set[str]:
