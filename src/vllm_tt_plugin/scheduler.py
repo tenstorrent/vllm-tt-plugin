@@ -505,6 +505,15 @@ class TTScheduler(AsyncScheduler):
         self._prebind_cancels: list[tuple[str, str]] = []  # (to the runner on the next step's output: model.pone_prebind_cancel)
         self._prebind_cancel_at: dict[str, int] = {}  # request id -> schedule() call of its cancel: no plan / admission in that call (re-plan at the next one)
         self._sched_calls = 0
+        # DSV41_SCHED_KEEP_PREV=1 (default off): an empty prefill-only pass keeps
+        # ``prev_step_scheduled_req_ids`` (see ``schedule``). Without it the decode
+        # fallback after that pass copies every running request's whole token history
+        # into ``CachedRequestData.all_token_ids`` (MRV1), which the TT runner never
+        # reads: ~5 ns per history token per step while a full batch has a request
+        # waiting.
+        self._keep_prev_on_empty_prefill = (
+            os.environ.get("DSV41_SCHED_KEEP_PREV", "0") == "1"
+        )
         # Block-step decisions for the step currently being committed, read off
         # its SchedulerOutput in update_from_output so _update_request_with_output
         # sees the decision that produced THIS output (not a later schedule).
@@ -1108,6 +1117,12 @@ class TTScheduler(AsyncScheduler):
                 result = self._schedule_decode_only()
                 self._maybe_prebind(result)
                 return self._finalize_scheduler_output(result, is_decode=True)
+            keep = getattr(self, "_keep_prev_on_empty_prefill", False)
+            keep_prev = (
+                set(self.prev_step_scheduled_req_ids)
+                if keep and has_running_decode
+                else None
+            )
             prefill_result = self._schedule_prefill_only()
             # If prefill cannot make progress (e.g. KV pressure), do not stall
             # decode. Fall back to decode-only so running requests can advance
@@ -1116,6 +1131,14 @@ class TTScheduler(AsyncScheduler):
                 self._decode_interleave.record_step(
                     is_decode=True, prefill_pending=True
                 )
+                if keep_prev is not None:
+                    # The empty pass's base schedule() reset the set to the
+                    # nothing it scheduled, but its output never reaches the
+                    # runner: the last executed step is still the previous one.
+                    # Restored, the fallback sends each running request's
+                    # history only when the plain path would.
+                    self.prev_step_scheduled_req_ids.clear()
+                    self.prev_step_scheduled_req_ids.update(keep_prev)
                 result = self._schedule_decode_only()
                 # Even an empty prefill pass drains upstream cleanup events.
                 # The runner must receive them with the replacement decode.
