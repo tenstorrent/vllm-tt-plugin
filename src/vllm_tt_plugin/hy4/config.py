@@ -44,6 +44,20 @@ ACCEPT_HIST = {
 }
 
 
+def geometric_hist(p: float, drafts: int = 6, n: int = 10_000) -> tuple:
+    """Blocks of ``drafts`` drafts with 0 .. drafts accepted when every draft is right with probability ``p`` given
+    the ones before it (counts of ``n`` blocks): the planning figures of the DFly2 drafter (tt-metal#68939, spec 3.9:
+    the one-parameter fit E(w) = (1 - p^w) / (1 - p) of the chart's tau at K = 5), until the board's acceptance by
+    depth replaces them (WP9)."""
+    probs = [p**k * (1 - p) for k in range(drafts)] + [p**drafts]
+    return tuple(int(round(n * q)) for q in probs)
+
+
+# The DFly2 drafter (Hy4; tt-metal#68939): blocks of up to 6 drafts (7 rows), histograms of 7 entries. The three cases
+# of spec 3.9 (p from the chart's tau at K = 5: LongSpec 2.89, SWE-bench 3.99, AgentLongBench 5.30)
+ACCEPT_HIST.update({"dfly2_low": geometric_hist(0.69), "dfly2_mid": geometric_hist(0.83), "dfly2_high": geometric_hist(0.95)})
+
+
 def _interp(table: dict, x: float) -> float:
     """Piecewise linear through the measured points; below the first and above the last by the nearest slope."""
     keys = sorted(table)
@@ -63,11 +77,19 @@ def layer_us(rows: float, program: int) -> float:
 
 
 def accept_ge(name: str) -> tuple:
-    """(P(at least 1 draft accepted), P(at least 2), P(at least 3)): the marginal commits of a block's 2nd, 3rd and
-    4th row."""
+    """(P(at least 1 draft accepted), P(at least 2), ..): the marginal commits of a block's 2nd, 3rd, .. row, one a
+    draft of the histogram (three for the MTP form's, six for the DFly2 drafter's)."""
     h = ACCEPT_HIST[name]
     n = sum(h)
-    return tuple(sum(h[d:]) / n for d in (1, 2, 3))
+    return tuple(sum(h[d:]) / n for d in range(1, len(h)))
+
+
+def gains(hist, depth: int = 6) -> tuple:
+    """policy.deal_rows' ``gains`` of a histogram of blocks (n + 1 entries: blocks of n drafts with 0 .. n accepted):
+    P(at least d drafts accepted) for d = 1 .., padded with 0 to ``depth`` (a row deeper than the histogram's blocks
+    commits nothing the histogram knows of)."""
+    ge = tuple(sum(hist[k:]) / sum(hist) for k in range(1, len(hist)))
+    return ge + (0.0,) * max(0, depth - len(ge))
 
 
 @dataclass(frozen=True)
@@ -121,12 +143,25 @@ class ServeConfig:
     # the simulator, a chain of more than three drafts (accept_hist with more than four entries): what every draft
     # step beyond the tail's two adds to a pass whose widest block has more than four rows
     step_extra_s: float = 0.0
-    # the histogram itself (blocks of depth 3 with 0 / 1 / 2 / 3 drafts accepted) in place of ACCEPT_HIST[accept]
+    # the histogram itself (blocks of depth 3 with 0 / 1 / 2 / 3 drafts accepted; or of more drafts, n + 1 entries)
+    # in place of ACCEPT_HIST[accept]
     accept_hist: tuple = ()
     # the simulator: answers of more than accept_long_tokens tokens draw their accepted drafts from
     # accept_hist_long instead (0: one histogram for every answer)
     accept_long_tokens: int = 0
     accept_hist_long: tuple = ()
+    # The DFly2 drafter on the device (Hy4; tt-metal#68939, the engine's ``drafts_on_device``): every pass makes its
+    # blocks' drafts itself, a block is one row wide unless its conversation ran in the pass before (its draft state).
+    # What a pass costs more than decode_cost(live): the state (the snapshots' five copies and the keep) in EVERY pass
+    # (spec 3.4 R3's first build), and in a pass with a block of more than one row (R4) the section: dfly_d0_s (D-in,
+    # the five draft layers, Z, A, B) + dfly_row_s x rows in use + dfly_step_s x (the widest block - 1). Estimates of
+    # spec 3.9 with the board's first terms (WP5 / WP6, 6 layers: t_layer 0.298 ms, t_row 0.0019 ms a layer, Z 0.057,
+    # t_snap 0.019, t_in 0.073); tt-metal's pass_shape.MEASURED["dfly2"] replaces them once WP8's timing has run.
+    dfly2: bool = False
+    dfly_state_s: float = 0.000195
+    dfly_d0_s: float = 0.00181
+    dfly_row_s: float = 0.0000095
+    dfly_step_s: float = 0.00035
     # Store copies (host-bound launches on 32 chips): fixed + per frame. Fitted to the store's replay log: copy-in
     # 2.3 ms at 10 frames per request, copy-out 2.9 ms at 3.2 frames, 0.085 ms per frame (untraced 12 -> 64 frames).
     copy_in_s: float = 0.00145
@@ -248,6 +283,16 @@ class ServeConfig:
 
     def hist(self) -> tuple:
         return tuple(self.accept_hist) or ACCEPT_HIST[self.accept]
+
+    def dfly_cost(self, live_rows: int, widest: int) -> float:
+        """Seconds a pass of the DFly2 drafter costs beyond decode_cost(live_rows): the state, and the section when the
+        widest block has more than one row (its steps: widest - 1)."""
+        if not self.dfly2:
+            return 0.0
+        section = 0.0
+        if widest > 1:
+            section = self.dfly_d0_s + self.dfly_row_s * live_rows + self.dfly_step_s * (widest - 1)
+        return self.dfly_state_s + section
 
     def decode_cost(self, live_rows: int) -> float:
         """Seconds of a decode pass with ``live_rows`` rows in use (drafts not included)."""

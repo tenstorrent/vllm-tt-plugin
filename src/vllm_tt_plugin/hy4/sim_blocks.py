@@ -35,7 +35,7 @@ from pathlib import Path
 from vllm_tt_plugin.hy4 import sim_policy
 import random
 
-from vllm_tt_plugin.hy4.config import ServeConfig
+from vllm_tt_plugin.hy4.config import ServeConfig, gains
 from vllm_tt_plugin.hy4.sim_policy import PolicySim, base, pol
 
 COMMIT = {1: 1.0, 2: 1.87, 4: 3.20}  # tokens a pass a verify block of that many rows commits (expected)
@@ -45,7 +45,9 @@ class BlockSim(PolicySim):
     def __init__(self, reqs, trees, cfg, concurrency, duration, *, feed_max=0, feed_width=1, verify=1, wide=1.0,
                  commit=None, feed_exact=True, **kw):  # fmt: skip
         super().__init__(reqs, trees, cfg, concurrency, duration, **kw)
-        assert verify in COMMIT and feed_width >= 1
+        # (verify w: a row count of COMMIT's, or any width up to the DFly2 drafter's 7 in the measured form, where the
+        # accepted drafts are drawn from the histogram)
+        assert (verify in COMMIT or (cfg.pass_rows and 1 <= verify <= 7)) and feed_width >= 1, verify
         self.feed_max, self.feed_width, self.verify, self.wide = int(feed_max), int(feed_width), int(verify), float(wide)
         self.commit = dict(COMMIT, **(commit or {}))
         self.feed_exact = feed_exact
@@ -324,7 +326,8 @@ class BlockSim(PolicySim):
             users = self._park(users)
         if getattr(self, "_ge", None) is None:  # the rule's gains: of the histogram the drafts are drawn from
             h = cfg.hist()
-            self._ge = tuple(sum(h[k:]) / sum(h) for k in range(1, len(h)))  # (a histogram of n + 1 entries: chains of n drafts)
+            # (a histogram of n + 1 entries: chains of n drafts; padded with 0 to the widest block the rule may deal)
+            self._ge = gains(h, max(3, self.verify - 1))
         dt = 0.0
         # requests that FEED a small delta through decode rows (--feed): up to feed_width consecutive prompt
         # positions a pass on spare rows, no output until the last of them (whose pass gives the first token); the
@@ -349,10 +352,13 @@ class BlockSim(PolicySim):
             if cfg.block_rule in ("rate", "rate_whole"):
                 dealt = pol.deal_rows_rate(len(users), rows_left, self.verify, self._ge, cost, self._rot, cfg.block_rule == "rate_whole")
             else:
+                draft_s, step_s = (0.0 if cfg.draft_always else cfg.draft_pass_s), 0.0
+                if cfg.dfly2:  # (the scheduler's: a pass with a block of w > 1 rows runs the section and w - 1 steps)
+                    draft_s, step_s = cfg.dfly_d0_s + cfg.dfly_step_s, cfg.dfly_step_s
                 dealt = pol.deal_rows(
-                    len(users), rows_left, self.verify, self._ge, cost, 0.0 if cfg.draft_always else cfg.draft_pass_s, self._rot,
+                    len(users), rows_left, self.verify, self._ge, cost, draft_s, self._rot,
                     pol.block_weights(cfg.block_rule, [u.req.osl for u in users], [u.out for u in users], cfg.block_young),
-                    cfg.block_rule == "short_floor",
+                    cfg.block_rule == "short_floor", step_s,
                 )
             self._rot += 1
             for u, w in zip(users, dealt):
@@ -368,11 +374,14 @@ class BlockSim(PolicySim):
             width[id(u)] = max(1, min(u.dealt, 1 + getattr(u, "drafts", 0), int(u.req.osl - u.out)))
         live = sum(width.values()) + sum(feed_w.values())
         self.joint[(len(users_all), live)] = self.joint.get((len(users_all), live), 0) + 1
-        tail = (cfg.draft_always and self.verify > 1) or any(u.dealt > 1 for u in users)
-        dt += cfg.decode_cost(live) + (cfg.draft_pass_s if tail else 0.0)  # the drafter
-        dt += cfg.step_pass_s if any(u.dealt > 2 for u in users) else 0.0  # (a block wants more than one draft)
-        # (a chain deeper than three drafts: every draft step beyond the tail's two costs step_extra_s)
-        dt += cfg.step_extra_s * max(0, max((u.dealt for u in users), default=0) - 4)
+        if cfg.dfly2:  # (the DFly2 drafter: the state in every pass, the section and its steps by the widest block)
+            dt += cfg.decode_cost(live) + cfg.dfly_cost(live, max(width.values(), default=1))
+        else:
+            tail = (cfg.draft_always and self.verify > 1) or any(u.dealt > 1 for u in users)
+            dt += cfg.decode_cost(live) + (cfg.draft_pass_s if tail else 0.0)  # the drafter
+            dt += cfg.step_pass_s if any(u.dealt > 2 for u in users) else 0.0  # (a block wants more than one draft)
+            # (a chain deeper than three drafts: every draft step beyond the tail's two costs step_extra_s)
+            dt += cfg.step_extra_s * max(0, max((u.dealt for u in users), default=0) - 4)
         self.busy = True
         self.n_pass += 1
         self.rows_served += live

@@ -146,11 +146,15 @@ def fit(table, steps_ms: float = 0.0, source: str = "") -> PassShape:
     return PassShape(round(a, 4), round(b, 4), round(c, 4), float(steps_ms), 0.0, round(residual, 4), source)
 
 
-def best_widths(conversations: int, rows: int = 8, block_max: int = 4, accept=ACCEPT, shape: PassShape | None = None):
+def best_widths(conversations: int, rows: int = 8, block_max: int = 4, accept=None, shape=None):
     """The block widths (widest first) of ``conversations`` conversations on at most ``rows`` token rows that commit
     the most tokens per millisecond of the pass, every conversation at least one row. Exhaustive: at most 35 layouts
-    for 4 conversations of up to 4 rows. Returns (widths, tokens per ms)."""
+    for 4 conversations of up to 4 rows (the DFly2 drafter's blocks of up to 7: at most 210). ``shape``: a PassShape
+    (the MTP form's; default DEFAULT) or a DflyShape (DFLY2: block_max up to 7); ``accept`` None: the shape's own
+    (ACCEPT; DflyShape.accept). Returns (widths, tokens per ms)."""
     shape = DEFAULT if shape is None else shape
+    if accept is None:
+        accept = getattr(shape, "accept", ACCEPT)
     assert 1 <= conversations <= rows, (conversations, rows)
     best = None
     for widths in combinations_with_replacement(range(block_max, 0, -1), conversations):
@@ -353,3 +357,110 @@ DEFAULT = shape_of(DEFAULT_FORM)
 # plane's base) and the shape line's two switches without the second link
 BEFORE = shape_of("before")
 AFTER = shape_of("after")
+
+
+# ================================================================================================================
+# THE DFLY2 DRAFTER (Hy4; tt-metal#68939, hy4_specs/dfly2_device_spec.md 3.7 and 3.9). The pass makes its blocks'
+# drafts: in front of the verify a draft section (D-in, five draft layers, Z, A, B) and S correction steps, S = the
+# widest block - 1, all of it skipped when every block is one row wide (spec 3.4 R4); the drafter's state (the five
+# snapshots' copies and the keep) in EVERY decode pass (R3's first build). So
+#
+#     ms = base + row x rows + state + [a block wider than one row: d0 + d_row x rows + d_step x (widest - 1)]
+#
+# (the verify's conversation term is left out: the DFly2 backbone's plane is not measured yet).
+# Acceptance by depth up to six drafts (the card's N = 5, the trained block's 6): spec 3.9's mid case (SWE-bench 64K,
+# tau 3.99 at K = 5: p = 0.83 a draft given the ones before), P(at least d drafts accepted) = p^d. Planning figures
+# until WP9's measured acceptance replaces them.
+ACCEPT6 = tuple(round(0.83**d, 4) for d in range(1, 7))
+
+
+@dataclass(frozen=True)
+class DflyShape:
+    base_ms: float
+    row_ms: float
+    state_ms: float
+    d0_ms: float
+    d_row_ms: float
+    d_step_ms: float
+    accept: tuple = ACCEPT6
+    host_ms: float = 0.0
+    source: str = ""
+
+    def pass_ms(self, rows: int, widest: int = 1, state: bool = True) -> float:
+        """ms of a pass with ``rows`` token rows in use whose widest block has ``widest`` rows (1: no section, R4);
+        state False: without the drafter's state (spec 3.9's "8 x 1, the state off")."""
+        rows, widest = int(rows), int(widest)
+        assert 1 <= widest <= max(rows, 1), (rows, widest)
+        draft = self.d0_ms + self.d_row_ms * rows + self.d_step_ms * (widest - 1) if widest > 1 else 0.0
+        return self.host_ms + self.base_ms + self.row_ms * rows + (self.state_ms if state else 0.0) + draft
+
+    def layout_ms(self, widths, state: bool = True) -> float:
+        widths = [int(w) for w in widths]
+        return self.pass_ms(sum(widths), max(widths), state)
+
+    def cost(self, conversations: int = 1, widest: int = 2):
+        """live rows -> SECONDS of a pass whose widest block has ``widest`` rows (policy.deal_rows' ``cost``; the
+        conversations do not enter: no conversation term)."""
+        return lambda live: 1e-3 * self.pass_ms(live, min(int(widest), max(int(live), 1)))
+
+    def tokens_per_ms(self, widths, accept=None) -> float:
+        widths = [int(w) for w in widths]
+        if not widths:
+            return 0.0
+        accept = self.accept if accept is None else accept
+        return sum(expected_tokens(w, accept) for w in widths) / self.layout_ms(widths)
+
+    def per_user(self, widths, accept=None) -> float:
+        widths = [int(w) for w in widths]
+        return 1e3 * self.tokens_per_ms(widths, accept) / len(widths)
+
+
+def _solve(rows, unknowns: int) -> list:
+    """Least squares of rows (x_1 .. x_k, y) -> [a_1 .. a_k] by the normal equations (Gaussian elimination; no
+    numpy here)."""
+    a = [[sum(r[i] * r[j] for r in rows) for j in range(unknowns)] for i in range(unknowns)]
+    b = [sum(r[i] * r[-1] for r in rows) for i in range(unknowns)]
+    for c in range(unknowns):
+        p = max(range(c, unknowns), key=lambda i: abs(a[i][c]))
+        assert abs(a[p][c]) > 1e-12, "the layouts do not determine the terms"
+        a[c], a[p], b[c], b[p] = a[p], a[c], b[p], b[c]
+        for i in range(unknowns):
+            if i != c:
+                f = a[i][c] / a[c][c]
+                a[i] = [x - f * y for x, y in zip(a[i], a[c])]
+                b[i] -= f * b[c]
+    return [b[i] / a[i][i] for i in range(unknowns)]
+
+
+def fit_dfly(table, source: str = "") -> DflyShape:
+    """The DFly2 pass through a measured table: layout -> (rows in use, conversations, ms, S, state on) as the board
+    test logs it (tt-metal fused/dfly2/tests/test_pass_board.py, its HY4_DF8 MEASURED_DFLY2 line). The passes of no
+    section with the state on give base + state + row (at least two row counts); with the state off the state term
+    (their mean difference at equal rows); the passes with a section, less that plane, d0, d_row, d_step (at least
+    three layouts that differ in rows and in S)."""
+    plain = [(1.0, float(r), float(ms)) for r, _, ms, steps, state in table.values() if not steps and state]
+    base, row = _solve(plain, 2)
+    off = {int(r): float(ms) for r, _, ms, steps, state in table.values() if not steps and not state}
+    on = {int(r): float(ms) for r, _, ms, steps, state in table.values() if not steps and state}
+    pairs = [on[r] - off[r] for r in off if r in on]
+    state_ms = sum(pairs) / len(pairs) if pairs else 0.0
+    drafted = [
+        (1.0, float(r), float(steps), float(ms) - base - row * r)
+        for r, _, ms, steps, state in table.values()
+        if steps and state
+    ]
+    d0, d_row, d_step = _solve(drafted, 3)
+    base -= state_ms  # (the plain passes' intercept holds the state: DflyShape's base does not)
+    return DflyShape(round(base, 4), round(row, 4), round(state_ms, 4), round(d0, 4), round(d_row, 5), round(d_step, 4),
+                     source=source)  # fmt: skip
+
+
+# layout -> (rows in use, conversations, ms of the pass on the device, S: the steps it ran, the state on). Empty until
+# WP8's timing has run on the board (tt-metal fused/dfly2/tests/test_pass_board.py::test_pass_time logs the entries).
+MEASURED_DFLY2: dict = {}
+# The estimate of spec 3.9 until then (ms): the verify plane 19.0 + 1.05 x rows (the preview's serving runs, r28 to
+# r30), the state 5 x t_snap (0.019, measured, WP5) + t_keep (~0.10, estimated), the section's fixed part t_in (0.073,
+# measured, WP6) + 5 x t_layer (0.298, measured at 6 layers, WP5) + t_z (~0.15, estimated) + the ring (~0.1), a row
+# 5 x t_row (0.0019, measured), a step ~0.35 (estimated).
+DFLY2_ESTIMATE = DflyShape(19.0, 1.05, 0.195, 1.81, 0.0095, 0.35, source="spec 3.9 estimate")
+DFLY2 = fit_dfly(MEASURED_DFLY2, "measured") if MEASURED_DFLY2 else DFLY2_ESTIMATE

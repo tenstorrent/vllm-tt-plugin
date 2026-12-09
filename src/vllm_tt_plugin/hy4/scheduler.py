@@ -26,7 +26,7 @@ import numpy as np
 
 from vllm_tt_plugin.hy4.store import FRAME_BANK_BYTES, FRAME_TOKENS, LAYER_BANK_BYTES, UNMAPPED, KvStore, PrefixIndex
 from vllm_tt_plugin.hy4 import policy as pol
-from vllm_tt_plugin.hy4.config import ServeConfig
+from vllm_tt_plugin.hy4.config import ServeConfig, gains
 from vllm_tt_plugin.hy4.engine import Block
 
 
@@ -272,7 +272,18 @@ class Scheduler:
         self._policy_next = None  # set_policy: applied by the loop before its next choice
         self._grid_next = None  # set_grid: applied by the loop with the clear of the store it asks for
         hist = cfg.hist()  # (the rule's gains: of the histogram the configuration names or gives)
-        self._accept_ge = tuple(sum(hist[k:]) / sum(hist) for k in (1, 2, 3))
+        # (one a draft of the histogram's blocks, padded with 0 to the deepest block the engine can have: 3 for the
+        # MTP form's histograms, 6 for the DFly2 drafter's)
+        self._accept_ge = gains(hist, max(3, getattr(engine, "max_block", 1) - 1))
+        # The DFly2 drafter (an engine with ``drafts_on_device``; tt-metal#68939, spec 3.7): the pass makes a block's
+        # drafts, a block carries none, and its rows behind the first are DRAFT rows. A request's block may be wider
+        # than one row only while its conversation's draft state is valid (R3): it ran in the immediately preceding
+        # decode pass whose results were used; its source row there (``Block.src``) is that pass's first row of it +
+        # the drafts accepted. _sources: request.rid -> that row (the serial, not id(): a finished request's address is
+        # reused by a later Request, which must not inherit the row), rewritten by every decode pass whose results are
+        # used (a prefill pass, a copy, a tier move leave it), emptied by a pass that ran for nobody (drop_flight).
+        self._dfly = getattr(engine, "drafts_on_device", False) is True
+        self._sources = {}
         self._rotate = 0
         # Rows for the short answers when the pass is crowded (_park; policy.park_rows): (K, the limit of a short
         # answer, the longest stretch without a row in seconds); K 0: off. set_park changes it while serving.
@@ -1096,6 +1107,7 @@ class Scheduler:
         if value == self.block_max:
             return
         self.block_max = value
+        self._sources = {}  # (the blocks start again from one row: R3's state is the device's, the rule the loop's)
         for r in self.rows:
             if r is not None:
                 r.drafts, r.width, r.block_rows = (), 1, (r.row,)
@@ -1156,14 +1168,10 @@ class Scheduler:
         if self.block_max > 1:
             # a block: the rows the layout gave, cut to the drafts there are and to the tokens the request may still
             # take (so that no row writes above position n + max_new - 1: the frames reserved at admission)
-            blocks = []
-            for r in active:
-                w = max(1, min(r.width, 1 + len(r.drafts), r.max_new - r.generated))
-                blocks.append(
-                    Block(r.block_rows[:w], r.next_token, r.n - 1 + r.generated, tuple(r.drafts[: w - 1]), r.width - 1, r.n - 1)
-                )
+            blocks = [self._block(r) for r in active]
             results = self.engine.decode_blocks(blocks)
             committed = [res.tokens for res in results]
+            self._used(active, blocks, results)
             for r, b, res in zip(active, blocks, results):
                 assert 1 <= len(res.tokens) == res.accepted + 1 <= len(b.rows), (res.accepted, len(res.tokens), len(b.rows))
                 r.drafts = tuple(res.drafts)
@@ -1174,6 +1182,7 @@ class Scheduler:
         else:
             steps = [(r.row, r.next_token, r.n - 1 + r.generated) for r in active]
             committed = [(tok,) for tok in self.engine.decode_pass(steps)]
+            self._sources = {}  # (no blocks: nothing drafts)
             live = len(active)
         now = time.perf_counter()
         cell = self.joint.setdefault((len(active), live), [0, 0.0, 0])
@@ -1357,15 +1366,10 @@ class Scheduler:
             assert flight
             self.c["walk_dropped"] = self.c.get("walk_dropped", 0) + 1
             e.drop_flight()
+            self._sources = {}  # (the pass ran: it rewrote every row's draft state, R3)
             self._walk_why = "leave"
             return
-        blocks = []
-        for r in active:
-            w = max(1, min(r.width, 1 + len(r.drafts), r.max_new - r.generated))
-            blocks.append(
-                Block(r.block_rows[:w], r.next_token, r.n - 1 + r.generated, tuple(r.drafts[: w - 1]), r.width - 1, r.n - 1,
-                      r.n - 1 + r.max_new - 1)  # fmt: skip
-            )
+        blocks = [self._block(r, last=r.n - 1 + r.max_new - 1) for r in active]
         if flight:
             self.c["walk_ahead"] = self.c.get("walk_ahead", 0) + 1
         else:
@@ -1379,6 +1383,7 @@ class Scheduler:
         else:  # (asked and not queued: a probe's pass, or something arrived while the pass ran)
             self._walk_why = why or getattr(e, "ahead_refused", None) or "policy"
         committed = [res.tokens for res in results]
+        self._used(active, blocks, results)
         for r, b, res in zip(active, blocks, results):
             assert 1 <= len(res.tokens) == res.accepted + 1 <= len(b.rows), (res.accepted, len(res.tokens), len(b.rows))
             r.drafts = tuple(res.drafts)
@@ -1412,6 +1417,24 @@ class Scheduler:
                     self._finish(req, "stop" if stop else "length", cached=req.n)
                     break
 
+    def _block(self, r: Request, last: int = -1) -> Block:
+        """The request's block of the next decode pass: the rows the layout gave, cut to the drafts there are and to
+        the tokens the request may still take (so that no row writes above position n + max_new - 1: the frames
+        reserved at admission). With the DFly2 drafter (``drafts_on_device``) the pass makes the drafts: the block
+        carries none and its width is the layout's while the conversation's draft state is valid (_sources: it ran
+        in the decode pass before, R3), else one row; ``src`` names the state's row."""
+        position = r.n - 1 + r.generated
+        if self._dfly:
+            src = self._sources.get(r.rid, -1)
+            w = max(1, min(r.width, r.max_new - r.generated)) if src >= 0 else 1
+            return Block(r.block_rows[:w], r.next_token, position, (), r.width - 1, r.n - 1, last, src)
+        w = max(1, min(r.width, 1 + len(r.drafts), r.max_new - r.generated))
+        return Block(r.block_rows[:w], r.next_token, position, tuple(r.drafts[: w - 1]), r.width - 1, r.n - 1, last)
+
+    def _used(self, active, blocks, results) -> None:
+        """The results of a decode pass are used: each request's source row for the next pass (R3; the DFly2 form)."""
+        self._sources = {r.rid: int(b.rows[0]) + int(res.accepted) for r, b, res in zip(active, blocks, results)}
+
     def _layout(self) -> None:
         """Deal the rows of a pass to the bound requests (verify blocks): policy.deal_rows. Every request has one
         row; a further row goes where weight x expected commit is largest (ties from a start that rotates from
@@ -1441,10 +1464,12 @@ class Scheduler:
         weights = pol.block_weights(
             self.cfg.block_rule, [r.max_new for r in users], [r.generated for r in users], self.cfg.block_young
         )
+        draft_s, step_s = (0.0 if self.cfg.draft_always else self.cfg.draft_pass_s), 0.0
+        if self._dfly:  # (the DFly2 drafter: a pass with a block of w > 1 rows runs the section and w - 1 steps)
+            draft_s, step_s = self.cfg.dfly_d0_s + self.cfg.dfly_step_s, self.cfg.dfly_step_s
         width = pol.deal_rows(
-            len(users), self.cfg.rows, self.block_max, self._accept_ge, self.engine.pass_cost,
-            0.0 if self.cfg.draft_always else self.cfg.draft_pass_s, self._rotate, weights,
-            self.cfg.block_rule == "short_floor",
+            len(users), self.cfg.rows, self.block_max, self._accept_ge, self.engine.pass_cost, draft_s, self._rotate,
+            weights, self.cfg.block_rule == "short_floor", step_s,
         )
         self._rotate += 1
         self.c["layouts"] += 1
@@ -1458,6 +1483,7 @@ class Scheduler:
         """``end`` False: the store's books of the request were undone already (a pull aborted in state restore)."""
         req.t_done = time.perf_counter()
         req.state = "done"
+        self._sources.pop(req.rid, None)  # (its draft state names nobody now, R3)
         if req.key is not None and end:
             self.store.end(req.key, cached=cached, trim=self.cfg.trim)
             if cached == req.n:  # the prompt's rows are valid: the next turn can continue it

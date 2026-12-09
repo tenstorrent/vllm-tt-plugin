@@ -291,14 +291,16 @@ def park_rows(users, k: int, short: int = 256, cap_s: float = 0.0, now: float = 
 
 def deal_rows(
     users: int, rows: int, block_max: int, gains, cost, draft_s: float = 0.0, rotate: int = 0, weights=None,
-    floor: bool = False,
+    floor: bool = False, step_s: float = 0.0,
 ) -> list:
     """Rows of a pass for ``users`` decoding requests (verify blocks): every request one row; a further row goes
     where it adds most (weight x the row's expected commit; ties from ``rotate`` on) as long as it raises the
     weighted tokens a second of the pass: (value + the row's) / (the pass with one more live row) > value / (the
     pass as it is). ``gains[d]``: the expected commit of a block's row d + 2 (P(at least d + 1 drafts accepted));
     ``cost(live)``: seconds of a pass with that many live rows; ``draft_s``: what a pass with any draft row costs
-    more; ``weights``: one a request (None: all equal).
+    more; ``step_s``: what each row of depth beyond the first draft row of the WIDEST block costs more (the DFly2
+    drafter: a pass with a block of w rows runs w - 1 steps; draft_s holds the first, step_s the others; 0: none);
+    ``weights``: one a request (None: all equal).
     Equal weights: a row's gain falls with the block's depth, so the request with the fewest rows is next (equal
     blocks first): the sum of the requests' rates in the pass is the largest there is, every request gets the same.
     Weights 1 / (the request's output length): the client's per-user figure is the mean over REQUESTS of
@@ -307,15 +309,20 @@ def deal_rows(
     width, live = [1] * users, users
     w = [1.0] * users if weights is None else [float(x) for x in weights]
     value = sum(w)
-    total = lambda n: cost(n) + (draft_s if n > users else 0.0)
+    widest = 1
+
+    def total(n, top):
+        return cost(n) + ((draft_s + step_s * max(0, top - 2)) if n > users else 0.0)
+
     while users and live < rows:
         free = [j for j in range(users) if width[j] < block_max]
         if not free:
             break
         i = max(free, key=lambda j: (w[j] * gains[width[j] - 1], -((j - rotate) % users)))
         gain = w[i] * gains[width[i] - 1]
-        if (value + gain) / total(live + 1) <= value / total(live):
+        if (value + gain) / total(live + 1, max(widest, width[i] + 1)) <= value / total(live, widest):
             break
+        widest = max(widest, width[i] + 1)
         width[i] += 1
         live += 1
         value += gain

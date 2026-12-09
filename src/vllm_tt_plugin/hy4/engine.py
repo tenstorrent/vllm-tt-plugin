@@ -37,7 +37,16 @@ class Block(NamedTuple):
     prefill stack, which does not run the drafter's layer). ``last``: the last position the request may run
     (start + max_new - 1; -1: not given): an engine that walks the blocks on the device (BoardEngine.walk) idles a
     row beyond it, as the loop's cut of ``rows`` does; such an engine also takes the block's rows in the LAYOUT to be
-    rows[0] .. rows[0] + want."""
+    rows[0] .. rows[0] + want.
+
+    An engine whose PASS makes the drafts (``drafts_on_device``: the DFly2 drafter, tt-metal#68939) takes no
+    ``drafts`` (always empty): rows[j], j >= 1, is a DRAFT row whose token the pass drafts and verifies itself.
+    ``src``: the block's SOURCE ROW, the row of the conversation's state in the immediately preceding decode pass
+    whose results the loop used (that pass's first row of the conversation + the drafts accepted there), or -1: no
+    such state (the conversation was not in that pass, or the pass ran for nobody); a block with -1 is one row wide.
+    ``forced``: a PROMPT-FORCED block (a prompt's tail fed through decode; no DRAFT row, no accept rule): the prompt's
+    tokens at P + 1 .., at least len(rows) - 1 of them; its result has accepted = len(rows) - 1 and the tokens are
+    forced[j] while there is one, else the model's id (tt-metal fused/model/walk.py forced_result)."""
 
     rows: tuple
     token: int
@@ -46,6 +55,8 @@ class Block(NamedTuple):
     want: int = 0
     start: int = 0
     last: int = -1
+    src: int = -1
+    forced: tuple = ()
 
 
 class BlockResult(NamedTuple):
@@ -87,7 +98,8 @@ class Engine(Protocol):
         KV row of ``position`` through the table (the pool, not the workbench)."""
 
     # ---- optional: verify blocks (an engine that has them says so with ``max_block`` > 1) --------------------------
-    # max_block: int      rows a block may have (fused/mtp/plan.py MAX_WIDTH: 4)
+    # max_block: int      rows a block may have (fused/mtp/plan.py MAX_WIDTH: 4; the DFly2 drafter: 7)
+    # drafts_on_device: bool   the pass makes its blocks' drafts (Block.drafts empty, Block.src the source row)
     # def decode_blocks(self, blocks: Sequence[Block]) -> list[BlockResult]
     #     One pass of blocks: every row of every block is a row of the pass (disjoint, at most ``rows`` in all); the
     #     tables bind every row of a block to the block's conversation. Returns a BlockResult per block, in order.
@@ -183,6 +195,11 @@ class EmulatedEngine:
         self.tables_written = None
         # verify blocks: the accepted drafts of a block of depth 3 drawn per block from the measured histogram
         self.max_block = cfg.block_max
+        # The DFly2 form (cfg.dfly2): the pass makes the drafts; a block's source row is checked against the
+        # conversation's state (R3: its row in the immediately preceding decode pass + the drafts accepted there)
+        self.drafts_on_device = bool(cfg.dfly2)
+        self._sources = {}  # conversation -> its source row for the next decode pass (the last pass's)
+        self.sources_checked = 0  # blocks wider than one row whose source row was checked
         self._rng = random.Random(cfg.accept_seed)
         self._hist = cfg.hist()
         self.rows_in_passes = 0  # live rows over all decode passes
@@ -281,6 +298,8 @@ class EmulatedEngine:
     def decode_pass(self, steps) -> list:
         assert 0 < len(steps) <= self.rows
         self.count["decode"] += 1
+        if self.drafts_on_device:  # (a plain pass rewrites every row's draft state: each row its own source)
+            self._sources = {self._conversation(row): row for row, _, _ in steps}
         self.rows_in_passes += len(steps)
         out = []
         for row, _token, _position in steps:
@@ -298,20 +317,61 @@ class EmulatedEngine:
         self._cursor[row] = (c + 1) % len(self.filler)
         return self.filler[c]
 
+    def _conversation(self, row: int):
+        """A decode row's conversation: the first frame of its table (the loop's tables; the row itself without)."""
+        t = self.tables_written or {}
+        frames = (t.get("frames_by_row") or t.get("frames") or [None] * self.rows)[row]
+        return ("row", row) if not frames else int(frames[0])
+
+    def _decode_blocks_dfly(self, blocks) -> list:
+        """decode_blocks in the DFly2 form: no host drafts; a block of n rows drafts n - 1 tokens in the pass; its
+        source row is the conversation's (R3), asserted; accepted = min(n - 1, d) with d drawn from the histogram."""
+        out, widest, sources = [], 1, {}
+        for b in blocks:
+            assert not b.drafts, f"rows {b.rows}: the pass makes the drafts (Block.drafts is empty)"
+            n = len(b.rows)
+            assert n <= self.max_block, (n, self.max_block)
+            conv = self._conversation(b.rows[0])
+            if b.forced:
+                assert len(b.forced) >= n - 1, (b.rows, b.forced)
+                a = n - 1
+            else:
+                if n > 1:
+                    assert b.src >= 0 and b.src == self._sources.get(conv, -1), (
+                        f"rows {b.rows}: source row {b.src}, the conversation's state is "
+                        f"{self._sources.get(conv, -1)} (R3: its row in the decode pass before + its accepted drafts)"
+                    )
+                    self.sources_checked += 1
+                d = self._rng.choices(range(len(self._hist)), weights=self._hist)[0]
+                a = min(n - 1, d)
+            tokens = tuple(self._next(b.rows[0]) for _ in range(a + 1))
+            self.block_rows[n] = self.block_rows.get(n, 0) + 1
+            self.accepted[(n - 1, a)] = self.accepted.get((n - 1, a), 0) + 1
+            sources[conv] = b.rows[0] + a
+            widest = max(widest, n)
+            out.append(BlockResult(a, tokens, ()))
+        self._sources = sources  # (every decode pass rewrites every row's state: only this pass's blocks have one)
+        live = sum(len(b.rows) for b in blocks)
+        self._spend("decode", self.cfg.decode_cost(live) + self.cfg.dfly_cost(live, widest))
+        return out
+
     def decode_blocks(self, blocks) -> list:
         """A pass of verify blocks. The text is the filler's, in order, whatever was accepted; how many drafts of a
         block are right is drawn: a block of k drafts accepts min(k, d), d the accepted count of a depth-3 block
-        drawn from the measured histogram (an anchor a block: consecutive blocks are drawn independently)."""
+        drawn from the measured histogram (an anchor a block: consecutive blocks are drawn independently). The
+        DFly2 form (``drafts_on_device``): _decode_blocks_dfly."""
         live = sum(len(b.rows) for b in blocks)
         seen = [r for b in blocks for r in b.rows]
         assert 0 < live <= self.rows and len(set(seen)) == live, (live, self.rows)
         self.count["decode"] += 1
         self.rows_in_passes += live
+        if self.drafts_on_device:
+            return self._decode_blocks_dfly(blocks)
         out, drafting, stepping = [], False, False
         for b in blocks:
             k = len(b.drafts)
             assert len(b.rows) == 1 + k <= self.max_block, (len(b.rows), k, self.max_block)
-            d = self._rng.choices((0, 1, 2, 3), weights=self._hist)[0]
+            d = self._rng.choices(range(len(self._hist)), weights=self._hist)[0]
             a = min(k, d)
             tokens = tuple(self._next(b.rows[0]) for _ in range(a + 1))
             self.block_rows[1 + k] = self.block_rows.get(1 + k, 0) + 1
