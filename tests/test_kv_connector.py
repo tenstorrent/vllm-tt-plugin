@@ -1083,7 +1083,9 @@ class TestNixlConnectorOnTT:
             )
             d_worker = decode.connector_worker
 
-            with pytest.raises(ValueError, match="region_names"):
+            with pytest.raises(
+                ValueError, match="region_names.*model.hy4.kv_pool.*model.layers.0"
+            ):
                 d_worker.add_remote_agent(_handshake_metadata(prefill))
             assert set(d_worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
         finally:
@@ -1148,7 +1150,14 @@ class TestNixlConnectorOnTT:
             d_worker = decode.connector_worker
             assert p_worker.block_len_per_layer == d_worker.block_len_per_layer
             assert p_worker.compat_hash != d_worker.compat_hash
+            # Default handshake refuses on compatibility_hash mismatch before
+            # add_remote_agent decodes NixlAgentMetadata.
+            assert (
+                p_worker.xfer_handshake_metadata.compatibility_hash
+                != d_worker.compat_hash
+            )
 
+            # Second guard when enforce_handshake_compat=False or direct call.
             with pytest.raises(ValueError, match="bank striping"):
                 d_worker.add_remote_agent(_handshake_metadata(prefill))
             assert set(d_worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
@@ -1158,8 +1167,8 @@ class TestNixlConnectorOnTT:
 
 
 def test_kv_connector_notifies_model_of_loaded_blocks(worker_connector):
-    """``note_kv_blocks_loaded`` receives local block IDs from pull and push loads,
-    and ``None`` for conservative invalidation on unknown custom metadata."""
+    """``note_kv_blocks_loaded`` receives local block IDs from pull/push loads,
+    recurses into MultiKVConnectorMetadata, and passes ``None`` on unknown metadata."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlConnectorMetadata,
     )
@@ -1196,6 +1205,33 @@ def test_kv_connector_notifies_model_of_loaded_blocks(worker_connector):
     TTModelRunner.kv_connector_no_forward(sched_out, vllm_config, model=model)
     assert loaded == [[3, 7, 9, 11]]
 
+    # MultiKVConnectorMetadata recurses into sub-connector metadata.
+    empty_nixl = NixlConnectorMetadata()
+    multi_ok = SimpleNamespace(metadata=(empty_nixl, meta), loads={})
+    TTModelRunner.kv_connector_no_forward(
+        SimpleNamespace(
+            kv_connector_metadata=multi_ok,
+            has_sync_kv_loads=False,
+            finished_req_ids=set(),
+        ),
+        vllm_config,
+        model=model,
+    )
+    assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11]]
+
+    # MultiKVConnectorMetadata with no loads triggers no notification.
+    multi_empty = SimpleNamespace(metadata=(empty_nixl,), loads={})
+    TTModelRunner.kv_connector_no_forward(
+        SimpleNamespace(
+            kv_connector_metadata=multi_empty,
+            has_sync_kv_loads=False,
+            finished_req_ids=set(),
+        ),
+        vllm_config,
+        model=model,
+    )
+    assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11]]
+
     # Custom metadata without NIXL fields or loaded_block_ids() triggers None.
     custom_out = SimpleNamespace(
         kv_connector_metadata=FakeKVMetadata({"req-custom": [5]}),
@@ -1203,7 +1239,7 @@ def test_kv_connector_notifies_model_of_loaded_blocks(worker_connector):
         finished_req_ids=set(),
     )
     TTModelRunner.kv_connector_no_forward(custom_out, vllm_config, model=model)
-    assert loaded == [[3, 7, 9, 11], None]
+    assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11], None]
 
 
 def _changed_attributes(worker, register) -> set[str]:

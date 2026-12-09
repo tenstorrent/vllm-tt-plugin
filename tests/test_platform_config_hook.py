@@ -276,11 +276,14 @@ def test_only_a_push_launch_builds_the_chunked_push_classes(
 
 
 def test_model_prefill_chunk_alignment_hook_sets_default_and_rejects_bad_budgets():
-    """``get_prefill_chunk_alignment`` defaults tt.prefill_chunk_alignment and
-    rejects step budgets or explicit alignments below the model's grid."""
+    """``get_prefill_chunk_alignment`` records the grid outside user ``tt`` config,
+    rejects bad budgets/alignments with chunked prefill on, and allows 0 when off."""
     from types import SimpleNamespace
 
-    from vllm_tt_plugin.config import get_tt_prefill_chunk_alignment
+    from vllm_tt_plugin.config import (
+        get_tt_model_prefill_chunk_alignment,
+        get_tt_prefill_chunk_alignment,
+    )
     from vllm_tt_plugin.platform import _apply_model_prefill_chunk_alignment
 
     class GridModel:
@@ -288,13 +291,13 @@ def test_model_prefill_chunk_alignment_hook_sets_default_and_rejects_bad_budgets
         def get_prefill_chunk_alignment(cls, vllm_config):
             return 4096
 
-    def _cfg(mnbt: int, align=None):
+    def _cfg(mnbt: int, align=None, *, chunked: bool = True):
         tt = {} if align is None else {"prefill_chunk_alignment": align}
         return SimpleNamespace(
             additional_config={"tt": tt},
             cache_config=SimpleNamespace(block_size=8192),
             scheduler_config=SimpleNamespace(
-                enable_chunked_prefill=True,
+                enable_chunked_prefill=chunked,
                 max_num_batched_tokens=mnbt,
                 max_num_scheduled_tokens=None,
                 long_prefill_token_threshold=0,
@@ -303,7 +306,14 @@ def test_model_prefill_chunk_alignment_hook_sets_default_and_rejects_bad_budgets
 
     ok_cfg = _cfg(mnbt=4096)
     _apply_model_prefill_chunk_alignment(ok_cfg, GridModel)
+    assert get_tt_model_prefill_chunk_alignment(ok_cfg) == 4096
+    assert "prefill_chunk_alignment" not in ok_cfg.additional_config["tt"]
     assert get_tt_prefill_chunk_alignment(ok_cfg) == 4096
+
+    # When chunked prefill is disabled, tt.prefill_chunk_alignment=0 is allowed.
+    disabled_cfg = _cfg(mnbt=1024, align=0, chunked=False)
+    _apply_model_prefill_chunk_alignment(disabled_cfg, GridModel)
+    assert get_tt_prefill_chunk_alignment(disabled_cfg) == 0
 
     # Step budget below the 4,096-token grid fails at startup.
     with pytest.raises(ValueError, match="4096.*1024"):

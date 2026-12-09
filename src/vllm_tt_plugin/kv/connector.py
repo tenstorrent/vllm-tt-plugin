@@ -32,10 +32,21 @@ if TYPE_CHECKING:
 def _loaded_block_ids(metadata: object) -> list[int] | None:
     """Local KV block IDs that the connector may write into card DRAM on this step.
 
-    Returns ``None`` when ``metadata`` does not carry NIXL load fields or a
-    ``loaded_block_ids()`` hook, signalling conservative full invalidation to
-    models with a local workbench cache.
+    Flattens block IDs across KV cache groups and recurses into
+    ``MultiKVConnectorMetadata.metadata`` when present. Returns ``None`` when
+    ``metadata`` (or any sub-connector metadata) does not carry NIXL load
+    fields or a ``loaded_block_ids()`` hook, signalling conservative full
+    invalidation to models with a local workbench cache.
     """
+    sub_metas = getattr(metadata, "metadata", None)
+    if isinstance(sub_metas, (tuple, list)):
+        combined: list[int] = []
+        for sub in sub_metas:
+            sub_ids = _loaded_block_ids(sub)
+            if sub_ids is None:
+                return None
+            combined.extend(sub_ids)
+        return combined
     if hasattr(metadata, "reqs_to_recv") or hasattr(metadata, "push_registrations"):
         ids: list[int] = []
         reqs_to_recv = getattr(metadata, "reqs_to_recv", None)

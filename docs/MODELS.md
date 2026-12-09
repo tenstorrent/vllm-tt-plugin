@@ -19,6 +19,7 @@ implementations. Current families:
 - DiffusionGemma block-output models (`TTDiffusionGemmaForBlockDiffusion`,
   `TTDiffusionGemmaForCausalLM`)
 - DeepSeek V3 (`TTDeepseekV3ForCausalLM`)
+- Hy4-preview on Blackhole Galaxy (`TTHYV4ForCausalLM`; requires tt-metal branch `hy4-preview/dev`, `--block-size 8192`, `HY4_VLLM_POOL_FRAMES`, and `HY4_VLLM_MODEL_ARGS`, with `"key_slots": "frame"` for direct-DRAM NIXL transfer)
 - GPT-OSS 20B / 120B (`TTGptOssForCausalLM`)
 
 Model availability, supported device shapes, max sequence limits, and required
