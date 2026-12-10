@@ -260,6 +260,23 @@ def _apply_chunked_prefill_policy(
     output_tokens_per_step = (
         model_capabilities.get("output_tokens_per_step", 1) if model_capabilities else 1
     )
+    chunked_mm = (model_capabilities or {}).get(
+        "supports_chunked_multimodal_input", False
+    )
+    if not isinstance(chunked_mm, bool):
+        raise ValueError(
+            f"{model_desc} must declare "
+            "model_capabilities['supports_chunked_multimodal_input'] as a "
+            f"boolean, got {chunked_mm!r}"
+        )
+    if chunked_mm and not (model_capabilities or {}).get(
+        "supports_multimodal_prefill_resume", True
+    ):
+        raise ValueError(
+            f"{model_desc} declares supports_chunked_multimodal_input but not "
+            "supports_multimodal_prefill_resume: a chunk cut inside an item "
+            "continues inside it"
+        )
     if (
         not supports_chunked_prefill
         or not scheduler_config.enable_chunked_prefill
@@ -272,10 +289,17 @@ def _apply_chunked_prefill_policy(
         return
 
     # A chunk boundary inside a multimodal item would split its embeddings from
-    # their positions. Only meaningful while prefill can be split, and vLLM
-    # rejects the flag outright when one item exceeds the token budget, so it
-    # stays off for every model that does not reach here.
-    scheduler_config.disable_chunked_mm_input = True
+    # their positions, unless the model declares
+    # ``supports_chunked_multimodal_input``: it takes each item's rows inside the
+    # scheduled range (the runner forwards every item with its placeholder range
+    # on every chunk), so vLLM may cut an item, and an item longer than one step
+    # (a long video) can be scheduled at all. Such a model keeps the incoming
+    # value: an operator's --disable-chunked-mm-input still keeps every item
+    # whole. Only meaningful while prefill can be split, and vLLM rejects the flag
+    # outright when one item exceeds the token budget, so it stays off for every
+    # model that does not reach here.
+    if not chunked_mm:
+        scheduler_config.disable_chunked_mm_input = True
 
     # The only signal from outside the process that chunked prefill is active and
     # at what budget: the scheduler config is absent from /metrics and an
@@ -337,7 +361,8 @@ def _allow_chunked_mm_input_in_mamba_align(vllm_config: "VllmConfig") -> None:
     ``mamba_cache_mode`` "align", because vLLM's roll-back to the start of a
     multimodal item would undo its block-aligned split.
     ``_apply_chunked_prefill_policy`` sets the flag for every model with
-    chunked prefill. For a model that declares
+    chunked prefill that does not declare ``supports_chunked_multimodal_input``
+    True. For a model that declares
     ``supports_multimodal_prefill_resume`` False,
     ``TTScheduler._multimodal_prefill_grant`` keeps every multimodal item of a
     request in its first prefill chunk instead; a model that declares True
