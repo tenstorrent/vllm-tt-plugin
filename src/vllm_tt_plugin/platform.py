@@ -673,6 +673,20 @@ def _register_kolibri1_hf_config() -> None:
     AutoConfig.register("kolibri1", Kolibri1Config, exist_ok=True)
 
 
+def _register_hy4_vl_hf_config() -> None:
+    """Make ``model_type: hy_v4_vl`` loadable by ``AutoConfig`` and vLLM.
+
+    ``tencent/Hy4`` ships as ``HYV4VLForConditionalGeneration`` with
+    ``model_type: hy_v4_vl`` and its language-model parameters nested under
+    ``text_config``. Registering ``HYV4VLConfig`` exposes those text fields
+    for text-only serving without requiring ``trust_remote_code`` or an image
+    processor.
+    """
+    from vllm_tt_plugin.hy4_vl_config import register_hy4_vl_hf_config
+
+    register_hy4_vl_hf_config()
+
+
 def _register_model_if_missing(ModelRegistry, model_arch: str, model_path: str) -> None:
     """Register `model_arch` only if not already registered.
 
@@ -1846,11 +1860,34 @@ def register_tt_models(register_test_models=False) -> None:
     # TT_MODEL_CLASS_OVERRIDES. vLLM registers the checkpoint's bare
     # HYV4ForCausalLM itself (its own hy_v4 config and model), so the
     # TT-prefixed name is the one that selects the tt-metal class.
+    _hy4_target = (
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_board:"
+        "HYV4BoardEngine"
+    )
     _register_model_if_missing(
         ModelRegistry,
         "TTHYV4ForCausalLM",
-        "models.experimental.hy4_preview.fused.serve.generator_vllm_board:"
-        "HYV4BoardEngine",
+        _hy4_target,
+    )
+
+    # Hy4 official (tencent/Hy4): vision-language checkpoint served text-only
+    # through the same device-engine route (overridable via
+    # TT_MODEL_CLASS_OVERRIDES). Neither Transformers 5.16 nor vLLM 0.33
+    # registers ``model_type: hy_v4_vl`` or ``HYV4VLForConditionalGeneration``,
+    # so we register the text-only ``HYV4VLConfig`` and map the bare
+    # architecture to vLLM's text-only ``HYV4ForCausalLM`` so ``ModelConfig``
+    # resolves text-only (no multimodal config or image processor) before the
+    # TT prefix selects ``TTHYV4VLForConditionalGeneration``.
+    _register_hy4_vl_hf_config()
+    _register_model_if_missing(
+        ModelRegistry,
+        "HYV4VLForConditionalGeneration",
+        "vllm.models.hy_v4:HYV4ForCausalLM",
+    )
+    _register_model_if_missing(
+        ModelRegistry,
+        "TTHYV4VLForConditionalGeneration",
+        _hy4_target,
     )
 
     # DiffusionGemma registers above the builtin-map switch: one complete
