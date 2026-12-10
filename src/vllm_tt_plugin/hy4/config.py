@@ -56,6 +56,13 @@ def geometric_hist(p: float, drafts: int = 6, n: int = 10_000) -> tuple:
 # The DFly2 drafter (Hy4; tt-metal#68939): blocks of up to 6 drafts (7 rows), histograms of 7 entries. The three cases
 # of spec 3.9 (p from the chart's tau at K = 5: LongSpec 2.89, SWE-bench 3.99, AgentLongBench 5.30)
 ACCEPT_HIST.update({"dfly2_low": geometric_hist(0.69), "dfly2_mid": geometric_hist(0.83), "dfly2_high": geometric_hist(0.95)})
+# Official Hy4 (tencent/Hy4, 78 layers) DFly2 acceptance measured on the board by depth 1..6 (WP9, width 7):
+# S1-S3 (355 blocks; E(7) = 3.997) and S4 (recorded AgentX prompts, 630 blocks; E(7) = 3.256), counts of 10,000
+# blocks with a = 0..6 drafts accepted from d_a - d_(a+1) (d_0 = 1, d_7 = 0).
+ACCEPT_HIST.update({
+    "hy4_s123": (1690, 1775, 1577, 958, 620, 591, 2789),
+    "hy4_s4": (2714, 2127, 1540, 921, 651, 301, 1746),
+})
 
 
 def _interp(table: dict, x: float) -> float:

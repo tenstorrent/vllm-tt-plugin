@@ -215,6 +215,24 @@ def test_gains_by_depth():
     assert width == [7], width
 
 
+def test_hy4_measured_acceptance_histograms():
+    expected = {
+        "hy4_s123": ((0.831, 0.654, 0.496, 0.400, 0.338, 0.279), 3.997),
+        "hy4_s4": ((0.729, 0.516, 0.362, 0.270, 0.205, 0.175), 3.256),
+    }
+    for name, (by_depth, e7) in expected.items():
+        hist = ACCEPT_HIST[name]
+        assert len(hist) == 7 and sum(hist) == 10_000, (name, hist)
+        ge = gains(hist)
+        assert len(ge) == 6
+        for d, (got, want) in enumerate(zip(ge, by_depth), start=1):
+            assert abs(got - want) < 1e-3, (name, d, got, want)
+        assert abs((1.0 + sum(ge)) - e7) < 1e-3, (name, 1.0 + sum(ge), e7)
+    for name in ("dfly2_low", "dfly2_mid", "dfly2_high"):
+        assert name in ACCEPT_HIST
+    assert ServeConfig().accept == "prefilled"
+
+
 def test_deal_rows_prices_every_step_of_the_widest_block():
     """The DFly2 drafter runs w - 1 steps for a block of w rows: deal_rows' step_s prices the steps behind the first
     (draft_s holds the first). Default 0: the rule as before."""
@@ -382,3 +400,91 @@ def test_the_simulator_with_the_drafter():
     print(
         f"\nHY4_DF8 sim per user avg: MTP {out['mtp']['per_user_avg']:.1f}, DFly2 (mid) {out['dfly2']['per_user_avg']:.1f}"
     )
+
+
+def test_sweep_dfly2_grid_and_objective():
+    from vllm_tt_plugin.hy4 import sweep_dfly2 as SW
+
+    cells = SW.build_grid()
+    baselines = [c for c in cells if c.kind == "baseline"]
+    grid = [c for c in cells if c.kind == "grid"]
+    assert {b.label for b in baselines} == {
+        "baseline:8x1_always",
+        "baseline:serve_hy4_today",
+    }
+    # 4 rules x (1 no-park cell + 3 park_rows x 2 park_short x 3 park_max_s) = 76 grid cells
+    assert len(grid) == 76
+    assert {c.block_rule for c in grid} == {"equal", "short", "young", "rate"}
+    assert {c.park_rows for c in grid} == {0, 5, 6, 7}
+
+    rows = [
+        {
+            "label": "baseline:8x1_always",
+            "kind": "baseline",
+            "block_rule": "equal",
+            "park_rows": 0,
+            "park_short": 0,
+            "park_max_s": 0.0,
+            "per_user_avg": 29.0,
+            "e2e_avg": 22.0,
+            "client_tokens_per_s": 100.0,
+            "ttft_mean": 3.0,
+            "tokens_per_pass": 5.0,
+            "parks": 0,
+        },
+        {
+            "label": "equal/park=0",
+            "kind": "grid",
+            "block_rule": "equal",
+            "park_rows": 0,
+            "park_short": 0,
+            "park_max_s": 0.0,
+            "per_user_avg": 40.0,
+            "e2e_avg": 30.0,
+            "client_tokens_per_s": 150.0,
+            "ttft_mean": 2.5,
+            "tokens_per_pass": 6.5,
+            "parks": 0,
+        },
+        {
+            "label": "short/park=5/short=256/max=2s",
+            "kind": "grid",
+            "block_rule": "short",
+            "park_rows": 5,
+            "park_short": 256,
+            "park_max_s": 2.0,
+            "per_user_avg": 60.0,
+            "e2e_avg": 29.5,  # >= 0.98 * 30.0 = 29.4 -> feasible
+            "client_tokens_per_s": 145.0,
+            "ttft_mean": 2.0,
+            "tokens_per_pass": 6.2,
+            "parks": 100,
+        },
+        {
+            "label": "short/park=5/short=512/max=4s",
+            "kind": "grid",
+            "block_rule": "short",
+            "park_rows": 5,
+            "park_short": 512,
+            "park_max_s": 4.0,
+            "per_user_avg": 70.0,
+            "e2e_avg": 29.0,  # < 29.4 -> excluded by E2E floor
+            "client_tokens_per_s": 130.0,
+            "ttft_mean": 2.1,
+            "tokens_per_pass": 6.0,
+            "parks": 200,
+        },
+    ]
+    best = SW.select_best(rows, top_n=3)
+    assert [r["label"] for r in best["top"]] == [
+        "short/park=5/short=256/max=2s",
+        "equal/park=0",
+    ]
+    comb = SW.select_combined_best({"r1": rows, "r2": rows}, top_n=3)
+    assert [r["label"] for r in comb["top"]] == [
+        "short/park=5/short=256/max=2s",
+        "equal/park=0",
+    ]
+    k_dist, k_mean, k8 = SW._k_distribution({"1x7": 2, "8x8": 8}, 10)
+    assert k_dist["1"] == pytest.approx(0.2) and k_dist["8"] == pytest.approx(0.8)
+    assert k_mean == pytest.approx(6.6) and k8 == pytest.approx(0.8)
