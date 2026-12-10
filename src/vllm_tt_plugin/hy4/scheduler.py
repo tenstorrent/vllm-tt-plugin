@@ -1008,7 +1008,18 @@ class Scheduler:
             req.t_pf_start = time.perf_counter()
         end = min(req.pf_pos + self.cfg.chunk, req.n)
         self._note_pass("prefill", req, req.pf_pos, end)
-        e.prefill_pass(req.pf_pos, end, req.ids)
+        try:
+            e.prefill_pass(req.pf_pos, end, req.ids)
+        except ValueError as error:
+            # the engine refused this request's tokens before any device work (a vision token the text-only engine
+            # does not run): the request ends with an error, the loop goes on. The workbench holds nothing of it
+            # that counts (bench None: the next pass copies its own request in); the pool keeps what was shared,
+            # as for a cancel from the prefill queue.
+            self.pfq.remove(req)
+            self.bench = None
+            self.c["prefill_refused"] = self.c.get("prefill_refused", 0) + 1
+            self._finish(req, f"error: {error}", cached=req.shared)
+            return
         req.pf_pos = end
         req.passes += 1
         self.c["prefill_passes"] += 1

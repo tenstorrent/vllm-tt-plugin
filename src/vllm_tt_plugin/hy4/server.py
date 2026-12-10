@@ -90,6 +90,9 @@ class Server:
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
             raise ValueError("'messages' must be a non-empty list")
         enc = self.encoder.prepare(body)
+        text_only = getattr(self.engine, "text_only", None)
+        if text_only is not None:  # (a text-only engine refuses vision tokens here: a 400, not a failed prefill pass)
+            text_only(enc.ids, "admission")
         t2 = time.perf_counter()
         host = {
             "bytes": len(raw), "read": t_read - t_arrive, "queue": t0 - t_read, "json": t1 - t0,
