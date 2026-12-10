@@ -4651,6 +4651,14 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # Always host-only sampling params: min_p, bad_words, logit_bias,
         # allowed_token_ids, min_tokens require host sampling.
         input_batch = self.input_batch
+        # Logprobs of the rows this forward samples. A lane prefill submits
+        # only some of the resident requests; one it leaves out produces no
+        # token here, so its logprobs request must not move the step to host.
+        max_lp = (
+            input_batch.max_num_logprobs
+            if sampling_rows is None
+            else input_batch.max_num_logprobs_for_rows(sampling_rows)
+        )
         max_top_k = self.model.model_capabilities.get("max_device_top_k")
         if max_top_k is not None or self.seeded_sampling_policy == "host":
             sampling = input_batch.sampling
@@ -4688,7 +4696,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                     sampling.top_p[rows],
                     sampling.seed[rows],
                     self.vocab_size,
-                    has_logprobs=input_batch.max_num_logprobs is not None,
+                    has_logprobs=max_lp is not None,
                 )
             ):
                 return False
@@ -4732,7 +4740,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # top-32 logprobs as a (logprobs, indices) tuple. Other models only
         # return the sampled token's logprob, so max_lp > 0 falls back to
         # host sampling to compute full top-N from logits.
-        max_lp = input_batch.max_num_logprobs
         if has_structured_outputs and max_lp is not None:
             # Grammar-aware device logprob parity is not part of the initial
             # contract. Keep the host path rather than publish incomplete

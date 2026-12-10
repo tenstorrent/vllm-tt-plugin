@@ -318,6 +318,54 @@ def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(
     assert model_input.prefill_next_token_ids.tolist() == [3]
 
 
+@pytest.mark.parametrize("prefill_logprobs", [None, 0])
+def test_lane_prefill_reads_logprobs_from_its_own_rows(prefill_logprobs):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    from vllm_tt_plugin.lane_scheduler import TTStepPlan
+
+    batch = _lane_batch(num_lanes=2, per_lane=1)
+    prefill = _make_req(
+        "prefill", [1, 2, 3], [], dict(temperature=1.0, logprobs=prefill_logprobs)
+    )
+    # A decoding request in the other lane asks for its sampled token's
+    # logprob; this step does not sample it.
+    resident = _make_req("resident", [4, 5], [6], dict(temperature=1.0, logprobs=0))
+    row = _add_to_lane(batch, prefill, lane=0)
+    _add_to_lane(batch, resident, lane=1)
+    batch.num_computed_tokens_cpu[row] = 0
+
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {"prefill": 3}
+    scheduler_output.total_num_scheduled_tokens = 3
+    plan = TTStepPlan(
+        is_decode=False,
+        capacity=2,
+        scheduled_req_ids=("prefill",),
+        scheduled_rows=(row,),
+        input_rows=(row,),
+        req_id_to_row={"prefill": row},
+        batch_size_per_dp=(1, 0),
+        prefill_empty_slots=(row,),
+    )
+    runner = _without_speculation(
+        SimpleNamespace(
+            max_num_blocks_per_req=MAX_MODEL_LEN // BLOCK,
+            _block_tables_per_layer=lambda _: None,
+            check_perform_device_sampling=lambda **_: True,
+            _output_tokens_per_step=1,
+            model_config=SimpleNamespace(is_multimodal_model=False),
+            requests={"prefill": prefill, "resident": resident},
+            supports_prefill_next_token_ids=False,
+        )
+    )
+
+    model_input = batch.build_model_input(runner, scheduler_output, None, plan)
+
+    assert batch.max_num_logprobs == 0
+    assert model_input.max_num_logprobs == [prefill_logprobs]
+
+
 def test_lane_structured_decode_captures_expected_grammar_request_ids():
     from vllm.v1.core.sched.output import SchedulerOutput
 

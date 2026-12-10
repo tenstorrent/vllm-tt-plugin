@@ -296,7 +296,7 @@ def full_vocab_device_batch(
 
     The full-vocab path of tt-metal's TTSampling (capability
     ``supports_device_full_vocab_sampling``) samples a batch exactly when every
-    row is greedy (temperature 0 or top_k 1) or has no top-k / top-p filter
+    row is greedy (temperature 0, top_k 1 or top_p 0) or has no top-k / top-p filter
     (top_k normalized to ``vocab_size``, top_p 1), no row carries a request
     seed and no logprobs are requested. Any other batch keeps the device's
     bounded top-k sampler, so its unbounded rows must go to the host. Mirrors
@@ -304,7 +304,7 @@ def full_vocab_device_batch(
     """
     if has_logprobs or bool((seed != SEED_NONE_SENTINEL).any()):
         return False
-    greedy = (temperature == 0) | (top_k == 1)
+    greedy = (temperature == 0) | (top_k == 1) | (top_p == 0.0)
     unbounded = ((top_k < 1) | (top_k >= vocab_size)) & (top_p == 1.0)
     return bool((greedy | unbounded).all())
 
@@ -853,6 +853,23 @@ class InputBatch:
             return None
         return max_val
 
+    def max_num_logprobs_for_rows(self, rows: Sequence[int]) -> int | None:
+        """Max logprobs over ``rows`` only, or None if none of them need logprobs.
+
+        A forward that samples only some of the resident rows reads its
+        logprobs from those rows: an occupied slot the step did not schedule (a
+        request partway through its prefill while the lane decodes, or a
+        decoding request beside a lane prefill) produces no token, so its
+        logprobs request must neither reach a verify, whose ``argmax_ids`` mode
+        refuses a step that carries one, nor move a prefill to the host.
+        """
+        if not rows:
+            return None
+        max_val = int(self.sampling.num_logprobs[list(rows)].max().item())
+        if max_val < 0:
+            return None
+        return max_val
+
     @property
     def no_allowed_token_ids(self) -> bool:
         """True if no requests have allowed_token_ids set."""
@@ -1336,22 +1353,6 @@ class TTLaneInputBatch(InputBatch):
         if self.num_reqs == 0:
             return None
         max_val = int(self.sampling.num_logprobs[: self.max_num_reqs].max().item())
-        if max_val < 0:
-            return None
-        return max_val
-
-    def max_num_logprobs_for_rows(self, rows: Sequence[int]) -> int | None:
-        """Max logprobs over ``rows`` only, or None if none of them need logprobs.
-
-        The speculative decode input is read per scheduled row: an occupied
-        slot the step did not schedule (a request partway through its prefill
-        while the lane decodes) produces no token, so its logprobs request must
-        not reach the verify, whose ``argmax_ids`` mode refuses a step that
-        carries one.
-        """
-        if not rows:
-            return None
-        max_val = int(self.sampling.num_logprobs[list(rows)].max().item())
         if max_val < 0:
             return None
         return max_val
@@ -1881,7 +1882,7 @@ class TTLaneInputBatch(InputBatch):
             slot_remap=None,
             allowed_token_ids_mask_list=[None],
             bad_words_token_ids_list=[{}],
-            max_num_logprobs=[lane_batch.max_num_logprobs],
+            max_num_logprobs=[lane_batch.max_num_logprobs_for_rows(rows)],
             logitsprocs_list=[None],
             generators_list=[{}],
             prefill_empty_slots=(

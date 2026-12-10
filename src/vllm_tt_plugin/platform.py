@@ -1691,6 +1691,37 @@ class TTPlatform(Platform):
                 "declares model_capabilities['spec_ids_are_sampled']=True "
                 "without model_capabilities['supports_sample_on_device']=True"
             )
+        # Read at sampling time to keep unbounded rows on device; a truthy
+        # non-boolean such as "false" would enable that route by mistake.
+        supports_full_vocab = (
+            model_capabilities.get("supports_device_full_vocab_sampling", False)
+            if model_capabilities
+            else False
+        )
+        if not isinstance(supports_full_vocab, bool):
+            raise ValueError(
+                f"Model {model_class.__module__}.{model_class.__name__} "
+                "must declare "
+                "model_capabilities['supports_device_full_vocab_sampling'] "
+                f"as a boolean, got {supports_full_vocab!r}"
+            )
+        if supports_full_vocab and not supports_sample_on_device:
+            raise ValueError(
+                f"Model {model_class.__module__}.{model_class.__name__} "
+                "declares "
+                "model_capabilities['supports_device_full_vocab_sampling']=True "
+                "without model_capabilities['supports_sample_on_device']=True"
+            )
+        if supports_full_vocab and model_capabilities.get("max_device_top_k") is None:
+            logger.warning(
+                "Model %s.%s declares supports_device_full_vocab_sampling=True "
+                "without max_device_top_k. The plugin routes rows by top_k only "
+                "for models that declare that bound, so this declaration has no "
+                "effect; a model whose bounded sampler takes at most 32 "
+                "candidates should declare max_device_top_k=32.",
+                model_class.__module__,
+                model_class.__name__,
+            )
         if is_block_output_model and supports_device_grammar:
             raise ValueError(
                 f"Model {model_class.__module__}.{model_class.__name__} "
