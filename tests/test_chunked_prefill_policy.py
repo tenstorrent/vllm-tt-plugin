@@ -55,6 +55,26 @@ def test_declared_support_keeps_chunked_prefill():
     assert config.scheduler_config.enable_chunked_prefill is True
     assert config.scheduler_config.disable_chunked_mm_input is True
 
+    # a model that takes an item's rows inside each chunk lets vLLM cut items
+    config = _vllm_config(max_num_batched_tokens=3000)
+    _apply(
+        config,
+        {"supports_chunked_prefill": True, "supports_chunked_multimodal_input": True},
+    )
+    assert config.scheduler_config.enable_chunked_prefill is True
+    assert config.scheduler_config.disable_chunked_mm_input is False
+
+    for bad in (
+        {"supports_chunked_multimodal_input": 1},
+        {
+            "supports_chunked_multimodal_input": True,
+            "supports_multimodal_prefill_resume": False,
+        },
+    ):
+        for chunked in (True, False):  # (checked with chunked prefill off too)
+            with pytest.raises(ValueError, match="supports_chunked_multimodal_input"):
+                _apply(_vllm_config(), {"supports_chunked_prefill": chunked, **bad})
+
 
 def test_declared_support_leaves_the_scheduler_budget_alone():
     # Resume offsets are floored by the tt-metal generator, so the plugin
