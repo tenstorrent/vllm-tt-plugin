@@ -205,7 +205,8 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Cluster:
         raising=False,
     )
 
-    def export(device_id: int, bank_id: int) -> FakeDramBankDmabuf:
+    def export(mesh_device, device_id: int, bank_id: int) -> FakeDramBankDmabuf:
+        assert mesh_device is not None
         size = cluster.banks[device_id][bank_id]["bank_size"]
         return FakeDramBankDmabuf(cluster.dmabufs, device_id, bank_id, size)
 

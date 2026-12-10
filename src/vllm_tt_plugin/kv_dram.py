@@ -22,7 +22,7 @@ ttnn's cluster facts: each chip's DRAM bank table and the cluster descriptor.
 It does not export dma-bufs, register memory with NIXL or move KV.
 """
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import ttnn
 import yaml
@@ -74,10 +74,14 @@ class KVDramLayout(NamedTuple):
         ``(bank_id << 32, bank_size, card)`` of every bank that holds a region,
         each once, in order of first use. NIXL registers whole banks, each
         through its dma-buf.
+    mesh_by_card
+        Per PCIe card N, the open ``ttnn.MeshDevice`` owning that card's
+        tensors, passed to ``DramBankDmabuf(mesh_device, device_id, bank_id)``.
     """
 
     regions: dict[str, list[DramRegion]]
     banks: list[tuple[int, int, int]]
+    mesh_by_card: dict[int, Any] | None = None
 
 
 def kv_dram_layout(
@@ -133,15 +137,18 @@ def kv_dram_layout(
     cards = card_by_device()
     regions: dict[str, list[DramRegion]] = {}
     banks: dict[tuple[int, int], tuple[int, int, int]] = {}
+    mesh_by_card: dict[int, Any] = {}
     for name, layer_parts in layout.layers.items():
         regions[name] = []
         for part in layer_parts:
             subparts, block_stride = _block_in_bank(name, part, parts)
             block_bytes = block_stride // subparts
-            device_ids = part.tensor.device().get_device_ids()
+            mesh_device = part.tensor.device()
+            device_ids = mesh_device.get_device_ids()
             address = part.tensor.buffer_address()
             for shard in part.shards:
                 device_id, card, table = _shard_chip(name, shard, device_ids, cards)
+                mesh_by_card.setdefault(card, mesh_device)
                 for bank in table:
                     start = address + bank["base_addr"]
                     end = start + num_blocks * block_stride
@@ -168,7 +175,7 @@ def kv_dram_layout(
                     for subpart in range(subparts)
                     for bank in table
                 ]
-    return KVDramLayout(regions, list(banks.values()))
+    return KVDramLayout(regions, list(banks.values()), mesh_by_card)
 
 
 def _block_in_bank(name: str, part: KVPart, parts: int | None) -> tuple[int, int]:
