@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host work of a request: chat template, tokenising (whole and incremental), the block chains the stores are
-searched with, and the detokeniser of a stream. Tokenizer and template of Hy4-preview (``tokenizer.json``,
-``chat_template.jinja``); no torch, no ttnn.
+searched with, and the detokeniser of a stream. Follows the checkpoint directory it is given (``tokenizer.json``,
+``tokenizer_config.json``, ``chat_template.jinja``, ``generation_config.json``); no torch, no ttnn.
 
 Incremental tokenising. A prompt is 97 % the previous prompt of its conversation, and the whole tokenisation is
 about 2 us per token (190 ms at 94K tokens, 1.7 s at 700K: ``bench_host.py``). The rendered text is cut at the
@@ -22,6 +22,7 @@ import json
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -118,6 +119,62 @@ class Encoded:
     timing: dict = field(default_factory=dict)  # seconds: template, lookup, encode, chain
 
 
+def _vision_ids(tokenizer: Tokenizer, special: dict) -> frozenset:
+    """Vision (image/video) token ids declared in ``tokenizer_config.json``."""
+    ids = set()
+    for k, tok in special.items():
+        if k.startswith(("image_", "video_")):
+            tid = tokenizer.token_to_id(tok)
+            if tid is not None:
+                ids.add(int(tid))
+    return frozenset(ids)
+
+
+def _vision_key(part: Mapping) -> Optional[str]:
+    for k in part:
+        if isinstance(k, str):
+            kl = k.lower()
+            if "image" in kl or "video" in kl:
+                return k
+    return None
+
+
+def _check_content_text_only(content, *, allow_tool_shapes: bool = False) -> None:
+    if isinstance(content, Mapping):
+        kind = content.get("type")
+        detail = f"type {kind!r}" if kind is not None else "mapping content"
+        raise ValueError(f"non-text content is not supported ({detail})")
+    if not isinstance(content, (list, tuple)):
+        return
+    for item in content:
+        if isinstance(item, (list, tuple)):
+            _check_content_text_only(item, allow_tool_shapes=False)
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        bad_key = _vision_key(item)
+        if bad_key is not None:
+            raise ValueError(f"non-text content is not supported (key {bad_key!r})")
+        part_type = item.get("type")
+        if allow_tool_shapes:
+            if part_type == "tool_search_output":
+                continue
+            if "output" in item and part_type in (None, "text"):
+                _check_content_text_only(item["output"], allow_tool_shapes=False)
+                continue
+        if part_type == "text":
+            continue
+        raise ValueError(f"non-text content is not supported (part type {part_type!r})")
+
+
+def _check_messages_text_only(messages) -> None:
+    if not isinstance(messages, (list, tuple)):
+        return
+    for msg in messages:
+        if isinstance(msg, Mapping) and "content" in msg:
+            _check_content_text_only(msg["content"], allow_tool_shapes=msg.get("role") == "tool")
+
+
 class PromptEncoder:
     def __init__(self, model_dir: str, incremental: bool = True, cache_entries: int = 256, chunk: int = 4096):
         d = Path(model_dir)
@@ -130,6 +187,8 @@ class PromptEncoder:
         self.turn_token = cfg["bos_token"]  # the template opens every turn with it
         self.turn_id = self.tokenizer.token_to_id(self.turn_token)
         assert self.turn_id is not None
+        self.vision_ids = _vision_ids(self.tokenizer, self.special)
+        self._vision_bounds = (min(self.vision_ids), max(self.vision_ids)) if self.vision_ids else None
         self.incremental, self.cache_entries, self.chunk = incremental, cache_entries, chunk
         self._lock = threading.Lock()
         self._entries: OrderedDict = OrderedDict()  # entry id -> Entry, least recently used first
@@ -147,6 +206,18 @@ class PromptEncoder:
             messages=body["messages"], tools=body.get("tools"), documents=body.get("documents"),
             add_generation_prompt=True, **self.special, **kw,
         )  # fmt: skip
+
+    # ---- text-only validation --------------------------------------------------------------------------------------
+    def check_text_only(self, ids: np.ndarray, where: str = "prepare") -> None:
+        """Raise ``ValueError`` if ``ids`` contains any of this checkpoint's vision token ids."""
+        if not self.vision_ids:
+            return
+        arr = np.asarray(ids)
+        lo, hi = self._vision_bounds
+        for at in np.nonzero((arr >= lo) & (arr <= hi))[0]:
+            tok = int(arr[at])
+            if tok in self.vision_ids:
+                raise ValueError(f"vision token {tok} at position {int(at)} ({where})")
 
     # ---- tokenising ------------------------------------------------------------------------------------------------
     def encode_whole(self, text: str) -> np.ndarray:
@@ -203,7 +274,7 @@ class PromptEncoder:
             if self._owner.get(h, (None,))[0] == eid:
                 del self._owner[h]
 
-    def encode(self, text: str) -> Encoded:
+    def _encode(self, text: str, check_text_only: bool = False) -> Encoded:
         """ids of a rendered prompt, through the stored prompts when ``incremental``."""
         t = {}
         t0 = time.perf_counter()
@@ -226,6 +297,8 @@ class PromptEncoder:
         turns = self._turns(text[cut_char:], tail, cut_char, cut_tok)
         if cut_tok and turns is not None:
             ids = np.concatenate([entry.ids[:cut_tok], tail])
+            if check_text_only:
+                self.check_text_only(ids, "prepare")
             j = int(np.searchsorted(entry.turn_tokens, cut_tok, side="left"))
             turn_chars = np.concatenate([entry.turn_chars[:j], turns[0]])
             turn_tokens = np.concatenate([entry.turn_tokens[:j], turns[1]])
@@ -243,6 +316,8 @@ class PromptEncoder:
             else:
                 mode = "whole"
             ids = tail
+            if check_text_only:
+                self.check_text_only(ids, "prepare")
             kchain = block_chain(ids, self.chunk)
             tchain = text_chain(text)
             turn_chars, turn_tokens = turns if turns is not None else (np.zeros(0, np.int64), np.zeros(0, np.int64))
@@ -256,12 +331,18 @@ class PromptEncoder:
             self._store(Entry(text, ids, turn_chars, turn_tokens, tchain, kchain), replace)
         return Encoded(ids=ids, kchain=kchain, reused_tokens=cut_tok, encoded_chars=len(text) - cut_char, timing=t)
 
+    def encode(self, text: str) -> Encoded:
+        """ids of a rendered prompt, through the stored prompts when ``incremental``."""
+        return self._encode(text, check_text_only=False)
+
     def prepare(self, body: dict) -> Encoded:
-        """Template + ids of a chat-completion body."""
+        """Template + ids of a chat-completion body; refuses vision content when the tokenizer has vision tokens."""
+        if self.vision_ids and isinstance(body, Mapping):
+            _check_messages_text_only(body.get("messages"))
         t0 = time.perf_counter()
         text = self.render(body)
         t_template = time.perf_counter() - t0
-        enc = self.encode(text)
+        enc = self._encode(text, check_text_only=bool(self.vision_ids))
         enc.timing["template"] = t_template
         return enc
 
