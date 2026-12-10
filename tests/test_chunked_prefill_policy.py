@@ -55,14 +55,21 @@ def test_declared_support_keeps_chunked_prefill():
     assert config.scheduler_config.enable_chunked_prefill is True
     assert config.scheduler_config.disable_chunked_mm_input is True
 
-    # a model that takes an item's rows inside each chunk lets vLLM cut items
-    config = _vllm_config(max_num_batched_tokens=3000)
-    _apply(
-        config,
-        {"supports_chunked_prefill": True, "supports_chunked_multimodal_input": True},
-    )
-    assert config.scheduler_config.enable_chunked_prefill is True
-    assert config.scheduler_config.disable_chunked_mm_input is False
+    # a model that takes an item's rows inside each chunk keeps the incoming value:
+    # vLLM's default lets it cut items, an operator's --disable-chunked-mm-input
+    # keeps every item whole
+    for incoming in (False, True):
+        config = _vllm_config(max_num_batched_tokens=3000)
+        config.scheduler_config.disable_chunked_mm_input = incoming
+        _apply(
+            config,
+            {
+                "supports_chunked_prefill": True,
+                "supports_chunked_multimodal_input": True,
+            },
+        )
+        assert config.scheduler_config.enable_chunked_prefill is True
+        assert config.scheduler_config.disable_chunked_mm_input is incoming
 
     for bad in (
         {"supports_chunked_multimodal_input": 1},

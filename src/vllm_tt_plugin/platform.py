@@ -293,10 +293,13 @@ def _apply_chunked_prefill_policy(
     # ``supports_chunked_multimodal_input``: it takes each item's rows inside the
     # scheduled range (the runner forwards every item with its placeholder range
     # on every chunk), so vLLM may cut an item, and an item longer than one step
-    # (a long video) can be scheduled at all. Only meaningful while prefill can
-    # be split, and vLLM rejects the flag outright when one item exceeds the
-    # token budget, so it stays off for every model that does not reach here.
-    scheduler_config.disable_chunked_mm_input = not chunked_mm
+    # (a long video) can be scheduled at all. Such a model keeps the incoming
+    # value: an operator's --disable-chunked-mm-input still keeps every item
+    # whole. Only meaningful while prefill can be split, and vLLM rejects the flag
+    # outright when one item exceeds the token budget, so it stays off for every
+    # model that does not reach here.
+    if not chunked_mm:
+        scheduler_config.disable_chunked_mm_input = True
 
     # The only signal from outside the process that chunked prefill is active and
     # at what budget: the scheduler config is absent from /metrics and an
