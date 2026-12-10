@@ -212,6 +212,7 @@ class ServingLoop:
                 self.c["cancels"] += 1
                 sched.cancel(req)
         t_wall = round(time.time(), 6) if arrivals else 0.0
+        text_only = getattr(self.engine, "text_only", None) if arrivals else None
         for a in arrivals:
             # the loop ends a request on the model's end token only where vLLM ends it on the same token
             own_eos = self.eos_id is not None and a.eos_token_id == self.eos_id
@@ -220,6 +221,15 @@ class ServingLoop:
             # token left the loop: what the path through vLLM costs on either side of the loop)
             host = {"vllm_id": a.request_id, "arrived": t_wall}
             ids = np.asarray(a.prompt_token_ids, dtype=np.int32)
+            if text_only is not None:  # (a text-only engine refuses vision tokens here: before the request is queued)
+                try:
+                    text_only(ids, "admission")
+                except ValueError as error:
+                    self.c["arrivals"] += 1
+                    self.c["ended_by_loop"] += 1
+                    self.c["errors"] += 1
+                    self._errors[a.request_id] = f"error: {error}"
+                    continue
             host["submitted"] = round(time.time(), 6)
             limit = self._limit(a.request_id, int(a.max_tokens), len(ids))
             req = Request(ids, limit, self._emitter(a.request_id, host), ignore_eos=not own_eos, host=host)

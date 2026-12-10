@@ -450,6 +450,68 @@ class TestSameDeviceSteps:
         assert loop.stats()["vllm"]["steps"]["prefill"] == 2
 
 
+class TextOnlyRecordingEngine(RecordingEngine):
+    """A recording engine with the device engine's text-only admission check."""
+
+    VISION = range(120118, 120125)
+
+    def text_only(self, ids, where: str = "", start: int = 0) -> None:
+        arr = np.asarray(ids)
+        hits = np.nonzero((arr >= self.VISION.start) & (arr < self.VISION.stop))[0]
+        if len(hits):
+            at = int(hits[0])
+            raise ValueError(
+                f"vision token {int(arr[at])} at position {start + at} ({where})"
+            )
+
+
+class TestVisionRefusal:
+    """Through vLLM's scheduler and runner: vision tokens fail only that request."""
+
+    @pytest.mark.parametrize("vision_id", list(TextOnlyRecordingEngine.VISION))
+    def test_a_vision_prompt_is_refused_at_admission_and_the_next_completes(
+        self, clock, vision_id
+    ):
+        scheduler = _scheduler(_config(TextOnlyRecordingEngine, max_num_seqs=8))
+        engine = TextOnlyRecordingEngine(clock)
+        loop = ServingLoop(engine, ServeConfig.load(**FORM))
+        runner = _runner(loop)
+
+        scheduler.add_request(
+            _request("bad", [1000, 1001, vision_id, 1002], 4, ignore_eos=True)
+        )
+        output, outputs = _step(scheduler, runner)
+
+        assert len(outputs) == 1
+        assert outputs[0].request_id == "bad"
+        assert str(outputs[0].finish_reason) == "error"
+        assert outputs[0].new_token_ids == []
+        assert getattr(output, model_scheduled._STEP_ERRORS_ATTR) == {
+            "bad": f"error: vision token {vision_id} at position 2 (admission)"
+        }
+        assert "bad" not in scheduler.requests and not scheduler.running
+        assert engine.count["prefill"] == 0 and loop.sched.c["submitted"] == 0
+        assert loop.sched.fatal is None
+
+        normal_prompt = [2000, 2001, 2002, 2003]
+        scheduler.add_request(_request("ok", normal_prompt, 4, ignore_eos=True))
+        got, finish = [], None
+        for _ in range(50):
+            if not scheduler.has_requests():
+                break
+            _, step_outputs = _step(scheduler, runner)
+            for o in step_outputs:
+                assert o.request_id == "ok"
+                got.extend(o.new_token_ids)
+                if o.finish_reason is not None:
+                    finish = str(o.finish_reason)
+
+        assert finish == "length" and got == expected(normal_prompt, 4)
+        assert loop.sched.fatal is None
+        assert engine.count["prefill"] == 1 and loop.sched.c["submitted"] == 1
+        assert loop.c["errors"] == 1 and loop.c["cancels"] == 0
+
+
 class TestThePoolATableAddresses:
     """A table entry is a frame's byte offset inside a DRAM bank as uint32."""
 

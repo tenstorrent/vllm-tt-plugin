@@ -4,14 +4,16 @@
 
 The official checkpoint is a vision-language class served text-only: its chat
 template can emit vision-token ids, which the engine on the device refuses
-(``text_only`` raises ValueError). The standalone server asks the engine at
-admission and answers 400; a ValueError the engine raises from a prefill pass
-ends that request only, never the loop. Held on the emulated engine with a
-stand-in prompt encoder (no tokenizer files).
+(``text_only`` raises ValueError). Both serving paths — the standalone server
+and the vLLM adapter (``ServingLoop``) — ask the engine at admission; a
+ValueError the engine raises from a prefill pass ends that request only, never
+the loop. Held on the emulated engine with a stand-in prompt encoder (no
+tokenizer files).
 """
 
 import asyncio
 import time as real_time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -23,6 +25,7 @@ from vllm_tt_plugin.hy4.config import ServeConfig
 from vllm_tt_plugin.hy4.engine import EmulatedEngine
 from vllm_tt_plugin.hy4.prompt import Encoded
 from vllm_tt_plugin.hy4.scheduler import Request, Scheduler
+from vllm_tt_plugin.hy4.vllm_loop import ServingLoop
 
 FRAME = 8192
 VISION = range(120118, 120125)  # the checkpoint's vision-token ids
@@ -258,3 +261,100 @@ class TestARefusedPrefillPass:
 
         assert ends[id(served)] == "length" and served.generated == 4
         assert sched.fatal is None and sched.c["done"] == 2
+
+
+class TestServingLoopVisionRefusal:
+    """The vLLM adapter's ``ServingLoop`` asks ``engine.text_only`` at admission."""
+
+    @staticmethod
+    def arrival(request_id: str, ids, max_tokens: int = 4) -> SimpleNamespace:
+        return SimpleNamespace(
+            request_id=request_id,
+            prompt_token_ids=list(ids),
+            max_tokens=max_tokens,
+            eos_token_id=None,
+            sampling_params=None,
+            arrival_time=0.0,
+        )
+
+    @staticmethod
+    def drain(loop: ServingLoop, request_id: str, first, want: int = 4) -> list:
+        tokens = list(first.tokens.get(request_id, ()))
+        assert request_id not in first.errors, first.errors
+        for _ in range(50):
+            if len(tokens) >= want:
+                break
+            step = loop.serve_step([], ())
+            assert request_id not in step.errors, step.errors
+            tokens.extend(step.tokens.get(request_id, ()))
+        return tokens
+
+    @pytest.mark.parametrize("vision_id", list(VISION))
+    def test_every_vision_token_is_refused_at_admission_and_the_next_completes(
+        self, vision_id
+    ):
+        cfg = config()
+        engine = TextOnlyEngine(cfg, filler_ids=(11, 12, 13), eos_id=EOS)
+        loop = ServingLoop(engine, cfg)
+
+        refused = loop.serve_step(
+            [self.arrival("bad", [1001, 1002, vision_id, 1003])], ()
+        )
+
+        assert refused.errors == {
+            "bad": f"error: vision token {vision_id} at position 2 (admission)"
+        }
+        assert refused.tokens == {} and refused.cached_tokens == {}
+        assert refused.limits == {} and refused.started == () and refused.idle
+        assert loop.sched.fatal is None
+        assert loop.sched.c["submitted"] == 0 and engine.count["prefill"] == 0
+        assert loop.c["errors"] == 1 and loop.c["arrivals"] == 1
+        assert not loop._live and not loop._waiting and not loop._new
+
+        first = loop.serve_step([self.arrival("ok", [1010, 1011, 1012])], ("bad",))
+        tokens = self.drain(loop, "ok", first, want=4)
+
+        assert len(tokens) == 4
+        assert loop.sched.fatal is None
+        assert loop.sched.c["submitted"] == 1 and engine.count["prefill"] == 1
+        assert loop.c["cancels"] == 0
+
+    def test_a_vision_request_fails_alone_when_arriving_with_a_normal_request(self):
+        cfg = config()
+        engine = TextOnlyEngine(cfg, filler_ids=(11, 12, 13), eos_id=EOS)
+        loop = ServingLoop(engine, cfg)
+
+        first = loop.serve_step(
+            [
+                self.arrival("bad", [1001, IMAGE_IDS[0], 1002]),
+                self.arrival("ok", [1010, 1011, 1012]),
+            ],
+            (),
+        )
+
+        assert first.errors == {
+            "bad": f"error: vision token {IMAGE_IDS[0]} at position 1 (admission)"
+        }
+        assert first.started == ("ok",) and first.cached_tokens == {"ok": 0}
+        tokens = self.drain(loop, "ok", first, want=4)
+
+        assert len(tokens) == 4
+        assert loop.sched.fatal is None
+        assert loop.sched.c["submitted"] == 1 and engine.count["prefill"] == 1
+
+    def test_prefill_refusal_without_text_only_fails_only_that_request(self):
+        cfg = config()
+        engine = PrefillRefusingEngine(cfg, filler_ids=(11, 12, 13), eos_id=EOS)
+        loop = ServingLoop(engine, cfg)
+
+        refused = loop.serve_step([self.arrival("bad", [1001, IMAGE_IDS[0], 1002])], ())
+
+        assert "bad" in refused.errors
+        assert "vision token" in refused.errors["bad"]
+        assert "(prefill_pass)" in refused.errors["bad"]
+        assert loop.sched.fatal is None and loop.sched.c["prefill_refused"] == 1
+
+        first = loop.serve_step([self.arrival("ok", [1010, 1011, 1012])], ("bad",))
+        tokens = self.drain(loop, "ok", first, want=4)
+
+        assert len(tokens) == 4 and loop.sched.fatal is None
