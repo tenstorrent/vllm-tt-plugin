@@ -1978,6 +1978,91 @@ class TestChunkedPushFinalWrite:
 
         assert _written(prefill) == [([1], [2], b""), ([2, 0], [1, 3], DONE)]
 
+    def test_sub_block_chunks_overlap_and_avoid_resending_final_frame(
+        self, chunked_pair
+    ):
+        """A sub-block chunked prefill (block_size=8192, alignment=4096) pushes
+        frames 0..2 as they complete and sends frame 3 once with DONE."""
+        from tests.unit.kv.test_push import _make_request, _make_scheduler, _step
+
+        prefill, decode = chunked_pair
+        registration = _register(prefill, decode, [0, 2, 1, 3])
+        scheduler = _make_scheduler(block_size=8192, alignment=4096)
+        # Exact 4-frame prompt (32,768 tokens) across 8 steps of 4,096 tokens.
+        request = _make_request(PREFILL_REQUEST, prompt_tokens=4 * 8192)
+        worker = prefill.connector_worker
+        steps = [
+            (4096, [PROMPT_BLOCKS[0]], True),
+            (4096, None, False),
+            (4096, [PROMPT_BLOCKS[1]], False),
+            (4096, None, False),
+            (4096, [PROMPT_BLOCKS[2]], False),
+            (4096, None, False),
+            (4096, [PROMPT_BLOCKS[3]], False),
+            (4096, None, False),
+        ]
+        for tokens, blocks, first in steps:
+            meta = _step(scheduler, request, tokens, blocks, first_step=first)
+            if meta.push_chunks:
+                before = len(worker.nixl_wrapper.transfers)
+                worker.start_load_kv(meta)
+                _wait_for(lambda b=before: len(worker.nixl_wrapper.transfers) > b)
+
+        _finish(prefill, registration)
+
+        assert _written(prefill) == [
+            ([3], [0], b""),
+            ([1], [2], b""),
+            ([2], [1], b""),
+            ([0], [3], DONE),
+        ]
+
+    def test_sub_block_chunks_with_late_registration_and_decode_prefix_hit(
+        self, chunked_pair
+    ):
+        """When D holds block 0 and registers after frame 1 finishes, frame 1
+        and frame 2 push together on frame 2's completion and frame 3 carries DONE."""
+        from tests.unit.kv.test_push import _make_request, _make_scheduler, _step
+
+        prefill, decode = chunked_pair
+        scheduler = _make_scheduler(block_size=8192, alignment=4096)
+        request = _make_request(PREFILL_REQUEST, prompt_tokens=30_000)
+        worker = prefill.connector_worker
+
+        # Frames 0 and 1 complete before D registers.
+        for tokens, blocks, first in [
+            (4096, [PROMPT_BLOCKS[0]], True),
+            (4096, None, False),
+            (4096, [PROMPT_BLOCKS[1]], False),
+            (4096, None, False),
+        ]:
+            worker.start_load_kv(
+                _step(scheduler, request, tokens, blocks, first_step=first)
+            )
+        _wait_for(
+            lambda: PREFILL_REQUEST in worker._pushes
+            and len(worker._pushes[PREFILL_REQUEST].blocks) == 2
+        )
+
+        # D holds frame 0 in its prefix cache and registers frames 1, 2, 3.
+        registration = _register(prefill, decode, [2, 1, 3])
+        worker.start_load_kv(
+            _step(scheduler, request, 4096, [PROMPT_BLOCKS[2]], first_step=False)
+        )
+        worker.start_load_kv(_step(scheduler, request, 4096, None, first_step=False))
+        _wait_for(lambda: len(worker.nixl_wrapper.transfers) == 1)
+        # Final partial frame (5,424 tokens) left for _finish.
+        worker.start_load_kv(
+            _step(scheduler, request, 5424, [PROMPT_BLOCKS[3]], first_step=False)
+        )
+
+        _finish(prefill, registration)
+
+        assert _written(prefill) == [
+            ([1, 2], [2, 1], b""),
+            ([0], [3], DONE),
+        ]
+
 
 class TestChunkedPushCleanup:
     """A prefill that gets no final write leaves nothing in the worker."""
