@@ -283,6 +283,13 @@ def drop_unbounded_top_k_top_p(
     return top_k, top_p
 
 
+# Temperatures tt-metal's exact full-vocabulary sampler takes
+# (``full_vocab.MIN_TEMPERATURE`` / ``MAX_TEMPERATURE``); outside them its
+# FP32 scores could overflow or underflow, so such rows sample on the host.
+FULL_VOCAB_MIN_TEMPERATURE = 2.0**-64
+FULL_VOCAB_MAX_TEMPERATURE = 2.0**64
+
+
 def full_vocab_device_batch(
     temperature: torch.Tensor,
     top_k: torch.Tensor,
@@ -297,15 +304,20 @@ def full_vocab_device_batch(
     The full-vocab path of tt-metal's TTSampling (capability
     ``supports_device_full_vocab_sampling``) samples a batch exactly when every
     row is greedy (temperature 0, top_k 1 or top_p 0) or has no top-k / top-p filter
-    (top_k normalized to ``vocab_size``, top_p 1), no row carries a request
-    seed and no logprobs are requested. Any other batch keeps the device's
-    bounded top-k sampler, so its unbounded rows must go to the host. Mirrors
+    (top_k normalized to ``vocab_size``, top_p 1) and a temperature from
+    ``FULL_VOCAB_MIN_TEMPERATURE`` to ``FULL_VOCAB_MAX_TEMPERATURE``, no row
+    carries a request seed and no logprobs are requested. Any other batch keeps
+    the device's bounded top-k sampler, so its unbounded rows must go to the
+    host. Mirrors
     ``batch_route`` in tt-metal ``models/common/sampling/full_vocab.py``.
     """
     if has_logprobs or bool((seed != SEED_NONE_SENTINEL).any()):
         return False
     greedy = (temperature == 0) | (top_k == 1) | (top_p == 0.0)
-    unbounded = ((top_k < 1) | (top_k >= vocab_size)) & (top_p == 1.0)
+    in_range = (temperature >= FULL_VOCAB_MIN_TEMPERATURE) & (
+        temperature <= FULL_VOCAB_MAX_TEMPERATURE
+    )
+    unbounded = ((top_k < 1) | (top_k >= vocab_size)) & (top_p == 1.0) & in_range
     return bool((greedy | unbounded).all())
 
 

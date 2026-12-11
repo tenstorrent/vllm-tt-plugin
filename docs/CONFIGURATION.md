@@ -39,7 +39,7 @@ Common options:
 
 The TT device sampler draws only from the 32 most probable tokens. A model class declares this limit as `max_device_top_k` (see [sampling capabilities](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)). When a request has a temperature above 0 and a `top_k` that is unset or above the limit, the plugin samples the whole batch on host for that step. Host sampling reads back the full-vocabulary logits on every decode step, so decode is much slower than with device sampling.
 
-A model that declares `supports_device_full_vocab_sampling` is the exception for unrestricted requests. When every sampled row of the batch has no `top_k` and `top_p` 1, and no row has a request seed or asks for logprobs, the plugin keeps the batch on device and the model samples it exactly over the whole vocabulary. A filtered request, for example `top_k: 64` or `top_p: 0.9`, still samples on host.
+A model that declares `supports_device_full_vocab_sampling` is the exception for unrestricted requests. When every sampled row of the batch has no `top_k`, `top_p` 1 and a temperature from 2^-64 to 2^64, and no row has a request seed or asks for logprobs, the plugin keeps the batch on device and the model samples it exactly over the whole vocabulary. A request with `top_k` of 32 or less still samples on device with the bounded top-k sampler. Other filtered requests, for example `top_k: 64`, or `top_p: 0.9` without `top_k`, sample on host, and so does a batch that mixes unrestricted and filtered requests.
 
 Most requests do not set `top_k`: the OpenAI Python client has no `top_k` argument, and `vllm bench serve` sends no sampling parameters. vLLM then uses the default from the model's `generation_config.json`. Llama 3.1, Llama 3.3 and GPT-OSS define no `top_k` default, which means all tokens. Gemma 3 and Gemma 4 define `top_k: 64`. So with these models, every request that does not set `top_k` samples on host.
 
@@ -60,7 +60,7 @@ Use this setting when all of these are true:
 
 Do not use it when the model's default `top_k` is 32 or less, for example Qwen3 (`top_k: 20`). The override replaces the model default, so it would widen it. Do not use it when the server samples on host, because it then only changes the distribution and does not make decode faster.
 
-The setting is an approximation: "all tokens", or 64 for Gemma, becomes the 32 most probable tokens. A client that needs the model's full distribution sets `top_k` in the request (for example `extra_body={"top_k": 0}` with the OpenAI client) and accepts host sampling for that request.
+The setting is an approximation: "all tokens", or 64 for Gemma, becomes the 32 most probable tokens. A client that needs the model's full distribution sets `top_k` in the request (for example `extra_body={"top_k": 0}` with the OpenAI client). Without `supports_device_full_vocab_sampling` that request samples on host; with it, it samples on device when its batch qualifies (see above).
 
 Some model classes do not declare `max_device_top_k`, for example the tt-metal `models/demos/gemma4` and `models/demos/llama31_8b_qb2` classes ([tenstorrent/tt-metal#60365](https://github.com/tenstorrent/tt-metal/issues/60365)). For them, the plugin does not route by `top_k`, and the device sampler changes any `top_k` above 32 to 32 without a message. The setting is still recommended for these models: the request then asks for what the device does.
 

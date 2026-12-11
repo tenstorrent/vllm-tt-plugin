@@ -74,6 +74,17 @@ def test_a_filtered_row_keeps_the_batch_on_host(row_top_k, row_top_p):
     assert not route(r)
 
 
+@pytest.mark.parametrize(
+    "temperature, on_device",
+    [(2.0**-64, True), (2.0**64, True), (2.0**-65, False), (2.0**65, False)],
+)
+def test_temperature_outside_the_exact_range_goes_to_host(temperature, on_device):
+    # tt-metal full_vocab.classify_row takes temperatures from 2^-64 to 2^64
+    r = runner(full_vocab=True)
+    r.input_batch.sampling.temperature[2] = temperature
+    assert route(r) is on_device
+
+
 def test_request_seed_keeps_the_batch_on_host():
     r = runner(full_vocab=True)
     r.input_batch.sampling.seed[2] = 1234
