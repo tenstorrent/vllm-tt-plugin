@@ -16,6 +16,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 
 from vllm_tt_plugin.config import (
+    NIXL_CONNECTORS,
     TT_WORKER_CLS,
     get_tt_config,
     get_tt_data_parallel_size,
@@ -82,6 +83,8 @@ if TYPE_CHECKING:
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
     from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
     FlexibleArgumentParser = object
 
@@ -768,6 +771,382 @@ def _install_tt_kv_engine_id_sync_patch() -> None:
     kv_transfer_state._sync_engine_id_across_tp = patched_sync_engine_id
 
 
+def _install_tt_nixl_single_rank_patch() -> None:
+    """Tell the NIXL connector worker that it is rank 0 of 1.
+
+    The worker reads its tensor-parallel rank and world size through
+    ``get_tp_group()``, which TT never creates (see
+    ``_install_tt_kv_engine_id_sync_patch``). TT pins tensor parallelism to 1,
+    so the answers are fixed.
+
+    Raises
+    ------
+    RuntimeError
+        When vLLM's NIXL ``base_worker`` no longer imports the two functions.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+
+    for name in (
+        "get_tensor_model_parallel_rank",
+        "get_tensor_model_parallel_world_size",
+    ):
+        if not hasattr(base_worker, name):
+            raise RuntimeError(
+                f"vLLM's NIXL base_worker no longer imports {name}; update "
+                "_install_tt_nixl_single_rank_patch for this vLLM version."
+            )
+    base_worker.get_tensor_model_parallel_rank = lambda: 0
+    base_worker.get_tensor_model_parallel_world_size = lambda: 1
+
+
+def _install_tt_nixl_dmabuf_backend_patch() -> None:
+    """Create the NIXL connector worker's UCX backend for dma-buf memory.
+
+    The worker registers TT KV through dma-bufs of the card's DRAM banks (see
+    ``_install_tt_nixl_dram_registration_patch``). Only a network card can read
+    and write that memory, not the CPU, and NIXL's UCX backend lets UCX copy
+    with the CPU unless it is created with ``dmabuf_memory=true``.
+
+    The worker leaves the backend to its NIXL agent, whose config carries a
+    thread count and no other backend parameter. The patched ``NixlWrapper``
+    takes UCX out of that config and creates the backend on the new agent, as
+    the worker itself does for vLLM's sleep mode.
+
+    Raises
+    ------
+    RuntimeError
+        When vLLM's NIXL ``base_worker`` no longer has ``NixlWrapper``.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+
+    if not hasattr(base_worker, "NixlWrapper"):
+        raise RuntimeError(
+            "vLLM's NIXL base_worker no longer has NixlWrapper; update "
+            "_install_tt_nixl_dmabuf_backend_patch for this vLLM version."
+        )
+    upstream = base_worker.NixlWrapper
+    # None without NIXL installed, which the worker reports.
+    if upstream is None or hasattr(upstream, "upstream"):
+        return
+
+    def nixl_wrapper(name: str, config):
+        """A NIXL agent whose UCX backend takes dma-buf memory.
+
+        ``config`` is the worker's ``nixl_agent_config``. Without UCX in its
+        backends, as in sleep mode, the agent is upstream's.
+        """
+        if "UCX" not in config.backends:
+            return upstream(name, config)
+        config.backends = [b for b in config.backends if b != "UCX"]
+        agent = upstream(name, config)
+        agent.create_backend(
+            "UCX",
+            {"num_threads": str(config.num_threads), "dmabuf_memory": "true"},
+        )
+        return agent
+
+    nixl_wrapper.upstream = upstream
+    base_worker.NixlWrapper = nixl_wrapper
+
+
+def _install_tt_nixl_chunked_push_patch() -> None:
+    """Make ``NixlPushConnector`` send KV after each prefill chunk.
+
+    Upstream's push connector writes a request's KV to the decode server in
+    one transfer when the prefill ends. The classes in
+    ``vllm_tt_plugin.kv_push`` extend its scheduler and its worker to send the
+    blocks each engine step fills, so the transfer overlaps the prefill.
+    ``NixlPushConnector`` builds its scheduler and worker from two names in its
+    module, which this points at those classes.
+
+    Raises
+    ------
+    RuntimeError
+        When vLLM's NIXL ``connector`` module no longer has the two names.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
+
+    from vllm_tt_plugin.kv_push import ChunkedPushScheduler, ChunkedPushWorker
+
+    for name in ("NixlPushConnectorScheduler", "NixlPushConnectorWorker"):
+        if not hasattr(connector, name):
+            raise RuntimeError(
+                f"vLLM's NIXL connector module no longer has {name}; update "
+                "_install_tt_nixl_chunked_push_patch for this vLLM version."
+            )
+    connector.NixlPushConnectorScheduler = ChunkedPushScheduler
+    connector.NixlPushConnectorWorker = ChunkedPushWorker
+
+
+def _dram_bank_dmabuf_class() -> type:
+    """tt-metal's ``DramBankDmabuf``, which exports one DRAM bank as a dma-buf.
+
+    ttnn keeps the class private, under ``ttnn._ttnn``, while its API may
+    still change.
+
+    Raises
+    ------
+    RuntimeError
+        When this tt-metal build has no ``DramBankDmabuf``.
+    """
+    import ttnn
+
+    try:
+        return ttnn._ttnn.operations.experimental.DramBankDmabuf
+    except AttributeError:
+        raise RuntimeError(
+            "KV in TT card DRAM needs a tt-metal build with "
+            "ttnn._ttnn.operations.experimental.DramBankDmabuf, which exports a "
+            "DRAM bank as a dma-buf; this tt-metal has none."
+        ) from None
+
+
+def _install_tt_nixl_dram_registration_patch() -> None:
+    """Let the NIXL connector worker register KV that is in card DRAM.
+
+    The worker's ``register_kv_caches`` reads each layer's address, size and
+    block stride from a torch tensor and makes it one NIXL region. TT's KV is
+    in ttnn tensors, and a layer is several DRAM regions (see
+    ``vllm_tt_plugin.kv_dram.kv_dram_layout``). Given a ``KVDramLayout``
+    instead of tensors, the patched method records its regions the way the
+    upstream method records a tensor's, and registers its DRAM banks.
+    Everything after registration, the handshake and the transfers, is
+    upstream's and works from those records.
+
+    NIXL names memory by an address in the process, and card DRAM has none. For
+    each bank, tt-metal's ``DramBankDmabuf`` exports a dma-buf, a file
+    descriptor a network card can register, and reserves an address that names
+    byte 0 of the bank. The address range cannot be accessed: it only names
+    the bank. The patched method registers each bank with NIXL at that
+    address, with a note that carries the dma-buf, and records each region at
+    its offset past its bank's address. The worker owns the
+    ``DramBankDmabuf`` objects in ``tt_dram_banks``; the patched ``shutdown``
+    closes them, which closes the dma-bufs and releases the address ranges,
+    after upstream has deregistered the memory.
+
+    The patched ``add_remote_agent`` refuses a peer whose block size differs
+    before upstream builds any descriptor for it. Upstream pairs a larger
+    block with smaller ones by cutting it into contiguous byte ranges; a TT
+    block is tiles dealt over the DRAM banks, heads first, so those ranges do
+    not hold whole token blocks.
+
+    Raises
+    ------
+    RuntimeError
+        When vLLM's NIXL ``base_worker`` no longer has a name the patched
+        methods use.
+    """
+    import msgspec
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+
+    from vllm_tt_plugin.kv_dram import KVDramLayout, card_by_device
+
+    worker_cls = base_worker.NixlBaseConnectorWorker
+    upstream = worker_cls.register_kv_caches
+    if hasattr(upstream, "upstream"):
+        return
+    for name in (
+        "TransferTopology",
+        "compute_nixl_compatibility_hash",
+        "NixlAgentMetadata",
+        "NixlHandshakePayload",
+        "_region_sort_key",
+    ):
+        if not hasattr(base_worker, name):
+            raise RuntimeError(
+                f"vLLM's NIXL base_worker no longer has {name}; update "
+                "_install_tt_nixl_dram_registration_patch for this vLLM version."
+            )
+    for name in ("add_remote_agent", "shutdown"):
+        if not hasattr(worker_cls, name):
+            raise RuntimeError(
+                f"vLLM's NIXL connector worker no longer has {name}; update "
+                "_install_tt_nixl_dram_registration_patch for this vLLM version."
+            )
+
+    def register_kv_caches(self, kv_caches) -> None:
+        """Register a ``KVDramLayout``; hand anything else to upstream.
+
+        Raises
+        ------
+        NotImplementedError
+            For a worker with a CPU buffer, MLA, Mamba state, pipeline
+            parallelism, or kernel blocks smaller than vLLM's.
+        """
+        if not isinstance(kv_caches, KVDramLayout):
+            return upstream(self, kv_caches)
+        layout = kv_caches
+        if (
+            self.use_host_buffer
+            or self.use_mla
+            or self._has_mamba
+            or self.pp_size != 1
+            or self._physical_blocks_per_logical_kv_block != 1
+        ):
+            raise NotImplementedError(
+                "KV in TT card DRAM is transferred directly only with "
+                '"kv_buffer_device": "tt", for attention layers, without '
+                "pipeline parallelism."
+            )
+        dram_bank_dmabuf = _dram_bank_dmabuf_class()
+
+        # By (card, bank ID): the bank's exported dma-buf.
+        devices = {card: device for device, card in card_by_device().items()}
+        mesh_by_card = layout.mesh_by_card or {}
+        missing_cards = sorted(
+            {card for _, _, card in layout.banks if card not in mesh_by_card}
+        )
+        if missing_cards:
+            raise ValueError(
+                "KVDramLayout.mesh_by_card is missing open mesh devices for "
+                f"cards {missing_cards}."
+            )
+        self.tt_dram_banks = {
+            (card, addr >> 32): dram_bank_dmabuf(
+                mesh_by_card[card], devices[card], addr >> 32
+            )
+            for addr, _, card in layout.banks
+        }
+        num_blocks = self.kv_cache_config.num_blocks
+        self.transfer_topo = base_worker.TransferTopology(
+            tp_rank=self.transfer_tp_rank,
+            tp_size=self.transfer_tp_size,
+            block_size=self.block_size,
+            engine_id=self.engine_id,
+            is_mla=False,
+            total_num_kv_heads=self.model_config.get_total_num_kv_heads(),
+            attn_backends=self.attn_backends,
+            dcp_size=self.dcp_size,
+            tensor_shape=None,
+            is_mamba=False,
+        )
+        self.compat_hash = base_worker.compute_nixl_compatibility_hash(
+            self.vllm_config, self.backend_name, transfer_mode=self._TRANSFER_MODE
+        )
+
+        # One record per region, in the order both servers list them.
+        base_addresses: list[int] = []
+        self._ssm_region_indices = []
+        self._ple_block_len = None
+        self._ple_region_index = None
+        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        for name in sorted(layout.regions, key=base_worker._region_sort_key):
+            for region in layout.regions[name]:
+                bank = self.tt_dram_banks[region.card, region.addr >> 32]
+                base_addresses.append(bank.address + (region.addr & 0xFFFFFFFF))
+                self.block_len_per_layer.append(region.block_bytes)
+                self.block_stride_per_layer.append(region.block_stride)
+                self.region_group_ids.append(group_by_layer[name])
+                self.region_names.append(name)
+                self.region_num_blocks.append(num_blocks)
+                self._region_is_mla.append(False)
+        # Each address names its card's bank, so one device ID serves all.
+        self.device_id = 0
+        # Descriptor IDs are listed per cache group, in region order.
+        self._group_region_indices = [
+            [r for r, g in enumerate(self.region_group_ids) if g == group] or None
+            for group in range(len(self.kv_cache_config.transfer_groups))
+        ]
+        self._head_sharded_draft_regions = self._get_head_sharded_draft_regions()
+        self.kv_caches_base_addr[self.engine_id][self.tp_rank] = base_addresses
+        self.num_regions = len(base_addresses)
+        self.region_mem_types = [self.nixl_memory_type] * self.num_regions
+        self._mixed_mem_types = False
+        # A region holds one layer's K or V; handshakes pair regions by layer.
+        self._set_region_layers([[name] for name in self.region_names])
+        self._packed_member_layouts = {}
+        self.num_descs = sum(self.region_num_blocks)
+        self._skip_dram_xfer = False
+
+        # A bank is registered once, whole: a card has one dma-buf per bank.
+        descs = self.nixl_wrapper.get_reg_descs(
+            [
+                (
+                    bank.address,
+                    bank.size,
+                    self.device_id,
+                    f"dmabuf_fd={bank.fd},offset=0",
+                )
+                for bank in self.tt_dram_banks.values()
+            ],
+            self.nixl_memory_type,
+        )
+        self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+        self._registered_descs.append(descs)
+
+        self.device_kv_caches = {}
+        self.dst_num_blocks[self.engine_id] = self.num_blocks
+        self.dst_region_num_blocks[self.engine_id] = self.region_num_blocks
+        self.dst_region_group_ids[self.engine_id] = self.region_group_ids
+        self.dst_region_mem_types[self.engine_id] = self.region_mem_types
+
+        self.src_xfer_handles_by_block_size[self.block_size], self.src_blocks_data = (
+            self.register_local_xfer_handler(self.block_size)
+        )
+        agent_metadata = base_worker.NixlAgentMetadata(
+            engine_id=self.engine_id,
+            agent_metadata=self.nixl_wrapper.get_agent_metadata(),
+            device_id=self.device_id,
+            kv_caches_base_addr=base_addresses,
+            num_blocks=self.num_blocks,
+            block_lens=self.block_len_per_layer,
+            block_strides=self.block_stride_per_layer,
+            kv_cache_layout=self.kv_cache_layout,
+            block_size=self.block_size,
+            ssm_sizes=self._mamba_ssm_size,
+            ple_block_len=None,
+            attn_backend_name=self.backend_name,
+            physical_blocks_per_logical_kv_block=1,
+            region_num_blocks=self.region_num_blocks,
+            region_group_ids=self.region_group_ids,
+            region_names=self.region_names,
+            region_mem_types=self.region_mem_types,
+            dcp_size=self.dcp_size,
+            pcp_size=self.pcp_size,
+            region_members=self.region_members,
+            layer_group_ids={name: group_by_layer[name] for name in layout.regions},
+            packed_member_layouts={},
+        )
+        self.xfer_handshake_metadata = base_worker.NixlHandshakePayload(
+            compatibility_hash=self.compat_hash,
+            agent_metadata_bytes=msgspec.msgpack.Encoder().encode(agent_metadata),
+        )
+
+    register_kv_caches.upstream = upstream
+    worker_cls.register_kv_caches = register_kv_caches
+
+    upstream_add = worker_cls.add_remote_agent
+
+    def add_remote_agent(self, nixl_agent_meta, *args, **kwargs):
+        if (
+            hasattr(self, "tt_dram_banks")
+            and nixl_agent_meta.block_size != self.block_size
+        ):
+            raise NotImplementedError(
+                "KV in TT card DRAM needs the same block size on both servers: "
+                f"local block size {self.block_size}, block size "
+                f"{nixl_agent_meta.block_size} on engine {nixl_agent_meta.engine_id}."
+            )
+        return upstream_add(self, nixl_agent_meta, *args, **kwargs)
+
+    add_remote_agent.upstream = upstream_add
+    worker_cls.add_remote_agent = add_remote_agent
+
+    upstream_shutdown = worker_cls.shutdown
+
+    def shutdown(self) -> None:
+        """Shut down as upstream does, then release the banks' dma-bufs."""
+        upstream_shutdown(self)
+        if not hasattr(self, "tt_dram_banks"):
+            return
+        for bank in self.tt_dram_banks.values():
+            bank.close()
+        del self.tt_dram_banks
+
+    shutdown.upstream = upstream_shutdown
+    worker_cls.shutdown = shutdown
+
+
 def _install_diffusion_gemma_architecture_patch() -> None:
     """Resolve DiffusionGemma through its TT architecture before config hooks.
 
@@ -1262,6 +1641,34 @@ class TTPlatform(Platform):
         return True
 
     @classmethod
+    def get_attn_backend_cls(
+        cls,
+        selected_backend: "AttentionBackendEnum | None",
+        attn_selector_config: "AttentionSelectorConfig",
+        num_heads: int | None = None,
+    ) -> str:
+        """Name ``TTAttentionBackend``, whatever backend vLLM selected.
+
+        TT runs no vLLM attention, but code outside the forward pass, such as
+        ``NixlConnector``, still asks for a backend class.
+        """
+        return "vllm_tt_plugin.attention_backend.TTAttentionBackend"
+
+    @classmethod
+    def get_nixl_supported_devices(cls) -> dict[str, tuple[str, ...]]:
+        """Let NIXL run on TT only with ``"kv_buffer_device": "tt"``.
+
+        NIXL's Tenstorrent build transfers the KV in card DRAM directly; no KV
+        is staged through a CPU buffer.
+        """
+        return {"tt": ("tt",)}
+
+    @classmethod
+    def get_nixl_memory_type(cls) -> str:
+        """What NIXL's Tenstorrent build calls card memory: ``"VRAM"``."""
+        return "VRAM"
+
+    @classmethod
     def pre_register_and_update(
         cls, parser: FlexibleArgumentParser | None = None
     ) -> None:
@@ -1298,7 +1705,9 @@ class TTPlatform(Platform):
 
     @classmethod
     def set_device(cls, device) -> None:
-        if device is None:
+        # NixlConnector passes its NIXL device ID before a handshake, for
+        # platforms whose threads each need a device context. TT has none.
+        if device is None or isinstance(device, int):
             return
 
         import ttnn
@@ -1969,6 +2378,12 @@ class TTPlatform(Platform):
         _install_tt_dp_prefix_cache_routing_patch()
         if vllm_config.kv_transfer_config is not None:
             _install_tt_kv_engine_id_sync_patch()
+            if vllm_config.kv_transfer_config.kv_connector in NIXL_CONNECTORS:
+                _install_tt_nixl_single_rank_patch()
+                _install_tt_nixl_dmabuf_backend_patch()
+                _install_tt_nixl_dram_registration_patch()
+            if vllm_config.kv_transfer_config.kv_connector == "NixlPushConnector":
+                _install_tt_nixl_chunked_push_patch()
         if is_block_output_model:
             _install_block_output_streaming_input_patch()
 

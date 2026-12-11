@@ -305,10 +305,15 @@ def _tile_bytes(dtype: Any) -> int | None:
 
 
 def _check_covers(layers: Mapping[str, Any], kv_cache_config: KVCacheConfig) -> None:
-    """Raise ``ValueError`` naming the ``kv_cache_config`` layers ``layers`` lacks."""
+    """Raise ``ValueError`` when ``layers`` does not match ``kv_cache_config``."""
     names = {n for g in kv_cache_config.kv_cache_groups for n in g.layer_names}
     if missing := sorted(names - layers.keys()):
         raise ValueError(f"The KV layout does not describe layers {missing}.")
+    if extra := sorted(layers.keys() - names):
+        raise ValueError(
+            f"The KV layout describes unknown layers {extra}; "
+            f"configured layers are {sorted(names)}."
+        )
 
 
 def parse_layer_index(name: str) -> int:

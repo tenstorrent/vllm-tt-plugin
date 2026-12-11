@@ -14,8 +14,10 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+from tests.support.platform import ResumingStubModel, stub_model_resolution
 from tests.test_block_scheduler import LOCAL_MODEL_CONFIG, _stub_model_resolution
 from vllm_tt_plugin.config import get_tt_supports_multimodal_prefill_resume
 
@@ -188,3 +190,86 @@ def test_multimodal_launch_of_a_model_without_mamba_spec_is_unchanged(monkeypatc
     assert config.scheduler_config.enable_chunked_prefill is True
     assert config.scheduler_config.disable_chunked_mm_input is True
     assert get_tt_supports_multimodal_prefill_resume(config) is True
+
+
+def _kv_transfer_launch(kv_transfer_config: KVTransferConfig) -> VllmConfig:
+    """A launch with ``--kv-transfer-config`` of a model that resumes prefills."""
+    model_config = ModelConfig(
+        model=str(LOCAL_MODEL_CONFIG),
+        dtype="float16",
+        seed=42,
+        skip_tokenizer_init=True,
+    )
+    with stub_model_resolution(ResumingStubModel):
+        return VllmConfig(
+            model_config=model_config,
+            scheduler_config=SchedulerConfig(
+                max_model_len=model_config.max_model_len,
+                is_encoder_decoder=model_config.is_encoder_decoder,
+            ),
+            cache_config=CacheConfig(block_size=128),
+            parallel_config=ParallelConfig(),
+            device_config=DeviceConfig(device="cpu"),
+            kv_transfer_config=kv_transfer_config,
+        )
+
+
+@pytest.mark.parametrize(
+    ("connector", "patched"),
+    [
+        ("NixlConnector", True),
+        ("NixlPushConnector", True),
+        ("ExampleConnector", False),
+    ],
+)
+def test_only_a_nixl_launch_patches_the_nixl_worker(connector, patched, monkeypatch):
+    """The worker is rank 0 of 1, creates its UCX backend for dma-buf memory
+    and registers a ``KVDramLayout``."""
+    from vllm.distributed import parallel_state
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+
+    # Without NIXL installed there is no agent class to patch.
+    monkeypatch.setattr(base_worker, "NixlWrapper", object)
+    _kv_transfer_launch(
+        KVTransferConfig(
+            kv_connector=connector, kv_role="kv_producer", kv_buffer_device="tt"
+        )
+    )
+
+    for name in (
+        "get_tensor_model_parallel_rank",
+        "get_tensor_model_parallel_world_size",
+    ):
+        unchanged = getattr(base_worker, name) is getattr(parallel_state, name)
+        assert unchanged is not patched
+    assert hasattr(base_worker.NixlWrapper, "upstream") is patched
+    worker_cls = base_worker.NixlBaseConnectorWorker
+    for name in ("register_kv_caches", "add_remote_agent", "shutdown"):
+        assert hasattr(getattr(worker_cls, name), "upstream") is patched
+
+
+@pytest.mark.parametrize(
+    ("connector", "chunked"), [("NixlPushConnector", True), ("NixlConnector", False)]
+)
+def test_only_a_push_launch_builds_the_chunked_push_classes(
+    connector, chunked, monkeypatch
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+        connector as nixl_connector,
+    )
+
+    from vllm_tt_plugin.kv_push import ChunkedPushScheduler, ChunkedPushWorker
+
+    # Without NIXL installed there is no agent class to patch.
+    monkeypatch.setattr(base_worker, "NixlWrapper", object)
+    _kv_transfer_launch(
+        KVTransferConfig(
+            kv_connector=connector, kv_role="kv_producer", kv_buffer_device="tt"
+        )
+    )
+
+    scheduler_cls = nixl_connector.NixlPushConnectorScheduler
+    assert (scheduler_cls is ChunkedPushScheduler) is chunked
+    worker_cls = nixl_connector.NixlPushConnectorWorker
+    assert (worker_cls is ChunkedPushWorker) is chunked
