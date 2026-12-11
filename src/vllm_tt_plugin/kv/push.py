@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
+from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, yield_req_data
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorTransferResults,
@@ -84,10 +84,11 @@ def chunked_push_obstacle(
 ) -> str | None:
     """Why this launch cannot send KV chunk by chunk, or ``None`` when it can.
 
-    A chunk's blocks are sent once. A chunk that ended inside a block would
-    send that block half filled, so every chunk but the last must end on a
-    block boundary: the block size has to divide the scheduler's prefill chunk
-    alignment. The block lists of a chunk also assume one KV cache group.
+    A chunk's blocks are sent once they are completely filled. Every non-final
+    chunk must either end on a block boundary (``alignment % block_size == 0``)
+    or evenly subdivide a block (``block_size % alignment == 0``) so frames
+    complete on deterministic step boundaries without a chunk straddling two
+    blocks. The block lists of a chunk also assume one KV cache group.
 
     Examples
     --------
@@ -99,6 +100,11 @@ def chunked_push_obstacle(
     >>> one_group = SimpleNamespace(kv_cache_groups=["attention"])
     >>> chunked_push_obstacle(config, one_group) is None
     True
+    >>> config.additional_config = {"tt": {"prefill_chunk_alignment": 4096}}
+    >>> config.cache_config.block_size = 8192
+    >>> chunked_push_obstacle(config, one_group) is None
+    True
+    >>> config.additional_config = {"tt": {"prefill_chunk_alignment": 128}}
     >>> config.cache_config.block_size = 96
     >>> chunked_push_obstacle(config, one_group) is None
     False
@@ -107,22 +113,24 @@ def chunked_push_obstacle(
         return f"{len(kv_cache_config.kv_cache_groups)} KV cache groups"
     alignment = get_tt_prefill_chunk_alignment(vllm_config)
     block_size = vllm_config.cache_config.block_size
-    if alignment == 0 or alignment % block_size != 0:
+    if alignment == 0 or (alignment % block_size != 0 and block_size % alignment != 0):
         return (
-            f"a prefill chunk can end inside a KV block (block size {block_size}, "
-            f"prefill_chunk_alignment {alignment})"
+            f"a prefill chunk can cross a KV block boundary (block size "
+            f"{block_size}, prefill_chunk_alignment {alignment})"
         )
     return None
 
 
 class ChunkedPushScheduler(NixlPushConnectorScheduler):
-    """Lists the blocks each engine step fills, for the worker to send.
+    """Lists the blocks each engine step completes, for the worker to send.
 
-    Upstream already keeps this list for requests whose KV is staged through a
-    host buffer: ``_reqs_need_save`` holds the requests and
-    ``_build_save_meta`` reads each step's new blocks from the scheduler
-    output. This class puts every request that another server will decode in
-    that dict, and adds where each step's blocks are in the prompt.
+    Tracks each prefilling request's allocated blocks across engine steps and
+    emits a ``PushChunk`` whenever one or more blocks become complete. This
+    covers both chunk sizes that are multiples of ``block_size`` (every step
+    completes one or more blocks) and sub-block chunks where ``block_size`` is
+    a multiple of ``prefill_chunk_alignment`` (for example 4,096-token chunks
+    filling an 8,192-token frame across two steps, where the second step
+    allocates no new block ID).
 
     Attributes
     ----------
@@ -138,6 +146,7 @@ class ChunkedPushScheduler(NixlPushConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._alignment = get_tt_prefill_chunk_alignment(vllm_config)
         self.push_chunks_obstacle = chunked_push_obstacle(vllm_config, kv_cache_config)
         if self.push_chunks_obstacle is not None:
             logger.warning(
@@ -145,8 +154,10 @@ class ChunkedPushScheduler(NixlPushConnectorScheduler):
                 "its prefill ends, not chunk by chunk: %s.",
                 self.push_chunks_obstacle,
             )
-        # Per prefilling request, how many of its blocks earlier steps listed.
+        # Per prefilling request, how many of its leading blocks earlier steps
+        # already emitted, and its ordered allocated block IDs so far.
         self._blocks_listed: dict[str, int] = {}
+        self._allocated_blocks: dict[str, list[int]] = {}
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
@@ -162,34 +173,71 @@ class ChunkedPushScheduler(NixlPushConnectorScheduler):
             # after a preemption: its block list begins at the prompt's start.
             self._reqs_need_save[request.request_id] = request
             self._blocks_listed[request.request_id] = 0
+            self._allocated_blocks[request.request_id] = []
 
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
     ) -> KVConnectorMetadata:
         """Upstream's metadata plus ``push_chunks``, a ``PushChunk`` per request
-        this step fills blocks for."""
+        that completes blocks on this step."""
         meta = super().build_connector_meta(scheduler_output)
         if not isinstance(meta, NixlConnectorMetadata):
             raise TypeError(
                 "ChunkedPushScheduler expected NixlConnectorMetadata, got "
                 f"{type(meta).__name__}."
             )
-        prefilling = dict(self._reqs_need_save)
-        self._build_save_meta(meta, scheduler_output)
         meta.push_chunks = {}
-        for request_id, saved in meta.reqs_to_save.items():
-            (blocks,) = saved.local_block_ids
-            first = self._blocks_listed[request_id]
-            self._blocks_listed[request_id] = first + len(blocks)
-            prompt_tokens = prefilling[request_id].num_prompt_tokens
-            meta.push_chunks[request_id] = PushChunk(
-                first, list(blocks), total=-(-prompt_tokens // self.block_size)
-            )
-        # Upstream drops a request from _reqs_need_save with its last chunk,
-        # or when it is aborted.
+        if self.push_chunks_obstacle is None and self._reqs_need_save:
+            num_scheduled = scheduler_output.num_scheduled_tokens or {}
+            for req_id, block_id_groups, is_full_table in yield_req_data(
+                scheduler_output
+            ):
+                req = self._reqs_need_save.get(req_id)
+                if req is None:
+                    continue
+                if block_id_groups is not None:
+                    (new_blocks,) = self.get_exchange_clipped_blocks(
+                        block_id_groups, clip_ssm=False
+                    )
+                    if is_full_table:
+                        self._allocated_blocks[req_id] = list(new_blocks)
+                        self._blocks_listed[req_id] = 0
+                    else:
+                        self._allocated_blocks[req_id].extend(new_blocks)
+                scheduled_tokens = num_scheduled[req_id]
+                computed_after = req.num_computed_tokens + scheduled_tokens
+                prompt_tokens = req.num_prompt_tokens
+                total = -(-prompt_tokens // self.block_size)
+                is_partial = computed_after < prompt_tokens
+                if is_partial:
+                    completed = computed_after // self.block_size
+                elif self.block_size > self._alignment:
+                    # Leave the single trailing block for upstream's final
+                    # write (which always sends at least one block to carry the
+                    # completion notification) so a large frame is not written
+                    # twice back-to-back.
+                    completed = max(total - 1, 0)
+                else:
+                    completed = total
+                allocated = self._allocated_blocks[req_id]
+                completed = min(completed, len(allocated))
+                first = self._blocks_listed[req_id]
+                if completed > first:
+                    meta.push_chunks[req_id] = PushChunk(
+                        first, list(allocated[first:completed]), total=total
+                    )
+                    self._blocks_listed[req_id] = completed
+                if not is_partial:
+                    self._reqs_need_save.pop(req_id, None)
+        # Drop state for requests finished or aborted since the last step.
         self._blocks_listed = {
             request_id: listed
             for request_id, listed in self._blocks_listed.items()
+            if request_id in self._reqs_need_save
+        }
+        self._allocated_blocks = {
+            request_id: blocks
+            for request_id, blocks in self._allocated_blocks.items()
             if request_id in self._reqs_need_save
         }
         return meta
