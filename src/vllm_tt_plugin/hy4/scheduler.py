@@ -26,11 +26,23 @@ from vllm_tt_plugin.hy4.config import ServeConfig
 from vllm_tt_plugin.hy4.engine import Block
 
 
-def block_chain(ids: np.ndarray, block: int = 4096, reuse: Optional[list] = None, reuse_tokens: int = 0) -> list:
+def salt_seed(cache_salt: Optional[str]) -> bytes:
+    """Where a request's chain starts: b"" without a salt (the chain as it always was), else a digest of the salt
+    (vLLM's ``cache_salt``: an empty one is none, as in vLLM's block hashes). Prompts under different salts then
+    share no block digest, so the store never reuses one's rows for the other."""
+    if not cache_salt:
+        return b""
+    return hashlib.blake2b(b"hy4-cache-salt\0" + cache_salt.encode("utf-8"), digest_size=16).digest()
+
+
+def block_chain(
+    ids: np.ndarray, block: int = 4096, reuse: Optional[list] = None, reuse_tokens: int = 0, seed: bytes = b""
+) -> list:
     """``PrefixIndex.chain`` for an int32 / uint32 array, digest for digest; ``reuse``: the chain of a prompt
-    whose first ``reuse_tokens`` tokens are the same (its digests of whole shared blocks are taken as they are)."""
+    whose first ``reuse_tokens`` tokens are the same (its digests of whole shared blocks are taken as they are; it
+    must have the same ``seed``); ``seed``: ``salt_seed`` of the request's salt (b"": none)."""
     out = list(reuse[: min(reuse_tokens // block, len(ids) // block)]) if reuse else []
-    h = out[-1] if out else b""
+    h = out[-1] if out else seed
     raw = np.ascontiguousarray(ids, dtype=np.uint32)
     for k in range(len(out), len(raw) // block):
         m = hashlib.blake2b(h, digest_size=16)
@@ -86,7 +98,10 @@ class Request:
 
     _seq = 0
 
-    def __init__(self, ids: np.ndarray, max_new: int, emit: Callable, ignore_eos: bool = False, chain=None, host=None):
+    def __init__(
+        self, ids: np.ndarray, max_new: int, emit: Callable, ignore_eos: bool = False, chain=None, host=None,
+        cache_salt: Optional[str] = None,
+    ):  # fmt: skip
         Request._seq += 1
         self.rid = Request._seq
         self.ids = ids
@@ -94,6 +109,10 @@ class Request:
         self.max_new = max_new
         self.emit = emit
         self.ignore_eos = ignore_eos
+        # vLLM's cache_salt as the chain's seed (salt_seed; b"": none): part of the request's identity in the store.
+        # A chain handed in (server.py: the encoder's, unsalted) is only taken without a salt.
+        self.salt = salt_seed(cache_salt)
+        assert chain is None or not self.salt, "a salted request's chain is computed at admission"
         self.chain = chain
         self.host = host or {}  # host costs of this request, for the log
         self.cancelled = False
@@ -156,6 +175,7 @@ class Scheduler:
             self.store = KvStore(int(pool_frames), rows=cfg.rows, on_evict=self._evicted, grid=self.grid)
         self.index = ChainIndex(cfg.chunk)
         self.prompts = {}  # key -> ids of the prompt whose rows are valid in the pool
+        self.salts = {}  # key -> the salt seed of the prompt registered for it (beside the index's chain)
         self._keys = 0
         self._incoming = deque()
         self._wake = threading.Event()
@@ -362,6 +382,7 @@ class Scheduler:
             self.store.forget(key)
         self.index = ChainIndex(self.cfg.chunk)
         self.prompts = {}
+        self.salts = {}
         self._clear_asked = False
         self._kv_dirty = True
         if self._grid_next is not None:  # (set_grid: with the store empty; the engine first: its own check)
@@ -506,8 +527,12 @@ class Scheduler:
     def _resolve(self, req: Request):
         """Which conversation of the store the request continues. Returns False when it has to wait."""
         if req.chain is None:
-            req.chain = block_chain(req.ids, self.cfg.chunk)
+            req.chain = block_chain(req.ids, self.cfg.chunk, seed=req.salt)
         key, shared, stored_blocks = self.index.match_chain(req.chain)
+        if key is not None and self.salts.get(key, b"") != req.salt:
+            # (the salt seeds the chain, so this is never met short of a digest collision: a stored conversation is
+            # continued or forked, and its prompt confirmed token by token, only under the salt it was stored with)
+            key, shared, stored_blocks = None, 0, 0
         conv = self.store.conversation(key) if key is not None else None
         total = req.n + req.max_new
         if conv is not None and conv.pins == 0 and conv.row is None and shared // self.cfg.chunk >= stored_blocks:
@@ -1108,6 +1133,7 @@ class Scheduler:
             self.store.end(req.key, cached=cached, trim=self.cfg.trim)
             if cached == req.n:  # the prompt's rows are valid: the next turn can continue it
                 self.prompts[req.key] = req.ids
+                self.salts[req.key] = req.salt
                 self.index.register_chain(req.key, req.chain)
             elif req.kind in ("new", "fork"):  # a conversation nothing can find: give its frames back
                 self.store.evict(req.key)
@@ -1132,4 +1158,6 @@ class Scheduler:
             "decode_passes": req.passes_decode, "parks": req.parks, "parked_s": round(req.parked_s, 6),
             "admit": rel(req.t_admit), "pf_start": rel(req.t_pf_start), "ready": rel(req.t_ready),
             "bound": rel(req.t_bound), "first": rel(req.t_first), "done": rel(req.t_done), "host": req.host,
+            # the request's cache_salt: None without one, else 8 hex digits of its seed (never the salt itself)
+            "salt": req.salt[:4].hex() if req.salt else None,
         }  # fmt: skip

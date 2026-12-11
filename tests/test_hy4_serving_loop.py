@@ -12,6 +12,8 @@ through the plugin's scheduler and runner as vLLM's engine steps them.
 """
 
 import ast
+import hashlib
+import json
 import threading
 import time as real_time
 from pathlib import Path
@@ -509,3 +511,236 @@ class TestThePackageStandsAlone:
                         "vllm_tt_plugin.logger",
                     )
                     assert allowed, (path.name, name)
+
+
+def _old_chain(ids, block=4096):
+    """The store's chain as it was before ``cache_salt`` (1667b45): seeded with b""."""
+    out, h = [], b""
+    raw = np.ascontiguousarray(ids, dtype=np.uint32)
+    for k in range(len(raw) // block):
+        m = hashlib.blake2b(h, digest_size=16)
+        m.update(raw[k * block : (k + 1) * block].tobytes())
+        h = m.digest()
+        out.append(h)
+    return out
+
+
+class TestCacheSalt:
+    """vLLM's ``cache_salt`` is part of a request's prefix identity in the store.
+
+    ``vllm bench serve`` sends its first prompt once untimed and measures it as
+    request 0; with a salt of its own on every request the test request must
+    not warm the store for the measured one, as in stock vLLM.
+    """
+
+    N = 9000  # three prefill passes, two whole 4096-token blocks of chain
+
+    @pytest.fixture
+    def loop(self, clock, tmp_path):
+        loop = ServingLoop(
+            RecordingEngine(clock), ServeConfig.load(**FORM), out=str(tmp_path)
+        )
+        yield loop
+        loop._log.close()
+
+    @staticmethod
+    def prompt(seed, n=N):
+        return np.random.default_rng(seed).integers(1000, 120000, n).astype(np.int32)
+
+    @staticmethod
+    def serve(loop, rid, prompt, salt=None, limit=8):
+        """One request through ``serve_step`` to its end; (tokens the store
+        held as vLLM is told, prefill passes it took, its record)."""
+        arrival = model_scheduled.StepArrival(
+            request_id=rid,
+            prompt_token_ids=[int(t) for t in prompt],
+            max_tokens=limit,
+            eos_token_id=None,
+            sampling_params=None,
+            arrival_time=0.0,
+            cache_salt=salt,
+        )
+        ops = loop.engine.ops
+        before = sum(op[0] == "prefill" for op in ops)
+        got, cached = [], None
+        result = loop.serve_step([arrival], ())
+        while True:
+            cached = result.cached_tokens.get(rid, cached)
+            got += result.tokens.get(rid, [])
+            if len(got) >= limit:
+                break
+            result = loop.serve_step([], ())
+        loop.serve_step([], (rid,))
+        assert got == expected(prompt, limit)
+        records = [
+            json.loads(line)
+            for line in Path(loop.out, "requests.jsonl").read_text().splitlines()
+        ]
+        return cached, sum(op[0] == "prefill" for op in ops) - before, records[-1]
+
+    def test_without_a_salt_the_chain_is_the_old_chain_byte_for_byte(self):
+        ids = self.prompt(1, 3 * 4096 + 5)
+        old = _old_chain(ids)
+
+        assert sched_mod.salt_seed(None) == sched_mod.salt_seed("") == b""
+        assert sched_mod.block_chain(ids) == old
+        assert sched_mod.block_chain(ids, seed=sched_mod.salt_seed(None)) == old
+        assert store_mod.PrefixIndex().chain([int(t) for t in ids]) == old
+        assert Request(ids, 1, None).salt == b""
+
+    def test_a_salt_seeds_every_digest_of_the_chain(self):
+        ids = self.prompt(1, 3 * 4096)
+        a = sched_mod.block_chain(ids, seed=sched_mod.salt_seed("a"))
+        b = sched_mod.block_chain(ids, seed=sched_mod.salt_seed("b"))
+        none = sched_mod.block_chain(ids)
+
+        assert a == sched_mod.block_chain(ids, seed=sched_mod.salt_seed("a"))
+        assert not set(a) & set(b) and not set(a) & set(none)
+        # The incremental chain of a continued prompt keeps its seed.
+        longer = np.concatenate([ids, self.prompt(2, 4096)])
+        assert sched_mod.block_chain(
+            longer, reuse=a, reuse_tokens=len(ids), seed=sched_mod.salt_seed("a")
+        ) == sched_mod.block_chain(longer, seed=sched_mod.salt_seed("a"))
+
+    def test_same_tokens_and_same_salt_reuse_the_store(self, loop):
+        p = self.prompt(3)
+        c0, pf0, r0 = self.serve(loop, "a", p, salt="s")
+        c1, pf1, r1 = self.serve(loop, "b", p, salt="s")
+
+        assert (c0, pf0, r0["kind"]) == (0, 3, "new")
+        assert r1["kind"] == "continue" and r1["shared"] == self.N
+        assert c1 == (self.N - 1) // 512 * 512 and pf1 == 0
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [("A", "B"), ("A", None), (None, "A")],
+        ids=["different-salts", "salted-then-unsalted", "unsalted-then-salted"],
+    )
+    def test_same_tokens_under_another_salt_are_a_full_prefill(
+        self, loop, first, second
+    ):
+        p = self.prompt(4)
+        self.serve(loop, "a", p, salt=first)
+        cached, passes, record = self.serve(loop, "b", p, salt=second)
+
+        assert (cached, passes, record["kind"], record["shared"]) == (0, 3, "new", 0)
+
+    def test_without_salts_requests_reuse_as_before(self, loop):
+        p = self.prompt(5)
+        self.serve(loop, "a", p)
+        cached, passes, record = self.serve(loop, "b", p)
+
+        assert record["kind"] == "continue" and record["shared"] == self.N
+        assert cached == (self.N - 1) // 512 * 512 and passes == 0
+        key = record["key"]
+        assert loop.sched.index._chains[key] == _old_chain(p)
+        assert loop.sched.salts[key] == b""
+
+    def test_a_conversation_continued_turn_by_turn_under_one_salt_keeps_reusing(
+        self, loop
+    ):
+        p = self.prompt(6, 5000)
+        kinds = []
+        for turn in range(4):
+            if turn:
+                # an unrelated request with the same tokens under another salt
+                # in between: it neither takes nor disturbs the conversation
+                _, _, other = self.serve(loop, f"x{turn}", p, salt="other")
+                assert other["kind"] in ("new", "continue") and other["key"] != key
+                p = np.concatenate(
+                    [
+                        p,
+                        np.asarray(expected(p, 8), np.int32),
+                        self.prompt(10 + turn, 3000),
+                    ]
+                )
+            cached, passes, record = self.serve(loop, f"t{turn}", p, salt="conv")
+            kinds.append(record["kind"])
+            if turn:
+                assert record["key"] == key and record["shared"] == shared_before
+                assert cached > 0 and passes <= 1
+            key, shared_before = record["key"], len(p)
+        assert kinds == ["new", "continue", "continue", "continue"]
+
+    def test_a_shared_start_is_forked_only_under_the_same_salt(self, loop):
+        stored = self.prompt(7, 3 * 4096 + 100)
+        branch = np.concatenate([stored[: 2 * 4096], self.prompt(8, 3000)])
+        self.serve(loop, "a", stored, salt="s")
+        _, _, other = self.serve(loop, "b", branch, salt="t")
+        _, _, same = self.serve(loop, "c", branch, salt="s")
+
+        assert (other["kind"], other["shared"]) == ("new", 0)
+        assert (same["kind"], same["shared"]) == ("fork", 2 * 4096)
+
+    def test_the_benchmarks_test_request_does_not_warm_the_measured_one(
+        self, clock, tmp_path
+    ):
+        """vllm bench serve through the plugin's scheduler and runner: the
+        untimed request and request 0 carry the same tokens, salts A and B."""
+        scheduler = _scheduler(_config(RecordingEngine, max_num_seqs=64))
+        engine = RecordingEngine(clock)
+        runner = _runner(
+            ServingLoop(engine, ServeConfig.load(**FORM), out=str(tmp_path))
+        )
+        p = [int(t) for t in self.prompt(9)]
+
+        def run(rid, salt):
+            request = _request(rid, p, 8, ignore_eos=True)
+            request.cache_salt = salt
+            scheduler.add_request(request)
+            before = engine.count["prefill"]
+            first = None
+            while scheduler.has_requests():
+                output, outputs = _step(scheduler, runner)
+                for new in output.scheduled_new_reqs:
+                    assert new.cache_salt == salt
+                for o in outputs:
+                    if o.prefill_stats is not None:
+                        first = o.prefill_stats.num_cached_tokens
+            return first, engine.count["prefill"] - before
+
+        assert run("test", "A") == (0, 3)
+        assert run("measured", "B") == (0, 3)
+        # (without salts, what the harness saw: the measured request is served
+        # from the store)
+        assert run("again", None) == (0, 3) and run("again-2", None)[1] == 0
+        runner.model._log.close()
+        records = [
+            json.loads(line)
+            for line in (tmp_path / "requests.jsonl").read_text().splitlines()
+        ]
+        assert [r["kind"] for r in records] == ["new", "new", "new", "continue"]
+
+    def test_the_record_says_whether_a_salt_was_given_and_never_the_salt(self, loop):
+        p = self.prompt(11, 600)
+        secret = "benchmark-salt-7f3a"
+        *_, salted = self.serve(loop, "a", p, salt=secret)
+        *_, other = self.serve(loop, "b", p, salt="another")
+        *_, plain = self.serve(loop, "c", p)
+
+        assert plain["salt"] is None
+        for record in (salted, other):
+            assert isinstance(record["salt"], str) and len(record["salt"]) == 8
+            int(record["salt"], 16)
+        assert salted["salt"] != other["salt"]
+        assert secret not in Path(loop.out, "requests.jsonl").read_text()
+
+    def test_the_salt_is_confirmed_beside_the_chain(self, clock):
+        """A stored conversation is not continued by a request of another salt
+        even if the index answers for it (a digest collision)."""
+        sched = Scheduler(ServeConfig.load(**FORM), RecordingEngine(clock))
+        p = self.prompt(12)
+        a = Request(p, 4, lambda tok, fin: None, True, cache_salt="A")
+        sched.submit(a)
+        while a.state != "done":
+            sched.turn()
+        b = Request(p, 4, lambda tok, fin: None, True, cache_salt="B")
+        b.chain = list(a.chain)  # as if B's digests were A's
+        sched.submit(b)
+        sched.turn()
+
+        assert (b.kind, b.shared, b.key != a.key) == ("new", 0, True)
+
+    def test_a_salted_request_does_not_take_a_chain_from_outside(self):
+        with pytest.raises(AssertionError, match="salted"):
+            Request(self.prompt(1, 10), 1, None, chain=[], cache_salt="s")

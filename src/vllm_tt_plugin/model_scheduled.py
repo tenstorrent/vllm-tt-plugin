@@ -86,7 +86,10 @@ class StepArrival:
     ``eos_token_id`` is the token that ends the request for vLLM, or ``None``
     when none does (``ignore_eos``). ``max_tokens`` is the output limit vLLM
     enforces. ``prompt_token_ids`` is the scheduler's own list: read it, do not
-    change it.
+    change it. ``cache_salt`` is vLLM's salt of the request's prefix identity
+    (``Request.cache_salt``; ``None``: none): a model that keeps its own prefix
+    store reuses a stored prompt only for a request with the same salt, as
+    vLLM's block hashes do.
     """
 
     request_id: str
@@ -95,6 +98,25 @@ class StepArrival:
     eos_token_id: int | None
     sampling_params: "SamplingParams"
     arrival_time: float
+    cache_salt: str | None = None
+
+
+@dataclass
+class ArrivedRequestData(NewRequestData):
+    """vLLM's ``NewRequestData`` of an arriving request and its ``cache_salt``.
+
+    vLLM's own does not carry the salt to the runner (its block hashes are made
+    in the scheduler); a model that schedules itself keeps its own prefix store
+    in the runner's process and needs it there.
+    """
+
+    cache_salt: str | None = None
+
+    @classmethod
+    def of(cls, request: Request) -> "ArrivedRequestData":
+        new = cls.from_request(request, ())
+        new.cache_salt = request.cache_salt
+        return new
 
 
 # The two things a model that schedules itself needs from the engine around it.
@@ -211,9 +233,7 @@ class TTModelScheduledScheduler(TTScheduler):
             for request in self.running:
                 request.num_in_flight_tokens += 1
         output = SchedulerOutput(
-            scheduled_new_reqs=[
-                NewRequestData.from_request(request, ()) for request in arrived
-            ],
+            scheduled_new_reqs=[ArrivedRequestData.of(request) for request in arrived],
             scheduled_cached_reqs=CachedRequestData.make_empty(),
             num_scheduled_tokens=scheduled,
             total_num_scheduled_tokens=len(scheduled),
@@ -412,6 +432,7 @@ class TTModelScheduledRunner(TTModelRunner):
                 eos_token_id=getattr(new.sampling_params, "eos_token_id", None),
                 sampling_params=new.sampling_params,
                 arrival_time=time.monotonic(),
+                cache_salt=getattr(new, "cache_salt", None),
             )
             for new in scheduler_output.scheduled_new_reqs
         ]
