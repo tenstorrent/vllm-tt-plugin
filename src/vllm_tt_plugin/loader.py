@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import inspect
+from collections.abc import Callable
+from typing import Any
+
 from torch import nn
 from vllm.config import ModelConfig, VllmConfig
 from vllm.model_executor.model_loader import BaseModelLoader
@@ -14,6 +18,18 @@ from vllm_tt_plugin.config import (
 from vllm_tt_plugin.logger import init_tt_logger
 
 logger = init_tt_logger(__name__)
+
+
+def _accepts_keyword_arg(fn: Callable[..., Any], name: str) -> bool:
+    """Return whether ``fn`` declares ``name`` as a keyword-capable parameter."""
+    try:
+        param = inspect.signature(fn).parameters.get(name)
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 class TTModelLoader(BaseModelLoader):
@@ -35,13 +51,20 @@ class TTModelLoader(BaseModelLoader):
         tt_data_parallel = get_tt_data_parallel_size(vllm_config)
         max_batch_size = get_tt_max_batch_size(vllm_config)
 
-        model = model_class.initialize_vllm_model(
+        factory = model_class.initialize_vllm_model
+        extra_kwargs: dict[str, Any] = {}
+        if _accepts_keyword_arg(factory, "kv_role"):
+            kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+            extra_kwargs["kv_role"] = getattr(kv_transfer_config, "kv_role", None)
+
+        model = factory(
             model_config.hf_config,
             device_config.device,
             max_batch_size,
             max_seq_len=model_config.max_model_len,
             tt_data_parallel=tt_data_parallel,
             optimizations=optimizations,
+            **extra_kwargs,
         )
         return model
 

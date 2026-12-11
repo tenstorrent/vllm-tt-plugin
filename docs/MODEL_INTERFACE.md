@@ -73,6 +73,12 @@ refused at launch:
 --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_consumer", "kv_buffer_device": "tt"}'
 ```
 
+When an adapter's `initialize_vllm_model` explicitly declares an optional
+`kv_role` keyword parameter, `TTModelLoader.load_model` forwards
+`vllm_config.kv_transfer_config.kv_role` (`"kv_producer"`, `"kv_consumer"`,
+`"kv_both"`, or `None` on a single-server launch) so the adapter can construct
+a prefill-only or decode-only build.
+
 A server with fewer chips than the other sets `"tt_kv_parts"` in
 `kv_connector_extra_config` to the other server's shard count per KV part,
 which is its chip count when heads are split one shard per chip (the default
