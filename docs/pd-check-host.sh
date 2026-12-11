@@ -1,0 +1,303 @@
+#!/bin/bash
+# Checks that this host can run a P or D server for prefill/decode
+# disaggregation (docs/PD_DISAGGREGATION.md). Reads only; changes nothing.
+#
+#   bash docs/pd-check-host.sh              runtime checks, in the activated environment
+#   bash docs/pd-check-host.sh --build      only the tools that docs/pd-install.sh needs;
+#                                           the build host needs no cards or RDMA device
+#   eval "$(bash docs/pd-check-host.sh --env)"
+#                                           sets UCX_NET_DEVICES, UCX_IB_GID_INDEX and
+#                                           VLLM_NIXL_SIDE_CHANNEL_HOST for this host
+#   --nic DEVICE                            use this RDMA device (default: the first
+#                                           active RoCE v2 port with an IPv4 address)
+#
+# Exit status: 0 when no check failed, 1 otherwise. WARN marks a setting that
+# differs from every tested host; it does not fail the check.
+
+set -uo pipefail
+
+MODE=check
+BUILD=0
+NIC=""
+while [ $# -gt 0 ]; do
+    case $1 in
+        --build) BUILD=1 ;;
+        --env) MODE="env" ;;
+        --nic) NIC=$2; shift ;;
+        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+        *) echo "pd-check-host: unknown argument $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+FAILED=0
+pass() { [ $MODE = check ] && printf 'PASS  %s\n' "$*"; return 0; }
+warn() { [ $MODE = check ] && printf 'WARN  %s\n' "$*"; return 0; }
+info() { [ $MODE = check ] && printf 'INFO  %s\n' "$*"; return 0; }
+fail() { FAILED=1; printf 'FAIL  %s\n' "$*" >&2; }
+
+# version_ge A B: A >= B for dotted numeric versions.
+version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
+
+# --- RDMA device, port and address -------------------------------------------------
+
+# roce_v2_ipv4_gid DEVICE: index of the port's RoCE v2 GID that carries an IPv4
+# address (::ffff:a.b.c.d). NIXL and UCX need this index in UCX_IB_GID_INDEX;
+# the RoCE v1 and IPv6 link-local entries next to it do not route.
+roce_v2_ipv4_gid() {
+    local dev=$1 f i
+    for f in /sys/class/infiniband/"$dev"/ports/1/gid_attrs/types/*; do
+        [ -e "$f" ] || continue
+        i=$(basename "$f")
+        [ "$(cat "$f" 2>/dev/null)" = "RoCE v2" ] || continue
+        grep -q '^0000:0000:0000:0000:0000:ffff:' /sys/class/infiniband/"$dev"/ports/1/gids/"$i" 2>/dev/null || continue
+        echo "$i"
+        return 0
+    done
+    return 1
+}
+
+if [ -z "$NIC" ]; then
+    for d in /sys/class/infiniband/*; do
+        [ -e "$d" ] || continue
+        dev=$(basename "$d")
+        grep -q ACTIVE "$d/ports/1/state" 2>/dev/null || continue
+        [ "$(cat "$d/ports/1/link_layer" 2>/dev/null)" = Ethernet ] || continue
+        roce_v2_ipv4_gid "$dev" > /dev/null || continue
+        NIC=$dev
+        break
+    done
+fi
+
+GIDX="" NETDEV="" ROCE_IP=""
+if [ -n "$NIC" ] && [ -d /sys/class/infiniband/"$NIC" ]; then
+    GIDX=$(roce_v2_ipv4_gid "$NIC") || GIDX=""
+    if [ -n "$GIDX" ]; then
+        NETDEV=$(cat /sys/class/infiniband/"$NIC"/ports/1/gid_attrs/ndevs/"$GIDX" 2>/dev/null)
+        ROCE_IP=$(ip -4 -o addr show dev "$NETDEV" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+    fi
+fi
+
+if [ $MODE = env ]; then
+    if [ -z "$NIC" ] || [ -z "$GIDX" ] || [ -z "$ROCE_IP" ]; then
+        echo "pd-check-host: no active RoCE v2 port with an IPv4 address; run without --env for details" >&2
+        exit 1
+    fi
+    echo "export UCX_NET_DEVICES=$NIC:1"
+    echo "export UCX_IB_GID_INDEX=$GIDX"
+    echo "export VLLM_NIXL_SIDE_CHANNEL_HOST=$ROCE_IP"
+    exit 0
+fi
+
+echo "== Host"
+info "$(hostname -s), kernel $(uname -r), $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown OS}")"
+
+if [ $BUILD = 1 ]; then
+    echo "== Build tools (docs/pd-install.sh)"
+    for t in git curl patch make gcc g++ pkg-config uv; do
+        command -v $t > /dev/null && pass "$t" || fail "$t not found"
+    done
+    if [ -f /usr/include/infiniband/verbs.h ]; then
+        pass "RDMA headers (/usr/include/infiniband/verbs.h)"
+    else
+        fail "RDMA headers missing: install libibverbs-dev (Ubuntu) or rdma-core-devel"
+    fi
+    GXX=$(g++ -dumpfullversion 2>/dev/null)
+    if [ -n "$GXX" ] && ! version_ge "$GXX" 11; then fail "g++ $GXX: NIXL needs C++20 (g++ 11 or later)"; fi
+    if [ $FAILED = 1 ]; then echo "RESULT: cannot build NIXL here (see FAIL lines)"; exit 1; fi
+    echo "RESULT: no check failed"
+    exit 0
+fi
+
+info "CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//') (tested: AMD EPYC 9354P)"
+
+echo "== Tenstorrent cards and driver"
+KMD=$(cat /sys/module/tenstorrent/version 2>/dev/null)
+if [ -z "$KMD" ]; then
+    fail "tt-kmd is not loaded (/sys/module/tenstorrent/version missing)"
+elif version_ge "$KMD" 2.10.0; then
+    pass "tt-kmd $KMD (2.10.0 or later exports card memory as dma-buf)"
+else
+    fail "tt-kmd $KMD: P/D needs 2.10.0 or later, for the dma-buf export"
+fi
+
+BH=0 OTHER=0
+for d in /sys/bus/pci/devices/*; do
+    [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1e52 ] || continue
+    case $(cat "$d/device") in
+        0xb140) BH=$((BH + 1)) ;;
+        *) OTHER=$((OTHER + 1)) ;;
+    esac
+done
+if [ $BH -gt 0 ] && [ $OTHER -eq 0 ]; then
+    pass "$BH Blackhole PCIe devices"
+elif [ $BH -gt 0 ]; then
+    warn "$BH Blackhole and $OTHER other Tenstorrent PCIe devices; P/D runs on Blackhole only"
+else
+    fail "no Blackhole PCIe device (vendor 0x1e52, device 0xb140); P/D runs on Blackhole only"
+fi
+info "Blackhole chips with 7 DRAM banks (P100a, Bin6 Galaxy) are refused when a server starts"
+
+echo "== RDMA network card"
+if [ -z "$NIC" ]; then
+    fail "no active RoCE v2 port with an IPv4 address in /sys/class/infiniband; P/D has no TCP fallback"
+elif [ ! -d /sys/class/infiniband/"$NIC" ]; then
+    fail "RDMA device $NIC does not exist"
+else
+    # The PCI device belongs to the Ethernet driver (bnxt_en); the RDMA driver
+    # (bnxt_re) is the ib_core user that has a libibverbs provider.
+    DRIVER=""
+    for h in /sys/module/ib_core/holders/*; do
+        m=$(basename "$h")
+        [ -e /etc/libibverbs.d/"$m".driver ] && { DRIVER=$m; break; }
+    done
+    [ -n "$DRIVER" ] || DRIVER=$(basename "$(readlink -f /sys/class/infiniband/"$NIC"/device/driver/module 2>/dev/null)")
+    DRVVER=$(cat /sys/module/"$DRIVER"/version 2>/dev/null)
+    pass "$NIC: $(cat /sys/class/infiniband/"$NIC"/ports/1/state 2>/dev/null | awk '{print $2}'), $(cat /sys/class/infiniband/"$NIC"/ports/1/rate 2>/dev/null), driver $DRIVER ${DRVVER:-(in-kernel)}, firmware $(cat /sys/class/infiniband/"$NIC"/fw_ver 2>/dev/null)"
+    case $DRIVER in
+        bnxt_re) ;;
+        *) warn "driver $DRIVER has not run P/D; tested: Broadcom bnxt_re" ;;
+    esac
+    if [ -n "$GIDX" ] && [ -n "$ROCE_IP" ]; then
+        pass "RoCE v2 IPv4 GID index $GIDX on $NETDEV, address $ROCE_IP"
+    else
+        fail "$NIC has no RoCE v2 GID with an IPv4 address"
+    fi
+    MTU=$(cat /sys/class/net/"$NETDEV"/mtu 2>/dev/null)
+    [ -n "$MTU" ] && info "$NETDEV MTU $MTU (tested: 9000)"
+fi
+UVERBS_OK=1
+for u in /dev/infiniband/uverbs*; do
+    [ -e "$u" ] || { UVERBS_OK=0; break; }
+    [ -r "$u" ] && [ -w "$u" ] || UVERBS_OK=0
+done
+if [ $UVERBS_OK = 1 ]; then pass "/dev/infiniband/uverbs* readable and writable"; else fail "this user cannot open /dev/infiniband/uverbs*"; fi
+info "memlock limit: $(ulimit -l) (all tested hosts: no change needed; minimum not known)"
+
+# The kernel driver registers the card's dma-buf, but the network card's
+# user-space provider library must pass the request on. Ubuntu 22.04's
+# rdma-core 39 provider returns errno 95 with the in-kernel bnxt_re; the
+# rdma-core 50 provider and Broadcom's own provider work. A vendor provider
+# comes from no distribution package, so the package version alone misleads.
+RDMA_CORE=$(dpkg-query -W -f='${Version}' ibverbs-providers 2>/dev/null || rpm -q --qf '%{VERSION}' rdma-core 2>/dev/null)
+PROVIDERS=""
+if [ -n "${DRIVER:-}" ]; then
+    PROVIDERS=$( { ldconfig -p | awk -v p="lib$DRIVER-rdmav" 'index($1, p) == 1 {print $NF}'
+                   ls /usr/lib/x86_64-linux-gnu/libibverbs/lib"$DRIVER"-rdmav*.so /usr/lib64/libibverbs/lib"$DRIVER"-rdmav*.so \
+                      /usr/local/lib/lib"$DRIVER"-rdmav*.so /usr/local/lib64/lib"$DRIVER"-rdmav*.so 2>/dev/null; } |
+                 xargs -r readlink -f | sort -u)
+fi
+VENDOR=""
+for p in $PROVIDERS; do
+    dpkg -S "$p" > /dev/null 2>&1 || rpm -qf "$p" > /dev/null 2>&1 || VENDOR="$VENDOR $p"
+done
+if [ -n "$VENDOR" ]; then
+    pass "user-space provider from outside the distribution (vendor build):$VENDOR"
+elif [ -z "$RDMA_CORE" ]; then
+    warn "rdma-core version unknown and no ${DRIVER:-RDMA} provider library found; run the self-test"
+elif version_ge "${RDMA_CORE%%[-+~]*}" 50; then
+    pass "rdma-core $RDMA_CORE"
+else
+    warn "rdma-core $RDMA_CORE provider: dma-buf registration failed with rdma-core 39 and bnxt_re; rdma-core 50 or the vendor provider works"
+fi
+
+if grep -qw 'iommu=pt' /proc/cmdline; then
+    pass "IOMMU passthrough (iommu=pt), as on every tested host"
+elif [ -z "$(ls /sys/kernel/iommu_groups 2>/dev/null)" ]; then
+    warn "IOMMU off: not tested; the network card must reach card memory over PCIe"
+else
+    warn "IOMMU on without iommu=pt: not tested; the network card may not reach card memory"
+fi
+
+echo "== Python environment ($(command -v python 2>/dev/null || echo 'no python'))"
+if ! command -v python > /dev/null; then
+    fail "no python: activate the tt-metal environment first"
+else
+    python - <<'EOF' || FAILED=1
+import importlib.metadata as md
+import importlib.util
+import sys
+
+failed = False
+
+
+def say(level, text):
+    global failed
+    failed |= level == "FAIL"
+    print(f"{level:5} {text}", file=sys.stderr if level == "FAIL" else sys.stdout)
+
+
+def version(dist):
+    try:
+        return md.version(dist)
+    except md.PackageNotFoundError:
+        return None
+
+
+def find(module):
+    """Return the module's spec, or None; find_spec raises when a parent package is missing."""
+    try:
+        return importlib.util.find_spec(module)
+    except ModuleNotFoundError:
+        return None
+
+
+say("INFO", f"Python {sys.version.split()[0]}")
+v = version("vllm")
+if v is None:
+    say("FAIL", "vLLM is not installed: source docs/install-vllm-tt.sh")
+elif v.startswith("0.34."):
+    say("PASS", f"vLLM {v}")
+else:
+    say("FAIL", f"vLLM {v}: the P/D commits need vLLM 0.34.0")
+
+if find("vllm_tt_plugin.kv_push") is None:
+    say("FAIL", "this vllm_tt_plugin has no P/D code (vllm_tt_plugin.kv_push); install the P/D plugin commit")
+else:
+    say("PASS", "vllm_tt_plugin has the P/D code")
+
+try:
+    import ttnn
+
+    api = getattr(getattr(getattr(ttnn, "_ttnn", None), "operations", None), "experimental", None)
+    if hasattr(api, "DramBankDmabuf"):
+        say("PASS", "ttnn._ttnn.operations.experimental has DramBankDmabuf")
+    else:
+        say("FAIL", "ttnn._ttnn.operations.experimental lacks DramBankDmabuf; build a tt-metal that has tt-metal#68101")
+except Exception as e:  # any import failure means the environment is not usable
+    say("FAIL", f"import ttnn failed: {type(e).__name__}: {e}")
+
+tt = version("nixl-tt")
+if tt is None:
+    say("FAIL", "NIXL's Tenstorrent build (nixl-tt) is not installed: run docs/pd-install.sh")
+else:
+    # 'nixl' is a small package that picks a backend package when imported;
+    # only the import shows which one it picked.
+    try:
+        import nixl
+
+        backend = nixl._api.__name__.split(".")[0]
+    except Exception as e:  # any import failure means P/D cannot start
+        backend = f"nothing ({type(e).__name__}: {e})"
+    if backend == "nixl_tt":
+        say("PASS", f"import nixl loads the Tenstorrent build (nixl-tt {tt})")
+    elif "CUDA" in backend:
+        say("FAIL", f"'import nixl' loads {backend}: a CUDA build of torch is installed; use the tt-metal environment")
+    else:
+        say("FAIL", f"nixl-tt {tt} is installed, but 'import nixl' loads {backend}: run docs/pd-install.sh again")
+
+sys.exit(1 if failed else 0)
+EOF
+fi
+
+echo "== Settings for this host"
+if [ -n "$NIC" ] && [ -n "$GIDX" ] && [ -n "$ROCE_IP" ]; then
+    echo "      UCX_NET_DEVICES=$NIC:1 UCX_IB_GID_INDEX=$GIDX VLLM_NIXL_SIDE_CHANNEL_HOST=$ROCE_IP"
+    echo "      set them with: eval \"\$(bash $0 --env)\""
+fi
+
+if [ $FAILED = 1 ]; then
+    echo "RESULT: this host cannot run P/D yet (see FAIL lines)"
+    exit 1
+fi
+echo "RESULT: no check failed"
