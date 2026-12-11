@@ -66,6 +66,7 @@ allocation, and lifecycle hooks. The adapter owns model and weight preparation;
 | `max_seq_len` | Resolved `model_config.max_model_len`. |
 | `tt_data_parallel` | In-process lane count; 1 for each standard multi-process DP rank. |
 | `optimizations` | `None`, `"performance"`, or `"accuracy"`, from `additional_config["tt"]`. |
+| `kv_role` (optional) | Passed only when `initialize_vllm_model` explicitly declares a `kv_role` parameter. Carries `vllm_config.kv_transfer_config.kv_role` (`"kv_producer"`, `"kv_consumer"`, `"kv_both"`, or `None` when no `--kv-transfer-config` is set) so disaggregated P/D adapters can build role-specific engines without a separate environment variable. |
 
 `TTWorker.shutdown` releases runner resources before closing the mesh. See
 [Model lifecycle](MODEL_LIFECYCLE.md) for adapter cleanup hooks.
