@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
-"""Checks that unseeded top-k rows sample from their largest logits only.
+"""Checks that unseeded host rows sample from their largest logits only.
 
-``TTTopKTopPSampler`` samples a batch without seeded rows from each row's
-``top_k + 64`` largest logits when every row has ``1 <= top_k <= 1024``.
-These tests compare that path with vLLM's full-vocabulary path: the same kept
-tokens, the same probabilities and the same sampled distribution, and the full
-path for every batch outside those bounds. Where the top-p cut falls inside a
-group of equal logits, the two paths keep as many tokens with the same logits,
-but may keep different members of the group: vLLM's sort leaves their order
-unspecified.
+``TTTopKTopPSampler`` avoids sorting the full vocabulary for unseeded CPU rows:
+rows with ``1 <= top_k <= 1024`` sample from each row's ``top_k + 64`` largest
+logits, and rows without an active ``top_k`` and ``top_p < 1`` sample from the
+1,024 largest logits when those candidates provably cover the row's top-p set.
+These tests compare both fast paths with vLLM's full-vocabulary path: the same
+kept tokens, the same probabilities, the same sampled distribution, per-row
+fallback for uncovered rows, and the full path for batches outside those bounds.
+Where the top-p cut falls inside a group of equal logits, both paths keep as
+many tokens with the same logits, but may keep different members of the group:
+vLLM's sort leaves their order unspecified.
 """
 
 from typing import NamedTuple
@@ -18,6 +20,7 @@ import pytest
 import torch
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
+from vllm_tt_plugin import host_sampler
 from vllm_tt_plugin.host_sampler import TTTopKTopPSampler
 from vllm_tt_plugin.sample.topk_topp_sampler import TopKTopPSampler
 
@@ -36,7 +39,7 @@ def _logits(rows: int, vocab: int, scale: float, seed: int) -> torch.Tensor:
 
 
 def _kept_and_probs(
-    logits: torch.Tensor, k: torch.Tensor, p: torch.Tensor | None
+    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Returns vLLM's full-vocabulary kept mask and probabilities, ``[B, V]``."""
     filtered = apply_top_k_top_p(logits.clone(), k, p)
@@ -154,17 +157,26 @@ class FullPathCase(NamedTuple):
     seeded_rows: tuple[int, ...] = ()
     tie_width: int = 0
     logprobs_mode: str = "raw_logprobs"
+    top_p: float | None = 0.9
+    scale: float = 3.0
     vocab: int = 8000
 
 
 FULL_PATH_CASES = {
     "partly_seeded": FullPathCase([20, 20], seeded_rows=(1,)),
-    "no_top_k": FullPathCase(None),
-    "top_k_above_1024": FullPathCase([20, 1025]),
+    "no_top_k_no_top_p": FullPathCase(None, top_p=None),
+    "no_top_k_p_one": FullPathCase(None, top_p=1.0),
+    "no_top_k_flat": FullPathCase(None, top_p=0.95, scale=0.05),
+    "no_top_k_small_vocab": FullPathCase(None, top_p=0.9, vocab=2048),
+    "top_k_above_1024": FullPathCase([1025, 1025]),
     "candidates_cover_vocab": FullPathCase([20, 20], vocab=84),
     "tie_past_candidates": FullPathCase([20, 20], tie_width=200),
     "processed_logits": FullPathCase([20, 20], logprobs_mode="processed_logits"),
     "processed_logprobs": FullPathCase([20, 20], logprobs_mode="processed_logprobs"),
+    "processed_logits_top_p_only": FullPathCase(None, logprobs_mode="processed_logits"),
+    "processed_logprobs_top_p_only": FullPathCase(
+        None, logprobs_mode="processed_logprobs"
+    ),
 }
 
 
@@ -172,10 +184,10 @@ FULL_PATH_CASES = {
     "case", FULL_PATH_CASES.values(), ids=list(FULL_PATH_CASES.keys())
 )
 def test_batches_outside_the_bounds_match_the_full_path_exactly(case):
-    logits = _logits(2, case.vocab, scale=3.0, seed=1)
+    logits = _logits(2, case.vocab, scale=case.scale, seed=1)
     logits[0, : case.tie_width] = 50.0
     k = None if case.top_k is None else torch.tensor(case.top_k, dtype=torch.int32)
-    p = torch.full((2,), 0.9)
+    p = None if case.top_p is None else torch.full((2,), case.top_p)
 
     if not case.seeded_rows:
         assert (
@@ -202,3 +214,217 @@ def test_batches_outside_the_bounds_match_the_full_path_exactly(case):
     else:
         assert torch.equal(actual[1], expected[1])
     assert torch.equal(actual[2], expected[2])
+
+
+def test_top_p_candidates_match_full_filter(monkeypatch):
+    torch.manual_seed(5)
+    batch, vocab = 16, 8192
+    monkeypatch.setattr(host_sampler, "_TOP_P_CANDIDATES", 256)
+    scale = torch.tensor([12.0] * 12 + [0.1] * 4).unsqueeze(1)
+    logits = torch.randn(batch, vocab) * scale
+    p = torch.tensor([0.0, 0.5, 0.9, 0.95, 0.99, 1.0, 0.7, 0.8] * 2)
+
+    result = TTTopKTopPSampler()._top_p_candidates(logits.clone(), p)
+    assert result is not None
+    values, ids, exact = result
+
+    expected_kept, expected_probs = _kept_and_probs(logits, None, p)
+    kept = torch.zeros_like(expected_kept).scatter_(1, ids, torch.isfinite(values))
+    probs = torch.zeros_like(expected_probs).scatter_(1, ids, values.softmax(dim=-1))
+
+    assert exact[:12].sum().item() >= 10
+    assert not exact[5]
+    assert not exact[12:].any()
+    assert torch.equal(kept[exact], expected_kept[exact])
+    torch.testing.assert_close(
+        probs[exact], expected_probs[exact], rtol=1e-5, atol=1e-6
+    )
+
+
+def test_unseeded_top_p_falls_back_per_row(monkeypatch):
+    torch.manual_seed(9)
+    monkeypatch.setattr(host_sampler, "_TOP_P_CANDIDATES", 64)
+    logits = torch.full((2, 4096), float("-inf"))
+    logits[0, [3, 77]] = torch.tensor([0.75, 0.25]).log()
+    logits[1, 1000:2024] = 0.0
+    p = torch.tensor([0.95, 0.95])
+    fallback_rows = []
+    original = TopKTopPSampler.forward_native
+
+    def spy(self, values, generators, k, p):
+        fallback_rows.append(values.shape[0])
+        return original(self, values, generators, k, p)
+
+    monkeypatch.setattr(TopKTopPSampler, "forward_native", spy)
+    sampler = TTTopKTopPSampler()
+    for _ in range(30):
+        tokens, scores = sampler(logits.clone(), {}, None, p)
+        assert scores is None
+        assert tokens[0].item() in (3, 77)
+        assert 1000 <= tokens[1].item() < 2024
+    assert fallback_rows == [1] * 30
+
+
+def test_mixed_batch_routes_top_k_top_p_and_fallback_per_row(monkeypatch):
+    torch.manual_seed(13)
+    vocab = 8192
+    monkeypatch.setattr(host_sampler, "_TOP_P_CANDIDATES", 64)
+    logits = _logits(4, vocab, scale=6.0, seed=19)
+    logits[2] = _logits(1, vocab, scale=0.05, seed=23)[0]
+    k = torch.tensor([20, vocab, vocab, 1025], dtype=torch.int32)
+    p = torch.tensor([0.95, 0.95, 0.95, 0.95])
+    expected_kept, _ = _kept_and_probs(logits, k, p)
+
+    fallback_rows = []
+    original = TopKTopPSampler.forward_native
+
+    def spy(self, values, generators, k_arg, p_arg):
+        fallback_rows.append(values.shape[0])
+        return original(self, values, generators, k_arg, p_arg)
+
+    monkeypatch.setattr(TopKTopPSampler, "forward_native", spy)
+    sampler = TTTopKTopPSampler()
+    for _ in range(25):
+        tokens, scores = sampler(logits.clone(), {}, k, p)
+        assert scores is None
+        assert expected_kept[torch.arange(4), tokens].all()
+    assert fallback_rows == [2] * 25
+
+
+def test_top_k_tie_at_boundary_preserves_all_tied_logits():
+    logits = torch.full((1, 4096), float("-inf"))
+    logits[0, :3] = torch.tensor([2.0, 1.0, 1.0])
+    k = torch.tensor([2], dtype=torch.int32)
+    p = torch.tensor([0.95])
+    expected_kept, expected_probs = _kept_and_probs(logits, k, p)
+
+    candidates = TTTopKTopPSampler()._top_k_candidates(logits.clone(), k, p)
+    assert candidates is not None
+    values, ids = candidates
+    kept = torch.zeros_like(expected_kept).scatter_(1, ids, torch.isfinite(values))
+    probs = torch.zeros_like(expected_probs).scatter_(1, ids, values.softmax(dim=-1))
+
+    assert torch.equal(kept, expected_kept)
+    assert kept[0, :3].all()
+    torch.testing.assert_close(probs, expected_probs, rtol=1e-5, atol=1e-6)
+
+
+def test_top_k_with_top_p_one_keeps_low_probability_candidate():
+    logits = torch.full((1, 4096), float("-inf"))
+    logits[0, :2] = torch.tensor([0.0, -100.0])
+    k = torch.tensor([2], dtype=torch.int32)
+    p = torch.tensor([1.0])
+    expected_kept, _ = _kept_and_probs(logits, k, p)
+
+    candidates = TTTopKTopPSampler()._top_k_candidates(logits.clone(), k, p)
+    assert candidates is not None
+    values, ids = candidates
+    kept = torch.zeros_like(expected_kept).scatter_(1, ids, torch.isfinite(values))
+
+    assert expected_kept[0, :2].all()
+    assert torch.equal(kept, expected_kept)
+
+
+def test_top_p_distinct_logit_float32_boundary_matches_full_path():
+    logits = torch.full((1, 4096), float("-inf"))
+    logits[0, :2] = torch.log(torch.tensor([0.6, 0.4]))
+    p = torch.tensor([0.6])
+    expected_kept, expected_probs = _kept_and_probs(logits, None, p)
+    assert expected_kept[0, :2].all()
+
+    result = TTTopKTopPSampler()._top_p_candidates(logits.clone(), p)
+    assert result is not None
+    _, _, exact = result
+    assert not exact[0]
+
+    # Exact fallback matches upstream token and RNG state identically.
+    torch.manual_seed(17)
+    exp_tok, _ = TopKTopPSampler().forward_native(logits.clone(), {}, None, p)
+    exp_rng = torch.get_rng_state()
+    torch.manual_seed(17)
+    act_tok, act_scores = TTTopKTopPSampler()(logits.clone(), {}, None, p)
+    assert act_scores is None
+    assert torch.equal(act_tok, exp_tok)
+    assert torch.equal(torch.get_rng_state(), exp_rng)
+
+    sampler = TTTopKTopPSampler()
+    torch.manual_seed(17)
+    rows = 500
+    counts = torch.bincount(
+        sampler(logits.expand(rows, -1).contiguous(), {}, None, p.expand(rows))[0],
+        minlength=4096,
+    )
+    torch.testing.assert_close(
+        counts[:2].float() / rows, expected_probs[0, :2], rtol=0, atol=0.05
+    )
+
+
+def test_top_p_tied_cut_crossing_candidate_limit_keeps_same_logits(monkeypatch):
+    monkeypatch.setattr(host_sampler, "_TOP_P_CANDIDATES", 64)
+    logits = torch.full((1, 4096), float("-inf"))
+    logits[0, 0] = 2.0
+    logits[0, 1:201] = 1.0
+    p = torch.tensor([0.2])
+    expected = apply_top_k_top_p(logits.clone(), None, p)
+
+    result = TTTopKTopPSampler()._top_p_candidates(logits.clone(), p)
+    assert result is not None
+    values, ids, exact = result
+    assert bool(exact[0])
+
+    kept = values[0, torch.isfinite(values[0])]
+    expected_kept = expected[0, torch.isfinite(expected[0])]
+    assert sorted(kept.tolist()) == sorted(expected_kept.tolist())
+    assert set(ids[0, torch.isfinite(values[0])].tolist()) <= set(range(201))
+
+
+@pytest.mark.parametrize("use_fp64_gumbel", [False, True])
+@pytest.mark.parametrize("logprobs_mode", ["raw_logprobs", "raw_logits"])
+def test_top_p_candidates_support_fp64_gumbel_and_raw_modes(
+    monkeypatch, use_fp64_gumbel, logprobs_mode
+):
+    def full_vocabulary(*args):
+        raise AssertionError("peaked unseeded top-p row reached the full path")
+
+    monkeypatch.setattr(TopKTopPSampler, "forward_native", full_vocabulary)
+    logits = _logits(2, 8192, scale=8.0, seed=31)
+    p = torch.full((2,), 0.9)
+    sampler = TTTopKTopPSampler(
+        logprobs_mode=logprobs_mode, use_fp64_gumbel=use_fp64_gumbel
+    )
+
+    tokens, scores = sampler(logits.clone(), {}, None, p)
+    assert tokens.shape == (2,)
+    assert scores is None
+
+
+def test_top_p_all_neg_inf_row_falls_back_cleanly():
+    logits = torch.full((1, 4096), float("-inf"))
+    p = torch.tensor([0.95])
+    result = TTTopKTopPSampler()._top_p_candidates(logits.clone(), p)
+    assert result is not None
+    _, _, exact = result
+    assert not exact[0]
+
+
+def test_top_p_all_one_skips_candidate_selection():
+    logits = _logits(2, 4096, scale=6.0, seed=11)
+    assert TTTopKTopPSampler()._top_p_candidates(logits, torch.ones(2)) is None
+
+
+def test_top_p_sampled_frequencies_follow_full_vocabulary_probabilities():
+    vocab, rows, rounds = 4096, 2000, 10
+    row = _logits(1, vocab, scale=6.0, seed=5)
+    p = torch.full((rows,), 0.95)
+    kept, probs = _kept_and_probs(row, None, p[:1])
+    sampler = TTTopKTopPSampler()
+    torch.manual_seed(7)
+
+    counts = torch.zeros(vocab)
+    for _ in range(rounds):
+        tokens, scores = sampler(row.expand(rows, vocab).contiguous(), {}, None, p)
+        assert scores is None
+        counts += torch.bincount(tokens, minlength=vocab)
+
+    assert bool((counts[~kept[0]] == 0).all())
+    torch.testing.assert_close(counts / (rows * rounds), probs[0], rtol=0, atol=0.01)
