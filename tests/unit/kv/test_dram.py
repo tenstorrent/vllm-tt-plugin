@@ -3,8 +3,8 @@
 """KV in DRAM banks: the byte ranges NIXL moves for each layer.
 
 ``Dram`` stores each fake cache in simulated DRAM banks by ttnn's interleave
-rule, independently of ``kv_dram``. The tests read every region back through
-its NIXL address and compare it with the pages the rule put there.
+rule, independently of ``vllm_tt_plugin.kv.dram``. The tests read every region
+back through its NIXL address and compare it with the pages the rule put there.
 """
 
 from pathlib import Path
@@ -22,8 +22,8 @@ from tests.support.kv_cache import (
     FakeKVCache,
     fake_cluster,
 )
-from vllm_tt_plugin.kv_dram import DramRegion, kv_dram_layout
-from vllm_tt_plugin.kv_layout import KVLayout, KVPart
+from vllm_tt_plugin.kv.dram import DramRegion, kv_dram_layout
+from vllm_tt_plugin.kv.layout import KVLayout, KVPart
 
 BLOCKS = 4
 LAYER = "model.layers.0.self_attn"
