@@ -933,7 +933,7 @@ class TestNixlConnectorOnTT:
         self, fake_nixl, cluster
     ):
         """MLA with one logical layer carrying packed latent + index parts."""
-        from tests.unit.test_kv_dram import FakeNdShardedCache
+        from tests.unit.kv.test_dram import FakeNdShardedCache
 
         pool_name = "model.hy4.kv_pool"
 
@@ -996,7 +996,7 @@ class TestNixlConnectorOnTT:
         self, fake_nixl, cluster
     ):
         """A 78-layer P and a 79-layer D (MTP) are refused on per-region block_lens."""
-        from tests.unit.test_kv_dram import FakeNdShardedCache
+        from tests.unit.kv.test_dram import FakeNdShardedCache
 
         pool_name = "model.hy4.kv_pool"
 
@@ -1097,7 +1097,7 @@ class TestNixlConnectorOnTT:
     ):
         """Interleaved 1-page striping vs ND 2-page striping have equal block_lens
         but place different pages in each bank; the handshake must refuse them."""
-        from tests.unit.test_kv_dram import FakeNdShardedCache
+        from tests.unit.kv.test_dram import FakeNdShardedCache
 
         layer = LAYER_NAMES[1]
         # Interleaved producer: 16 pages/block of 2,048 B -> 4,096 B/bank.
@@ -1171,7 +1171,7 @@ class TestNixlConnectorOnTT:
         """Two ND-sharded peers with [4, 8, 64, 32] caches and equal 4,096 B shards
         but shard_shape [1, 1, 64, 32] vs [1, 2, 32, 32] map different pages to each
         bank and must be refused at handshake."""
-        from tests.unit.test_kv_dram import FakeNdShardedCache
+        from tests.unit.kv.test_dram import FakeNdShardedCache
 
         layer = LAYER_NAMES[1]
         prod = FakeNdShardedCache(
