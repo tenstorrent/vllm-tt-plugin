@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import copy
 import gc
+import hashlib
+import json
 import multiprocessing
 import os
 import sys
@@ -23,6 +26,7 @@ from vllm_tt_plugin.config import (
     get_tt_decode_interleave_config,
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
+    get_tt_prefill_chunk_alignment,
     get_tt_seeded_sampling_policy,
     get_tt_spec_device_mask,
     get_tt_spec_plan,
@@ -36,6 +40,7 @@ from vllm_tt_plugin.config import (
     store_tt_adaptive_block_output,
     store_tt_block_kv_extent_tokens,
     store_tt_lane_count,
+    store_tt_model_prefill_chunk_alignment,
     store_tt_output_tokens_per_step,
     store_tt_prefill_over_pending_spec,
     store_tt_spec_device_mask,
@@ -315,6 +320,45 @@ def _apply_chunked_prefill_policy(
         scheduler_config.max_num_batched_tokens,
         scheduler_config.long_prefill_token_threshold,
     )
+
+
+def _apply_model_prefill_chunk_alignment(
+    vllm_config: "VllmConfig",
+    model_class: type,
+) -> None:
+    """Record and validate a model's required prefill grid at startup.
+
+    A model class may define ``get_prefill_chunk_alignment(vllm_config) -> int``
+    when multi-token prefill continuations require a grid larger than the
+    plugin's 128-token default (for example Hy4's 4,096-token grid). The grid
+    is stored under an internal top-level key (outside the user ``tt``
+    namespace) so ``get_tt_prefill_chunk_alignment`` uses it as the default and
+    divisor. With chunked prefill enabled, invalid explicit alignments and step
+    caps below the resolved alignment fail here before serving.
+    """
+    hook = getattr(model_class, "get_prefill_chunk_alignment", None)
+    if not callable(hook):
+        return
+    required_grid = hook(vllm_config)
+    if (
+        isinstance(required_grid, bool)
+        or not isinstance(required_grid, int)
+        or required_grid <= 0
+    ):
+        raise ValueError(
+            f"{model_class.__name__}.get_prefill_chunk_alignment() must return "
+            f"a positive integer, got {required_grid!r}."
+        )
+    store_tt_model_prefill_chunk_alignment(vllm_config, required_grid)
+    if vllm_config.scheduler_config.enable_chunked_prefill:
+        align = get_tt_prefill_chunk_alignment(vllm_config)
+        from vllm_tt_plugin.scheduler import _validate_prefill_chunk_alignment
+
+        model_config = getattr(vllm_config, "model_config", None)
+        max_model_len = getattr(model_config, "max_model_len", None)
+        _validate_prefill_chunk_alignment(
+            align, vllm_config.scheduler_config, max_model_len=max_model_len
+        )
 
 
 def _renormalize_mamba_cache_config(vllm_config: "VllmConfig") -> None:
@@ -970,7 +1014,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         Raises
         ------
         NotImplementedError
-            For a worker with a CPU buffer, MLA, Mamba state, pipeline
+            For a worker with a CPU buffer, Mamba state, pipeline
             parallelism, or kernel blocks smaller than vLLM's.
         """
         if not isinstance(kv_caches, KVDramLayout):
@@ -978,7 +1022,6 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         layout = kv_caches
         if (
             self.use_host_buffer
-            or self.use_mla
             or self._has_mamba
             or self.pp_size != 1
             or self._physical_blocks_per_logical_kv_block != 1
@@ -1013,8 +1056,10 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             tp_size=self.transfer_tp_size,
             block_size=self.block_size,
             engine_id=self.engine_id,
-            is_mla=False,
-            total_num_kv_heads=self.model_config.get_total_num_kv_heads(),
+            is_mla=self.use_mla,
+            total_num_kv_heads=(
+                1 if self.use_mla else self.model_config.get_total_num_kv_heads()
+            ),
             attn_backends=self.attn_backends,
             dcp_size=self.dcp_size,
             tensor_shape=None,
@@ -1026,12 +1071,21 @@ def _install_tt_nixl_dram_registration_patch() -> None:
 
         # One record per region, in the order both servers list them.
         base_addresses: list[int] = []
+        region_stripes: list[tuple[Any, ...]] = []
         self._ssm_region_indices = []
         self._ple_block_len = None
         self._ple_region_index = None
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        stripes_by_layer = layout.region_stripes or {}
         for name in sorted(layout.regions, key=base_worker._region_sort_key):
-            for region in layout.regions[name]:
+            layer_regions = layout.regions[name]
+            layer_stripes = stripes_by_layer.get(name)
+            if layer_stripes is None or len(layer_stripes) != len(layer_regions):
+                raise ValueError(
+                    f"KVDramLayout.region_stripes for layer {name!r} is missing "
+                    "or does not match its regions."
+                )
+            for region, stripe in zip(layer_regions, layer_stripes):
                 bank = self.tt_dram_banks[region.card, region.addr >> 32]
                 base_addresses.append(bank.address + (region.addr & 0xFFFFFFFF))
                 self.block_len_per_layer.append(region.block_bytes)
@@ -1039,7 +1093,28 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                 self.region_group_ids.append(group_by_layer[name])
                 self.region_names.append(name)
                 self.region_num_blocks.append(num_blocks)
-                self._region_is_mla.append(False)
+                self._region_is_mla.append(self.use_mla)
+                region_stripes.append(stripe)
+        self.tt_region_stripes = region_stripes
+        dram_layout_digest = hashlib.sha256(
+            json.dumps(
+                [self.region_names, self.block_len_per_layer, region_stripes],
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()[:16]
+        self.compat_hash = hashlib.sha256(
+            f"{self.compat_hash}:tt_dram:{dram_layout_digest}".encode()
+        ).hexdigest()
+        self.tt_dram_backend_name = f"{self.backend_name}:tt_dram:{dram_layout_digest}"
+        logger.info(
+            "Registered TT card DRAM KV for NIXL: digest=%s regions=%d "
+            "layers=%d block_lens=%s stripes=%s",
+            dram_layout_digest,
+            len(self.region_names),
+            len(layout.regions),
+            sorted(set(self.block_len_per_layer)),
+            sorted(set(region_stripes)),
+        )
         # Each address names its card's bank, so one device ID serves all.
         self.device_id = 0
         # Descriptor IDs are listed per cache group, in region order.
@@ -1095,7 +1170,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             block_size=self.block_size,
             ssm_sizes=self._mamba_ssm_size,
             ple_block_len=None,
-            attn_backend_name=self.backend_name,
+            attn_backend_name=self.tt_dram_backend_name,
             physical_blocks_per_logical_kv_block=1,
             region_num_blocks=self.region_num_blocks,
             region_group_ids=self.region_group_ids,
@@ -1118,15 +1193,82 @@ def _install_tt_nixl_dram_registration_patch() -> None:
     upstream_add = worker_cls.add_remote_agent
 
     def add_remote_agent(self, nixl_agent_meta, *args, **kwargs):
-        if (
-            hasattr(self, "tt_dram_banks")
-            and nixl_agent_meta.block_size != self.block_size
-        ):
-            raise NotImplementedError(
-                "KV in TT card DRAM needs the same block size on both servers: "
-                f"local block size {self.block_size}, block size "
-                f"{nixl_agent_meta.block_size} on engine {nixl_agent_meta.engine_id}."
-            )
+        # With default ``enforce_handshake_compat=True``, upstream's
+        # ``_nixl_handshake`` compares ``self.compat_hash`` (which mixes
+        # ``dram_layout_digest``) before reaching here. The checks below serve
+        # as the second guard when ``enforce_handshake_compat=False`` or when
+        # ``add_remote_agent`` is invoked directly.
+        if hasattr(self, "tt_dram_banks"):
+            if nixl_agent_meta.block_size != self.block_size:
+                raise NotImplementedError(
+                    "KV in TT card DRAM needs the same block size on both servers: "
+                    f"local block size {self.block_size}, block size "
+                    f"{nixl_agent_meta.block_size} on engine "
+                    f"{nixl_agent_meta.engine_id}."
+                )
+            remote_names = nixl_agent_meta.region_names
+            if remote_names != self.region_names:
+                name_mismatch = (
+                    next(
+                        (
+                            (i, local_name, remote_name)
+                            for i, (local_name, remote_name) in enumerate(
+                                zip(self.region_names, remote_names)
+                            )
+                            if local_name != remote_name
+                        ),
+                        None,
+                    )
+                    if remote_names is not None
+                    else None
+                )
+                detail = (
+                    f"first mismatch at region {name_mismatch[0]}: "
+                    f"local {name_mismatch[1]!r} vs remote {name_mismatch[2]!r}"
+                    if name_mismatch is not None
+                    else (
+                        f"local has {len(self.region_names)} regions vs "
+                        f"remote {None if remote_names is None else len(remote_names)}"
+                    )
+                )
+                raise ValueError(
+                    "KV in TT card DRAM needs identical region_names on both "
+                    f"servers (engine {nixl_agent_meta.engine_id}): {detail}."
+                )
+            remote_lens = nixl_agent_meta.block_lens
+            if remote_lens != self.block_len_per_layer:
+                mismatch = next(
+                    (
+                        (i, self.region_names[i], local_len, remote_len)
+                        for i, (local_len, remote_len) in enumerate(
+                            zip(self.block_len_per_layer, remote_lens)
+                        )
+                        if local_len != remote_len
+                    ),
+                    None,
+                )
+                detail = (
+                    f"first mismatch at region {mismatch[0]} ({mismatch[1]!r}): "
+                    f"local {mismatch[2]} bytes vs remote {mismatch[3]} bytes"
+                    if mismatch is not None
+                    else (
+                        f"local has {len(self.block_len_per_layer)} regions vs "
+                        f"remote {len(remote_lens)}"
+                    )
+                )
+                raise ValueError(
+                    "KV in TT card DRAM needs identical per-region block_lens on "
+                    f"both servers (engine {nixl_agent_meta.engine_id}): {detail}."
+                )
+            if nixl_agent_meta.attn_backend_name != self.tt_dram_backend_name:
+                raise ValueError(
+                    "KV in TT card DRAM needs identical physical bank striping "
+                    f"on both servers (engine {nixl_agent_meta.engine_id}): "
+                    f"local {self.tt_dram_backend_name!r} vs remote "
+                    f"{nixl_agent_meta.attn_backend_name!r}."
+                )
+            nixl_agent_meta = copy.copy(nixl_agent_meta)
+            nixl_agent_meta.attn_backend_name = self.backend_name
         return upstream_add(self, nixl_agent_meta, *args, **kwargs)
 
     add_remote_agent.upstream = upstream_add
@@ -2013,6 +2155,7 @@ class TTPlatform(Platform):
         validate_and_store_tt_supports_prefill_resume_inside_kv_block(
             vllm_config, model_capabilities, model_class
         )
+        _apply_model_prefill_chunk_alignment(vllm_config, model_class)
         output_tokens_per_step = cls._resolve_output_tokens_per_step(model_class)
         if output_tokens_per_step > 1 and seeded_sampling_policy == "host":
             raise ValueError(

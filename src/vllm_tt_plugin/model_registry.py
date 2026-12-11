@@ -128,6 +128,10 @@ _BUILTIN_MODELS = {
     "TTDeepseekV3ForCausalLM": (
         "models.demos.deepseek_v3.tt.generator_vllm:DeepseekV3ForCausalLM"
     ),
+    "TTHYV4ForCausalLM": (
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine:"
+        "HYV4EngineForCausalLM"
+    ),
     "TTGptOssForCausalLM": f"{_COMPAT_MODULE}:GptOssForCausalLM",
 }
 """Built-in architectures and targets, each registered only if missing."""

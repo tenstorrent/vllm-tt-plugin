@@ -23,6 +23,7 @@ table and the cluster descriptor. It does not export dma-bufs, register memory
 with NIXL or move KV.
 """
 
+import math
 from typing import Any, NamedTuple
 
 import ttnn
@@ -33,6 +34,8 @@ from vllm_tt_plugin.kv.layout import KVLayout, KVPart
 # NIXL's Tenstorrent build numbers a chip's banks 0 to 7, which are ttnn's
 # bank IDs only when all 8 are in use.
 _DRAM_BANKS = 8
+# DRAM bank coordinates in bank-ID order (0..7) on the 1D bank grid.
+_DRAM_BANK_COORDS = [(bank, 0) for bank in range(_DRAM_BANKS)]
 # Bytes of a bank NIXL's Tenstorrent build maps; the top 16 MiB of the bank's
 # 4 GiB window is not DRAM.
 _NIXL_BANK_BYTES = 0xFF000000
@@ -78,11 +81,18 @@ class KVDramLayout(NamedTuple):
     mesh_by_card
         Per PCIe card N, the open ``ttnn.MeshDevice`` owning that card's
         tensors, passed to ``DramBankDmabuf(mesh_device, device_id, bank_id)``.
+    region_stripes
+        Per layer name, one physical striping descriptor tuple per region in
+        ``regions[name]``: ``("interleaved", page_bytes)`` for interleaved
+        tensors, or ``("nd_round_robin_1d", shard_bytes, block_shape,
+        shard_shape, page_bytes)`` for ND-sharded tensors. Peers must match so
+        identical byte counts cannot hide incompatible bank-to-page ordering.
     """
 
     regions: dict[str, list[DramRegion]]
     banks: list[tuple[int, int, int]]
     mesh_by_card: dict[int, Any] | None = None
+    region_stripes: dict[str, list[tuple[Any, ...]]] | None = None
 
 
 def kv_dram_layout(
@@ -94,7 +104,8 @@ def kv_dram_layout(
     ----------
     layout
         The model's KV transfer layout. Every part's tensor must be DRAM
-        interleaved, and every shard held by one chip.
+        interleaved or DRAM ``NdShardSpec`` with ``ROUND_ROBIN_1D`` across all
+        8 DRAM banks, and every shard held by one chip.
     num_blocks
         vLLM's KV block count; every region must hold that many blocks.
     parts
@@ -118,9 +129,10 @@ def kv_dram_layout(
     ------
     ValueError
         With the layer name and the offending values, when a part's tensor is
-        not DRAM interleaved; its ``block_bytes`` is not a whole number of
-        pages; its pages per block do not divide over 8 banks, or into
-        ``parts`` subparts of whole pages in each bank; ``parts`` is not a
+        not DRAM interleaved or DRAM ``NdShardSpec`` (``ROUND_ROBIN_1D`` over
+        all 8 banks); its ``block_bytes`` is not a whole number of pages (or
+        ND shards); its units per block do not divide over 8 banks, or into
+        ``parts`` subparts of whole units in each bank; ``parts`` is not a
         positive multiple of its shard count; a shard is on several chips; a
         chip does not use exactly 8 DRAM banks or is not a PCIe card of this
         host; or ``num_blocks`` blocks do not fit a bank, or end past the
@@ -137,12 +149,16 @@ def kv_dram_layout(
     """
     cards = card_by_device()
     regions: dict[str, list[DramRegion]] = {}
+    region_stripes: dict[str, list[tuple[Any, ...]]] = {}
     banks: dict[tuple[int, int], tuple[int, int, int]] = {}
     mesh_by_card: dict[int, Any] = {}
     for name, layer_parts in layout.layers.items():
         regions[name] = []
+        region_stripes[name] = []
         for part in layer_parts:
-            subparts, block_stride = _block_in_bank(name, part, parts)
+            subparts, block_stride, stripe_tag = _block_in_bank(
+                name, part, parts, num_blocks
+            )
             block_bytes = block_stride // subparts
             mesh_device = part.tensor.device()
             device_ids = mesh_device.get_device_ids()
@@ -165,7 +181,7 @@ def kv_dram_layout(
                         (card, bank["bank_id"]),
                         (bank["bank_id"] << 32, bank["bank_size"], card),
                     )
-                regions[name] += [
+                part_regions = [
                     DramRegion(
                         card,
                         (bank["bank_id"] << 32)
@@ -176,38 +192,173 @@ def kv_dram_layout(
                     for subpart in range(subparts)
                     for bank in table
                 ]
-    return KVDramLayout(regions, list(banks.values()), mesh_by_card)
+                regions[name] += part_regions
+                region_stripes[name] += [stripe_tag] * len(part_regions)
+    return KVDramLayout(regions, list(banks.values()), mesh_by_card, region_stripes)
 
 
-def _block_in_bank(name: str, part: KVPart, parts: int | None) -> tuple[int, int]:
-    """Subparts per shard of ``part``, and a shard's bytes of a block in a bank.
+def _grid_coords(grid: Any, orientation: Any) -> list[tuple[int, int]]:
+    """Core coordinates of a ``CoreRangeSet`` in ``orientation`` order."""
+    row_major = orientation == ttnn.ShardOrientation.ROW_MAJOR
+    coords: list[tuple[int, int]] = []
+    for core_range in grid.ranges():
+        x0, y0 = core_range.start.x, core_range.start.y
+        x1, y1 = core_range.end.x, core_range.end.y
+        if row_major:
+            coords.extend((x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1))
+        else:
+            coords.extend((x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1))
+    return coords
+
+
+def _nd_shard_bytes(
+    name: str, part: KVPart, nd_spec: Any, num_blocks: int
+) -> tuple[int, tuple[int, ...], tuple[int, ...], int]:
+    """Shard size and per-block geometry for ``ROUND_ROBIN_1D`` over 8 DRAM banks.
+
+    Verifies that every physical shard lies wholly inside one outer-dimension
+    slice (``shard_shape[0] == 1``), each logical block consists of a whole
+    number of complete outer-dimension slices (so no shard or bank range mixes
+    neighboring logical blocks), and ``num_blocks`` logical blocks fit inside
+    ``tensor.shape[0]``.
+
+    Returns
+    -------
+    tuple[int, tuple[int, ...], tuple[int, ...], int]
+        ``(shard_bytes, block_shape, shard_shape, page_size)`` where
+        ``block_shape`` is the per-chip shape of one logical block
+        ``(slices_per_block, *tensor.shape[1:])``.
 
     Raises
     ------
     ValueError
-        When the tensor is not DRAM interleaved, or a block or ``parts`` does
-        not divide into whole pages in each bank.
+        When the strategy is not ``ROUND_ROBIN_1D``, the grid does not cover
+        DRAM banks 0 to 7 in order, the tensor shape is not divisible by the
+        shard shape, a shard spans multiple dim-0 slices, ``part.block_bytes``
+        is not a whole multiple of complete dim-0 slices, ``num_blocks``
+        exceeds the tensor's dim-0 capacity, or pages do not divide evenly over
+        shards.
     """
-    config = part.tensor.memory_config()
-    if (
-        config.buffer_type != ttnn.BufferType.DRAM
-        or config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+    if nd_spec.shard_distribution_strategy != (
+        ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
     ):
         raise ValueError(
-            f"Layer {name}: a {config.buffer_type} {config.memory_layout} tensor "
-            "is not DRAM interleaved, so its pages are not dealt over the DRAM "
-            "banks."
+            f"Layer {name}: NdShardSpec distribution strategy "
+            f"{nd_spec.shard_distribution_strategy} is not ROUND_ROBIN_1D, so "
+            "shards are not dealt round-robin over the DRAM banks."
         )
-    page = part.tensor.buffer_aligned_page_size()
-    pages, rest = divmod(part.block_bytes, page)
+    coords = _grid_coords(nd_spec.grid, nd_spec.orientation)
+    if coords != _DRAM_BANK_COORDS:
+        raise ValueError(
+            f"Layer {name}: NdShardSpec grid {coords} does not cover all "
+            f"{_DRAM_BANKS} DRAM banks {_DRAM_BANK_COORDS} in bank order."
+        )
+    tensor = part.tensor
+    shape = tuple(int(d) for d in tensor.shape)
+    shard_shape = tuple(int(s) for s in nd_spec.shard_shape)
+    if (
+        not shape
+        or len(shape) != len(shard_shape)
+        or any(s <= 0 or dim % s for dim, s in zip(shape, shard_shape))
+    ):
+        raise ValueError(
+            f"Layer {name}: tensor shape {shape} is not evenly divisible by "
+            f"NdShardSpec shard_shape {shard_shape}."
+        )
+    if shard_shape[0] != 1:
+        raise ValueError(
+            f"Layer {name}: NdShardSpec shard_shape {shard_shape} has "
+            f"shard_shape[0]={shard_shape[0]} != 1, so one shard can span "
+            "multiple logical blocks."
+        )
+    inner_shards = math.prod(dim // s for dim, s in zip(shape[1:], shard_shape[1:]))
+    total_shards = shape[0] * inner_shards
+    num_pages = int(tensor.buffer_num_pages())
+    pages_per_shard, rest = divmod(num_pages, total_shards)
+    if rest or pages_per_shard <= 0:
+        raise ValueError(
+            f"Layer {name}: {num_pages} buffer pages do not divide evenly over "
+            f"{total_shards} ND shards."
+        )
+    page_size = int(tensor.buffer_aligned_page_size())
+    shard_bytes = pages_per_shard * page_size
+    shards_per_block, b_rest = divmod(part.block_bytes, shard_bytes)
+    if b_rest or shards_per_block <= 0:
+        raise ValueError(
+            f"Layer {name}: a block of {part.block_bytes} bytes is not a whole "
+            f"number of {shard_bytes}-byte ND shards."
+        )
+    if shards_per_block % inner_shards:
+        raise ValueError(
+            f"Layer {name}: a block of {shards_per_block} ND shards is not a "
+            f"whole multiple of the {inner_shards} shards per dim-0 slice, so "
+            "logical blocks do not align with dim-0 slices."
+        )
+    slices_per_block = shards_per_block // inner_shards
+    if num_blocks * slices_per_block > shape[0]:
+        raise ValueError(
+            f"Layer {name}: {num_blocks} blocks of {slices_per_block} dim-0 "
+            f"slices require {num_blocks * slices_per_block} slices, exceeding "
+            f"tensor shape[0]={shape[0]}."
+        )
+    block_shape = (slices_per_block, *shape[1:])
+    return shard_bytes, block_shape, shard_shape, page_size
+
+
+def _block_in_bank(
+    name: str, part: KVPart, parts: int | None, num_blocks: int
+) -> tuple[int, int, tuple[Any, ...]]:
+    """Subparts per shard, bytes of a block in a bank, and physical stripe tag.
+
+    Raises
+    ------
+    ValueError
+        When the tensor is neither DRAM interleaved nor DRAM ``NdShardSpec``
+        (``ROUND_ROBIN_1D`` over all 8 banks with block-contained shards), or a
+        block or ``parts`` does not divide into whole pages (or shards) in each
+        bank.
+    """
+    config = part.tensor.memory_config()
+    nd_spec = getattr(config, "nd_shard_spec", None)
+    if config.buffer_type != ttnn.BufferType.DRAM:
+        raise ValueError(
+            f"Layer {name}: a {config.buffer_type} {config.memory_layout} tensor "
+            "is not DRAM interleaved or DRAM ND-sharded, so its pages are not "
+            "dealt over the DRAM banks."
+        )
+    if config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED:
+        unit_name = "pages"
+        unit_bytes = part.tensor.buffer_aligned_page_size()
+        stripe_tag: tuple[Any, ...] = ("interleaved", int(unit_bytes))
+    elif nd_spec is not None and config.memory_layout == (
+        ttnn.TensorMemoryLayout.ND_SHARDED
+    ):
+        unit_name = "ND shards"
+        unit_bytes, block_shape, shard_shape, page_size = _nd_shard_bytes(
+            name, part, nd_spec, num_blocks
+        )
+        stripe_tag = (
+            "nd_round_robin_1d",
+            int(unit_bytes),
+            block_shape,
+            shard_shape,
+            page_size,
+        )
+    else:
+        raise ValueError(
+            f"Layer {name}: a {config.buffer_type} {config.memory_layout} tensor "
+            "is not DRAM interleaved or DRAM ND-sharded, so its pages are not "
+            "dealt over the DRAM banks."
+        )
+    units, rest = divmod(part.block_bytes, unit_bytes)
     if rest:
         raise ValueError(
             f"Layer {name}: a block of {part.block_bytes} bytes is not a whole "
-            f"number of {page}-byte pages."
+            f"number of {unit_bytes}-byte {unit_name}."
         )
-    if pages % _DRAM_BANKS:
+    if units % _DRAM_BANKS:
         raise ValueError(
-            f"Layer {name}: a block of {pages} pages does not divide over "
+            f"Layer {name}: a block of {units} {unit_name} does not divide over "
             f"{_DRAM_BANKS} DRAM banks, so it is not one byte range in each bank."
         )
     shards = len(part.shards)
@@ -219,13 +370,13 @@ def _block_in_bank(name: str, part: KVPart, parts: int | None) -> tuple[int, int
                 f"part's {shards} shards."
             )
         subparts = parts // shards
-    if pages % (_DRAM_BANKS * subparts):
+    if units % (_DRAM_BANKS * subparts):
         raise ValueError(
-            f"Layer {name}: parts={parts} splits a block of {pages} pages into "
-            f"{subparts} subparts, which are not whole pages in each of "
-            f"{_DRAM_BANKS} DRAM banks."
+            f"Layer {name}: parts={parts} splits a block of {units} {unit_name} "
+            f"into {subparts} subparts, which are not whole {unit_name} in each "
+            f"of {_DRAM_BANKS} DRAM banks."
         )
-    return subparts, pages // _DRAM_BANKS * page
+    return subparts, units // _DRAM_BANKS * unit_bytes, stripe_tag
 
 
 def _shard_chip(

@@ -79,6 +79,7 @@ _PREFILL_OVER_PENDING_SPEC_KEY = "_tt_prefill_over_pending_spec"
 # ``TTPlatform.validate_request``, which has no model to ask.
 _SPEC_DEVICE_MASK_KEY = "_tt_spec_device_mask"
 _SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY = "_tt_supports_prefill_next_token_ids"
+_MODEL_PREFILL_CHUNK_ALIGNMENT_KEY = "_tt_model_prefill_chunk_alignment"
 
 
 def get_tt_data_parallel_size(vllm_config: "VllmConfig") -> int:
@@ -990,6 +991,26 @@ def validate_and_store_tt_supports_prefill_resume_inside_kv_block(
     additional[_SUPPORTS_PREFILL_RESUME_INSIDE_KV_BLOCK_KEY] = supported
 
 
+def store_tt_model_prefill_chunk_alignment(
+    vllm_config: "VllmConfig", alignment: int
+) -> None:
+    """Record a model's required prefill grid outside the user ``tt`` namespace."""
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_MODEL_PREFILL_CHUNK_ALIGNMENT_KEY] = int(alignment)
+
+
+def get_tt_model_prefill_chunk_alignment(vllm_config: "VllmConfig") -> int | None:
+    """Return the model-declared prefill grid, or ``None`` if undeclared."""
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        return None
+    value = additional.get(_MODEL_PREFILL_CHUNK_ALIGNMENT_KEY)
+    return None if value is None else int(value)
+
+
 def get_tt_prefill_chunk_alignment(
     vllm_config: "VllmConfig", kv_block_size: int | None = None
 ) -> int:
@@ -999,36 +1020,73 @@ def get_tt_prefill_chunk_alignment(
     chunk on an odd offset; aligning chunk ends keeps the model's chunk walk on
     its native grid for every model served through this plugin.
 
-    A model that declares ``supports_prefill_resume_inside_kv_block`` False
-    resumes a prefill only at the start of an attention KV block, which can be
-    larger than the default grid (Qwen3.8 uses 512 or 1024 tokens). For such a
-    model the alignment defaults to the attention block size, and an operator
-    value must be a positive multiple of it. ``kv_block_size`` is that size for
-    a model with ``MambaSpec`` KV cache groups (``mamba_attention_block_size``),
-    whose own block size is not an attention block size; ``None`` otherwise,
-    and ``cache_config.block_size`` is the attention block size then.
+    The default and required divisor come from two model-side sources:
+
+    - A model that declares ``supports_prefill_resume_inside_kv_block`` False
+      resumes a prefill only at the start of an attention KV block, which can
+      be larger than the default grid (Qwen3.8 uses 512 or 1024 tokens).
+      ``kv_block_size`` is that size for a model with ``MambaSpec`` KV cache
+      groups (``mamba_attention_block_size``), or ``None`` to use
+      ``cache_config.block_size``.
+    - A model class that defines ``get_prefill_chunk_alignment(vllm_config)``
+      records its required grid via ``store_tt_model_prefill_chunk_alignment``
+      (for example Hy4's 4,096-token prefill grid).
+
+    When either applies, the alignment defaults to the required grid (or the
+    LCM of both if both apply) and an operator value must be a positive
+    multiple of it (skipping the model-grid check when chunked prefill is
+    disabled so ``0`` still disables alignment there).
     """
+    import math
+
     if get_tt_supports_prefill_resume_inside_kv_block(vllm_config):
         kv_block_size = None
     elif kv_block_size is None:
         kv_block_size = int(vllm_config.cache_config.block_size)
-    tt_config = get_tt_config(vllm_config)
-    value = tt_config.get(
-        _PREFILL_CHUNK_ALIGNMENT_KEY, kv_block_size or _PREFILL_CHUNK_ALIGNMENT_DEFAULT
+
+    model_grid = get_tt_model_prefill_chunk_alignment(vllm_config)
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    chunked_enabled = (
+        True
+        if scheduler_config is None
+        else bool(getattr(scheduler_config, "enable_chunked_prefill", True))
     )
+    active_model_grid = model_grid if chunked_enabled else None
+
+    if kv_block_size is not None and active_model_grid is not None:
+        required_grid: int | None = math.lcm(kv_block_size, active_model_grid)
+    elif kv_block_size is not None:
+        required_grid = kv_block_size
+    else:
+        required_grid = active_model_grid
+
+    default_grid = (
+        required_grid
+        if required_grid is not None
+        else (model_grid or _PREFILL_CHUNK_ALIGNMENT_DEFAULT)
+    )
+    tt_config = get_tt_config(vllm_config)
+    value = tt_config.get(_PREFILL_CHUNK_ALIGNMENT_KEY, default_grid)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(
             f"additional_config['tt']['{_PREFILL_CHUNK_ALIGNMENT_KEY}'] must be an "
             f"integer >= 0 (0 disables), got {value!r}"
         )
-    if kv_block_size is not None and (value == 0 or value % kv_block_size):
+    if required_grid is not None and (value == 0 or value % required_grid):
+        if kv_block_size is not None and (value == 0 or value % kv_block_size):
+            raise ValueError(
+                f"additional_config['tt']['{_PREFILL_CHUNK_ALIGNMENT_KEY}']={value} is "
+                f"not a positive multiple of the KV block size {kv_block_size}. This "
+                "model declares model_capabilities"
+                "['supports_prefill_resume_inside_kv_block']=False and resumes a "
+                "chunked prefill only at the start of a KV block; set a multiple of "
+                f"{kv_block_size} or leave the key unset ({kv_block_size})."
+            )
         raise ValueError(
             f"additional_config['tt']['{_PREFILL_CHUNK_ALIGNMENT_KEY}']={value} is "
-            f"not a positive multiple of the KV block size {kv_block_size}. This "
-            "model declares model_capabilities"
-            "['supports_prefill_resume_inside_kv_block']=False and resumes a "
-            "chunked prefill only at the start of a KV block; set a multiple of "
-            f"{kv_block_size} or leave the key unset ({kv_block_size})."
+            f"not a positive multiple of the model's required prefill grid "
+            f"{required_grid}; set a multiple of {required_grid} or leave the key "
+            f"unset ({required_grid})."
         )
     return value
 

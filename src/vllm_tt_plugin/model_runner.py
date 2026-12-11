@@ -3694,7 +3694,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 # The KV connector can do loads and saves even
                 # when there is no model input to run this step.
                 return TTModelRunner.kv_connector_no_forward(
-                    scheduler_output, self.vllm_config
+                    scheduler_output,
+                    self.vllm_config,
+                    model=getattr(self, "model", None),
                 )
             return EMPTY_MODEL_RUNNER_OUTPUT
 
@@ -3774,7 +3776,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             return
         with (
             set_forward_context(None, self.vllm_config),
-            TTModelRunner.maybe_get_kv_connector_output(scheduler_output) as kv_out,
+            TTModelRunner.maybe_get_kv_connector_output(
+                scheduler_output, model=getattr(self, "model", None)
+            ) as kv_out,
         ):
             yield kv_out
 

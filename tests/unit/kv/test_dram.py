@@ -248,3 +248,290 @@ class TestRefusals:
         cache = _cache(heads=2, chips=1)
         with pytest.raises(ValueError, match=f"{LAYER}.*parts=4.*16 pages"):
             kv_dram_layout(KVLayout({LAYER: (_split(cache),)}), BLOCKS, parts=4)
+
+
+class FakeNdShardedCache:
+    """A DRAM ``NdShardSpec(ROUND_ROBIN_1D)`` pool tensor, e.g. Hy4 latent or index."""
+
+    def __init__(
+        self,
+        *,
+        frames: int,
+        layers: int,
+        width: int,
+        page_size: int,
+        pages_per_shard: int,
+        chips: int = 1,
+        address: int = 0,
+        shard_rows: int = 32,
+        bank_count: int = BANKS,
+        strategy=None,
+        buffer_type=None,
+        memory_layout=None,
+    ) -> None:
+        self.frames = frames
+        self.layers = layers
+        self.shape = (frames * layers, 1, shard_rows * BANKS, width)
+        self.shard_shape = (1, 1, shard_rows, width)
+        self._page_size = page_size
+        self._pages_per_shard = pages_per_shard
+        self.shard_bytes = pages_per_shard * page_size
+        self.block_bytes = BANKS * layers * self.shard_bytes
+        self.chips = [
+            np.zeros(frames * self.block_bytes, dtype=np.uint8) for _ in range(chips)
+        ]
+        self.address = address
+        self.device_ids = list(range(chips))
+        self._bank_count = bank_count
+        self._strategy = (
+            ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
+            if strategy is None
+            else strategy
+        )
+        self._buffer_type = ttnn.BufferType.DRAM if buffer_type is None else buffer_type
+        self._memory_layout = (
+            ttnn.TensorMemoryLayout.ND_SHARDED
+            if memory_layout is None
+            else memory_layout
+        )
+
+    def device(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            get_num_devices=lambda: len(self.chips),
+            get_device_ids=lambda: self.device_ids,
+        )
+
+    def buffer_address(self) -> int:
+        return self.address
+
+    def buffer_aligned_page_size(self) -> int:
+        return self._page_size
+
+    def buffer_num_pages(self) -> int:
+        return self.frames * self.layers * BANKS * self._pages_per_shard
+
+    def memory_config(self) -> SimpleNamespace:
+        grid = ttnn.CoreRangeSet(
+            [
+                ttnn.CoreRange(ttnn.CoreCoord(b, 0), ttnn.CoreCoord(b, 0))
+                for b in range(self._bank_count)
+            ]
+        )
+        spec = ttnn.NdShardSpec(
+            shard_shape=self.shard_shape,
+            grid=grid,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            shard_distribution_strategy=self._strategy,
+        )
+        return SimpleNamespace(
+            buffer_type=self._buffer_type,
+            memory_layout=self._memory_layout,
+            nd_shard_spec=spec,
+        )
+
+
+class TestNdShardedDram:
+    """Hy4-style DRAM ``NdShardSpec(ROUND_ROBIN_1D)`` latent and index tensors."""
+
+    def test_hy4_latent_and_index_nd_sharded_regions_match_exact_shard_bytes(
+        self, cluster
+    ):
+        # Hy4-preview exact sizes:
+        # latent: 78 layers, ROW_MAJOR 704 B page, 32-row shard (22,528 B/shard)
+        # index:  21 layers, TILE 1,088 B page, 4-tile shard (4,352 B/shard)
+        frames = 2
+        latent = FakeNdShardedCache(
+            frames=frames,
+            layers=78,
+            width=656,
+            page_size=704,
+            pages_per_shard=32,
+            chips=2,
+            address=0x10000,
+        )
+        index = FakeNdShardedCache(
+            frames=frames,
+            layers=21,
+            width=128,
+            page_size=1088,
+            pages_per_shard=4,
+            chips=2,
+            address=0x1000000,
+        )
+        shards = ((0,), (1,))
+        pool_name = "model.hy4.kv_pool"
+        layout = KVLayout(
+            {
+                pool_name: (
+                    KVPart(latent, latent.block_bytes, shards),
+                    KVPart(index, index.block_bytes, shards),
+                )
+            }
+        )
+
+        dram_layout = kv_dram_layout(layout, num_blocks=frames)
+
+        regions = dram_layout.regions[pool_name]
+        assert len(regions) == 2 * 2 * BANKS
+        latent_regions = regions[: 2 * BANKS]
+        index_regions = regions[2 * BANKS :]
+        assert all(
+            r.block_bytes == 78 * 22_528 and r.block_stride == 78 * 22_528
+            for r in latent_regions
+        )
+        assert all(
+            r.block_bytes == 21 * 4_352 and r.block_stride == 21 * 4_352
+            for r in index_regions
+        )
+        assert set(dram_layout.mesh_by_card) == {10, 11}
+
+    def test_nd_sharded_round_robin_reads_match_bank_shard_placement(self, cluster):
+        """Each region's block reads the exact shards dealt round-robin to its bank."""
+        frames = 2
+        index = FakeNdShardedCache(
+            frames=frames,
+            layers=2,
+            width=128,
+            page_size=64,
+            pages_per_shard=4,
+            chips=1,
+            address=0x1000,
+        )
+        rng = np.random.default_rng(7)
+        index.chips[0][:] = rng.integers(0, 256, index.chips[0].size, dtype=np.uint8)
+        # Deal shards round-robin over the 8 DRAM banks as ttnn does.
+        shard_bytes = index.shard_bytes
+        dram = Dram(cluster)
+        card = cluster.cards[0]
+        table = cluster.banks[0]
+        for s, shard in enumerate(index.chips[0].reshape(-1, shard_bytes)):
+            bank = table[s % BANKS]
+            at = index.address + bank["base_addr"] + (s // BANKS) * shard_bytes
+            mem = dram.banks.setdefault(
+                (card, bank["bank_id"]), np.zeros(1 << 16, dtype=np.uint8)
+            )
+            mem[at : at + shard_bytes] = shard
+
+        layout = KVLayout(
+            {"model.hy4.kv_pool": (KVPart(index, index.block_bytes, ((0,),)),)}
+        )
+        dram_layout = kv_dram_layout(layout, num_blocks=frames)
+
+        for frame in range(frames):
+            frame_shards = index.chips[0].reshape(frames, -1, shard_bytes)[frame]
+            assert [
+                dram.read(region, frame)
+                for region in dram_layout.regions["model.hy4.kv_pool"]
+            ] == [frame_shards[bank::BANKS].tobytes() for bank in range(BANKS)]
+
+    def test_nd_sharded_refuses_non_round_robin_strategy(self, cluster):
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=2,
+            width=128,
+            page_size=1088,
+            pages_per_shard=4,
+            strategy=ttnn.ShardDistributionStrategy.GRID_2D,
+        )
+        with pytest.raises(ValueError, match="ROUND_ROBIN_1D"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, cache.block_bytes, ((0,),)),)}),
+                num_blocks=2,
+            )
+
+    def test_nd_sharded_refuses_fewer_than_8_banks_in_grid(self, cluster):
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=2,
+            width=128,
+            page_size=1088,
+            pages_per_shard=4,
+            bank_count=7,
+        )
+        with pytest.raises(ValueError, match="does not cover all 8 DRAM banks"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, cache.block_bytes, ((0,),)),)}),
+                num_blocks=2,
+            )
+
+    def test_nd_sharded_refuses_block_not_multiple_of_8_shards(self, cluster):
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=1,
+            width=128,
+            page_size=1088,
+            pages_per_shard=4,
+        )
+        # 4 shards per dim-0 slice: 1 slice = 4 shards (dim-0 aligned, not /8 banks).
+        cache.shape = (2, 1, 128, 128)
+        cache.buffer_num_pages = lambda: 2 * 4 * 4
+        with pytest.raises(ValueError, match="ND shards.*8 DRAM banks"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, 4 * cache.shard_bytes, ((0,),)),)}),
+                num_blocks=2,
+            )
+
+    def test_nd_sharded_refuses_non_dram_buffer(self, cluster):
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=2,
+            width=128,
+            page_size=1088,
+            pages_per_shard=4,
+            buffer_type=ttnn.BufferType.L1,
+        )
+        with pytest.raises(ValueError, match="not DRAM interleaved or DRAM ND-sharded"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, cache.block_bytes, ((0,),)),)}),
+                num_blocks=2,
+            )
+
+    def test_nd_sharded_refuses_shard_spanning_multiple_logical_blocks(self, cluster):
+        """A shard with shard_shape[0] > 1 mixes two logical blocks in one bank."""
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=1,
+            width=32,
+            page_size=2048,
+            pages_per_shard=2,
+        )
+        cache.shape = (2, 16, 32, 32)
+        cache.shard_shape = (2, 1, 32, 32)
+        cache.buffer_num_pages = lambda: 32
+        with pytest.raises(ValueError, match="shard_shape\\[0\\]=2 != 1"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, 16 * 2048, ((0,),)),)}),
+                num_blocks=2,
+            )
+
+    def test_nd_sharded_refuses_block_not_aligned_to_dim0_slices(self, cluster):
+        """Each logical block must cover a whole number of complete dim-0 slices."""
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=1,
+            width=128,
+            page_size=1088,
+            pages_per_shard=4,
+        )
+        # 16 inner shards per dim-0 slice, but block_bytes claims only 8 shards.
+        cache.shape = (2, 2, 256, 128)
+        cache.buffer_num_pages = lambda: 2 * 16 * 4
+        with pytest.raises(ValueError, match="shards per dim-0 slice"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, 8 * cache.shard_bytes, ((0,),)),)}),
+                num_blocks=2,
+            )
+
+    def test_nd_sharded_refuses_num_blocks_exceeding_tensor_dim0(self, cluster):
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=2,
+            width=128,
+            page_size=1088,
+            pages_per_shard=4,
+        )
+        with pytest.raises(ValueError, match="exceeding tensor shape\\[0\\]=4"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, cache.block_bytes, ((0,),)),)}),
+                num_blocks=3,
+            )
