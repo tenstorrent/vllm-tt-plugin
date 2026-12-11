@@ -188,3 +188,42 @@ def test_multimodal_launch_of_a_model_without_mamba_spec_is_unchanged(monkeypatc
     assert config.scheduler_config.enable_chunked_prefill is True
     assert config.scheduler_config.disable_chunked_mm_input is True
     assert get_tt_supports_multimodal_prefill_resume(config) is True
+
+
+@pytest.mark.parametrize(
+    "capabilities, message",
+    [
+        (
+            {"supports_device_full_vocab_sampling": "false"},
+            r"supports_device_full_vocab_sampling'\] as a boolean, got 'false'",
+        ),
+        (
+            {"supports_device_full_vocab_sampling": True},
+            r"supports_device_full_vocab_sampling'\]=True without",
+        ),
+    ],
+)
+def test_a_malformed_full_vocab_declaration_is_rejected(
+    monkeypatch, capabilities, message
+):
+    with pytest.raises(ValueError, match=message):
+        _launch(monkeypatch, mamba=False, multimodal=False, capabilities=capabilities)
+
+
+@pytest.mark.parametrize("max_device_top_k", [None, 32])
+def test_full_vocab_without_a_top_k_bound_warns(monkeypatch, max_device_top_k):
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "vllm_tt_plugin.platform.logger.warning",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+    capabilities = {
+        "supports_sample_on_device": True,
+        "supports_device_full_vocab_sampling": True,
+    }
+    if max_device_top_k is not None:
+        capabilities["max_device_top_k"] = max_device_top_k
+    _launch(monkeypatch, mamba=False, multimodal=False, capabilities=capabilities)
+
+    warned = [w for w in warnings if "supports_device_full_vocab_sampling" in w]
+    assert bool(warned) == (max_device_top_k is None)

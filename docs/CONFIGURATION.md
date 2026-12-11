@@ -39,6 +39,8 @@ Common options:
 
 The TT device sampler draws only from the 32 most probable tokens. A model class declares this limit as `max_device_top_k` (see [sampling capabilities](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)). When a request has a temperature above 0 and a `top_k` that is unset or above the limit, the plugin samples the whole batch on host for that step. Host sampling reads back the full-vocabulary logits on every decode step, so decode is much slower than with device sampling.
 
+A model that declares `supports_device_full_vocab_sampling` is the exception for unrestricted requests. When every sampled row of the batch has no `top_k` and `top_p` 1, and no row has a request seed or asks for logprobs, the plugin keeps the batch on device and the model samples it exactly over the whole vocabulary. A filtered request, for example `top_k: 64` or `top_p: 0.9`, still samples on host.
+
 Most requests do not set `top_k`: the OpenAI Python client has no `top_k` argument, and `vllm bench serve` sends no sampling parameters. vLLM then uses the default from the model's `generation_config.json`. Llama 3.1, Llama 3.3 and GPT-OSS define no `top_k` default, which means all tokens. Gemma 3 and Gemma 4 define `top_k: 64`. So with these models, every request that does not set `top_k` samples on host.
 
 To keep these requests on the device, start the server with a default `top_k` equal to the device limit:
@@ -54,6 +56,7 @@ Use this setting when all of these are true:
 - `sample_on_device_mode` is set, and the model supports device sampling on the mesh.
 - The model's default temperature is above 0. Greedy requests do not use `top_k`.
 - The model's default `top_k` is unset or above 32.
+- The model does not declare `supports_device_full_vocab_sampling`, or its default sampling is filtered (`top_k` above 32 or `top_p` below 1). With the capability, unrestricted requests already sample exactly on device, and the override would turn them into the top-32 approximation.
 
 Do not use it when the model's default `top_k` is 32 or less, for example Qwen3 (`top_k: 20`). The override replaces the model default, so it would widen it. Do not use it when the server samples on host, because it then only changes the distribution and does not make decode faster.
 
