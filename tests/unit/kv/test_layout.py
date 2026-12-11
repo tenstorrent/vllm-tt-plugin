@@ -16,8 +16,8 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from tests.support.kv_cache import TILE_BYTES, FakeKVCache
-from vllm_tt_plugin import kv_layout
-from vllm_tt_plugin.kv_layout import (
+from vllm_tt_plugin.kv import layout as kv_layout
+from vllm_tt_plugin.kv.layout import (
     KVPart,
     default_kv_layout,
     kv_transfer_layout,

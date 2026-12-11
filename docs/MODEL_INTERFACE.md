@@ -147,7 +147,7 @@ attention layer, `model.layers.<idx>.self_attn`, all with the default spec.
 #### KV in DRAM banks
 
 NIXL's Tenstorrent build moves KV between the DRAM of two servers' cards,
-through a dma-buf of each DRAM bank. `kv_dram_layout` (`kv_dram.py`) turns the
+through a dma-buf of each DRAM bank. `kv_dram_layout` (`kv/dram.py`) turns the
 KV transfer layout into the byte ranges to move for `NixlConnector`, each named
 by its card (N of `/dev/tenstorrent/N`), DRAM bank and offset in the bank. ttnn
 deals the pages of a DRAM
