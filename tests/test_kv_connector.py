@@ -281,7 +281,12 @@ def cluster(monkeypatch, tmp_path) -> Cluster:
     return fake_cluster(monkeypatch, tmp_path)
 
 
-def _initialize_kv_cache(kv_caches: list, model=None, tt_kv_parts=None) -> None:
+def _initialize_kv_cache(
+    kv_caches: list,
+    model=None,
+    tt_kv_parts=None,
+    kv_connector: str = "NixlConnector",
+) -> None:
     """``TTModelRunner.initialize_kv_cache`` over a model holding ``kv_caches``.
 
     ``tt_kv_parts`` is the connector's ``"tt_kv_parts"`` extra config.
@@ -296,7 +301,7 @@ def _initialize_kv_cache(kv_caches: list, model=None, tt_kv_parts=None) -> None:
     runner = SimpleNamespace(
         vllm_config=SimpleNamespace(
             kv_transfer_config=KVTransferConfig(
-                kv_connector="NixlConnector",
+                kv_connector=kv_connector,
                 kv_role="kv_producer",
                 kv_connector_extra_config=extra,
             )
@@ -414,6 +419,12 @@ class TestKVDramRegistration:
     def test_no_connector_is_handed_kv_without_a_transfer_group(self):
         # Without --kv-transfer-config the model's KV caches are not inspected.
         _initialize_kv_cache([["not", "a", "kv", "cache"]])
+
+    def test_non_nixl_connector_does_not_receive_kv_dram_layout(self, worker_connector):
+        _initialize_kv_cache(
+            [["not", "a", "kv", "cache"]], kv_connector="FakeKVConnector"
+        )
+        assert not hasattr(worker_connector, "kv_caches")
 
 
 class FakeNixlConfig:
@@ -1415,12 +1426,27 @@ class TestChunkedPushWorker:
 
     def test_a_preempted_request_is_sent_from_its_start_again(self, chunked_pair):
         prefill, decode = chunked_pair
+        agent = prefill.connector_worker.nixl_wrapper
+        agent.polls_until_done = 3
         _register(prefill, decode, [0, 2, 1, 3])
         _chunk(prefill, 0, [3, 1])
+        (stale_write,) = agent.transfers
+
+        # The stale pre-preemption write must finish before the recomputed
+        # blocks reuse the same remote decode blocks.
+        ended_before = []
+        make_prepped_xfer = agent.make_prepped_xfer
+
+        def record_then_make(*args, **kwargs):
+            ended_before.append(stale_write.done)
+            return make_prepped_xfer(*args, **kwargs)
+
+        agent.make_prepped_xfer = record_then_make
 
         # The request lost blocks 3 and 1 and computes the prompt again.
         _chunk(prefill, 0, [2, 0])
 
+        assert ended_before == [True]
         assert _written(prefill)[-1] == ([2, 0], [0, 2], b"")
 
     def test_the_final_write_starts_when_the_chunk_writes_have_ended(
@@ -1487,6 +1513,31 @@ class TestChunkedPushFinalWrite:
         _finish(prefill, registration)
 
         assert _written(prefill)[-1] == (PROMPT_BLOCKS, [0, 2, 1, 3], DONE)
+
+    def test_timed_out_chunk_write_retains_handle_and_skips_overlapping_fallback(
+        self, chunked_pair, monkeypatch
+    ):
+        from vllm_tt_plugin import kv_push
+
+        prefill, decode = chunked_pair
+        worker = prefill.connector_worker
+        agent = worker.nixl_wrapper
+        agent.polls_until_done = 10_000
+        monkeypatch.setattr(kv_push, "_CHUNK_WRITE_TIMEOUT_S", 0.01)
+
+        registration = _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+        assert len(agent.transfers) == 1
+
+        _finish(prefill, registration)
+        _wait_for(lambda: PREFILL_REQUEST in worker._send_failures)
+
+        # No overlapping fallback write was started, and the live handle was
+        # transferred to _sending_transfers so it will be released rather than
+        # leaked.
+        assert len(agent.transfers) == 1
+        assert len(worker._sending_transfers[PREFILL_REQUEST]) == 1
+        assert PREFILL_REQUEST in worker._send_failures
 
     def test_the_final_write_sends_every_block_when_no_chunk_was_written(
         self, chunked_pair

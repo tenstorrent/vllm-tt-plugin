@@ -169,7 +169,11 @@ class ChunkedPushScheduler(NixlPushConnectorScheduler):
         """Upstream's metadata plus ``push_chunks``, a ``PushChunk`` per request
         this step fills blocks for."""
         meta = super().build_connector_meta(scheduler_output)
-        assert isinstance(meta, NixlConnectorMetadata)
+        if not isinstance(meta, NixlConnectorMetadata):
+            raise TypeError(
+                "ChunkedPushScheduler expected NixlConnectorMetadata, got "
+                f"{type(meta).__name__}."
+            )
         prefilling = dict(self._reqs_need_save)
         self._build_save_meta(meta, scheduler_output)
         meta.push_chunks = {}
@@ -204,11 +208,15 @@ class _Push:
         decode server, or held there already from its prefix cache.
     handles
         NIXL handles of the chunk writes not yet seen to end.
+    timed_out
+        Whether an earlier wait timed out with handles still in flight; once
+        set, no further overlapping writes may start for this request.
     """
 
     blocks: list[int] = field(default_factory=list)
     sent: int = 0
     handles: list[Any] = field(default_factory=list)
+    timed_out: bool = False
 
 
 class ChunkedPushWorker(NixlPushConnectorWorker):
@@ -291,7 +299,7 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
         """
         push = self._pushes.pop(request_id, None)
         if push is not None:
-            self._chunk_writes_ended(request_id, push)
+            self._drain_chunk_writes(request_id, push)
 
     def _write_chunk(self, request_id: str, chunk: PushChunk) -> None:
         """Write the request's unsent filled blocks, if the decode server is known.
@@ -304,10 +312,15 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
         """
         push = self._pushes.setdefault(request_id, _Push())
         if chunk.first < len(push.blocks):
-            # Preempted: the prompt is computed again from its start, and a
-            # write of the freed blocks may still have been in flight.
+            # Preempted: drain any in-flight chunk writes before reusing the
+            # same decode blocks so stale pre-preemption data cannot race with
+            # recomputed KV.
+            if self._drain_chunk_writes(request_id, push) == "timed_out":
+                push.timed_out = True
             push.sent = 0
         push.blocks[chunk.first :] = chunk.blocks
+        if push.timed_out:
+            return
 
         registration = self._pop_matching_registration(request_id)
         if registration is None:
@@ -366,12 +379,17 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
         sends no notification for an empty write.
         """
         push = self._pushes.pop(request_id, None)
-        if (
-            push is None
-            or not self._chunk_writes_ended(request_id, push)
-            or push.sent == 0
-        ):
-            # A chunk write failed, or nothing went ahead: write every block.
+        if push is None:
+            super()._do_start_push_kv(request_id, local_block_ids, registration_data)
+            return
+        status = self._drain_chunk_writes(request_id, push)
+        if push.timed_out or status == "timed_out":
+            # Stale chunk writes are still in flight (transferred to
+            # _sending_transfers for release and marked failed). Do not start
+            # an overlapping fallback write into the same destination blocks.
+            return
+        if status == "failed" or push.sent == 0:
+            # Every chunk handle has ended cleanly: rewrite every block.
             super()._do_start_push_kv(request_id, local_block_ids, registration_data)
             return
         (blocks,) = self._as_grouped_block_ids(local_block_ids)
@@ -384,14 +402,20 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
         rest = dict(registration_data, local_block_ids=(decode_blocks[-unsent:],))
         super()._do_start_push_kv(request_id, local_block_ids, rest)
 
-    def _chunk_writes_ended(self, request_id: str, push: _Push) -> bool:
-        """Wait for the request's chunk writes; whether all of them succeeded.
+    def _drain_chunk_writes(self, request_id: str, push: _Push) -> str:
+        """Wait for the request's chunk writes to finish and release handles.
 
-        Blocks the writer thread, for at most the transfer time of the last
-        chunk in the usual case. ``_pop_done_transfers`` is upstream's poll:
-        it releases each ended handle and records a failed one.
+        Returns ``"ok"`` when every handle completed without error,
+        ``"failed"`` when every handle ended cleanly and at least one failed,
+        or ``"timed_out"`` when handles remained in flight past
+        ``_CHUNK_WRITE_TIMEOUT_S`` (those handles are handed off to
+        ``_sending_transfers`` and recorded in ``_send_failures`` so they are
+        polled and released instead of leaked).
         """
-        transfers = {request_id: push.handles}
+        if not push.handles:
+            return "ok"
+        transfers = {request_id: list(push.handles)}
+        push.handles.clear()
         succeeded = True
         deadline = time.perf_counter() + _CHUNK_WRITE_TIMEOUT_S
         while transfers:
@@ -399,16 +423,23 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
             with self._sending_transfers_lock:
                 _, failed = self._pop_done_transfers(transfers)
             succeeded = succeeded and not failed
+            if not transfers:
+                break
             if time.perf_counter() > deadline:
+                remaining = transfers.pop(request_id, [])
                 logger.error(
-                    "Chunk writes of request %s did not end within %.0f s.",
+                    "Chunk writes of request %s did not end within %.0f s "
+                    "(%d handle(s) still in flight).",
                     request_id,
                     _CHUNK_WRITE_TIMEOUT_S,
+                    len(remaining),
                 )
-                return False
-            if transfers:
-                time.sleep(0.0002)
-        return succeeded
+                with self._sending_transfers_lock:
+                    self._sending_transfers[request_id].extend(remaining)
+                    self._send_failures.add(request_id)
+                return "timed_out"
+            time.sleep(0.0002)
+        return "ok" if succeeded else "failed"
 
     def _write_blocks(self, engine_id: str, local: list[int], remote: list[int]) -> Any:
         """Start one WRITE of this server's blocks ``local`` into the decode
@@ -418,7 +449,11 @@ class ChunkedPushWorker(NixlPushConnectorWorker):
         uses for a decode server of tensor-parallel size 1, which is what the
         TT registration accepts.
         """
-        assert self.transfer_topo is not None
+        if self.transfer_topo is None:
+            raise RuntimeError(
+                "ChunkedPushWorker cannot write blocks before transfer_topo is "
+                "initialized."
+            )
         info = self.transfer_topo.get_engine_info(engine_id)
         # Pair k writes local region pairs.local[k] into the decode server's
         # region pairs.remote[k], at the blocks of cache group pairs.group[k].
