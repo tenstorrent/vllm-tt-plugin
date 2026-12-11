@@ -199,7 +199,8 @@ class ServingLoop:
     # ---- the step ----------------------------------------------------------------------------------------------
     def serve_step(self, arrivals, departures) -> StepResult:
         """One engine step. arrivals: requests the loop has not seen (request_id, prompt_token_ids, max_tokens,
-        eos_token_id: the token vLLM ends the request on, None: none). departures: ids of requests vLLM ended since
+        eos_token_id: the token vLLM ends the request on, None: none; cache_salt, if the arrival has it: vLLM's
+        salt of the request's prefix identity, None: none). departures: ids of requests vLLM ended since
         the last step (some of them the loop ended itself). The loop's turn: at most ONE device pass."""
         t_in = time.perf_counter()
         if self._last is not None:
@@ -222,7 +223,11 @@ class ServingLoop:
             ids = np.asarray(a.prompt_token_ids, dtype=np.int32)
             host["submitted"] = round(time.time(), 6)
             limit = self._limit(a.request_id, int(a.max_tokens), len(ids))
-            req = Request(ids, limit, self._emitter(a.request_id, host), ignore_eos=not own_eos, host=host)
+            # (vLLM's cache_salt: the store reuses a stored prompt only for a request with the same salt, or both none)
+            req = Request(
+                ids, limit, self._emitter(a.request_id, host), ignore_eos=not own_eos, host=host,
+                cache_salt=getattr(a, "cache_salt", None),
+            )  # fmt: skip
             self._live[a.request_id] = req
             self._new.append((a.request_id, req))
             self._waiting[a.request_id] = req
