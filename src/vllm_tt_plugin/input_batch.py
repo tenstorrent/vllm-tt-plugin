@@ -34,11 +34,10 @@ from vllm_tt_plugin.sample.logits_processor import (
 from vllm_tt_plugin.sample.metadata import SamplingMetadata
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_LOGITS
 from vllm_tt_plugin.structured_output import (
-    capture_structured_decode_request_ids,
+    check_decode_structured_rows,
+    get_scheduled_structured_req_ids,
     grammar_mask_stride,
-    has_structured_outputs,
-    reorder_grammar_bitmask_for_tt_batch,
-    scheduled_structured_output_request_ids,
+    reorder_grammar_bitmask,
 )
 
 if TYPE_CHECKING:
@@ -1522,14 +1521,12 @@ class TTLaneInputBatch(InputBatch):
         if grammar_output is None or grammar_output.grammar_bitmask is None:
             return None
         bitmask = torch.from_numpy(grammar_output.grammar_bitmask)
-        return reorder_grammar_bitmask_for_tt_batch(
+        return reorder_grammar_bitmask(
             bitmask=bitmask,
-            structured_output_request_ids=grammar_output.structured_output_request_ids,
+            bitmask_req_ids=grammar_output.structured_output_request_ids,
             row_req_ids=self.req_ids[:batch_length],
-            batch_length=batch_length,
-            expected_structured_output_request_ids=(
-                expected_structured_output_request_ids
-            ),
+            num_rows=batch_length,
+            required_req_ids=(expected_structured_output_request_ids),
             mask_stride=mask_stride,
         )
 
@@ -1600,9 +1597,7 @@ class TTLaneInputBatch(InputBatch):
         # front-packed path makes it (``_prepare_model_inputs``): on a model
         # declaring ``spec_ids_are_sampled`` it is what certifies a sampled
         # slot, and the submission below reuses it.
-        device_sampled = runner._decode_device_sampled(
-            scheduler_output, grammar_output, occupied
-        )
+        device_sampled = runner._decode_device_sampled(scheduler_output, occupied)
         spec = runner._spec_decode_rows(
             scheduler_output,
             row_req_ids,
@@ -1630,12 +1625,12 @@ class TTLaneInputBatch(InputBatch):
             total,
             mask_stride=grammar_mask_stride(runner._num_speculative_tokens),
         )
-        scheduled_structured_req_ids = scheduled_structured_output_request_ids(
+        scheduled_structured_req_ids = get_scheduled_structured_req_ids(
             runner.requests,
             scheduler_output,
         )
         has_scheduled_structured = bool(scheduled_structured_req_ids)
-        structured_output_req_ids = capture_structured_decode_request_ids(
+        structured_output_req_ids = check_decode_structured_rows(
             scheduled_structured_req_ids,
             lane_batch.req_ids[:total],
         )
@@ -1796,7 +1791,7 @@ class TTLaneInputBatch(InputBatch):
             lane_batch.max_num_reqs,
             mask_stride=grammar_mask_stride(runner._num_speculative_tokens),
         )
-        scheduled_structured_req_ids = scheduled_structured_output_request_ids(
+        scheduled_structured_req_ids = get_scheduled_structured_req_ids(
             runner.requests,
             scheduler_output,
         )
@@ -1807,12 +1802,9 @@ class TTLaneInputBatch(InputBatch):
             and not bool(intermediate_prefill_mask[local_row])
         )
         prefill_rows = set(rows)
-        has_structured = has_structured_outputs(
-            runner.requests, scheduler_output, bitmask
-        )
         perform_device_sampling = runner.check_perform_device_sampling(
             is_decode=False,
-            has_structured_outputs=has_structured,
+            has_structured_outputs=bool(scheduled_structured_req_ids),
             sampling_rows=rows,
         )
         if intermediate_prefill_mask.any():

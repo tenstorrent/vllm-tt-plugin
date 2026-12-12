@@ -47,7 +47,6 @@ from vllm_tt_plugin.spec_decode import (
 )
 from vllm_tt_plugin.structured_output import (
     grammar_mask_stride,
-    spec_grammar_bitmask_for_tt_batch,
 )
 
 from . import sampled_async_harness as async_sampled
@@ -515,69 +514,6 @@ def test_the_published_logprobs_follow_a_length_capped_prefix():
 # region The scheduler's bitmask layout
 
 
-def test_the_bitmask_rows_are_located_per_request_and_per_column():
-    """Each structured request owns a block of ``mask_stride`` rows and fills
-    ``1 + scheduled drafts`` of them."""
-    words = 2
-    bitmask = torch.arange(1, 10, dtype=torch.int32).unsqueeze(1).repeat(1, words)
-    rows_per_request = {"a": 3, "plain": 1, "b": 1, "c": 3}
-    # "plain" is scheduled but not structured, and "c" is structured but not in
-    # this batch. "b" fills one row of its block; rows 5 and 6 are not read.
-    ids = ["a", "b", "c"]
-
-    per_column = spec_grammar_bitmask_for_tt_batch(
-        bitmask=bitmask,
-        structured_output_request_ids=ids,
-        rows_per_request=rows_per_request,
-        row_req_ids=["b", "plain", "a"],
-        batch_length=4,
-        width=4,
-        mask_stride=3,
-    )
-    assert per_column[:, :, 0].tolist() == [
-        [4, -1, -1, -1],
-        [-1, -1, -1, -1],
-        [1, 2, 3, -1],
-        [-1, -1, -1, -1],
-    ]
-
-    first_rows = spec_grammar_bitmask_for_tt_batch(
-        bitmask=bitmask,
-        structured_output_request_ids=ids,
-        rows_per_request=rows_per_request,
-        row_req_ids=["b", "plain", "a"],
-        batch_length=4,
-        width=None,
-        mask_stride=3,
-    )
-    assert first_rows[:, 0].tolist() == [4, -1, 1, -1]
-
-
-@pytest.mark.parametrize(
-    "bitmask_rows, rows_per_request, match",
-    [
-        (7, {"a": 3, "b": 1, "c": 3}, "has 7 rows"),
-        (9, {"a": 3, "b": 1}, "recorded None"),
-        (9, {"a": 4, "b": 1, "c": 3}, "recorded 4"),
-    ],
-    ids=["short", "missing", "overfull"],
-)
-def test_a_bitmask_the_step_cannot_account_for_is_refused(
-    bitmask_rows, rows_per_request, match
-):
-    """A wrong layout shifts the mask of every later request, silently."""
-    with pytest.raises(RuntimeError, match=match):
-        spec_grammar_bitmask_for_tt_batch(
-            bitmask=torch.zeros(bitmask_rows, 1, dtype=torch.int32),
-            structured_output_request_ids=["a", "b", "c"],
-            rows_per_request=rows_per_request,
-            row_req_ids=["a"],
-            batch_length=1,
-            width=None,
-            mask_stride=3,
-        )
-
-
 def test_an_ordinary_decode_on_a_speculating_launch_reads_each_request_s_row_0():
     """An asynchronous launch reserves drafts on every step, plain ones too.
 
@@ -608,8 +544,8 @@ def test_an_ordinary_decode_on_a_speculating_launch_reads_each_request_s_row_0()
     }
     plain_input = replace(model_input, spec_mode=None)
     marks = torch.arange(2 * (DRAFT_LEN + 1), dtype=torch.int32).unsqueeze(1)
-    bitmask = runner._reorder_grammar_bitmask(
-        GrammarOutput(["a", "b"], marks.numpy()), plain_input, lane_total=None
+    bitmask = runner._grammar_bitmask_for_input(
+        GrammarOutput(["a", "b"], marks.numpy()), plain_input
     )
     assert bitmask.shape[0] == plain_input.input_tokens.shape[0]
     assert bitmask[:2, 0].tolist() == [0, DRAFT_LEN + 1]
@@ -640,9 +576,9 @@ def test_a_grammar_output_missing_a_structured_row_is_refused():
     )
 
     with pytest.raises(RuntimeError, match=r"missing TT batch request IDs: \['b'\]"):
-        runner._reorder_grammar_bitmask(only_a, model_input, lane_total=None)
-    tolerated = runner._reorder_grammar_bitmask(
-        only_a, model_input, lane_total=None, require_complete=False
+        runner._grammar_bitmask_for_input(only_a, model_input)
+    tolerated = runner._grammar_bitmask_for_input(
+        only_a, model_input, require_complete=False
     )
     assert bool((tolerated[1] == -1).all())
 

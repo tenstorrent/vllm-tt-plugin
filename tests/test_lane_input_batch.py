@@ -485,11 +485,10 @@ def test_sparse_two_lane_grammar_uses_submitted_row_snapshot():
         structured_output_request_ids=["structured-b", "structured-a"],
         grammar_bitmask=np.array([[30, 31], [10, 11]], dtype=np.int32),
     )
-    reordered = TTModelRunner._reorder_grammar_bitmask(
+    reordered = TTModelRunner._grammar_bitmask_for_input(
         SimpleNamespace(),
         grammar,
         model_input,
-        lane_total=4,
     )
 
     assert model_input.grammar_row_req_ids == (
@@ -510,11 +509,10 @@ def test_sparse_two_lane_grammar_uses_submitted_row_snapshot():
         grammar_bitmask=np.array([[10, 11]], dtype=np.int32),
     )
     with pytest.raises(RuntimeError, match="structured-b"):
-        TTModelRunner._reorder_grammar_bitmask(
+        TTModelRunner._grammar_bitmask_for_input(
             SimpleNamespace(),
             missing,
             model_input,
-            lane_total=4,
         )
 
 

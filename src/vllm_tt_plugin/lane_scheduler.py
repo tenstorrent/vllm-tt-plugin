@@ -723,7 +723,7 @@ class TTLaneCoordinator(SchedulerInterface):
         # Mirrors the base scheduler, but over the union of every lane's
         # requests (request IDs are globally unique). Row order within the
         # bitmask is irrelevant: the runner remaps rows back to batch positions
-        # by request ID via reorder_grammar_bitmask_for_tt_batch.
+        # by request ID via reorder_grammar_bitmask.
         #
         # The merged flag is the union over the lanes, so a false value means no
         # lane scheduled a constrained request and the per-step union below is

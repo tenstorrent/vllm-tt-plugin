@@ -1050,19 +1050,6 @@ def test_scheduler_prediction_rejects_every_front_packed_layout_transition(
     )
     # endregion
 
-    # region Check a pending grammar flag without structured requests prevents overlap
-    input_batch.max_num_logprobs = None
-    if structured_signal != "none":
-        for req in runner.requests.values():
-            req.sampling_params = None
-        pending_only = output(req_ids)
-        pending_only.pending_structured_output_tokens = True
-        assert not controller.steady_decode_scheduler_invariants_met(pending_only), (
-            "A pending grammar flag without a scheduled structured request "
-            "should prevent overlap."
-        )
-    # endregion
-
 
 def test_contract_v1_receives_commands_without_legacy_reset():
     captured = {}

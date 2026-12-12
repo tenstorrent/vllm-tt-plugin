@@ -9,7 +9,7 @@ column, which ``sample_deferred_decode`` receives after the forward
 the controls that rule tokens out:
 
 - the grammar bitmask the scheduler fills while the forward runs
-  (``spec_grammar_bitmask_for_tt_batch``);
+  (``unpack_spec_grammar_bitmask``);
 - ``allowed_token_ids`` and the one-token ``bad_words``, the same at every
   column of every step while the request's sampling params hold
   (``SpecMaskCache``);

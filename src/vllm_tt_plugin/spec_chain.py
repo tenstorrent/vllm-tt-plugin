@@ -52,7 +52,7 @@ from vllm_tt_plugin.spec_admission import (
     SUPPORTS_PREFILL_OVER_PENDING_SPEC,
 )
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS, PLACEHOLDER_TOKEN_ID
-from vllm_tt_plugin.structured_output import has_structured_outputs
+from vllm_tt_plugin.structured_output import get_scheduled_structured_req_ids
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -110,9 +110,7 @@ def plan_chain(
         or scheduler_output_has_prefill_work(scheduler_output)
     ):
         return None, "lifecycle"
-    if scheduler_output.pending_structured_output_tokens or has_structured_outputs(
-        runner.requests, scheduler_output, None
-    ):
+    if get_scheduled_structured_req_ids(runner.requests, scheduler_output):
         return None, "grammar"
     previous_rows = list(previous.row_req_ids or ())
     batch = runner.input_batch
@@ -224,7 +222,7 @@ def _samples_on_device(
     batch = runner.input_batch
     return bool(
         runner._decode_device_sampled(
-            scheduler_output, None, [batch.req_id_to_index[r] for r in rows]
+            scheduler_output, [batch.req_id_to_index[r] for r in rows]
         )
     )
 

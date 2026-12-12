@@ -229,7 +229,7 @@ def test_the_sync_path_publishes_the_frame_of_a_step_that_samples_eos():
         )
 
     runner = SimpleNamespace(
-        _apply_grammar_to_input=lambda model_input, grammar, lane_total: model_input,
+        _apply_grammar_to_input=lambda model_input, grammar: model_input,
         _sample_sync_forward=lambda fwd: ([torch.tensor([[EOS]])], []),
         scheduler_config=SimpleNamespace(async_scheduling=False),
         apply_and_build_runner_output=build,
