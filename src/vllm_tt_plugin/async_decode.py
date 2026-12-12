@@ -35,10 +35,7 @@ from vllm_tt_plugin.spec_decode import (
 )
 from vllm_tt_plugin.spec_token_mask import spec_masks_on_device
 from vllm_tt_plugin.stage_outputs import TTStageFrame, pop_tt_stage_outputs
-from vllm_tt_plugin.structured_output import (
-    has_scheduled_structured_outputs,
-    has_structured_outputs,
-)
+from vllm_tt_plugin.structured_output import get_scheduled_structured_req_ids
 
 
 def fused_sample_counts(ids: torch.Tensor) -> torch.Tensor:
@@ -810,13 +807,9 @@ class TTAsyncDecodeController:
 
         # Grammar is supplied at sample time. Check device-grammar admission
         # from request/scheduler state before building a mask or a model input.
-        has_structured = has_structured_outputs(runner.requests, scheduler_output, None)
-        if has_structured and not has_scheduled_structured_outputs(
-            runner.requests, scheduler_output
-        ):
-            # Pending flag without a submitted structured request does not enter
-            # deferred device sampling.
-            return False
+        has_structured = bool(
+            get_scheduled_structured_req_ids(runner.requests, scheduler_output)
+        )
 
         if not input_batch.no_penalties:
             return False
