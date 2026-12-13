@@ -20,6 +20,7 @@ Put this directory's parent on ``PYTHONPATH`` to use it:
 """
 
 from enum import Enum
+from types import SimpleNamespace
 
 
 def _no_device(name):
@@ -86,15 +87,40 @@ class ClusterType(Enum):
     SIMULATOR_BLACKHOLE = "simulator_blackhole"
 
 
+class BufferType(Enum):
+    DRAM = "dram"
+    L1 = "l1"
+    L1_SMALL = "l1_small"
+    TRACE = "trace"
+
+
+class TensorMemoryLayout(Enum):
+    INTERLEAVED = "interleaved"
+    HEIGHT_SHARDED = "height_sharded"
+    WIDTH_SHARDED = "width_sharded"
+    BLOCK_SHARDED = "block_sharded"
+
+
 class _Cluster:
     ClusterType = ClusterType
     get_cluster_type = staticmethod(_no_device("cluster.get_cluster_type"))
+    get_dram_bank_table = staticmethod(_no_device("cluster.get_dram_bank_table"))
     serialize_cluster_descriptor = staticmethod(
         _no_device("cluster.serialize_cluster_descriptor")
     )
 
 
 cluster = _Cluster()
+
+
+class _PrivateExperimental:
+    DramBankDmabuf = staticmethod(
+        _no_device("_ttnn.operations.experimental.DramBankDmabuf")
+    )
+
+
+# ttnn keeps DramBankDmabuf private, under its compiled module.
+_ttnn = SimpleNamespace(operations=SimpleNamespace(experimental=_PrivateExperimental()))
 
 get_arch_name = _no_device("get_arch_name")
 get_num_devices = _no_device("get_num_devices")

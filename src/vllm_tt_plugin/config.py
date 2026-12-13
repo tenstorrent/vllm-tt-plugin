@@ -16,6 +16,13 @@ TT_WORKER_CLS = "vllm_tt_plugin.worker.TTWorker"
 TT_SCHEDULER_CLS = "vllm_tt_plugin.scheduler.TTScheduler"
 TT_LANE_SCHEDULER_CLS = "vllm_tt_plugin.lane_scheduler.TTLaneCoordinator"
 
+NIXL_CONNECTORS = ("NixlConnector", "NixlPushConnector")
+"""``kv_connector`` names of vLLM's NIXL connectors that run on TT.
+
+``NixlConnector`` pulls: the decode server reads the prefill server's cards.
+``NixlPushConnector`` pushes: the prefill server writes the decode server's.
+"""
+
 
 def _extract_tt_config(
     config: dict[str, Any], config_name: str
@@ -738,8 +745,10 @@ def validate_tt_kv_transfer_config(
     ------
     ValueError
         With data parallelism (standard DP, or lanes, which run with
-        ``data_parallel_size == 1``), for a model without prefix caching, or
-        for ``NixlConnector``, which cannot yet register TT KV.
+        ``data_parallel_size == 1``), for a model without prefix caching,
+        for a NIXL connector with a ``kv_buffer_device`` other than ``"tt"``,
+        or when ``kv_connector_extra_config["tt_kv_parts"]`` is present and not
+        a positive integer.
     """
     if vllm_config.kv_transfer_config is None:
         return
@@ -757,10 +766,24 @@ def validate_tt_kv_transfer_config(
             "loads KV from a connector resumes its prefill after that KV, as "
             "after a prefix-cache hit."
         )
-    if vllm_config.kv_transfer_config.kv_connector == "NixlConnector":
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if (
+        kv_transfer_config.kv_connector in NIXL_CONNECTORS
+        and kv_transfer_config.kv_buffer_device != "tt"
+    ):
         raise ValueError(
-            "NixlConnector cannot run on TT yet: its NIXL agent must register "
-            "the KV in TT DRAM, which this plugin does not do yet."
+            f"{kv_transfer_config.kv_connector} on TT transfers the KV in card "
+            'DRAM directly and needs "kv_buffer_device": "tt" in '
+            "--kv-transfer-config; got "
+            f"kv_buffer_device={kv_transfer_config.kv_buffer_device!r}."
+        )
+    parts = (kv_transfer_config.kv_connector_extra_config or {}).get("tt_kv_parts")
+    if parts is not None and (
+        isinstance(parts, bool) or not isinstance(parts, int) or parts < 1
+    ):
+        raise ValueError(
+            '"tt_kv_parts" in kv_connector_extra_config must be a positive '
+            f"integer, the other server's chip count; got {parts!r}."
         )
 
 

@@ -18,7 +18,8 @@ area is reorganized.
 | [integration/test_logprob_token_ids.py](integration/test_logprob_token_ids.py) | `SamplingParams.logprob_token_ids` through the input batches, host-sampling routing, and `TTHostSampler`, including batches that mix named-id rows with top-N rows |
 | [support/logprobs.py](support/logprobs.py) | Ranked-payload test data shared by those two modules |
 | [unit/test_kv_layout.py](unit/test_kv_layout.py) | Default and model-declared KV transfer layouts, and the caches the default refuses |
-| [support/kv_cache.py](support/kv_cache.py) | A fake paged KV cache, shared by the KV tests |
+| [unit/test_kv_dram.py](unit/test_kv_dram.py) | KV in DRAM banks: each region read back from simulated banks, a 1-chip server in parts against a 2-chip server, and the KV that NIXL cannot address |
+| [support/kv_cache.py](support/kv_cache.py) | A fake paged KV cache and the cluster facts around it (cards, DRAM bank tables), shared by the KV tests |
 | [support/front_packed.py](support/front_packed.py), [support/lane.py](support/lane.py), [support/platform.py](support/platform.py), [support/sampling_routing.py](support/sampling_routing.py) | Runner fakes, scheduler outputs, step plans, and config stubs shared by the custom logits processor tests and older root-level tests |
 | [tt/test_logprobs.py](tt/test_logprobs.py) | Logprobs returned by a live server on TT hardware |
 | [tt/test_systemone.py](tt/test_systemone.py) | `/v1/systemone` structured decisions on a live server; skips on models vLLM does not serve it for |
