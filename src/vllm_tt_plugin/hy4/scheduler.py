@@ -394,6 +394,7 @@ class Scheduler:
             kv_conversations=sum(1 for c in self.store.conversations.values() if c.frames),
             store=vars(self.store.stats).copy(), policy=self.policy.describe(), queue=self.queue,
             block_max=self.block_max, rows_in_passes=getattr(e, "rows_in_passes", None),
+            drafts_on_device=self._dfly, dfly2=bool(self.cfg.dfly2),
             blocks_by_rows={str(k): v for k, v in sorted(getattr(e, "block_rows", {}).items())},
             blocks_drafts_accepted={f"{k}:{a}": v for (k, a), v in sorted(getattr(e, "accepted", {}).items())},
             # "<conversations>x<rows in use>": [decode passes, the engine's seconds in them, tokens they committed]

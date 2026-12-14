@@ -71,6 +71,32 @@ SERVE_ENV, ADMIN_ENV, OUT_ENV = "HY4_VLLM_SERVE", "HY4_VLLM_ADMIN_PORT", "HY4_VL
 MODEL_ENV = "HY4_VLLM_MODEL"  # (the engine's: a stand-in for the model on the device; see ``for_engine``)
 # the serving form's choice between a prefill pass and a decode pass, unless HY4_VLLM_SERVE says another
 SERVE_DEFAULTS = dict(policy="guard", policy_k=256, max_wait_s=7.0, queue="sjf", prefill_cap=8)
+# An engine that makes its drafts in the pass (``drafts_on_device``: tencent/Hy4 with the DFly2 drafter, tt-metal
+# HY4_VLLM_MODEL_ARGS {"dfly2": "bf16" | "bfp8", ...}): the loop's DFly2 terms as tt-metal's standalone launch of the
+# same form gives them (fused/serve/agentx/serve_hy4.sh FORM=dfly2: blocks up to the engine's widest, the row rule
+# "short", the board's acceptance histogram hy4_s4, the measured draft-section cost), unless HY4_VLLM_SERVE names
+# them. block_max: the engine's max_block (7) when not named.
+DFLY2_DEFAULTS = dict(dfly2=True, block_rule="short", accept="hy4_s4", dfly_d0_s=0.0031, dfly_step_s=0.0)
+
+
+def serve_fields(engine, asked: dict) -> dict:
+    """The ServeConfig fields of the loop over ``engine``: SERVE_DEFAULTS, for an engine with drafts_on_device
+    DFLY2_DEFAULTS and its widest block, then what the launch asked (HY4_VLLM_SERVE). The loop's DFly2 terms and the
+    engine's form must agree: ``dfly2`` true over an engine that drafts nothing (the loop would price and lay out
+    drafts no pass makes), or false over one that drafts (the pass's section unpriced, blocks of one row), is refused
+    before the first request."""
+    dfly = getattr(engine, "drafts_on_device", False) is True
+    fields = dict(SERVE_DEFAULTS)
+    if dfly:
+        fields.update(DFLY2_DEFAULTS, block_max=int(getattr(engine, "max_block", 7)))
+    fields.update(asked)
+    if bool(fields.get("dfly2", False)) != dfly:
+        raise ValueError(
+            f"HY4_VLLM_SERVE dfly2={fields.get('dfly2')!r} but the engine "
+            f"{'makes its drafts in the pass' if dfly else 'makes no drafts'} (drafts_on_device={dfly}): the loop's "
+            "DFly2 terms follow the engine's form (tt-metal HY4_VLLM_MODEL_ARGS dfly2)"
+        )
+    return fields
 
 
 class _Wake(threading.Event):
@@ -167,7 +193,7 @@ class ServingLoop:
         """The loop for an engine the plugin's loader built (``initialize_vllm_model`` of a class that declares
         ``model_capabilities["device_step_engine"]``), configured by the launch's environment."""
         sys.setswitchinterval(0.001)  # (server.py: the device thread must not wait long for the interpreter)
-        serve = {**SERVE_DEFAULTS, **json.loads(os.environ.get(SERVE_ENV, "{}"))}
+        serve = serve_fields(engine, json.loads(os.environ.get(SERVE_ENV, "{}")))
         cfg = ServeConfig.load(None, **serve)
         assert cfg.policy != "prefill_first" or on_mock() or MODEL_ENV in os.environ, (
             "policy prefill_first never runs on the board (a prefill-only phase without end)"
@@ -179,7 +205,8 @@ class ServingLoop:
         )  # fmt: skip
         logger.info(
             f"HY4_VLLM loop: {self.sched.policy.describe()}; queue {self.sched.queue}; blocks up to "
-            f"{self.sched.block_max}, rule {cfg.block_rule}; park {self.sched.park}; prefill grid {self.sched.grid}; the "
+            f"{self.sched.block_max}, rule {cfg.block_rule}; drafts "
+            f"{'on the device (DFly2: accept ' + cfg.accept + ')' if cfg.dfly2 else 'none' if self.sched.block_max <= 1 else 'host-side (verify blocks)'}; park {self.sched.park}; prefill grid {self.sched.grid}; the "
             f"longest context {self.sched.max_context}; requests at once {max_batch_size}; end token {self.eos_id}; "
             f"a request without an output limit gets {cfg.default_max_new or 'what the context leaves'}"
         )
