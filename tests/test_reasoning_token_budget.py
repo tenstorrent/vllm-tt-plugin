@@ -13,16 +13,17 @@ from tests.tt.conftest import reasoning_token_budget
 
 
 @pytest.mark.parametrize(
-    "sender,base_cap,valid_content",
+    "kind,base_cap,valid_content",
     [
-        (structured._send_choice_request, 8, "red"),
-        (structured._send_regex_request, 16, "LANE-0"),
-        (structured._send_json_request, 64, '{"status":"ok","lane":0}'),
-        (structured._send_plain_request, 16, "A short sentence."),
+        (structured.REQUEST_KINDS[0], 8, "red"),
+        (structured.REQUEST_KINDS[1], 16, "LANE-0"),
+        (structured.REQUEST_KINDS[2], 64, '{"status":"ok","lane":0}'),
+        (structured.REQUEST_KINDS[3], 16, "A short sentence."),
     ],
+    ids=["choice", "regex", "json", "plain"],
 )
 def test_reasoning_allowance_reaches_final_without_weakening_assertions(
-    sender, base_cap, valid_content
+    kind, base_cap, valid_content
 ):
     requests = []
     allowance = 512
@@ -35,8 +36,8 @@ def test_reasoning_allowance_reaches_final_without_weakening_assertions(
 
     client = NS(chat=NS(completions=NS(create=create)))
     with pytest.raises(AssertionError):
-        asyncio.run(sender(client, "reference", 0))
-    asyncio.run(sender(client, "reference", 0, allowance))
+        asyncio.run(structured.send_request(client, "reference", kind, 0))
+    asyncio.run(structured.send_request(client, "reference", kind, 0, allowance))
     before, after = requests
     assert before["max_completion_tokens"] == base_cap
     assert after["max_completion_tokens"] == base_cap + allowance
@@ -46,7 +47,7 @@ def test_reasoning_allowance_reaches_final_without_weakening_assertions(
 
     content = ""
     with pytest.raises((AssertionError, ValueError)):
-        asyncio.run(sender(client, "reference", 0, allowance))
+        asyncio.run(structured.send_request(client, "reference", kind, 0, allowance))
 
 
 def test_bad_word_allowance_preserves_masks_seeds_and_output_assertion(monkeypatch):
@@ -108,3 +109,5 @@ def test_mixed_batch_forwards_budget_to_every_request(batch_size):
         server, "reference", batch_size, 512
     )
     assert len(requests) == min(batch_size, 32)
+    host_only = {"presence_penalty", "frequency_penalty", "logprobs", "logit_bias"}
+    assert all(r["temperature"] == 0 and not host_only & r.keys() for r in requests)
