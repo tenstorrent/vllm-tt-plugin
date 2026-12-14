@@ -110,7 +110,10 @@ def plan_chain(
         or scheduler_output_has_prefill_work(scheduler_output)
     ):
         return None, "lifecycle"
-    if get_scheduled_structured_req_ids(runner.requests, scheduler_output):
+    if (
+        scheduler_output.pending_structured_output_tokens
+        or get_scheduled_structured_req_ids(runner.requests, scheduler_output)
+    ):
         return None, "grammar"
     previous_rows = list(previous.row_req_ids or ())
     batch = runner.input_batch

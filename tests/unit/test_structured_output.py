@@ -17,6 +17,7 @@ from vllm_tt_plugin.exceptions import VTTRuntimeError
 from vllm_tt_plugin.structured_output import (
     check_decode_structured_rows,
     get_scheduled_structured_req_ids,
+    has_unseen_grammar,
     reorder_grammar_bitmask,
     unpack_spec_grammar_bitmask,
 )
@@ -58,6 +59,34 @@ class TestScheduledRequests:
         """Every scheduled structured request must have a decode row."""
         with pytest.raises(VTTRuntimeError, match="absent.*req-1"):
             check_decode_structured_rows({"req-0", "req-1"}, ["req-0", None])
+
+    @pytest.mark.parametrize(
+        ("pending", "structured", "expected"),
+        [
+            (True, False, True),
+            (True, True, False),
+            (False, False, False),
+            (False, True, False),
+        ],
+        ids=["unseen", "seen", "no-grammar", "grammar-not-pending"],
+    )
+    def test_an_unseen_grammar_is_pending_without_a_structured_request(
+        self, pending: bool, structured: bool, expected: bool
+    ) -> None:
+        """Only vLLM's pending flag without a visible grammar is unseen."""
+        grammar = StructuredOutputsParams(json={"type": "object"})
+        requests = {
+            "a": SimpleNamespace(
+                sampling_params=SamplingParams(
+                    structured_outputs=grammar if structured else None
+                )
+            )
+        }
+        scheduler_output = SimpleNamespace(
+            num_scheduled_tokens={"a": 1}, pending_structured_output_tokens=pending
+        )
+
+        assert has_unseen_grammar(requests, scheduler_output) is expected
 
 
 class TestReorder:

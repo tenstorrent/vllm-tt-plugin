@@ -127,6 +127,7 @@ from vllm_tt_plugin.structured_output import (
     check_decode_structured_rows,
     get_scheduled_structured_req_ids,
     grammar_mask_stride,
+    has_unseen_grammar,
     reorder_grammar_bitmask,
     unpack_spec_grammar_bitmask,
 )
@@ -2381,9 +2382,14 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         ``logits`` verify.
 
         The standing ``check_perform_device_sampling`` decision over the step's
-        rows. The ``logits``-mode override is not included, because the mode
-        is what this value helps decide (``_spec_decode_rows``).
+        rows, with the structured-output rule the submission applies: a
+        grammar that only vLLM tracks (``has_unseen_grammar``) keeps the step
+        on the host. The ``logits``-mode override is not included, because the
+        mode is what this value helps decide (``_spec_decode_rows``).
         """
+        if has_unseen_grammar(self.requests, scheduler_output):
+            return False
+
         has_structured = bool(
             get_scheduled_structured_req_ids(self.requests, scheduler_output)
         )

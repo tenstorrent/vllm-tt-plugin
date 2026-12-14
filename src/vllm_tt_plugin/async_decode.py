@@ -35,7 +35,10 @@ from vllm_tt_plugin.spec_decode import (
 )
 from vllm_tt_plugin.spec_token_mask import spec_masks_on_device
 from vllm_tt_plugin.stage_outputs import TTStageFrame, pop_tt_stage_outputs
-from vllm_tt_plugin.structured_output import get_scheduled_structured_req_ids
+from vllm_tt_plugin.structured_output import (
+    get_scheduled_structured_req_ids,
+    has_unseen_grammar,
+)
 
 
 def fused_sample_counts(ids: torch.Tensor) -> torch.Tensor:
@@ -807,6 +810,9 @@ class TTAsyncDecodeController:
 
         # Grammar is supplied at sample time. Check device-grammar admission
         # from request/scheduler state before building a mask or a model input.
+        if has_unseen_grammar(runner.requests, scheduler_output):
+            return False
+
         has_structured = bool(
             get_scheduled_structured_req_ids(runner.requests, scheduler_output)
         )
@@ -1213,8 +1219,8 @@ class TTAsyncDecodeController:
             # persistent batch yet reads as speculable here, which errs
             # towards True below. So does ``device_sampled=True``: the step's
             # own device-sampling decision (``_decode_device_sampled``) needs
-            # the updated batch and the grammar output, which this preflight
-            # does not have, and on a model declaring ``spec_ids_are_sampled``
+            # the updated batch, which this preflight does not have, and on a
+            # model declaring ``spec_ids_are_sampled``
             # a sampled request is speculable exactly when the step samples on
             # the device. Reading it as speculable drains before a verify
             # that may come; reading it as plain would build that verify over

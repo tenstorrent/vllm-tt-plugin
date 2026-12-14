@@ -11,6 +11,8 @@ Entry points:
 
 - ``get_scheduled_structured_req_ids``: the scheduled structured
   requests; callers use it to choose host or device sampling.
+- ``has_unseen_grammar``: whether vLLM has a grammar for the step that the
+  runner's cached requests do not carry; such a step samples on the host.
 - ``check_decode_structured_rows``: check that each scheduled structured
   request has a decode row, before submission.
 - ``reorder_grammar_bitmask``: one mask row per TT row, for a step
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 __all__ = (
     "get_scheduled_structured_req_ids",
+    "has_unseen_grammar",
     "check_decode_structured_rows",
     "reorder_grammar_bitmask",
     "unpack_spec_grammar_bitmask",
@@ -73,6 +76,37 @@ def get_scheduled_structured_req_ids(
         and req.sampling_params is not None
         and req.sampling_params.structured_outputs is not None
     )
+
+
+def has_unseen_grammar(
+    requests: Mapping[str, CachedRequestState],
+    scheduler_output: SchedulerOutput,
+) -> bool:
+    """Return whether vLLM has a grammar for the step that the runner cannot see.
+
+    vLLM sets ``pending_structured_output_tokens`` when a scheduled request
+    with a grammar has a token in flight. A streaming continuation can replace
+    that request's sampling parameters with plain ones while vLLM keeps its
+    grammar, so the runner's cached request has no ``structured_outputs``.
+    vLLM still sends a mask for the request at sample time. Such a step must
+    keep its logits for the host and must not run ahead of that mask.
+
+    Parameters
+    ----------
+    requests : Mapping[str, CachedRequestState]
+        The runner's cached requests, by request ID.
+    scheduler_output : SchedulerOutput
+        The step's scheduler output.
+
+    Returns
+    -------
+    bool
+        True when vLLM marks a structured token pending and no scheduled
+        cached request has ``structured_outputs``.
+    """
+    return bool(
+        scheduler_output.pending_structured_output_tokens
+    ) and not get_scheduled_structured_req_ids(requests, scheduler_output)
 
 
 def check_decode_structured_rows(
