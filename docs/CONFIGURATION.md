@@ -37,42 +37,34 @@ Common options:
 
 ## Default top-k for device sampling
 
-The TT device sampler draws only from the 32 most probable tokens. A model class declares this limit as `max_device_top_k` (see [sampling capabilities](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)). When a request has a temperature above 0 and a `top_k` that is unset or above the limit, the plugin samples the whole batch on host for that step. Host sampling reads back the full-vocabulary logits on every decode step, so decode is much slower than with device sampling.
+The plugin checks the loaded adapter's [sampling capabilities](MODEL_CAPABILITIES.md#sampling-and-async-capabilities) for each submitted step. When a client omits `top_k`, vLLM applies the server's generation defaults first. A model can have different sampling limits on different meshes.
 
-Most requests do not set `top_k`: the OpenAI Python client has no `top_k` argument, and `vllm bench serve` sends no sampling parameters. vLLM then uses the default from the model's `generation_config.json`. Llama 3.1, Llama 3.3 and GPT-OSS define no `top_k` default, which means all tokens. Gemma 3 and Gemma 4 define `top_k: 64`. So with these models, every request that does not set `top_k` samples on host.
+| Effective request | Adapter with `max_device_top_k=32` | Full-vocabulary adapter |
+| --- | --- | --- |
+| Greedy, or positive temperature with `top_k=32` | Device | Device |
+| Positive temperature with `top_k=65` | Host | Device |
+| Positive temperature with `top_k=0` (unrestricted), including `top_p=0.9` | Host | Device |
+| Positive `min_p` | Host | Host |
 
-To keep these requests on the device, start the server with a default `top_k` equal to the device limit:
+The table assumes the operator enables device sampling for the phase and the batch has no other incompatible settings. The plugin chooses one sampler for all rows submitted together. For example, on a bounded adapter a single request with `top_k=65` can move 31 greedy companions to the host. A full-vocabulary adapter can keep all 32 on the device.
+
+**Preserve the model default when the device can handle it.** On an adapter limited to 32, an operator willing to change the distribution can set a server default of 32 to avoid transferring logits to the host for wider defaults.
 
 ```bash
 --override-generation-config '{"top_k": 32}'
 ```
 
-vLLM merges this value into the model's default sampling parameters. It applies only to requests that do not set `top_k`. A request that sets its own `top_k` keeps it, and a value above 32 still samples on host.
+This changes requests that omit `top_k`. It narrows an unrestricted default or a default of 64, and widens a default of 20. An explicit request value always takes precedence. For example, `extra_body={"top_k": 0}` requests unrestricted sampling through the OpenAI client.
 
-Use this setting when all of these are true:
-
-- `sample_on_device_mode` is set, and the model supports device sampling on the mesh.
-- The model's default temperature is above 0. Greedy requests do not use `top_k`.
-- The model's default `top_k` is unset or above 32.
-
-Do not use it when the model's default `top_k` is 32 or less, for example Qwen3 (`top_k: 20`). The override replaces the model default, so it would widen it. Do not use it when the server samples on host, because it then only changes the distribution and does not make decode faster.
-
-The setting is an approximation: "all tokens", or 64 for Gemma, becomes the 32 most probable tokens. A client that needs the model's full distribution sets `top_k` in the request (for example `extra_body={"top_k": 0}` with the OpenAI client) and accepts host sampling for that request.
-
-Some model classes do not declare `max_device_top_k`, for example the tt-metal `models/demos/gemma4` and `models/demos/llama31_8b_qb2` classes ([tenstorrent/tt-metal#60365](https://github.com/tenstorrent/tt-metal/issues/60365)). For them, the plugin does not route by `top_k`, and the device sampler changes any `top_k` above 32 to 32 without a message. The setting is still recommended for these models: the request then asks for what the device does.
+An absent `max_device_top_k` disables the plugin's limit check. Verify the loaded sampler before assuming full-vocabulary support. Some legacy adapters omit the limit and silently truncate wide requests ([TT-Metal issue 60365](https://github.com/tenstorrent/tt-metal/issues/60365)).
 
 ## Structured Output Sampling
 
-Structured-output decode can use TT device sampling on models that declare
-`supports_device_grammar`. It is off by default. To enable it, set a
-`sample_on_device_mode`. The example also sets
-the [default top-k](#default-top-k-for-device-sampling), because requests
-without `top_k` to the default Llama model would otherwise sample on host:
+Structured-output decode can use TT device sampling on models that declare `supports_device_grammar`. It is off by default. This example enables it for eligible decode requests and leaves the server's top-k default unchanged.
 
 ```bash
 MESH_DEVICE=T3K \
 python examples/server_example_tt.py \
-  --override-generation-config '{"top_k": 32}' \
   --additional-config '{"tt": {"sample_on_device_mode": "decode_only"}}'
 ```
 
