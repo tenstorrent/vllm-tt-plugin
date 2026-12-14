@@ -468,6 +468,61 @@ class TestDeferredSample:
 
         assert events == ["sample", "readback-started", "readback-finished"]
 
+    @pytest.mark.parametrize("structured", [True, False], ids=["grammar", "no-grammar"])
+    def test_token_masked_verify_samples_once_under_both_masks(
+        self, structured: bool
+    ) -> None:
+        """An async token-masked verify samples at ``sample_tokens``, once.
+
+        The grammar mask is ANDed with the step's static token mask. A
+        structured row whose drafts were not handed over walks with no drafts.
+        Without a grammar, the static mask and the submitted drafts are used.
+        """
+        static_mask = torch.full((2, 2, VOCAB_WORDS), -1, dtype=torch.int32)
+        static_mask[1, :, 0] = 0b011
+        grammar_mask = torch.full((2, 2, VOCAB_WORDS), -1, dtype=torch.int32)
+        grammar_mask[0, :, 0] = 0b101
+        samples: list[tuple[torch.Tensor, torch.Tensor]] = []
+        wrapper = SimpleNamespace(
+            sample_deferred=lambda mask, drafts: samples.append((mask, drafts)),
+            set_grammar_bitmask=lambda *_a, **_k: (_ for _ in ()).throw(
+                AssertionError("a deferred verify samples instead of attaching")
+            ),
+        )
+        runner = SimpleNamespace(
+            vocab_size=32 * VOCAB_WORDS,
+            _grammar_bitmask_for_input=lambda *_a, **_k: (
+                grammar_mask if structured else None
+            ),
+        )
+        runner._grammar_validated_drafts = partial(
+            TTModelRunner._grammar_validated_drafts, runner
+        )
+        verify_input = model_input(
+            input_tokens=torch.zeros((2, 2), dtype=torch.int32),
+            row_req_ids=["req-0", "req-1"],
+            spec_mode=ACCEPT_MODE_ARGMAX_IDS,
+            defer_device_sampling=True,
+            spec_token_mask=static_mask,
+            num_valid_drafts=torch.tensor([1, 1]),
+        )
+
+        result = TTModelRunner._finish_async_decode(
+            runner,
+            grammar(1) if structured else None,
+            wrapper=wrapper,
+            model_input=verify_input,
+        )
+
+        assert result is wrapper
+        [(mask, drafts)] = samples
+        if structured:
+            assert mask[:, :, 0].tolist() == [[0b101, 0b101], [0b011, 0b011]]
+            assert drafts.tolist() == [0, 1]
+        else:
+            assert torch.equal(mask, static_mask)
+            assert drafts.tolist() == [1, 1]
+
 
 class TestFailure:
     """Checks that a failure after deferred submission stops the runner."""
@@ -592,4 +647,32 @@ class TestFailure:
 
         assert controller._decode_chain_valid is False
         assert controller._submitted_page_tables is None
+        assert poisoned == [True]
+
+    def test_device_tokens_without_a_readback_hook_poison(self) -> None:
+        """Async readback needs ``read_decode_output`` or host tokens.
+
+        A sampler that returns device tokens from a model without
+        ``read_decode_output`` poisons the runner and breaks the chain.
+        """
+        poisoned: list[bool] = []
+        runner = SimpleNamespace(
+            model=SimpleNamespace(sample_deferred_decode=lambda *_a, **_k: object()),
+            _poison_device_grammar=lambda: poisoned.append(True),
+        )
+        controller = TTAsyncDecodeController(runner)
+        controller._decode_chain_valid = True
+
+        with pytest.raises(AttributeError, match="read_decode_output"):
+            controller.complete_deferred_device_sampling(
+                deferred_submission(1),
+                model_input(
+                    perform_device_sampling=True,
+                    grammar_bitmask=[torch.full((1, VOCAB_WORDS), -1)],
+                    defer_device_sampling=True,
+                ),
+                async_read=True,
+            )
+
+        assert controller._decode_chain_valid is False
         assert poisoned == [True]

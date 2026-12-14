@@ -3,10 +3,11 @@
 """Checks when the runner samples structured decode with device grammar.
 
 ``TTPlatform.check_and_update_config`` validates and stores the declared
-capability at startup. ``TTModelRunner.load_model`` keeps host grammar when the
-loaded model cannot serve a mask, and
-``TTModelRunner.check_perform_device_sampling`` routes each step. The runner
-checks use fake runners that carry only the attributes they read.
+capability at startup. ``TTModelRunner.__init__`` keeps host grammar when the
+launch cannot run it on device, ``TTModelRunner.load_model`` when the loaded
+model cannot serve a mask, and ``TTModelRunner.check_perform_device_sampling``
+routes each step. The load and step checks use fake runners that carry only
+the attributes they read.
 """
 
 from types import SimpleNamespace
@@ -18,28 +19,16 @@ from tests.support.platform import LOCAL_MODEL_CONFIG, StubModel, stub_model_res
 from vllm_tt_plugin.config import get_tt_supports_device_grammar
 from vllm_tt_plugin.model_runner import TTModelRunner
 
+DEVICE_GRAMMAR = {"supports_sample_on_device": True, "supports_device_grammar": True}
+"""Capabilities of a model that serves device grammar."""
+
 
 class TestStartup:
     """Checks the platform hook's validation of ``supports_device_grammar``."""
 
-    @staticmethod
-    def start(model_capabilities: dict[str, object]) -> VllmConfig:
-        """Build a config whose model class declares ``model_capabilities``."""
-        model = type("Model", (StubModel,), {"model_capabilities": model_capabilities})
-        model_config = ModelConfig(
-            model=str(LOCAL_MODEL_CONFIG),
-            dtype="float16",
-            seed=42,
-            skip_tokenizer_init=True,
-        )
-        with stub_model_resolution(model):
-            return VllmConfig(model_config=model_config)
-
     def test_declared_capability_is_stored(self) -> None:
         """A model that samples on device may declare device grammar."""
-        config = self.start(
-            {"supports_sample_on_device": True, "supports_device_grammar": True}
-        )
+        config = _start(DEVICE_GRAMMAR)
 
         assert get_tt_supports_device_grammar(config)
 
@@ -51,11 +40,7 @@ class TestStartup:
                 "without model_capabilities\\['supports_sample_on_device'\\]",
             ),
             (
-                {
-                    "output_tokens_per_step": 2,
-                    "supports_sample_on_device": True,
-                    "supports_device_grammar": True,
-                },
+                {**DEVICE_GRAMMAR, "output_tokens_per_step": 2},
                 "block-output models",
             ),
         ],
@@ -66,7 +51,49 @@ class TestStartup:
     ) -> None:
         """Device grammar needs device sampling and one token per step."""
         with pytest.raises(ValueError, match=message):
-            self.start(model_capabilities)
+            _start(model_capabilities)
+
+
+class TestRunnerSetup:
+    """Checks when a new runner keeps the declared device grammar."""
+
+    @pytest.mark.parametrize(
+        ("trace_mode", "enable_model_warmup", "sample_on_device_mode", "expected"),
+        [
+            ("none", False, "all", True),
+            ("all", True, "all", True),
+            ("all", False, "all", False),
+            ("none", False, None, False),
+        ],
+        ids=[
+            "untraced",
+            "traced-after-warmup",
+            "traced-without-warmup",
+            "host-sampling",
+        ],
+    )
+    def test_runner_keeps_device_grammar_only_when_it_can_run(
+        self,
+        trace_mode: str,
+        enable_model_warmup: bool,
+        sample_on_device_mode: str | None,
+        expected: bool,
+    ) -> None:
+        """Traced decode needs warmup, and device grammar needs device sampling.
+
+        Otherwise the runner keeps host grammar without failing startup.
+        """
+        config = _start(DEVICE_GRAMMAR, sample_on_device_mode=sample_on_device_mode)
+
+        runner = TTModelRunner(
+            vllm_config=config,
+            mesh_device=None,
+            trace_mode=trace_mode,
+            enable_model_warmup=enable_model_warmup,
+            num_devices=1,
+        )
+
+        assert runner.supports_device_grammar is expected
 
 
 class TestStepRouting:
@@ -199,3 +226,35 @@ class TestModelLoad:
         runner = self.load(monkeypatch, model)
 
         assert runner.supports_device_grammar is False
+
+
+def _start(
+    model_capabilities: dict[str, object],
+    *,
+    sample_on_device_mode: str | None = None,
+) -> VllmConfig:
+    """Run the platform hook for a model class declaring ``model_capabilities``.
+
+    Parameters
+    ----------
+    model_capabilities : dict[str, object]
+        The model class's ``model_capabilities``.
+    sample_on_device_mode : str or None
+        The ``tt.sample_on_device_mode`` launch option; ``None`` leaves it unset.
+    """
+    model = type("Model", (StubModel,), {"model_capabilities": model_capabilities})
+    model_config = ModelConfig(
+        model=str(LOCAL_MODEL_CONFIG),
+        dtype="float16",
+        seed=42,
+        skip_tokenizer_init=True,
+    )
+    additional_config = (
+        {}
+        if sample_on_device_mode is None
+        else {"tt": {"sample_on_device_mode": sample_on_device_mode}}
+    )
+    with stub_model_resolution(model):
+        return VllmConfig(
+            model_config=model_config, additional_config=additional_config
+        )
