@@ -2646,7 +2646,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
     def _prepare_model_inputs(
         self,
         scheduler_output: SchedulerOutput,
-        grammar_output: GrammarOutput | None,
         chain: ChainPlan | None = None,
     ) -> TTModelInput:
         """Build a ``TTModelInput`` for one prefill or decode step.
@@ -2662,10 +2661,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         Args:
             scheduler_output: Scheduler decisions for this step. Used to detect
-                prefill vs. decode and (for grammar) which requests carry
-                structured-output bitmasks.
-            grammar_output: Structured-output bitmasks for this step, or
-                ``None`` when no request uses guided decoding.
+                prefill vs. decode and which requests are structured.
 
         Returns:
             A ``TTModelInput`` with tokens, positions, block tables, sampling
@@ -2946,8 +2942,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 self.requests[req_id].stage_inputs for req_id in row_req_ids
             ]
 
-        # If we're not using structured outputs, grammar_bitmask is None.
-        bitmask = grammar_output.grammar_bitmask if grammar_output is not None else None
         scheduled_structured_req_ids = get_scheduled_structured_req_ids(
             self.requests,
             scheduler_output,
@@ -2967,28 +2961,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             structured_output_req_ids = check_decode_structured_rows(
                 scheduled_structured_req_ids,
                 row_req_ids,
-            )
-        if bitmask is not None:
-            # Using torch tensor instead of numpy array for consistency
-            # because we need it as tensor for gather.
-            bitmask = torch.from_numpy(bitmask)
-            # unpadded for prefill, padded for decode
-            batch_length = input_tokens.shape[0]
-            # `structured_output_request_ids` comes from GrammarOutput as a list
-            # of request IDs (bitmask blocks are in this order). This path reads
-            # one row per request, the first of its block.
-            structured_output_request_ids = (
-                grammar_output.structured_output_request_ids
-                if grammar_output is not None
-                else []
-            )
-            bitmask = reorder_grammar_bitmask(
-                bitmask=bitmask,
-                bitmask_req_ids=structured_output_request_ids,
-                row_req_ids=row_req_ids,
-                num_rows=batch_length,
-                required_req_ids=structured_output_req_ids,
-                mask_stride=grammar_mask_stride(self._num_speculative_tokens),
             )
 
         if is_prompt:
@@ -3134,7 +3106,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             tt_sampling_params=tt_sampling_params,
             multi_modal_kwargs=multi_modal_kwargs,
             perform_device_sampling=perform_device_sampling,
-            grammar_bitmask=[bitmask],  # wrap to match DP case
+            grammar_bitmask=[None],
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
             decode_layout_changed=decode_layout_changed,
@@ -3216,7 +3188,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
     def build_model_input(
         self,
         scheduler_output: SchedulerOutput,
-        grammar_output: GrammarOutput | None,
         chain: ChainPlan | None = None,
     ) -> TTModelInput | None:
         """
@@ -3259,9 +3230,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             return None
 
         # Prepare model inputs only
-        model_input = self._prepare_model_inputs(
-            scheduler_output, grammar_output, chain=chain
-        )
+        model_input = self._prepare_model_inputs(scheduler_output, chain=chain)
         if chain is not None:
             # ``slot_remap`` stays: it names each row's predecessor row.
             if model_input.spec_mode is None:
@@ -3407,8 +3376,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             self._pending_samples.append(lambda _grammar: EMPTY_MODEL_RUNNER_OUTPUT)
             return None
 
-        # Grammar is applied at sample time, so the forward builds without it.
-        model_input = lane_batch.build_model_input(self, scheduler_output, None, plan)
+        model_input = lane_batch.build_model_input(self, scheduler_output, plan)
         if plan.is_decode:
             if model_input.defer_device_sampling and not steady_decode_candidate:
                 self.async_decode.wait_for_all_pending_async_steps()
@@ -3664,11 +3632,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                     self.async_decode._chain_drains[reason] += 1
                 self.async_decode.wait_for_all_pending_async_steps()
 
-        # Grammar is applied at sample time, so the forward builds without it.
         model_input = (
-            self.build_model_input(scheduler_output, None)
+            self.build_model_input(scheduler_output)
             if chain is None
-            else self.build_model_input(scheduler_output, None, chain=chain)
+            else self.build_model_input(scheduler_output, chain=chain)
         )
         if model_input is None:
             if has_kv_transfer_group():

@@ -167,7 +167,7 @@ def _runner(vllm_config, calls: list[str], *, async_decode: bool) -> SimpleNames
     model_input = _model_input()
     scheduled: list[str] = []
 
-    def build_model_input(scheduler_output, _grammar):
+    def build_model_input(scheduler_output):
         scheduled[:] = scheduler_output.num_scheduled_tokens
         return model_input if scheduled else None
 

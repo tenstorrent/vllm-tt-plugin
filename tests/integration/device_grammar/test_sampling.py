@@ -30,6 +30,7 @@ from vllm_tt_plugin.async_decode import (
     AsyncTTModelRunnerOutput,
     TTAsyncDecodeController,
 )
+from vllm_tt_plugin.model_input import TTModelInput
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS
 
@@ -72,10 +73,9 @@ class TestStepOrder:
             decode_submission=SimpleNamespace(stage_outputs=None),
         )
 
-        def build_model_input(_scheduler_output: object, grammar_output: object):
-            """Build the step input; no grammar exists yet."""
-            assert grammar_output is None
-            events.append("build-without-grammar")
+        def build_model_input(_scheduler_output: object) -> TTModelInput:
+            """Build the step input."""
+            events.append("build")
             return deferred_input
 
         def forward(received_input):
@@ -125,11 +125,11 @@ class TestStepOrder:
             setattr(runner, name, partial(getattr(TTModelRunner, name), runner))
 
         assert TTModelRunner.execute_model(runner, SimpleNamespace()) is None
-        assert events == ["build-without-grammar", "drain", "forward"]
+        assert events == ["build", "drain", "forward"]
 
         output = TTModelRunner.sample_tokens(runner, grammar(1))
 
-        assert events == ["build-without-grammar", "drain", "forward", "device-sample"]
+        assert events == ["build", "drain", "forward", "device-sample"]
         assert output.tolist() == [[42]]
 
     def test_front_packed_applies_grammar_before_sampling(self) -> None:

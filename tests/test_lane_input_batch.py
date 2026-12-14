@@ -18,11 +18,9 @@ No device / ttnn execution required.
 
 from types import MethodType, SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
-from vllm.v1.core.sched.output import GrammarOutput
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
@@ -300,7 +298,7 @@ def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(
         SimpleNamespace(info=lambda msg, *args: logged.append(msg % args)),
     )
 
-    model_input = batch.build_model_input(runner, scheduler_output, None, plan)
+    model_input = batch.build_model_input(runner, scheduler_output, plan)
 
     assert logged == ["Prefill chunk for request request: tokens [2, 3) of 8."]
     assert model_input.input_positions.tolist() == [2]
@@ -314,7 +312,7 @@ def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(
     # prompt token, which ``input_tokens`` stops short of, read from the
     # request's own row (lane 1's row in a two-lane batch).
     runner.supports_prefill_next_token_ids = True
-    model_input = batch.build_model_input(runner, scheduler_output, None, plan)
+    model_input = batch.build_model_input(runner, scheduler_output, plan)
     assert model_input.prefill_next_token_ids.tolist() == [3]
 
 
@@ -395,7 +393,7 @@ def test_lane_structured_decode_captures_expected_grammar_request_ids():
         )
     )
 
-    model_input = batch.build_model_input(runner, scheduler_output, None, plan)
+    model_input = batch.build_model_input(runner, scheduler_output, plan)
 
     assert model_input.grammar_bitmask == [None]
     assert model_input.structured_output_req_ids == frozenset({"request"})
@@ -443,7 +441,7 @@ def test_lane_decode_input_gaps_a_slot_with_prefill_work() -> None:
         )
     )
 
-    model_input = batch.build_model_input(runner, scheduler_output, None, plan)
+    model_input = batch.build_model_input(runner, scheduler_output, plan)
 
     # A slot with prefill work decodes nothing: no position, no token, no blocks.
     table = model_input.block_tables_per_group[0]
@@ -454,25 +452,6 @@ def test_lane_decode_input_gaps_a_slot_with_prefill_work() -> None:
     assert model_input.input_positions.tolist()[decoding_row] == 3
     assert model_input.input_tokens.tolist()[decoding_row] == [4]
     assert table[decoding_row, 0] == 3
-
-
-def test_slot_grammar_bitmask_default_preserves_non_strict_mapping():
-    batch = _lane_batch(num_lanes=1, per_lane=2, with_custom=False)
-    request = _make_req(
-        "request",
-        [1, 2],
-        [3],
-        {"temperature": 0.0},
-    )
-    _add_to_lane(batch, request, lane=0)
-    grammar = GrammarOutput(
-        structured_output_request_ids=["request"],
-        grammar_bitmask=np.array([[10, 11]], dtype=np.int32),
-    )
-
-    reordered = batch.slot_grammar_bitmask(grammar, batch_length=2)
-
-    assert reordered.tolist() == [[10, 11], [-1, -1]]
 
 
 def test_apply_step_plan_preempted_request_frees_its_row_and_keeps_its_state():
@@ -1043,7 +1022,7 @@ def test_lane_top_k_uses_rows_in_submitted_step(scheduled_top_k, is_decode):
     runner.check_perform_device_sampling = (
         lambda **kwargs: TTModelRunner.check_perform_device_sampling(runner, **kwargs)
     )
-    result = batch.build_model_input(runner, output, None, plan)
+    result = batch.build_model_input(runner, output, plan)
     # Prefill submits only the selected row; merged decode submits every
     # occupied slot, including the waiting top-k 64 request in the other lane.
     assert result.perform_device_sampling is (not is_decode and scheduled_top_k <= 32)

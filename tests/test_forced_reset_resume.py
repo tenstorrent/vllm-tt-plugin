@@ -173,7 +173,7 @@ class _Harness:
             if new.req_id in self.scheduled_before
         }
         self.scheduled_before |= set(out.num_scheduled_tokens)
-        model_input = self.runner.build_model_input(out, None)
+        model_input = self.runner.build_model_input(out)
         if model_input is None:
             return bool(self.scheduler.requests)
         manager = self.scheduler.kv_cache_manager.coordinator.single_type_managers[0]

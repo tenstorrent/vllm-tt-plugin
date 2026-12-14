@@ -1987,7 +1987,7 @@ def test_a_synchronous_launch_still_takes_the_scheduler_s_drafts():
     row = runner.input_batch.req_id_to_index["a"]
     runner.input_batch.num_computed_tokens_cpu[row] = runner.input_batch.num_tokens[row]
     runner._update_states(scheduler_output)
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
     assert model_input.draft_token_ids[0, :DRAFT_LEN].tolist() == expected[:DRAFT_LEN]
     assert runner._proposed_draft_token_ids["a"] == [expected[0] + 7] * DRAFT_LEN
@@ -2211,9 +2211,7 @@ def test_temporary_unscheduling_preserves_the_completed_accepted_count():
     assert runner.released_slots == []
 
     runner.requests["a"].num_computed_tokens = runner.requests["a"].num_tokens
-    resumed_input = runner.build_model_input(
-        _scheduler_output(runner, decoding=["a"]), None
-    )
+    resumed_input = runner.build_model_input(_scheduler_output(runner, decoding=["a"]))
     assert resumed_input is not None and resumed_input.prompt_lens is None
     assert int(resumed_input.accepted_counts[0]) == DRAFT_LEN + 1
 

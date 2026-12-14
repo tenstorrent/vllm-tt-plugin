@@ -169,7 +169,7 @@ def test_a_hit_is_never_marked_as_an_intermediate_chunk(hit):
         scheduled={"a": 2 * BLOCK_SIZE - hit},
     )
     runner._update_states(step)
-    model_input = runner._prepare_model_inputs(step, None)
+    model_input = runner._prepare_model_inputs(step)
 
     assert model_input.prompt_lens.tolist() == [2 * BLOCK_SIZE]
     assert model_input.intermediate_prefill_mask.tolist() == [False]
@@ -235,7 +235,7 @@ def test_lane_dp_prefill_gets_the_same_cached_prefix_inputs():
     )
 
     model_input = batch.build_model_input(
-        runner, scheduler_output, None, _plan(rows, capacity=2, num_lanes=2)
+        runner, scheduler_output, _plan(rows, capacity=2, num_lanes=2)
     )
 
     order = sorted(rows, key=rows.get)

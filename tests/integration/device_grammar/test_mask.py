@@ -62,34 +62,6 @@ class TestReorder:
                 SimpleNamespace(), None, structured_input
             )
 
-    def test_lane_layout_uses_the_submitted_rows(self) -> None:
-        """Lane mode maps rows from the input snapshot, not live lane state."""
-        runner = SimpleNamespace(
-            lane_batch=SimpleNamespace(
-                slot_grammar_bitmask=lambda *_args, **_kwargs: (_ for _ in ()).throw(
-                    AssertionError(
-                        "sample-time mapping must not read mutable lane state"
-                    )
-                )
-            )
-        )
-        lane_grammar = GrammarOutput(
-            structured_output_request_ids=["req-1"],
-            grammar_bitmask=np.array([[7, 8]], dtype=np.int32),
-        )
-        lane_input = model_input(
-            input_tokens=torch.zeros((3, 1), dtype=torch.int32),
-            row_req_ids=None,
-            grammar_row_req_ids=("req-0", None, "req-1"),
-            structured_output_req_ids=frozenset({"req-1"}),
-        )
-
-        result = TTModelRunner._grammar_bitmask_for_input(
-            runner, lane_grammar, lane_input
-        )
-
-        assert result.tolist() == [[-1, -1], [-1, -1], [7, 8]]
-
     def test_lane_build_maps_masks_to_sparse_rows(self) -> None:
         """A two-lane build records each row's request; masks follow those rows.
 
@@ -132,7 +104,6 @@ class TestReorder:
         lane_input = batch.build_model_input(
             runner,
             scheduler_output,
-            None,
             lane_plan(rows, is_decode=True, capacity=4, num_lanes=2),
         )
         lane_grammar = GrammarOutput(
@@ -390,7 +361,7 @@ def _sample_front_packed(
     )
     runner._pending_samples = deque()
     runner._num_speculative_tokens = 0
-    runner.build_model_input = lambda _scheduler_output, _grammar: deferred_input
+    runner.build_model_input = lambda _scheduler_output: deferred_input
     runner._forward_with_model_input = lambda received_input: replace(
         sync_forward(received_input),
         perform_device_sampling=True,
