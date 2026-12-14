@@ -10,7 +10,7 @@ from tests.support.sampling_routing import routing_runner
 from vllm_tt_plugin.model_runner import TTModelRunner
 
 
-@pytest.mark.parametrize("cap", [None, 32])
+@pytest.mark.parametrize("cap", [None, 0, 1, 32])
 @pytest.mark.parametrize("top_k", [-1, 0, 1, 20, 32, 33, 64])
 @pytest.mark.parametrize("temperature", [0.0, 0.7])
 def test_top_k_routes_only_active_sampling_rows(
