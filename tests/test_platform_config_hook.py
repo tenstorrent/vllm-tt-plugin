@@ -259,7 +259,7 @@ def test_only_a_push_launch_builds_the_chunked_push_classes(
         connector as nixl_connector,
     )
 
-    from vllm_tt_plugin.kv_push import ChunkedPushScheduler, ChunkedPushWorker
+    from vllm_tt_plugin.kv.push import ChunkedPushScheduler, ChunkedPushWorker
 
     # Without NIXL installed there is no agent class to patch.
     monkeypatch.setattr(base_worker, "NixlWrapper", object)

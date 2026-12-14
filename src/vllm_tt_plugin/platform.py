@@ -854,7 +854,7 @@ def _install_tt_nixl_chunked_push_patch() -> None:
 
     Upstream's push connector writes a request's KV to the decode server in
     one transfer when the prefill ends. The classes in
-    ``vllm_tt_plugin.kv_push`` extend its scheduler and its worker to send the
+    ``vllm_tt_plugin.kv.push`` extend its scheduler and its worker to send the
     blocks each engine step fills, so the transfer overlaps the prefill.
     ``NixlPushConnector`` builds its scheduler and worker from two names in its
     module, which this points at those classes.
@@ -866,7 +866,7 @@ def _install_tt_nixl_chunked_push_patch() -> None:
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
 
-    from vllm_tt_plugin.kv_push import ChunkedPushScheduler, ChunkedPushWorker
+    from vllm_tt_plugin.kv.push import ChunkedPushScheduler, ChunkedPushWorker
 
     for name in ("NixlPushConnectorScheduler", "NixlPushConnectorWorker"):
         if not hasattr(connector, name):
@@ -907,7 +907,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
     The worker's ``register_kv_caches`` reads each layer's address, size and
     block stride from a torch tensor and makes it one NIXL region. TT's KV is
     in ttnn tensors, and a layer is several DRAM regions (see
-    ``vllm_tt_plugin.kv_dram.kv_dram_layout``). Given a ``KVDramLayout``
+    ``vllm_tt_plugin.kv.dram.kv_dram_layout``). Given a ``KVDramLayout``
     instead of tensors, the patched method records its regions the way the
     upstream method records a tensor's, and registers its DRAM banks.
     Everything after registration, the handshake and the transfers, is
@@ -939,7 +939,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
     import msgspec
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
 
-    from vllm_tt_plugin.kv_dram import KVDramLayout, card_by_device
+    from vllm_tt_plugin.kv.dram import KVDramLayout, card_by_device
 
     worker_cls = base_worker.NixlBaseConnectorWorker
     upstream = worker_cls.register_kv_caches

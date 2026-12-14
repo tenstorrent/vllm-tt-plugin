@@ -73,9 +73,9 @@ from vllm_tt_plugin.input_batch import (
     log_prefill_chunks,
     prefill_next_token_ids,
 )
-from vllm_tt_plugin.kv_connector import KVConnectorModelRunnerMixin
-from vllm_tt_plugin.kv_dram import kv_dram_layout
-from vllm_tt_plugin.kv_layout import kv_transfer_layout, parse_layer_index
+from vllm_tt_plugin.kv.connector import KVConnectorModelRunnerMixin
+from vllm_tt_plugin.kv.dram import kv_dram_layout
+from vllm_tt_plugin.kv.layout import kv_transfer_layout, parse_layer_index
 from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
@@ -676,7 +676,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         With a KV connector, the worker-side connector's
         ``register_kv_caches`` gets the allocated KV's DRAM regions, a
-        ``KVDramLayout`` (see ``vllm_tt_plugin.kv_dram``).
+        ``KVDramLayout`` (see ``vllm_tt_plugin.kv.dram``).
         """
         kv_cache_groups = kv_cache_config.kv_cache_groups
         self._validate_kv_cache_groups(kv_cache_groups)

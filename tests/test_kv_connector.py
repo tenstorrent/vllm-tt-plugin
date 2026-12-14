@@ -48,8 +48,8 @@ from tests.test_block_scheduler import _runner_output as _block_runner_output
 from tests.test_block_scheduler import _scheduler as _real_scheduler
 from tests.test_sample_time_grammar import _model_input, _sync_forward
 from vllm_tt_plugin.async_decode import AsyncTTModelRunnerOutput
-from vllm_tt_plugin.kv_dram import DramRegion, KVDramLayout, kv_dram_layout
-from vllm_tt_plugin.kv_layout import KVLayout, KVPart
+from vllm_tt_plugin.kv.dram import DramRegion, KVDramLayout, kv_dram_layout
+from vllm_tt_plugin.kv.layout import KVLayout, KVPart
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.platform import (
     TTPlatform,
@@ -1214,7 +1214,7 @@ class TestChunkedPushScheduler:
     """The prefill scheduler lists the blocks each step fills."""
 
     def test_each_step_lists_its_blocks_and_where_they_are_in_the_prompt(self):
-        from vllm_tt_plugin.kv_push import PushChunk
+        from vllm_tt_plugin.kv.push import PushChunk
 
         scheduler = _chunked_push_scheduler()
         request = _prefill_request("A", blocks=5)
@@ -1231,7 +1231,7 @@ class TestChunkedPushScheduler:
         assert scheduler._blocks_listed == {}
 
     def test_a_preempted_request_is_listed_from_its_start_again(self):
-        from vllm_tt_plugin.kv_push import PushChunk
+        from vllm_tt_plugin.kv.push import PushChunk
 
         scheduler = _chunked_push_scheduler()
         request = _prefill_request("A", blocks=5)
@@ -1252,7 +1252,7 @@ class TestChunkedPushScheduler:
         assert step.push_chunks == {}
 
     def test_a_launch_with_an_obstacle_lists_nothing(self, monkeypatch):
-        from vllm_tt_plugin import kv_push
+        from vllm_tt_plugin.kv import push as kv_push
 
         monkeypatch.setattr(
             kv_push, "chunked_push_obstacle", lambda *_: "chunks split blocks"
@@ -1294,7 +1294,7 @@ def _register(prefill, decode, blocks: list[int]) -> dict:
 
 def _chunk(prefill, first: int, blocks: list[int]) -> None:
     """The writer thread's call for the chunk a step hands over."""
-    from vllm_tt_plugin.kv_push import PushChunk
+    from vllm_tt_plugin.kv.push import PushChunk
 
     chunk = PushChunk(first, blocks, total=len(PROMPT_BLOCKS))
     prefill.connector_worker._do_start_push_kv(
@@ -1346,7 +1346,7 @@ class TestChunkedPushWorker:
             NixlConnectorMetadata,
         )
 
-        from vllm_tt_plugin.kv_push import PushChunk
+        from vllm_tt_plugin.kv.push import PushChunk
 
         prefill, decode = chunked_pair
         _register(prefill, decode, [0, 2, 1, 3])
@@ -1517,7 +1517,7 @@ class TestChunkedPushFinalWrite:
     def test_timed_out_chunk_write_retains_handle_and_skips_overlapping_fallback(
         self, chunked_pair, monkeypatch
     ):
-        from vllm_tt_plugin import kv_push
+        from vllm_tt_plugin.kv import push as kv_push
 
         prefill, decode = chunked_pair
         worker = prefill.connector_worker
