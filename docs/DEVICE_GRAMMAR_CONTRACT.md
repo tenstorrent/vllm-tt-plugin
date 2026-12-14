@@ -370,7 +370,7 @@ Add one entry for the model to tt-metal
 | --- | --- |
 | `model`, `skus` | The model and its hardware. |
 | `tt-config` | The model's serving config, with `sample_on_device_mode` set. |
-| `additional-server-args` | The model's serving arguments. Set `--max-num-seqs` to the model's maximum batch size. |
+| `additional-server-args` | The model's serving arguments. Set `--max_num_seqs`, with underscores, to the model's maximum batch size: `examples/server_example_tt.py` reads only that spelling and otherwise sets 32. Check the resolved `max_num_seqs` in the server log. |
 | `extra-env` | The model's environment variables and `VLLM_LOGGING_LEVEL=DEBUG`. |
 | `structured-output` | `true` |
 | `sampling-tests` | `true` |
@@ -383,10 +383,10 @@ Each job of this entry runs these steps:
 | --- | --- | --- |
 | `vllm bench serve`: random data, 100 input and 100 output tokens, 32 prompts | Plain decode works. | TTFT, TPOT, throughput |
 | vLLM's `benchmark_serving_structured_output.py`: `json-unique`, 32 prompts, 1024 output tokens | `correct_rate(%)` is 100. | TTFT, TPOT, throughput |
-| `tests/tt/test_structured_output_dp1.py` | Structured and plain requests in one batch, and reused slots, return valid output. | — |
+| `tests/tt/test_structured_output_dp1.py` | Structured and plain requests in one batch, and reused slots, return valid output. Assumes 32 slots: the workflow does not pass `--tt-max-num-seqs`. At another capacity it still checks every answer, but does not fill each slot exactly once. | — |
 
 The benchmark sends all 32 prompts at once and the server decodes
-`--max-num-seqs` of them at a time. As requests finish, the batch shrinks, so
+`--max_num_seqs` of them at a time. As requests finish, the batch shrinks, so
 one job also exercises the model's smaller decode batch sizes. No sweep over
 concurrency or scheduling mode is needed.
 
