@@ -220,15 +220,17 @@ class TestModelLoad:
         TTModelRunner.load_model(runner)
         return runner
 
-    def test_activation_keeps_device_grammar(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("support", [True, False])
+    def test_activation_requires_loaded_device_sampling(
+        self, monkeypatch: pytest.MonkeyPatch, support: bool
     ) -> None:
-        """``enable_device_grammar`` runs once and enables the runtime."""
+        """Only a loaded device sampler can enable device grammar."""
         events: list[str] = []
 
         class Model:
             """Enables device grammar when asked."""
 
+            model_capabilities = {"supports_sample_on_device": support}
             device_grammar_enabled = False
 
             def enable_device_grammar(self) -> None:
@@ -241,17 +243,20 @@ class TestModelLoad:
 
         runner = self.load(monkeypatch, Model())
 
-        assert events == ["activate"]
-        assert runner.supports_device_grammar is True
+        assert events == (["activate"] if support else [])
+        assert runner.supports_device_grammar is support
 
     @pytest.mark.parametrize(
         "model",
         [
             SimpleNamespace(
+                model_capabilities=DEVICE_GRAMMAR,
                 device_grammar_enabled=False,
                 sample_deferred_decode=lambda *_args, **_kwargs: None,
             ),
-            SimpleNamespace(device_grammar_enabled=True),
+            SimpleNamespace(
+                model_capabilities=DEVICE_GRAMMAR, device_grammar_enabled=True
+            ),
         ],
         ids=["runtime-disabled", "no-sample-api"],
     )

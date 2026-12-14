@@ -139,6 +139,17 @@ import numpy as np
 
 logger = init_tt_logger(__name__)
 
+# Number of scores in the device logprob result, independent of sampling k.
+_DEVICE_LOGPROB_WIDTH = 32
+
+
+def _device_sampler_capabilities(model: Any) -> dict[str, Any]:
+    """Return no capabilities if the loaded layout has no device sampler."""
+    capabilities = getattr(model, "model_capabilities", None) or {}
+    if not capabilities.get("supports_sample_on_device", False):
+        return {}
+    return capabilities
+
 
 @dataclass(frozen=True)
 class _SyncForward:
@@ -606,6 +617,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             self.model = loader.load_model(
                 vllm_config=self.vllm_config, model_config=self.model_config
             )
+        if self.supports_device_grammar and not _device_sampler_capabilities(
+            self.model
+        ):
+            self.supports_device_grammar = False
         if self.supports_device_grammar:
             activate = getattr(self.model, "enable_device_grammar", None)
             if callable(activate):
@@ -4616,10 +4631,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         if not want_device_sampling:
             return False
 
-        # The loaded model can narrow the class capability when its mesh has
-        # no device sampler, even if platform setup admitted this mode.
-        capabilities = getattr(self.model, "model_capabilities", None) or {}
-        if not capabilities.get("supports_sample_on_device", False):
+        capabilities = _device_sampler_capabilities(self.model)
+        if not capabilities:
             return False
 
         # Prefill can submit only some of the resident lane requests. Ordinary
@@ -4677,7 +4690,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         return (
             not has_structured_outputs
             and num_devices in (8, 32)
-            and (max_lp == 0 or self.supports_topk_logprobs)
+            and (
+                max_lp == 0
+                or (self.supports_topk_logprobs and 0 < max_lp <= _DEVICE_LOGPROB_WIDTH)
+            )
         )
 
     def submit_prefill(
@@ -5466,17 +5482,22 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # See: https://github.com/tenstorrent/tt-metal/commit/5043de3df5
         trace_prefill_mode = self.trace_mode in ["all"]
         trace_decode_mode = self.trace_mode in ["all", "decode_only"]
+        mode = (
+            self.sample_on_device_mode
+            if _device_sampler_capabilities(self.model)
+            else None
+        )
         prefill_kwargs = dict(
             kv_cache=self.kv_caches,
-            can_sample_on_device=self.sample_on_device_mode == "all",
+            can_sample_on_device=mode == "all",
         )
         decode_kwargs = dict(
             kv_cache=self.kv_caches,
             max_batch_size=self.tt_max_batch_size,
             num_blocks=self.max_num_blocks_per_req,
-            can_sample_on_device=self.sample_on_device_mode in ("all", "decode_only"),
+            can_sample_on_device=mode is not None,
         )
-        if self.supports_device_grammar:
+        if mode is not None and self.supports_device_grammar:
             decode_kwargs["can_sample_device_grammar"] = True
 
         # Phase 1: eager warmup (no trace capture). tt-metal #55343 also

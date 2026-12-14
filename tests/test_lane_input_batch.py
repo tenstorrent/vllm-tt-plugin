@@ -1059,6 +1059,26 @@ def test_lane_prefill_selects_controls_by_slot(controls: dict[str, object]) -> N
     assert runner.check_perform_device_sampling(False, False, sampling_rows=[0, 3])
 
 
+@pytest.mark.parametrize("scores, expected", [(32, True), (33, False), (-1, False)])
+def test_lane_score_width_is_independent_of_sampling_k(
+    scores: int, expected: bool
+) -> None:
+    """The device can report 32 scores even when sampling five candidates."""
+    batch = _lane_batch(num_lanes=2, per_lane=2, with_custom=False)
+    prompt = _make_req("prompt", [1], [], dict(top_k=5, logprobs=scores))
+    other = _make_req("other", [2], [], dict(top_k=5, logprobs=33))
+    batch.add_request_to_row(prompt, 3)
+    batch.add_request_to_row(other, 0)
+    runner = _lane_routing_runner(batch, prompt, other)
+    runner.num_devices = 16
+    runner.supports_topk_logprobs = True
+    assert (
+        runner.check_perform_device_sampling(False, False, sampling_rows=[3])
+        is expected
+    )
+    assert not runner.check_perform_device_sampling(True, False)
+
+
 def test_lane_prefill_zero_logprobs_with_idle_top_scores() -> None:
     """Eight devices can return a sampled token score without top-N support."""
     batch = _lane_batch(num_lanes=2, per_lane=2, with_custom=False)

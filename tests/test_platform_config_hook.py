@@ -59,8 +59,9 @@ def _sampling_config(**tt: object) -> VllmConfig:
     [("all", "decode_only"), ("decode_only", None), (None, "all")],
 )
 @pytest.mark.parametrize("delay_runner", [False, True])
+@pytest.mark.parametrize("support", [True, False, None])
 def test_engine_keeps_sampling_mode_during_runner_init_and_warmup(
-    mode: str | None, other_mode: str | None, delay_runner: bool
+    mode: str | None, other_mode: str | None, delay_runner: bool, support: bool | None
 ) -> None:
     """Another engine cannot change an existing runner or a worker starting later."""
     settings = {"sample_on_device_mode": mode} if mode else {}
@@ -81,13 +82,17 @@ def test_engine_keeps_sampling_mode_during_runner_init_and_warmup(
     assert runner.sample_on_device_mode == mode
     assert runner.supports_device_grammar is (mode is not None)
 
-    runner.model = Mock()
+    capabilities = {} if support is None else {"supports_sample_on_device": support}
+    runner.model = Mock(model_capabilities=capabilities)
     runner.kv_caches = []
     runner.max_num_blocks_per_req = 4
     runner.warmup_model()
+    decode = bool(support and mode)
+    for call in runner.model.warmup_model_decode.call_args_list:
+        assert call.kwargs.get("can_sample_device_grammar", False) is decode
     for warmup, enabled in (
-        (runner.model.warmup_model_prefill, mode == "all"),
-        (runner.model.warmup_model_decode, mode is not None),
+        (runner.model.warmup_model_prefill, decode and mode == "all"),
+        (runner.model.warmup_model_decode, decode),
     ):
         assert [
             (call.kwargs["enable_trace"], call.kwargs["can_sample_on_device"])
