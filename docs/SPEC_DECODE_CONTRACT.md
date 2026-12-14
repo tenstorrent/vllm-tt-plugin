@@ -1174,16 +1174,17 @@ starts at row `i * (num_speculative_tokens + 1)`. vLLM fills the first
 grammar after the request's first `j` scheduled drafts, the last filled row is
 the bonus, and the grammar is rolled back afterwards. vLLM does not write the
 rest of the block on that step, and the plugin never reads it.
-`vllm_tt_plugin.structured_output.spec_grammar_bitmask_for_tt_batch` unpacks
+`vllm_tt_plugin.structured_output.unpack_spec_grammar_bitmask` unpacks
 the bitmask into `[B, 1+K, W]`, column `j` from row `j` of the request's
 block, and sets every column past the filled rows to all ones. It reads the
 filled row counts that `TTModelRunner._prepare_model_inputs` recorded in
 `TTModelInput.grammar_rows_per_request` from the step's scheduler output. It
 raises if the bitmask is not `num_speculative_tokens + 1` rows per structured
-request, or if a request records more filled rows than its block holds,
-because either means the scheduler and the step disagree about the layout. A
+request, because then the scheduler and the step disagree about the layout,
+and, on a step that requires every mask, if a submitted structured request has
+no block. A
 launch that reads one token per row, such as prefill or a lane-DP step, reads
-row 0 of each block (`reorder_grammar_bitmask_for_tt_batch` with
+row 0 of each block (`reorder_grammar_bitmask` with
 `mask_stride`). vLLM 0.32.0 and earlier packed the rows instead, with no
 unfilled rows between requests. Every step of a speculating
 launch reads its bitmask this way, prefill and ordinary decode included,

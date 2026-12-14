@@ -211,7 +211,7 @@ def _runner(vllm_config, calls: list[str], *, async_decode: bool) -> SimpleNames
         _num_speculative_tokens=0,
     )
     for name in (
-        "_reorder_grammar_bitmask",
+        "_grammar_bitmask_for_input",
         "_apply_grammar_to_input",
         "_finish_front_packed_sync",
         "_finish_async_decode",

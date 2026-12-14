@@ -212,8 +212,8 @@ def test_execute_model_defers_structured_device_sampling_until_sample_tokens(
         ),
         _num_speculative_tokens=0,
     )
-    runner._reorder_grammar_bitmask = partial(
-        TTModelRunner._reorder_grammar_bitmask,
+    runner._grammar_bitmask_for_input = partial(
+        TTModelRunner._grammar_bitmask_for_input,
         runner,
     )
     runner._apply_grammar_to_input = partial(
@@ -393,15 +393,13 @@ def test_front_packed_grammar_remap_failure_poisons_runner():
 
 
 # --------------------------------------------------------------------------
-# _reorder_grammar_bitmask dispatch (lane vs non-DP vs none)
+# _grammar_bitmask_for_input dispatch (lane vs non-DP vs none)
 # --------------------------------------------------------------------------
 
 
 def test_reorder_grammar_bitmask_none_returns_none():
     runner = SimpleNamespace()
-    result = TTModelRunner._reorder_grammar_bitmask(
-        runner, None, _model_input(), lane_total=None
-    )
+    result = TTModelRunner._grammar_bitmask_for_input(runner, None, _model_input())
     assert result is None
 
 
@@ -410,11 +408,10 @@ def test_reorder_grammar_bitmask_requires_mask_for_structured_forward():
     model_input = _model_input(structured_output_req_ids=frozenset({"req-0"}))
 
     with pytest.raises(RuntimeError, match="grammar output is absent.*req-0"):
-        TTModelRunner._reorder_grammar_bitmask(
+        TTModelRunner._grammar_bitmask_for_input(
             runner,
             None,
             model_input,
-            lane_total=None,
         )
 
 
@@ -437,18 +434,17 @@ def test_reorder_grammar_bitmask_lane_path_uses_submitted_row_snapshot():
         structured_output_req_ids=frozenset({"req-1"}),
     )
 
-    result = TTModelRunner._reorder_grammar_bitmask(
+    result = TTModelRunner._grammar_bitmask_for_input(
         runner,
         grammar,
         model_input,
-        lane_total=3,
     )
 
     assert result.tolist() == [[-1, -1], [-1, -1], [7, 8]]
 
 
 def test_reorder_grammar_bitmask_non_dp_path_uses_front_packed_reorder():
-    """Non-DP (``lane_total=None``) reorders against the build's own rows."""
+    """Non-DP reorders against the build's own rows."""
     # Two requests, only req-1 structured; batch_length comes from input_tokens.
     runner = SimpleNamespace()
     grammar = GrammarOutput(
@@ -461,9 +457,7 @@ def test_reorder_grammar_bitmask_non_dp_path_uses_front_packed_reorder():
         structured_output_req_ids=frozenset({"req-1"}),
     )
 
-    result = TTModelRunner._reorder_grammar_bitmask(
-        runner, grammar, model_input, lane_total=None
-    )
+    result = TTModelRunner._grammar_bitmask_for_input(runner, grammar, model_input)
 
     assert result.shape == (2, VOCAB_WORDS)
     # req-1 (forward row 1) gets its scheduler bitmask row; req-0 is left
@@ -489,9 +483,7 @@ def test_reorder_grammar_bitmask_non_dp_path_ignores_filtered_rows():
         structured_output_req_ids=frozenset({"req-2"}),
     )
 
-    result = TTModelRunner._reorder_grammar_bitmask(
-        runner, grammar, model_input, lane_total=None
-    )
+    result = TTModelRunner._grammar_bitmask_for_input(runner, grammar, model_input)
 
     assert result.shape == (2, VOCAB_WORDS)
     assert torch.all(result[0] == -1)
@@ -505,24 +497,20 @@ def test_reorder_grammar_bitmask_non_dp_path_ignores_filtered_rows():
 
 
 def test_apply_grammar_to_input_returns_input_unchanged_when_no_bitmask():
-    runner = SimpleNamespace(_reorder_grammar_bitmask=lambda *a, **k: None)
+    runner = SimpleNamespace(_grammar_bitmask_for_input=lambda *a, **k: None)
     model_input = _model_input()
 
-    result = TTModelRunner._apply_grammar_to_input(
-        runner, model_input, None, lane_total=None
-    )
+    result = TTModelRunner._apply_grammar_to_input(runner, model_input, None)
 
     assert result is model_input
 
 
 def test_apply_grammar_to_input_wraps_bitmask_in_single_element_list():
     bitmask = torch.tensor([[1, 2]], dtype=torch.int32)
-    runner = SimpleNamespace(_reorder_grammar_bitmask=lambda *a, **k: bitmask)
+    runner = SimpleNamespace(_grammar_bitmask_for_input=lambda *a, **k: bitmask)
     model_input = _model_input()
 
-    result = TTModelRunner._apply_grammar_to_input(
-        runner, model_input, _grammar(1), lane_total=None
-    )
+    result = TTModelRunner._apply_grammar_to_input(runner, model_input, _grammar(1))
 
     assert result is not model_input  # replace() returns a new frozen instance
     assert len(result.grammar_bitmask) == 1
@@ -563,8 +551,8 @@ def _grammar_runner(*, async_scheduling: bool = True, **overrides):
         scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
         **overrides,
     )
-    runner._reorder_grammar_bitmask = partial(
-        TTModelRunner._reorder_grammar_bitmask, runner
+    runner._grammar_bitmask_for_input = partial(
+        TTModelRunner._grammar_bitmask_for_input, runner
     )
     return runner
 
@@ -659,7 +647,6 @@ def _sample_lane(runner, model_input, grammar_output) -> None:
         model_input=model_input,
         scheduled_rows=list(range(num_rows)),
         is_decode=True,
-        lane_total=num_rows,
         decode_submission=_deferred_submission(num_rows),
     )
     if isinstance(output, AsyncTTModelRunnerOutput):
@@ -724,7 +711,6 @@ def test_grammar_rows_stay_required_outside_async_deferred_sampling(
             _grammar_runner(async_scheduling=async_scheduling),
             model_input,
             _live_grammar(),
-            lane_total=None,
         )
 
 
@@ -736,10 +722,10 @@ def test_grammar_rows_stay_required_outside_async_deferred_sampling(
 def test_finish_async_decode_skips_bitmask_when_grammar_absent():
     calls: list = []
     wrapper = SimpleNamespace(set_grammar_bitmask=lambda bm: calls.append(bm))
-    runner = SimpleNamespace(_reorder_grammar_bitmask=lambda *a, **k: None)
+    runner = SimpleNamespace(_grammar_bitmask_for_input=lambda *a, **k: None)
 
     result = TTModelRunner._finish_async_decode(
-        runner, None, wrapper=wrapper, model_input=_model_input(), lane_total=32
+        runner, None, wrapper=wrapper, model_input=_model_input()
     )
 
     assert result is wrapper
@@ -750,10 +736,10 @@ def test_finish_async_decode_sets_bitmask_when_grammar_present():
     calls: list = []
     bitmask = torch.tensor([[3, 4]], dtype=torch.int32)
     wrapper = SimpleNamespace(set_grammar_bitmask=lambda bm: calls.append(bm))
-    runner = SimpleNamespace(_reorder_grammar_bitmask=lambda *a, **k: bitmask)
+    runner = SimpleNamespace(_grammar_bitmask_for_input=lambda *a, **k: bitmask)
 
     result = TTModelRunner._finish_async_decode(
-        runner, _grammar(1), wrapper=wrapper, model_input=_model_input(), lane_total=32
+        runner, _grammar(1), wrapper=wrapper, model_input=_model_input()
     )
 
     assert result is wrapper
@@ -764,8 +750,8 @@ def test_finish_async_decode_allows_missing_stale_grammar_rows():
     calls: list[torch.Tensor] = []
     wrapper = SimpleNamespace(set_grammar_bitmask=lambda bm: calls.append(bm))
     runner = SimpleNamespace()
-    runner._reorder_grammar_bitmask = partial(
-        TTModelRunner._reorder_grammar_bitmask,
+    runner._grammar_bitmask_for_input = partial(
+        TTModelRunner._grammar_bitmask_for_input,
         runner,
     )
     model_input = _model_input(
@@ -784,7 +770,6 @@ def test_finish_async_decode_allows_missing_stale_grammar_rows():
         grammar,
         wrapper=wrapper,
         model_input=model_input,
-        lane_total=None,
     )
 
     assert result is wrapper
@@ -795,8 +780,8 @@ def test_finish_async_decode_allows_all_structured_rows_to_be_stale():
     calls: list = []
     wrapper = SimpleNamespace(set_grammar_bitmask=lambda bm: calls.append(bm))
     runner = SimpleNamespace()
-    runner._reorder_grammar_bitmask = partial(
-        TTModelRunner._reorder_grammar_bitmask,
+    runner._grammar_bitmask_for_input = partial(
+        TTModelRunner._grammar_bitmask_for_input,
         runner,
     )
     model_input = _model_input(
@@ -808,7 +793,6 @@ def test_finish_async_decode_allows_all_structured_rows_to_be_stale():
         None,
         wrapper=wrapper,
         model_input=model_input,
-        lane_total=None,
     )
 
     assert result is wrapper
@@ -829,7 +813,7 @@ def test_finish_async_decode_poisons_runner_when_a_token_masked_verify_fails(
     waiting, and its failure does not poison."""
     calls: list[bool] = []
     runner = SimpleNamespace(
-        _reorder_grammar_bitmask=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        _grammar_bitmask_for_input=lambda *_args, **_kwargs: (_ for _ in ()).throw(
             RuntimeError("missing grammar row")
         ),
         _poison_device_grammar=lambda: calls.append(True),
@@ -844,7 +828,6 @@ def test_finish_async_decode_poisons_runner_when_a_token_masked_verify_fails(
             _grammar(1),
             wrapper=SimpleNamespace(),
             model_input=model_input,
-            lane_total=None,
         )
 
     assert calls == poisoned
@@ -1160,9 +1143,8 @@ def test_deferred_device_sampling_no_output_invalidates_decode_chain():
 def test_finish_front_packed_sync_applies_grammar_before_sampling():
     order: list[str] = []
 
-    def apply_grammar(model_input, grammar_output, *, lane_total):
+    def apply_grammar(model_input, grammar_output):
         order.append("grammar")
-        assert lane_total is None
         return replace(model_input, decode_layout_changed=True)  # mark it was applied
 
     def sample_sync(fwd):
@@ -1193,7 +1175,7 @@ def test_finish_front_packed_sync_applies_grammar_before_sampling():
 def test_v0_sync_decode_defers_state_under_upstream_async_scheduler():
     order: list[str] = []
 
-    def apply_grammar(model_input, grammar_output, *, lane_total):
+    def apply_grammar(model_input, grammar_output):
         order.append("grammar")
         return model_input
 
@@ -1248,9 +1230,8 @@ def test_finish_front_packed_sync_with_no_forward_builds_empty_output():
 def test_finish_lane_sync_builds_req_ids_in_scheduled_row_order():
     order: list[str] = []
 
-    def apply_grammar(model_input, grammar_output, *, lane_total):
+    def apply_grammar(model_input, grammar_output):
         order.append("grammar")
-        assert lane_total == 32
         return model_input
 
     def extract_output(
@@ -1286,7 +1267,6 @@ def test_finish_lane_sync_builds_req_ids_in_scheduled_row_order():
         ),
         scheduled_rows=[4, 1],
         is_decode=True,
-        lane_total=32,
     )
 
     assert order == ["grammar", "extract", "build"]
@@ -1350,7 +1330,6 @@ def test_finish_lane_sync_consumes_device_grammar_before_slot_extraction():
         ),
         scheduled_rows=[0, 1],
         is_decode=True,
-        lane_total=2,
         decode_submission=submission,
     )
 

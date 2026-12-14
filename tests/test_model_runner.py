@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
 from vllm_tt_plugin import input_batch as input_batch_module
 from vllm_tt_plugin.async_decode import TTAsyncDecodeController
+from vllm_tt_plugin.host_sampler import create_host_sampler
 from vllm_tt_plugin.input_batch import InputBatch, TTLaneInputBatch
 from vllm_tt_plugin.lane_scheduler import TTStepPlan
 from vllm_tt_plugin.model_runner import TTModelRunner
@@ -109,6 +110,45 @@ def _fake_runner(batch: InputBatch, request: CachedRequestState) -> SimpleNamesp
         "_spec_grammar_rows_per_request",
     ):
         setattr(runner, name, getattr(TTModelRunner, name).__get__(runner))
+    return runner
+
+
+def _async_decode_runner(
+    batch: InputBatch, request: CachedRequestState
+) -> TTModelRunner:
+    """Build a runner that schedules asynchronously and samples decode on device.
+
+    The input batch comes from ``_fake_runner``; sampling decisions are the
+    production ones. The caller sets ``supports_device_grammar``,
+    ``trace_mode`` and the model.
+    """
+    runner = TTModelRunner.__new__(TTModelRunner)
+    runner.__dict__.update(vars(_fake_runner(batch, request)))
+    del runner.check_perform_device_sampling
+    del runner._decode_device_sampled
+    del runner._sampling_params_for_padded_decode
+    runner.model_config.logits_processors = []
+    runner.model_config.max_model_len = MAX_MODEL_LEN
+    runner.encoder_cache = {}
+    runner.kv_caches = object()
+    runner.request_specific_rope = False
+    runner.supports_stage_outputs = False
+    runner.supports_topk_logprobs = False
+    runner.sample_on_device_mode = "decode_only"
+    runner.seeded_sampling_policy = "auto"
+    runner.num_devices = 1
+    runner.vocab_size = VOCAB_SIZE
+    runner.bitmask_size = VOCAB_SIZE // 32
+    runner.async_decode_scheduling = True
+    runner.scheduler_config = SimpleNamespace(async_scheduling=True)
+    runner._steady_decode_lock = Lock()
+    runner._pending_samples = deque()
+    runner._pending_async_steps = deque()
+    runner._pending_async_overlap_ok = deque()
+    runner._completed_decode_steps = deque()
+    runner._pending_state_slot_settle = None
+    runner._pending_decode_state_slot_remap = None
+    runner._pending_state_slot_moves = None
     return runner
 
 
@@ -696,36 +736,9 @@ def test_structured_decode_submits_next_forward_before_readback(
     # endregion
 
     # region Simulate model runner
-    runner = TTModelRunner.__new__(TTModelRunner)
-    runner.__dict__.update(vars(_fake_runner(batch, request)))
-    # Keep the existing input-batch setup, but use production sampling decisions.
-    del runner.check_perform_device_sampling
-    del runner._decode_device_sampled
-    del runner._sampling_params_for_padded_decode
-    runner.model_config.logits_processors = []
-    runner.model_config.max_model_len = MAX_MODEL_LEN
-    runner.encoder_cache = {}
-    runner.kv_caches = object()
-    runner.request_specific_rope = False
-    runner.supports_stage_outputs = False
+    runner = _async_decode_runner(batch, request)
     runner.supports_device_grammar = True
-    runner.supports_topk_logprobs = False
-    runner.sample_on_device_mode = "decode_only"
-    runner.seeded_sampling_policy = "auto"
-    runner.num_devices = 1
     runner.trace_mode = "decode_only"
-    runner.vocab_size = VOCAB_SIZE
-    runner.bitmask_size = VOCAB_SIZE // 32
-    runner.async_decode_scheduling = True
-    runner.scheduler_config = SimpleNamespace(async_scheduling=True)
-    runner._steady_decode_lock = Lock()
-    runner._pending_samples = deque()
-    runner._pending_async_steps = deque()
-    runner._pending_async_overlap_ok = deque()
-    runner._completed_decode_steps = deque()
-    runner._pending_state_slot_settle = None
-    runner._pending_decode_state_slot_remap = None
-    runner._pending_state_slot_moves = None
     # endregion
 
     # region Simulate device forward, sampling, and readback
@@ -904,3 +917,68 @@ def test_structured_decode_submits_next_forward_before_readback(
         "Finished third readback should return host output storing token 7."
     )
     # endregion
+
+
+def test_a_grammar_only_vllm_tracks_keeps_decode_on_the_host() -> None:
+    """Sample on the host when vLLM has a grammar the runner cannot see.
+
+    A streaming continuation may replace a request's sampling parameters with
+    plain ones while vLLM keeps its grammar. The runner then holds plain
+    parameters, but vLLM marks the step's structured token as pending and
+    supplies a mask after the forward. Once the model has sampled on device,
+    that mask can no longer be applied, so the step must keep the logits for
+    the host. The model favors token 6; the grammar allows only token 5.
+    """
+    batch, request = _batch_with_one_request(
+        prompt_len=4,
+        output_len=1,
+        num_computed_tokens=4,
+        sampling_params=SamplingParams(temperature=0, max_tokens=8),
+    )
+    runner = _async_decode_runner(batch, request)
+    runner.supports_device_grammar = False
+    runner.trace_mode = "none"
+    runner.host_sampler = create_host_sampler()
+    runner.structured_output_arange = torch.arange(0, 32)
+    runner._is_block_output_model = False
+    routes: list[str] = []
+
+    def decode_forward(*, tokens: torch.Tensor, **kwargs: object) -> torch.Tensor:
+        """Return token 6 when sampling on device, else logits favoring it."""
+        if kwargs.get("sampling_params") is not None:
+            routes.append("device")
+            return torch.full((tokens.shape[0], 1), 6, dtype=torch.int32)
+        routes.append("host")
+        logits = torch.full((tokens.shape[0], 1, VOCAB_SIZE), -10.0)
+        logits[..., 6] = 5.0
+        logits[..., 5] = 4.0
+        return logits
+
+    runner.model = SimpleNamespace(
+        decode_input_update_contract=1,
+        model_capabilities={
+            "supports_async_decode": True,
+            "supports_sample_on_device": True,
+        },
+        decode_forward=decode_forward,
+    )
+    runner.async_decode = TTAsyncDecodeController(runner)
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = {"r": 1}
+    output.total_num_scheduled_tokens = 1
+    output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=["r"],
+        new_token_ids=[[]],
+        new_block_ids=[None],
+        num_computed_tokens=[4],
+        num_output_tokens=[1],
+    )
+    output.pending_structured_output_tokens = True
+    mask = np.zeros((1, VOCAB_SIZE // 32), dtype=np.int32)
+    mask[0, 0] = 1 << 5
+
+    assert runner.execute_model(output) is None
+    sampled = runner.sample_tokens(GrammarOutput(["r"], mask)).get_output()
+
+    assert routes == ["host"]
+    assert sampled.sampled_token_ids == [[5]]
