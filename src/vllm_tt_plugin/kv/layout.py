@@ -82,7 +82,7 @@ class KVLayout:
 
     Examples
     --------
-    >>> from vllm_tt_plugin.kv_layout import KVLayout, KVPart
+    >>> from vllm_tt_plugin.kv.layout import KVLayout, KVPart
     >>> k = KVPart(tensor=None, block_bytes=1088, shards=((0,), (1,)))
     >>> v = KVPart(tensor=None, block_bytes=1088, shards=((0,), (1,)))
     >>> KVLayout({"model.layers.0.self_attn": (k, v)}).block_bytes(

@@ -17,9 +17,10 @@ block starts in bank 0, so block ``b`` is one byte range in each bank, ``b``
 such ranges past the first block's.
 
 Principal entry points: ``kv_dram_layout``, ``DramRegion``, ``KVDramLayout``
-and ``card_by_device``. This module only reads the layout (``kv_layout``) and
-ttnn's cluster facts: each chip's DRAM bank table and the cluster descriptor.
-It does not export dma-bufs, register memory with NIXL or move KV.
+and ``card_by_device``. This module only reads the layout
+(``vllm_tt_plugin.kv.layout``) and ttnn's cluster facts: each chip's DRAM bank
+table and the cluster descriptor. It does not export dma-bufs, register memory
+with NIXL or move KV.
 """
 
 from typing import Any, NamedTuple
@@ -27,7 +28,7 @@ from typing import Any, NamedTuple
 import ttnn
 import yaml
 
-from vllm_tt_plugin.kv_layout import KVLayout, KVPart
+from vllm_tt_plugin.kv.layout import KVLayout, KVPart
 
 # NIXL's Tenstorrent build numbers a chip's banks 0 to 7, which are ttnn's
 # bank IDs only when all 8 are in use.

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_tt_plugin.kv_push import chunked_push_obstacle
+from vllm_tt_plugin.kv.push import chunked_push_obstacle
 
 
 def _launch(block_size: int, alignment: int | None = None, groups: int = 1):
