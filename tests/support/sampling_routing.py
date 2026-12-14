@@ -7,9 +7,10 @@ host sampling, over a four-row batch whose rows sample with temperature 1.0 and
 top-k 5, which the device sampler supports.
 """
 
+from functools import partial
 from types import SimpleNamespace
 
-from vllm_tt_plugin.input_batch import SamplingInputBatch
+from vllm_tt_plugin.input_batch import InputBatch, SamplingInputBatch
 
 
 def routing_runner(policy: str, *, cap: int | None = 32) -> SimpleNamespace:
@@ -26,6 +27,17 @@ def routing_runner(policy: str, *, cap: int | None = 32) -> SimpleNamespace:
     sampling = SamplingInputBatch(4)
     sampling.temperature[:] = 1.0
     sampling.top_k[:] = 5
+    input_batch = SimpleNamespace(
+        sampling=sampling,
+        req_id_to_index={"target": 0, "companion": 3},
+        no_penalties=True,
+        no_allowed_token_ids=True,
+        max_num_logprobs=None,
+    )
+    # The real row-scoped maximum, read from the fake's sampling rows.
+    input_batch.max_num_logprobs_for_rows = partial(
+        InputBatch.max_num_logprobs_for_rows, input_batch
+    )
     return SimpleNamespace(
         sample_on_device_mode="all",
         seeded_sampling_policy=policy,
@@ -34,11 +46,5 @@ def routing_runner(policy: str, *, cap: int | None = 32) -> SimpleNamespace:
         model=SimpleNamespace(
             model_capabilities={} if cap is None else {"max_device_top_k": cap}
         ),
-        input_batch=SimpleNamespace(
-            sampling=sampling,
-            req_id_to_index={"target": 0, "companion": 3},
-            no_penalties=True,
-            no_allowed_token_ids=True,
-            max_num_logprobs=None,
-        ),
+        input_batch=input_batch,
     )
