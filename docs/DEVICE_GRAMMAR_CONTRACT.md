@@ -114,8 +114,7 @@ are both eligible. These conditions send the step to host sampling:
 | Penalties, with `supports_device_penalties=False` | The default is `True`. |
 | A seeded row, with `seeded_sampling_policy: host` | |
 | `min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`, `min_tokens`, custom logits processors | Host-only sampling options. |
-| A structured row requests logprobs, including `logprobs=0` | |
-| The batch has structured requests, but the step schedules none of them | |
+| Any row requests logprobs while the step has grammar, including `logprobs=0` | |
 | A speculative verify in `logits` accept mode | The host applies the grammar. |
 
 The plugin does not log which condition moved a step to host.
