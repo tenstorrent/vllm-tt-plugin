@@ -52,7 +52,8 @@ Tracing the main checks for one decode step helps when the device path does
 not run:
 
 ```text
-startup:  supports_device_grammar declared, valid      else raise
+startup:  supports_device_grammar absent or False      host grammar (no log)
+startup:  supports_device_grammar invalid              raise
 startup:  sample_on_device_mode set                    else host grammar (INFO)
 startup:  warmup enabled, or trace_mode=none           else host grammar (WARNING)
 load:     enable_device_grammar(), then
@@ -66,7 +67,8 @@ step:     deferred decode + deferred sample            on failure: runner stops
 
 ### Startup checks
 
-`TTPlatform.check_and_update_config` raises at startup for these:
+`TTPlatform.check_and_update_config` raises at startup for these. An absent
+`supports_device_grammar` is `False`: the model serves host grammar.
 
 | Condition | Result |
 | --- | --- |
@@ -118,6 +120,10 @@ are both eligible. These conditions send the step to host sampling:
 | A speculative verify in `logits` accept mode | The host applies the grammar. |
 
 The plugin does not log which condition moved a step to host.
+
+Only structured requests that the step schedules count. A step that schedules
+none samples on device without a mask, even when other structured requests
+hold batch rows; it is not deferred.
 
 ### Sync and async scheduling
 

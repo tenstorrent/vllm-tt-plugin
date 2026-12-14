@@ -10,11 +10,14 @@ routes each step. The load and step checks use fake runners that carry only
 the attributes they read.
 """
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 from vllm.config import ModelConfig, VllmConfig
+from vllm.sampling_params import SamplingParams
 
+from tests.support.device_grammar import build_lane_decode, request_state
 from tests.support.platform import LOCAL_MODEL_CONFIG, StubModel, stub_model_resolution
 from vllm_tt_plugin.config import get_tt_supports_device_grammar
 from vllm_tt_plugin.model_runner import TTModelRunner
@@ -154,6 +157,52 @@ class TestStepRouting:
         assert not TTModelRunner.check_perform_device_sampling(
             runner, is_decode=True, has_structured_outputs=True
         )
+
+    @pytest.mark.parametrize(
+        ("scheduled", "plain_logprobs", "device_sampled", "deferred"),
+        [
+            (("plain",), None, True, False),
+            (("plain", "structured"), None, True, True),
+            (("plain", "structured"), 0, False, False),
+        ],
+        ids=["structured-unscheduled", "both-scheduled", "plain-row-logprobs"],
+    )
+    def test_lane_step_routes_on_its_scheduled_rows(
+        self,
+        scheduled: tuple[str, ...],
+        plain_logprobs: int | None,
+        device_sampled: bool,
+        deferred: bool,
+    ) -> None:
+        """Only scheduled structured rows defer; any row's logprobs go to host.
+
+        Slot 0 holds a plain request and slot 1 a structured one. Scheduling
+        only slot 0 samples on device without a mask. Scheduling both defers
+        sampling for the mask, unless the plain row asks for logprobs, which
+        keeps the whole step on host.
+        """
+        plain = request_state("plain")
+        plain.sampling_params = SamplingParams(temperature=0.0, logprobs=plain_logprobs)
+        requests = {
+            "plain": plain,
+            "structured": request_state("structured", structured=True),
+        }
+        runner = self.runner(supports_device_grammar=True)
+        runner.check_perform_device_sampling = partial(
+            TTModelRunner.check_perform_device_sampling, runner
+        )
+
+        lane_input = build_lane_decode(
+            runner,
+            requests,
+            {"plain": 0, "structured": 1},
+            scheduled=scheduled,
+            num_lanes=1,
+            per_lane=2,
+        )
+
+        assert lane_input.perform_device_sampling == device_sampled
+        assert lane_input.defer_device_sampling == deferred
 
 
 class TestModelLoad:

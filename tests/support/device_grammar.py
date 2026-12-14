@@ -8,17 +8,21 @@ Real ``TTModelInput``, ``TTDecodeSubmission``, ``GrammarOutput`` and
 from these values.
 """
 
+from collections.abc import Collection
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import torch
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
-from vllm.v1.core.sched.output import GrammarOutput
+from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
+from tests.support.lane import plan as lane_plan
 from vllm_tt_plugin.async_decode import TTDecodeSubmission
+from vllm_tt_plugin.input_batch import TTLaneInputBatch
 from vllm_tt_plugin.model_input import TTModelInput
-from vllm_tt_plugin.model_runner import _SyncForward
+from vllm_tt_plugin.model_runner import TTModelRunner, _SyncForward
 from vllm_tt_plugin.request_state import CachedRequestState
 
 VOCAB_WORDS = 2
@@ -165,3 +169,73 @@ def deferred_submission(num_rows: int) -> TTDecodeSubmission:
         device_sampling_params=object(),
         deferred_device_sampling=True,
     )
+
+
+def build_lane_decode(
+    runner: SimpleNamespace,
+    requests: dict[str, CachedRequestState],
+    rows: dict[str, int],
+    *,
+    scheduled: Collection[str],
+    num_lanes: int,
+    per_lane: int,
+) -> TTModelInput:
+    """Build one lane decode step for ``requests`` held at ``rows``.
+
+    Parameters
+    ----------
+    runner : SimpleNamespace
+        Carries the step's sampling route, ``check_perform_device_sampling``.
+        Gains the fields the lane build reads and the real
+        ``_decode_device_sampled`` and speculative row helpers, which leave
+        rows unchanged when nothing speculates. Its ``input_batch`` becomes the
+        new lane batch.
+    requests : dict[str, CachedRequestState]
+        Requests by ID.
+    rows : dict[str, int]
+        Slot row of each request.
+    scheduled : Collection[str]
+        Requests the step schedules, one token each.
+    num_lanes : int
+        Number of lanes.
+    per_lane : int
+        Slot rows per lane.
+
+    Returns
+    -------
+    TTModelInput
+        The input ``TTLaneInputBatch.build_model_input`` builds for the step.
+    """
+    batch = TTLaneInputBatch(
+        num_lanes=num_lanes,
+        per_lane=per_lane,
+        max_model_len=256,
+        vocab_size=32 * VOCAB_WORDS,
+        block_sizes=[16],
+    )
+    for req_id, row in rows.items():
+        batch.add_request_to_row(requests[req_id], row)
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = dict.fromkeys(scheduled, 1)
+    scheduler_output.total_num_scheduled_tokens = len(scheduled)
+    runner.input_batch = batch
+    runner.requests = requests
+    runner.max_num_blocks_per_req = 16
+    runner._block_tables_per_layer = lambda _: None
+    runner._decode_layout_changed_since_last_decode = False
+    runner.model_config = SimpleNamespace(is_multimodal_model=False)
+    runner._num_speculative_tokens = 0
+    for name in (
+        "_spec_decode_rows",
+        "_decode_device_sampled",
+        "_reset_spec_state_for_prefill",
+        "_spec_grammar_rows_per_request",
+    ):
+        setattr(runner, name, partial(getattr(TTModelRunner, name), runner))
+    plan = lane_plan(
+        {req_id: rows[req_id] for req_id in scheduled},
+        is_decode=True,
+        capacity=num_lanes * per_lane,
+        num_lanes=num_lanes,
+    )
+    return batch.build_model_input(runner, scheduler_output, plan)

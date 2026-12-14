@@ -19,10 +19,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.core.sched.output import GrammarOutput
 
 from tests.support.device_grammar import (
     VOCAB_WORDS,
+    build_lane_decode,
     deferred_decode_input,
     deferred_submission,
     grammar,
@@ -31,13 +32,11 @@ from tests.support.device_grammar import (
     request_state,
     sync_forward,
 )
-from tests.support.lane import plan as lane_plan
 from vllm_tt_plugin.async_decode import (
     AsyncTTModelRunnerOutput,
     TTAsyncDecodeController,
 )
 from vllm_tt_plugin.exceptions import VTTRuntimeError
-from vllm_tt_plugin.input_batch import TTLaneInputBatch
 from vllm_tt_plugin.model_input import TTModelInput
 from vllm_tt_plugin.model_runner import TTModelRunner
 
@@ -67,44 +66,18 @@ class TestReorder:
 
         Row 0 is empty and row 2 holds a plain request, so both stay all-allowed.
         """
-        batch = TTLaneInputBatch(
-            num_lanes=2,
-            per_lane=2,
-            max_model_len=256,
-            vocab_size=64,
-            block_sizes=[16],
-        )
         requests = {
             "structured-a": request_state("structured-a", structured=True),
             "plain": request_state("plain"),
             "structured-b": request_state("structured-b", structured=True),
         }
-        rows = {"structured-a": 1, "plain": 2, "structured-b": 3}
-        for req_id, row in rows.items():
-            batch.add_request_to_row(requests[req_id], row)
-        scheduler_output = SchedulerOutput.make_empty()
-        scheduler_output.num_scheduled_tokens = dict.fromkeys(rows, 1)
-        scheduler_output.total_num_scheduled_tokens = len(rows)
-        runner = SimpleNamespace(
-            max_num_blocks_per_req=16,
-            _block_tables_per_layer=lambda _: None,
-            check_perform_device_sampling=lambda **_: True,
-            _decode_layout_changed_since_last_decode=False,
-            model_config=SimpleNamespace(is_multimodal_model=False),
-            requests=requests,
-            _num_speculative_tokens=0,
-        )
-        for name in (
-            "_spec_decode_rows",
-            "_decode_device_sampled",
-            "_reset_spec_state_for_prefill",
-            "_spec_grammar_rows_per_request",
-        ):
-            setattr(runner, name, partial(getattr(TTModelRunner, name), runner))
-        lane_input = batch.build_model_input(
-            runner,
-            scheduler_output,
-            lane_plan(rows, is_decode=True, capacity=4, num_lanes=2),
+        lane_input = build_lane_decode(
+            SimpleNamespace(check_perform_device_sampling=lambda **_: True),
+            requests,
+            {"structured-a": 1, "plain": 2, "structured-b": 3},
+            scheduled=requests,
+            num_lanes=2,
+            per_lane=2,
         )
         lane_grammar = GrammarOutput(
             structured_output_request_ids=["structured-b", "structured-a"],
