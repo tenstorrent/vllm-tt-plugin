@@ -676,24 +676,26 @@ def test_apply_sampled_token_updates_request_state():
 
 @pytest.mark.parametrize("declared", [None, True, False])
 @pytest.mark.parametrize("has_penalties", [False, True])
-def test_device_penalties_follow_model_capability(declared, has_penalties):
-    capabilities = {} if declared is None else {"supports_device_penalties": declared}
+def test_device_penalties_follow_model_capability(
+    declared: bool | None, has_penalties: bool
+) -> None:
+    """Only explicit penalty opt-outs send a penalized request to the host."""
+    batch, _ = _batch_with_one_request(
+        prompt_len=8,
+        output_len=0,
+        num_computed_tokens=8,
+        sampling_params=SamplingParams(presence_penalty=float(has_penalties)),
+    )
+    capabilities = {"supports_sample_on_device": True}
+    if declared is not None:
+        capabilities["supports_device_penalties"] = declared
     runner = SimpleNamespace(
         sample_on_device_mode="all",
         seeded_sampling_policy="auto",
         num_devices=4,
         tt_data_parallel_size=1,
         model=SimpleNamespace(model_capabilities=capabilities),
-        input_batch=SimpleNamespace(
-            no_penalties=not has_penalties,
-            no_allowed_token_ids=True,
-            max_num_logprobs=None,
-            sampling=SimpleNamespace(
-                bad_words_token_ids={},
-                logprob_token_ids={},
-                has_active_logitsprocs=lambda: False,
-            ),
-        ),
+        input_batch=batch,
     )
     expected = not (has_penalties and declared is False)
     assert TTModelRunner.check_perform_device_sampling(runner, True, False) is expected

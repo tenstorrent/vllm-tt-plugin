@@ -12,7 +12,7 @@ import weakref
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from vllm.platforms.interface import Platform, PlatformEnum
@@ -27,6 +27,7 @@ from vllm_tt_plugin.config import (
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
     get_tt_prefill_chunk_alignment,
+    get_tt_sample_on_device_mode,
     get_tt_seeded_sampling_policy,
     get_tt_spec_device_mask,
     get_tt_spec_plan,
@@ -1737,7 +1738,6 @@ class TTPlatform(Platform):
     device_control_env_var: str = "TT_VISIBLE_DEVICES"
     _standard_dp_visible_device_groups: ClassVar[list[str] | None] = None
     _standard_dp_mesh_grids: ClassVar[dict[str, tuple[int, int]]] = {}
-    sample_on_device_mode: ClassVar[Literal["all", "decode_only"] | None] = None
     # Stored as a weakref in production so a torn-down engine's config stops
     # tripping the one-engine-per-process guard once nothing else holds it;
     # tests may seed a direct config object.
@@ -2102,39 +2102,14 @@ class TTPlatform(Platform):
                 f"Available TT architectures: {tt_archs}"
             )
 
-        # Setting attributes on the class level is kind of hacky, but
-        # it's the only way to make validate_request depend on vllm_config
-        # This is needed to catch incompatible requests early enough
-        # to return an error instead of crashing.
-        # TODO move this to tt_model_runner when request validation
-        # stops depending on vllm_config
-
-        if tt_config is not None and "sample_on_device_mode" in tt_config:
-            sample_on_device_mode = tt_config["sample_on_device_mode"]
-            assert sample_on_device_mode in [
-                "all",
-                "decode_only",
-            ], f"Invalid sample_on_device_mode: {sample_on_device_mode}"
-        else:
-            sample_on_device_mode = None
-        cls.sample_on_device_mode = sample_on_device_mode  # type: ignore[attr-defined]
-
-        # Compat sampling uses the full vLLM sampling pipeline,
-        # with logit processors and sampler, instead of our custom sampling.
-        # It is enabled only if any of the requests in the batch requires it,
-        # or if always_compat_sampling is enabled.
-
-        always_compat_sampling = False
-        if tt_config is not None and "always_compat_sampling" in tt_config:
-            always_compat_sampling = tt_config["always_compat_sampling"]
-            assert always_compat_sampling in [True, False], (
-                "always_compat_sampling must be a boolean"
+        sample_on_device_mode = get_tt_sample_on_device_mode(vllm_config)
+        always_compat_sampling = tt_config.get("always_compat_sampling", False)
+        if not isinstance(always_compat_sampling, bool):
+            raise ValueError("always_compat_sampling must be a boolean")
+        if always_compat_sampling:
+            raise ValueError(
+                "always_compat_sampling is not yet supported for V1 TT backend."
             )
-            if always_compat_sampling:
-                raise ValueError(
-                    "always_compat_sampling is not yet supported for V1 TT backend."
-                )
-        cls.always_compat_sampling = always_compat_sampling  # type: ignore[attr-defined]
 
         # must perform local import to get around circular import
         from vllm.model_executor.model_loader.utils import get_model_architecture
@@ -2269,37 +2244,6 @@ class TTPlatform(Platform):
                 f"Model {model_class.__module__}.{model_class.__name__} "
                 "declares model_capabilities['spec_ids_are_sampled']=True "
                 "without model_capabilities['supports_sample_on_device']=True"
-            )
-        # Read at sampling time to keep unbounded rows on device; a truthy
-        # non-boolean such as "false" would enable that route by mistake.
-        supports_full_vocab = (
-            model_capabilities.get("supports_device_full_vocab_sampling", False)
-            if model_capabilities
-            else False
-        )
-        if not isinstance(supports_full_vocab, bool):
-            raise ValueError(
-                f"Model {model_class.__module__}.{model_class.__name__} "
-                "must declare "
-                "model_capabilities['supports_device_full_vocab_sampling'] "
-                f"as a boolean, got {supports_full_vocab!r}"
-            )
-        if supports_full_vocab and not supports_sample_on_device:
-            raise ValueError(
-                f"Model {model_class.__module__}.{model_class.__name__} "
-                "declares "
-                "model_capabilities['supports_device_full_vocab_sampling']=True "
-                "without model_capabilities['supports_sample_on_device']=True"
-            )
-        if supports_full_vocab and model_capabilities.get("max_device_top_k") is None:
-            logger.warning(
-                "Model %s.%s declares supports_device_full_vocab_sampling=True "
-                "without max_device_top_k. The plugin routes rows by top_k only "
-                "for models that declare that bound, so this declaration has no "
-                "effect; a model whose bounded sampler takes at most 32 "
-                "candidates should declare max_device_top_k=32.",
-                model_class.__module__,
-                model_class.__name__,
             )
         if is_block_output_model and supports_device_grammar:
             raise ValueError(
@@ -2940,9 +2884,7 @@ class TTPlatform(Platform):
         masks_token_controls = spec_plan.supports_narrow_decode and spec_masks_offered(
             declared=get_tt_spec_device_mask(vllm_config),
             accept_modes=spec_plan.accept_modes,
-            sample_on_device_mode=get_tt_config(vllm_config).get(
-                "sample_on_device_mode"
-            ),
+            sample_on_device_mode=get_tt_sample_on_device_mode(vllm_config),
             lane_mode=uses_tt_lane_coordinator(vllm_config),
         )
 

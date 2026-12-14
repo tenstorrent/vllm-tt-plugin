@@ -315,6 +315,10 @@ contain per-row Python lists: `temperature`, `top_k`, `top_p`,
 `num_logprobs`, and `enable_log_probs`. The plugin converts unspecified seeds
 to `None` and pads decode sampling rows with neutral defaults.
 
+`InputBatch` represents unrestricted `top_k` by the vocabulary size and sends `top_p=0` for `top_k=1` to encode greedy selection. The adapter must preserve the requested distribution for every other positive `top_k` below the vocabulary size that its loaded `max_device_top_k` permits. The adapter selects any sampling trace internally. The plugin uses the same `TTSamplingParams` for prefill, immediate decode and deferred grammar sampling. A submitted request with positive `min_p` keeps the batch on the host.
+
+`TTLaneInputBatch` submits only scheduled slots for prefill. The runner checks each submitted request's `top_k`, seed, penalties, allowed tokens, bad words, built-in logits processors and logprob requirements. An idle slot cannot force prefill onto the host or increase the requested number of logprobs. Ordinary merged decode submits every occupied slot, including idle slots. Loaded custom logits processors require host sampling for all ordinary forwards.
+
 Sampling batches preserve signed 64-bit request seeds, including through slot
 compaction, and host generators retain the original seed. An adapter whose
 device sampler requires a narrower seed converts it at its device boundary.

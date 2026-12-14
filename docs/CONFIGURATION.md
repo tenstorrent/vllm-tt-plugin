@@ -16,7 +16,7 @@ Common options:
 
 | Key | Purpose |
 | --- | --- |
-| `sample_on_device_mode` | Select on-device sampling mode, currently `all` or `decode_only` when supported by the model. |
+| `sample_on_device_mode` | Omit for host sampling. Set `all` to allow device sampling for prefill and decode, or `decode_only` for decode. Each runner uses its own engine's mode during warmup, trace capture and execution. Unsupported requests can still require host sampling. |
 | `seeded_sampling_policy` | `auto` (default) or `host`. Select host sampling for submitted seeded requests during prefill and decode; affects the whole submitted forward. Single-token-output models only; incompatible with speculative decoding. |
 | `trace_mode` | Control TT tracing: `all`, `decode_only`, or `none`. Default: `all`. |
 | `enable_model_warmup` | Warm up the model before the server reports healthy. Default: `true`. |
@@ -26,7 +26,7 @@ Common options:
 | `fabric_config` | Fabric config such as `DISABLED`, `FABRIC_1D`, `FABRIC_2D`, `FABRIC_1D_RING`, `FABRIC_2D_TORUS_XY`, or `CUSTOM`. Any `ttnn.FabricConfig` name is accepted. Overrides model defaults; otherwise defaults to Wormhole Galaxy `FABRIC_1D_RING`, Blackhole Galaxy `FABRIC_2D_TORUS_XY`, other multi-device `FABRIC_1D`. |
 | `fabric_reliability_mode` | Fabric reliability mode, such as `STRICT_INIT` or `RELAXED_INIT`. |
 | `dispatch_core_axis` | Dispatch core axis, `row` or `col`. |
-| `always_compat_sampling` | Use the host logits processor and sampler path even when not required by the batch. Default: `false`. |
+| `always_compat_sampling` | Omit or set to `false`. The V1 TT backend rejects `true`. To use host sampling, omit `sample_on_device_mode`. |
 | `decode_interleave_enabled` | Insert decode-only steps into a run of consecutive prefill steps, so a running request's inter-token latency does not scale with another request's prompt length. Default: `true`. |
 | `decode_interleave_prefill_steps` | Consecutive prefill steps allowed before one insertion. Raise it to favor time to first token, lower it to favor inter-token latency. Default: `2`. |
 | `decode_interleave_decode_steps` | How many decode-only steps one insertion runs. Reaching this count stops the policy choosing decode; it never forces a prefill step. Does not loosen the latency bound; buys more decode progress per insertion, and more cheaply than a shorter prefill run does. Default: `1`. |
@@ -38,8 +38,6 @@ Common options:
 ## Default top-k for device sampling
 
 The TT device sampler draws only from the 32 most probable tokens. A model class declares this limit as `max_device_top_k` (see [sampling capabilities](MODEL_CAPABILITIES.md#sampling-and-async-capabilities)). When a request has a temperature above 0 and a `top_k` that is unset or above the limit, the plugin samples the whole batch on host for that step. Host sampling reads back the full-vocabulary logits on every decode step, so decode is much slower than with device sampling.
-
-A model that declares `supports_device_full_vocab_sampling` is the exception for unrestricted requests. When every sampled row of the batch has no `top_k`, `top_p` 1 and a temperature from 2^-64 to 2^64, and no row has a request seed or asks for logprobs, the plugin keeps the batch on device and the model samples it exactly over the whole vocabulary. A request with `top_k` of 32 or less still samples on device with the bounded top-k sampler. Other filtered requests, for example `top_k: 64`, or `top_p: 0.9` without `top_k`, sample on host, and so does a batch that mixes unrestricted and filtered requests.
 
 Most requests do not set `top_k`: the OpenAI Python client has no `top_k` argument, and `vllm bench serve` sends no sampling parameters. vLLM then uses the default from the model's `generation_config.json`. Llama 3.1, Llama 3.3 and GPT-OSS define no `top_k` default, which means all tokens. Gemma 3 and Gemma 4 define `top_k: 64`. So with these models, every request that does not set `top_k` samples on host.
 
@@ -56,11 +54,10 @@ Use this setting when all of these are true:
 - `sample_on_device_mode` is set, and the model supports device sampling on the mesh.
 - The model's default temperature is above 0. Greedy requests do not use `top_k`.
 - The model's default `top_k` is unset or above 32.
-- The model does not declare `supports_device_full_vocab_sampling`, or its default sampling is filtered (`top_k` above 32 or `top_p` below 1). With the capability, unrestricted requests already sample exactly on device, and the override would turn them into the top-32 approximation.
 
 Do not use it when the model's default `top_k` is 32 or less, for example Qwen3 (`top_k: 20`). The override replaces the model default, so it would widen it. Do not use it when the server samples on host, because it then only changes the distribution and does not make decode faster.
 
-The setting is an approximation: "all tokens", or 64 for Gemma, becomes the 32 most probable tokens. A client that needs the model's full distribution sets `top_k` in the request (for example `extra_body={"top_k": 0}` with the OpenAI client). Without `supports_device_full_vocab_sampling` that request samples on host; with it, it samples on device when its batch qualifies (see above).
+The setting is an approximation: "all tokens", or 64 for Gemma, becomes the 32 most probable tokens. A client that needs the model's full distribution sets `top_k` in the request (for example `extra_body={"top_k": 0}` with the OpenAI client) and accepts host sampling for that request.
 
 Some model classes do not declare `max_device_top_k`, for example the tt-metal `models/demos/gemma4` and `models/demos/llama31_8b_qb2` classes ([tenstorrent/tt-metal#60365](https://github.com/tenstorrent/tt-metal/issues/60365)). For them, the plugin does not route by `top_k`, and the device sampler changes any `top_k` above 32 to 32 without a message. The setting is still recommended for these models: the request then asks for what the device does.
 

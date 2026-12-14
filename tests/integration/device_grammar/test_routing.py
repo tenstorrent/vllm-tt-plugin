@@ -19,6 +19,7 @@ from vllm.sampling_params import SamplingParams
 
 from tests.support.device_grammar import build_lane_decode, request_state
 from tests.support.platform import LOCAL_MODEL_CONFIG, StubModel, stub_model_resolution
+from tests.support.sampling_routing import routing_runner
 from vllm_tt_plugin.config import get_tt_supports_device_grammar
 from vllm_tt_plugin.model_runner import TTModelRunner
 
@@ -104,26 +105,12 @@ class TestStepRouting:
 
     @staticmethod
     def runner(*, supports_device_grammar: bool) -> SimpleNamespace:
-        """Build a runner that samples greedy rows on device in every mode."""
-        return SimpleNamespace(
-            sample_on_device_mode="all",
-            seeded_sampling_policy="auto",
-            supports_device_grammar=supports_device_grammar,
-            num_devices=8,
-            tt_data_parallel_size=1,
-            supports_topk_logprobs=False,
-            input_batch=SimpleNamespace(
-                no_allowed_token_ids=True,
-                no_penalties=True,
-                sampling=SimpleNamespace(
-                    bad_words_token_ids={},
-                    logprob_token_ids={},
-                    has_active_logitsprocs=lambda: False,
-                ),
-                max_num_logprobs=None,
-            ),
-            model=SimpleNamespace(model_capabilities={}),
-        )
+        """Build a device sampler that supports sampled token logprobs."""
+        runner = routing_runner("auto", cap=None)
+        runner.supports_device_grammar = supports_device_grammar
+        runner.num_devices = 8
+        runner.supports_topk_logprobs = False
+        return runner
 
     @pytest.mark.parametrize(
         "supports_device_grammar", [False, True], ids=["undeclared", "declared"]
@@ -152,7 +139,7 @@ class TestStepRouting:
     def test_structured_logprobs_sample_on_host(self) -> None:
         """A structured row with ``logprobs=0`` keeps host grammar."""
         runner = self.runner(supports_device_grammar=True)
-        runner.input_batch.max_num_logprobs = 0
+        runner.input_batch.sampling.num_logprobs[0] = 0
 
         assert not TTModelRunner.check_perform_device_sampling(
             runner, is_decode=True, has_structured_outputs=True

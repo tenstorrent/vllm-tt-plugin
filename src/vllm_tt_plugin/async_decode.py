@@ -819,17 +819,13 @@ class TTAsyncDecodeController:
 
         if not input_batch.no_penalties:
             return False
-        if not input_batch.no_allowed_token_ids:
-            return False
-        if input_batch.sampling.bad_words_token_ids:
-            return False
         max_num_logprobs = input_batch.max_num_logprobs
         # Treat logprobs=0 as a real logprobs request so decode does not
         # bypass the slower path that preserves per-token logprob metadata.
         if max_num_logprobs is not None:
             return False
-        if input_batch.sampling.has_active_logitsprocs():
-            return False
+        # The ordinary sampling decision below also checks all host-only
+        # token filters and processors. Do not duplicate those checks here.
         return runner.check_perform_device_sampling(
             is_decode=True,
             has_structured_outputs=has_structured,

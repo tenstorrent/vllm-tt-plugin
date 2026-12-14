@@ -6,61 +6,49 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_tt_plugin.input_batch import SamplingInputBatch
+from tests.support.sampling_routing import routing_runner
 from vllm_tt_plugin.model_runner import TTModelRunner
 
 
 @pytest.mark.parametrize("cap", [None, 32])
 @pytest.mark.parametrize("top_k", [-1, 0, 1, 20, 32, 33, 64])
 @pytest.mark.parametrize("temperature", [0.0, 0.7])
-def test_top_k_routes_only_active_sampling_rows(cap, top_k, temperature):
-    sampling = SamplingInputBatch(4)
+def test_top_k_routes_only_active_sampling_rows(
+    cap: int | None, top_k: int, temperature: float
+) -> None:
+    """Only live stochastic rows are subject to max_device_top_k."""
+    runner = routing_runner("auto", cap=cap)
+    sampling = runner.input_batch.sampling
     # Slot gaps and stale rows must not force an otherwise supported batch
     # onto the host. Lane scheduling can leave active rows noncontiguous.
     sampling.top_k[:] = 1000
     sampling.temperature[:] = 1.0
     sampling.top_k[[0, 3]] = top_k
     sampling.temperature[[0, 3]] = temperature
-    runner = SimpleNamespace(
-        sample_on_device_mode="all",
-        seeded_sampling_policy="auto",
-        num_devices=4,
-        tt_data_parallel_size=1,
-        model=SimpleNamespace(
-            model_capabilities={} if cap is None else {"max_device_top_k": cap}
-        ),
-        input_batch=SimpleNamespace(
-            sampling=sampling,
-            req_id_to_index={"first": 0, "last": 3},
-            no_penalties=True,
-            no_allowed_token_ids=True,
-            max_num_logprobs=None,
-        ),
-    )
     expected = cap is None or temperature == 0 or 1 <= top_k <= cap
     assert TTModelRunner.check_perform_device_sampling(runner, True, False) is expected
 
 
-@pytest.mark.parametrize("supports_device_sampler", [True, False])
-def test_loaded_model_without_device_sampler_uses_host(supports_device_sampler):
-    runner = SimpleNamespace(
-        sample_on_device_mode="decode_only",
-        seeded_sampling_policy="auto",
-        model=SimpleNamespace(
-            model_capabilities={"supports_sample_on_device": supports_device_sampler}
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        (SimpleNamespace(), False),
+        (SimpleNamespace(model_capabilities=None), False),
+        (SimpleNamespace(model_capabilities={}), False),
+        (SimpleNamespace(model_capabilities={"max_device_top_k": 32}), False),
+        (
+            SimpleNamespace(model_capabilities={"supports_sample_on_device": False}),
+            False,
         ),
-        num_devices=2,
-        tt_data_parallel_size=1,
-        input_batch=SimpleNamespace(
-            sampling=SamplingInputBatch(1),
-            req_id_to_index={"request": 0},
-            no_penalties=True,
-            no_allowed_token_ids=True,
-            max_num_logprobs=None,
-        ),
-    )
-
-    assert (
-        TTModelRunner.check_perform_device_sampling(runner, True, False)
-        is supports_device_sampler
-    )
+        (SimpleNamespace(model_capabilities={"supports_sample_on_device": True}), True),
+    ],
+)
+def test_loaded_model_requires_device_sampling_support(
+    model: SimpleNamespace, expected: bool
+) -> None:
+    """The loaded adapter must opt into device sampling, just like its class."""
+    runner = routing_runner("auto")
+    runner.sample_on_device_mode = "decode_only"
+    runner.model = model
+    assert TTModelRunner.check_perform_device_sampling(runner, True, False) is expected
+    assert not TTModelRunner.check_perform_device_sampling(runner, False, False)

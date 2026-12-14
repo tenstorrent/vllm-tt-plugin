@@ -449,7 +449,12 @@ def test_repaired_bypassed_request_keeps_block_step_on_device_sampling(repaired)
     batch.refresh_logitsprocs()
     runner = SimpleNamespace(
         sample_on_device_mode="all",
-        model=SimpleNamespace(model_capabilities={"supports_device_penalties": False}),
+        model=SimpleNamespace(
+            model_capabilities={
+                "supports_sample_on_device": True,
+                "supports_device_penalties": False,
+            }
+        ),
         num_devices=4,
         tt_data_parallel_size=1,
         input_batch=batch,
