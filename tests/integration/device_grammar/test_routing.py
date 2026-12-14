@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+"""Checks when the runner samples structured decode with device grammar.
+
+``TTModelRunner.check_perform_device_sampling`` routes each step, and
+``TTModelRunner.load_model`` keeps host grammar when the loaded model cannot
+serve a mask. Both run on fake runners that carry only the attributes they read.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+from vllm_tt_plugin.model_runner import TTModelRunner
+
+
+class TestStepRouting:
+    """Checks the per-step choice between device and host grammar."""
+
+    @staticmethod
+    def runner(*, supports_device_grammar: bool) -> SimpleNamespace:
+        """Build a runner that samples greedy rows on device in every mode."""
+        return SimpleNamespace(
+            sample_on_device_mode="all",
+            seeded_sampling_policy="auto",
+            supports_device_grammar=supports_device_grammar,
+            num_devices=8,
+            tt_data_parallel_size=1,
+            supports_topk_logprobs=False,
+            input_batch=SimpleNamespace(
+                no_allowed_token_ids=True,
+                no_penalties=True,
+                sampling=SimpleNamespace(
+                    bad_words_token_ids={},
+                    logprob_token_ids={},
+                    has_active_logitsprocs=lambda: False,
+                ),
+                max_num_logprobs=None,
+            ),
+            model=SimpleNamespace(model_capabilities={}),
+        )
+
+    @pytest.mark.parametrize(
+        "supports_device_grammar", [False, True], ids=["undeclared", "declared"]
+    )
+    def test_structured_decode_follows_the_capability(
+        self, supports_device_grammar: bool
+    ) -> None:
+        """Structured decode samples on device only with device grammar."""
+        runner = self.runner(supports_device_grammar=supports_device_grammar)
+
+        assert (
+            TTModelRunner.check_perform_device_sampling(
+                runner, is_decode=True, has_structured_outputs=True
+            )
+            is supports_device_grammar
+        )
+
+    def test_structured_prefill_samples_on_host(self) -> None:
+        """Structured prefill keeps host grammar even with the capability."""
+        runner = self.runner(supports_device_grammar=True)
+
+        assert not TTModelRunner.check_perform_device_sampling(
+            runner, is_decode=False, has_structured_outputs=True
+        )
+
+    def test_structured_logprobs_sample_on_host(self) -> None:
+        """A structured row with ``logprobs=0`` keeps host grammar."""
+        runner = self.runner(supports_device_grammar=True)
+        runner.input_batch.max_num_logprobs = 0
+
+        assert not TTModelRunner.check_perform_device_sampling(
+            runner, is_decode=True, has_structured_outputs=True
+        )
+
+
+class TestModelLoad:
+    """Checks device-grammar activation when the runner loads the model."""
+
+    @staticmethod
+    def load(monkeypatch: pytest.MonkeyPatch, model: object) -> SimpleNamespace:
+        """Load ``model`` into a runner that declared device grammar."""
+
+        class Loader:
+            """Returns ``model`` from ``load_model``."""
+
+            def __init__(self, _load_config: object) -> None:
+                """Accept the runner's load config."""
+
+            def load_model(self, **_kwargs: object) -> object:
+                """Return the prepared model."""
+                return model
+
+        monkeypatch.setattr("vllm_tt_plugin.model_runner.TTModelLoader", Loader)
+        runner = SimpleNamespace(
+            load_config=object(),
+            vllm_config=object(),
+            model_config=object(),
+            supports_device_grammar=True,
+            _spec_supports_narrow_decode=False,
+        )
+        TTModelRunner.load_model(runner)
+        return runner
+
+    def test_activation_keeps_device_grammar(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``enable_device_grammar`` runs once and enables the runtime."""
+        events: list[str] = []
+
+        class Model:
+            """Enables device grammar when asked."""
+
+            device_grammar_enabled = False
+
+            def enable_device_grammar(self) -> None:
+                """Record the call and enable the runtime."""
+                events.append("activate")
+                self.device_grammar_enabled = True
+
+            def sample_deferred_decode(self, *_args: object, **_kwargs: object) -> None:
+                """Accept a deferred sample."""
+
+        runner = self.load(monkeypatch, Model())
+
+        assert events == ["activate"]
+        assert runner.supports_device_grammar is True
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            SimpleNamespace(
+                device_grammar_enabled=False,
+                sample_deferred_decode=lambda *_args, **_kwargs: None,
+            ),
+            SimpleNamespace(device_grammar_enabled=True),
+        ],
+        ids=["runtime-disabled", "no-sample-api"],
+    )
+    def test_incompatible_model_keeps_host_grammar(
+        self, monkeypatch: pytest.MonkeyPatch, model: SimpleNamespace
+    ) -> None:
+        """A disabled runtime or a missing deferred sampler drops the capability."""
+        runner = self.load(monkeypatch, model)
+
+        assert runner.supports_device_grammar is False
