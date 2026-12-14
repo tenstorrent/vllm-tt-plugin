@@ -971,6 +971,16 @@ is no capability key for a proposal write extent and `SpecPlan` has no field
 for one. An adapter in that position raises it with the plugin owner before it
 is admitted, because nothing detects the overrun at run time.
 
+A model that queues its next round on device before the host collects the
+current one writes that round's anchor and drafts past the `K + 1` positions
+as well. gpt-oss batched DFlash with `DFLASH_LANE_EARLY` is one example. After
+a round that accepts every draft up to a block end, the queued round's anchor
+block is not allocated, and the model drops the queued round.
+`TT_SPEC_EXTRA_LOOKAHEAD=N` adds `N` slots to the model-owned drafter's
+reservation (`spec_extra_lookahead_tokens`). It changes nothing for a launch
+whose `spec_lookahead_tokens` is zero. A negative or non-integer value raises
+`ValueError` when the scheduler is built. It is unset by default.
+
 **A `fused_sample` call that commits past its drafts.** On a `custom_class`
 launch the reservation is `effective_k + 1` positions past the step's own
 `1 + d` tokens, where `d` is the drafts the scheduler scheduled for the row

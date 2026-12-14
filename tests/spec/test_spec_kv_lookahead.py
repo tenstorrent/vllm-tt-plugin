@@ -331,6 +331,51 @@ def test_without_an_admitted_plan_the_crossing_block_is_absent():
     assert _allocated_blocks(scheduler, request) == [1]
 
 
+# --- TT_SPEC_EXTRA_LOOKAHEAD: a model that queues its next round ahead -------
+
+EXTRA_LOOKAHEAD = 8
+
+
+def test_the_extra_lookahead_adds_to_the_model_owned_reservation(monkeypatch):
+    monkeypatch.setenv("TT_SPEC_EXTRA_LOOKAHEAD", str(EXTRA_LOOKAHEAD))
+    assert (
+        _scheduler(admitted=True).num_lookahead_tokens == WRITE_EXTENT + EXTRA_LOOKAHEAD
+    )
+    # No plan, no model-owned reservation to extend.
+    assert _scheduler(admitted=False).num_lookahead_tokens == 0
+
+
+def test_the_extra_lookahead_allocates_the_queued_rounds_block(monkeypatch):
+    """c = 50 with K = 5: the step and its proposal reach position 61, inside
+    block 0. A round queued ahead writes up to 8 positions further, into
+    block 1, which only the extra lookahead allocates."""
+    computed = 50
+    monkeypatch.delenv("TT_SPEC_EXTRA_LOOKAHEAD", raising=False)
+    plain = _scheduler(admitted=True)
+    request = _prefilled(plain, computed)
+    request.spec_token_ids = list(DRAFT_IDS)
+    plain.schedule()
+    assert len(_allocated_blocks(plain, request)) == 1
+
+    monkeypatch.setenv("TT_SPEC_EXTRA_LOOKAHEAD", str(EXTRA_LOOKAHEAD))
+    extended = _scheduler(admitted=True)
+    request = _prefilled(extended, computed)
+    request.spec_token_ids = list(DRAFT_IDS)
+    extended.schedule()
+    # 50 computed + 1 sampled + 5 drafts + 6 written + 8 extra = 70 positions.
+    assert len(_allocated_blocks(extended, request)) == _blocks_for(
+        computed + 1 + NUM_SPEC_TOKENS + WRITE_EXTENT + EXTRA_LOOKAHEAD
+    )
+    assert len(_allocated_blocks(extended, request)) == 2
+
+
+@pytest.mark.parametrize("value", ["-1", "eight"])
+def test_an_invalid_extra_lookahead_is_refused(monkeypatch, value):
+    monkeypatch.setenv("TT_SPEC_EXTRA_LOOKAHEAD", value)
+    with pytest.raises(ValueError, match="TT_SPEC_EXTRA_LOOKAHEAD"):
+        _scheduler(admitted=True)
+
+
 # --- a fused_sample commit past the drafts the step scheduled ---------------
 
 
