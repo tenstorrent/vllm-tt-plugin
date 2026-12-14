@@ -113,7 +113,7 @@ are both eligible. These conditions send the step to host sampling:
 | Prefill step, including chunked prefill | Structured prefill always samples on host. |
 | Loaded model reports `supports_sample_on_device=False` | The instance can narrow the class declaration. |
 | A row with temperature above 0 and `top_k` unset or above `max_device_top_k` | Only when `max_device_top_k` is declared. Otherwise the sampler clamps `top_k`. See [default top-k](CONFIGURATION.md#default-top-k-for-device-sampling). |
-| Penalties, with `supports_device_penalties=False` | The default is `True`. |
+| Penalties, with `supports_device_penalties=False` | The default is `True`. A request that omits a penalty gets the server default, which the model's generation config can set. |
 | A seeded row, with `seeded_sampling_policy: host` | |
 | `min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`, `min_tokens`, custom logits processors | Host-only sampling options. |
 | Any row requests logprobs while the step has grammar, including `logprobs=0` | |

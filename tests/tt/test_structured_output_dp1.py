@@ -4,9 +4,10 @@
 
 Each test sends a batch that mixes choice, regex, JSON-schema and plain chat
 requests and checks every answer against its constraint. All requests are
-greedy and set no penalty, logprobs or host-only sampling option. So on a model
-that declares ``supports_device_grammar``, every decode step can use device
-grammar; structured prefill always samples on host.
+greedy, send neutral penalties so server defaults cannot add one, and set no
+logprobs or host-only sampling option. So on a model that declares
+``supports_device_grammar``, every decode step can use device grammar;
+structured prefill always samples on host.
 
 The tests check answers, not the sampling path. The same tests run for the
 host-grammar baseline and for the device-grammar run. To show that device
@@ -56,7 +57,7 @@ def test_dp1_reuses_slots_with_mixed_requests(
     )
 
 
-async def send_request(
+async def request_checked_answer(
     client: openai.AsyncOpenAI,
     model: str,
     kind: RequestKind,
@@ -64,6 +65,10 @@ async def send_request(
     reasoning_token_budget: int = 0,
 ) -> str | None:
     """Send one greedy chat request of ``kind`` and check its answer.
+
+    The request sends neutral penalties explicitly. vLLM fills an omitted
+    penalty from the server defaults, and a penalty on a model without device
+    penalties moves every step to host sampling.
 
     Parameters
     ----------
@@ -90,17 +95,17 @@ async def send_request(
     ValueError
         A JSON answer does not parse.
     """
-    extra = (
-        {}
-        if kind.structured_outputs is None
-        else {"extra_body": {"structured_outputs": kind.structured_outputs}}
-    )
+    extra_body: dict[str, Any] = {"repetition_penalty": 1.0}
+    if kind.structured_outputs is not None:
+        extra_body["structured_outputs"] = kind.structured_outputs
     response = await client.chat.completions.create(
         model=model,
         messages=[{"role": "user", "content": kind.prompt(request_id)}],
         max_completion_tokens=kind.max_completion_tokens + reasoning_token_budget,
         temperature=0,
-        **extra,
+        presence_penalty=0.0,
+        frequency_penalty=0.0,
+        extra_body=extra_body,
     )
     content = response.choices[0].message.content
     _check_answer(kind, content)
@@ -199,7 +204,7 @@ async def _run_mixed_requests(
     client = tt_server.get_async_client()
     results = await asyncio.gather(
         *(
-            send_request(
+            request_checked_answer(
                 client,
                 tt_model_name,
                 REQUEST_KINDS[request_id % len(REQUEST_KINDS)],
