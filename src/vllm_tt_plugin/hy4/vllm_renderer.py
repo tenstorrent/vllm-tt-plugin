@@ -115,6 +115,46 @@ def _renderer_class():
             self.hy4_calls["base"] += 1
             return super()._tokenize_prompt(prompt, params)
 
+        # Every prompt reaches the engine through these two (a chat's rendered and tokenised text, a completion's
+        # text or its token ids): the text-only check sits here, once a request.
+        def _process_tokens(self, prompt, **kwargs):
+            self.hy4_text_only(prompt)
+            return super()._process_tokens(prompt, **kwargs)
+
+        async def _process_tokens_async(self, prompt, **kwargs):
+            self.hy4_text_only(prompt)
+            return await super()._process_tokens_async(prompt, **kwargs)
+
+        def hy4_text_only(self, prompt) -> None:
+            """The engine runs text only (tt-metal BoardEngine.text_only refuses a prefill pass with a vision token of
+            the checkpoint, on the device's thread): a rendered prompt that holds one of this checkpoint's image /
+            video token ids (an image or video part that reached the template, or the token's literal in a message's
+            text) is refused HERE, in vLLM's API server, before the request reaches the engine: a ValueError, which
+            vLLM answers with HTTP 400 for that request alone. A checkpoint without vision tokens (the preview):
+            nothing to check."""
+            if not self.hy4_encoder.vision_ids:
+                return
+            import numpy as np
+
+            if prompt.get("multi_modal_data"):
+                self.hy4_calls["refused"] = self.hy4_calls.get("refused", 0) + 1
+                raise ValueError(
+                    "this model serves text only: the request carries multimodal data "
+                    f"({', '.join(sorted(prompt['multi_modal_data']))}); image and video input are not supported"
+                )
+            ids = prompt.get("prompt_token_ids")
+            if ids is None:
+                return
+
+            try:
+                self.hy4_encoder.check_text_only(np.asarray(ids, dtype=np.int64), "the rendered prompt")
+            except ValueError as error:
+                self.hy4_calls["refused"] = self.hy4_calls.get("refused", 0) + 1
+                raise ValueError(
+                    f"this model serves text only: {error}; image and video input are not supported (remove the "
+                    "image / video part, or the vision token's literal from the text)"
+                ) from None
+
     return Hy4IncrementalRenderer
 
 
