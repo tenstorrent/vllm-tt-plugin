@@ -410,8 +410,17 @@ differs.
 
 ```bash
 gh workflow run vllm-model-tests.yaml --repo tenstorrent/tt-metal \
-  --ref BRANCH -f model=MODEL -f sku="SKU" -f vllm-tt-plugin-ref=main
+  --ref BRANCH -f model=MODEL -f sku="SKU" -f vllm-tt-plugin-ref=PLUGIN_SHA
 ```
+
+Pass the same plugin SHA to both runs, so only the model changes.
+
+Before comparing, read the model's `generation_config.json`. The
+structured-output benchmark sends only `repetition_penalty=1.0`; its other
+sampling parameters are the server defaults, which that file sets. If it sets
+`min_p` above 0, or a penalty that the model cannot apply on device
+(`supports_device_penalties=False`), every benchmark step samples on host, and
+both runs measure host grammar.
 
 Compare the two jobs:
 
@@ -419,11 +428,12 @@ Compare the two jobs:
 | --- | --- | --- |
 | `correct_rate(%)` | Structured-output result | 100 in both runs. |
 | Mean TPOT, output throughput, mean TTFT | Structured-output result | Device grammar is equal or better. |
-| Steps that used device grammar | Count of `TT device grammar sampling active` lines in the server log artifact | 0 for host grammar, more than 0 for device grammar. |
+| Device-grammar steps in the timed benchmark | `TT device grammar sampling active` lines in the server log, after the benchmark's single warm-up prompt and before the sampling-tests step. The difference of the first and last `count=` values. | 0 for host grammar, more than 0 for device grammar. |
 | Plain `vllm bench serve` results | Plain benchmark result | About the same in both runs. |
 
 - No workflow step counts the log lines. Count them in the server log
-  artifact.
+  artifact. The sampling tests also log them, so lines from the whole log do
+  not show that the timed benchmark used device grammar.
 - A `correct_rate` below 100 is not always a grammar bug. At temperature
   above 0, an output can run into the 1024-token limit while it is still
   valid so far. Read the failing outputs before you blame the grammar.
