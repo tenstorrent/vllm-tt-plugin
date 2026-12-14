@@ -301,11 +301,7 @@ can rank on device returns an object with `sampled_logprobs` and
 logprob tensor; a bare tensor reports rank `-1`. Exact payload handling is in
 [logprobs.py](../src/vllm_tt_plugin/logprobs.py).
 
-The optional `supports_compact_host_logits` and
-`supports_selective_host_readback` declarations allow scheduled-row host
-output in lane-DP. The [selective-read contract](DECODE_RELOAD_CONTRACT.md#host-sampling-output-and-selective-reads)
-defines `sample_rows`, output order, buffer ownership, and the two readback
-callbacks. Full-row output remains required when the plugin omits `sample_rows`.
+The optional `supports_selective_host_readback` declaration allows the plugin to select scheduled rows before a lane-DP host read. The [selective-read contract](DECODE_RELOAD_CONTRACT.md#host-sampling-output-and-selective-reads) defines `sample_rows`, output order, buffer ownership and both callbacks. Adapters return all slots when the plugin omits `sample_rows`.
 
 ## Sampling and device grammar
 
