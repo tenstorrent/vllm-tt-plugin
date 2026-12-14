@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import GrammarOutput
 
 from vllm_tt_plugin.async_decode import TTDecodeSubmission
@@ -111,13 +111,26 @@ def live_grammar() -> GrammarOutput:
     )
 
 
-def request_state(req_id: str) -> CachedRequestState:
-    """Build a live greedy decode request with one prompt and one output token."""
+def request_state(req_id: str, *, structured: bool = False) -> CachedRequestState:
+    """Build a live greedy decode request with one prompt and one output token.
+
+    Parameters
+    ----------
+    req_id : str
+        Request ID.
+    structured : bool
+        Give the request a JSON-object grammar.
+    """
     return CachedRequestState(
         req_id=req_id,
         prompt_token_ids=[0],
         mm_features=None,
-        sampling_params=SamplingParams(temperature=0.0),
+        sampling_params=SamplingParams(
+            temperature=0.0,
+            structured_outputs=(
+                StructuredOutputsParams(json_object=True) if structured else None
+            ),
+        ),
         generator=None,
         block_ids=([0],),
         num_computed_tokens=1,

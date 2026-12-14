@@ -2,16 +2,71 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 """Checks when the runner samples structured decode with device grammar.
 
-``TTModelRunner.check_perform_device_sampling`` routes each step, and
-``TTModelRunner.load_model`` keeps host grammar when the loaded model cannot
-serve a mask. Both run on fake runners that carry only the attributes they read.
+``TTPlatform.check_and_update_config`` validates and stores the declared
+capability at startup. ``TTModelRunner.load_model`` keeps host grammar when the
+loaded model cannot serve a mask, and
+``TTModelRunner.check_perform_device_sampling`` routes each step. The runner
+checks use fake runners that carry only the attributes they read.
 """
 
 from types import SimpleNamespace
 
 import pytest
+from vllm.config import ModelConfig, VllmConfig
 
+from tests.support.platform import LOCAL_MODEL_CONFIG, StubModel, stub_model_resolution
+from vllm_tt_plugin.config import get_tt_supports_device_grammar
 from vllm_tt_plugin.model_runner import TTModelRunner
+
+
+class TestStartup:
+    """Checks the platform hook's validation of ``supports_device_grammar``."""
+
+    @staticmethod
+    def start(model_capabilities: dict[str, object]) -> VllmConfig:
+        """Build a config whose model class declares ``model_capabilities``."""
+        model = type("Model", (StubModel,), {"model_capabilities": model_capabilities})
+        model_config = ModelConfig(
+            model=str(LOCAL_MODEL_CONFIG),
+            dtype="float16",
+            seed=42,
+            skip_tokenizer_init=True,
+        )
+        with stub_model_resolution(model):
+            return VllmConfig(model_config=model_config)
+
+    def test_declared_capability_is_stored(self) -> None:
+        """A model that samples on device may declare device grammar."""
+        config = self.start(
+            {"supports_sample_on_device": True, "supports_device_grammar": True}
+        )
+
+        assert get_tt_supports_device_grammar(config)
+
+    @pytest.mark.parametrize(
+        ("model_capabilities", "message"),
+        [
+            (
+                {"supports_device_grammar": True},
+                "without model_capabilities\\['supports_sample_on_device'\\]",
+            ),
+            (
+                {
+                    "output_tokens_per_step": 2,
+                    "supports_sample_on_device": True,
+                    "supports_device_grammar": True,
+                },
+                "block-output models",
+            ),
+        ],
+        ids=["no-device-sampling", "block-output"],
+    )
+    def test_unsupported_declaration_fails(
+        self, model_capabilities: dict[str, object], message: str
+    ) -> None:
+        """Device grammar needs device sampling and one token per step."""
+        with pytest.raises(ValueError, match=message):
+            self.start(model_capabilities)
 
 
 class TestStepRouting:

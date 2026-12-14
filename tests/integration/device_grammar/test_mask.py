@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from vllm.v1.core.sched.output import GrammarOutput
+from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 from tests.support.device_grammar import (
     VOCAB_WORDS,
@@ -31,11 +31,13 @@ from tests.support.device_grammar import (
     request_state,
     sync_forward,
 )
+from tests.support.lane import plan as lane_plan
 from vllm_tt_plugin.async_decode import (
     AsyncTTModelRunnerOutput,
     TTAsyncDecodeController,
 )
 from vllm_tt_plugin.exceptions import VTTRuntimeError
+from vllm_tt_plugin.input_batch import TTLaneInputBatch
 from vllm_tt_plugin.model_input import TTModelInput
 from vllm_tt_plugin.model_runner import TTModelRunner
 
@@ -87,6 +89,68 @@ class TestReorder:
         )
 
         assert result.tolist() == [[-1, -1], [-1, -1], [7, 8]]
+
+    def test_lane_build_maps_masks_to_sparse_rows(self) -> None:
+        """A two-lane build records each row's request; masks follow those rows.
+
+        Row 0 is empty and row 2 holds a plain request, so both stay all-allowed.
+        """
+        batch = TTLaneInputBatch(
+            num_lanes=2,
+            per_lane=2,
+            max_model_len=256,
+            vocab_size=64,
+            block_sizes=[16],
+        )
+        requests = {
+            "structured-a": request_state("structured-a", structured=True),
+            "plain": request_state("plain"),
+            "structured-b": request_state("structured-b", structured=True),
+        }
+        rows = {"structured-a": 1, "plain": 2, "structured-b": 3}
+        for req_id, row in rows.items():
+            batch.add_request_to_row(requests[req_id], row)
+        scheduler_output = SchedulerOutput.make_empty()
+        scheduler_output.num_scheduled_tokens = dict.fromkeys(rows, 1)
+        scheduler_output.total_num_scheduled_tokens = len(rows)
+        runner = SimpleNamespace(
+            max_num_blocks_per_req=16,
+            _block_tables_per_layer=lambda _: None,
+            check_perform_device_sampling=lambda **_: True,
+            _decode_layout_changed_since_last_decode=False,
+            model_config=SimpleNamespace(is_multimodal_model=False),
+            requests=requests,
+            _num_speculative_tokens=0,
+        )
+        for name in (
+            "_spec_decode_rows",
+            "_decode_device_sampled",
+            "_reset_spec_state_for_prefill",
+            "_spec_grammar_rows_per_request",
+        ):
+            setattr(runner, name, partial(getattr(TTModelRunner, name), runner))
+        lane_input = batch.build_model_input(
+            runner,
+            scheduler_output,
+            None,
+            lane_plan(rows, is_decode=True, capacity=4, num_lanes=2),
+        )
+        lane_grammar = GrammarOutput(
+            structured_output_request_ids=["structured-b", "structured-a"],
+            grammar_bitmask=np.array([[30, 31], [10, 11]], dtype=np.int32),
+        )
+
+        result = TTModelRunner._grammar_bitmask_for_input(
+            SimpleNamespace(), lane_grammar, lane_input
+        )
+
+        assert lane_input.grammar_row_req_ids == (
+            None,
+            "structured-a",
+            "plain",
+            "structured-b",
+        )
+        assert result.tolist() == [[-1, -1], [10, 11], [-1, -1], [30, 31]]
 
     def test_front_packed_layout_follows_the_forward_rows(self) -> None:
         """A prefill build that drops rows maps masks to the forward's rows.
