@@ -84,11 +84,15 @@ def chunked_push_obstacle(
 ) -> str | None:
     """Why this launch cannot send KV chunk by chunk, or ``None`` when it can.
 
-    A chunk's blocks are sent once they are completely filled. Every non-final
-    chunk must either end on a block boundary (``alignment % block_size == 0``)
-    or evenly subdivide a block (``block_size % alignment == 0``) so frames
-    complete on deterministic step boundaries without a chunk straddling two
-    blocks. The block lists of a chunk also assume one KV cache group.
+    A chunk's blocks are sent once they are completely filled
+    (``computed_after // block_size``). Chunked push is enabled for the
+    validated aligned configurations where ``prefill_chunk_alignment`` and
+    ``block_size`` divide each other (either ``alignment % block_size == 0``
+    so every non-final chunk ends on a block boundary, or
+    ``block_size % alignment == 0`` so blocks complete on deterministic
+    sub-block boundaries), which also preserves the existing write pattern for
+    the ``alignment % block_size == 0`` path. The block lists of a chunk also
+    assume one KV cache group.
 
     Examples
     --------
@@ -115,8 +119,8 @@ def chunked_push_obstacle(
     block_size = vllm_config.cache_config.block_size
     if alignment == 0 or (alignment % block_size != 0 and block_size % alignment != 0):
         return (
-            f"a prefill chunk can cross a KV block boundary (block size "
-            f"{block_size}, prefill_chunk_alignment {alignment})"
+            f"prefill_chunk_alignment ({alignment}) and block_size "
+            f"({block_size}) do not evenly divide each other"
         )
     return None
 
