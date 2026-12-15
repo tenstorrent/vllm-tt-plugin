@@ -1115,7 +1115,7 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             len(self.region_names),
             len(layout.regions),
             sorted(set(self.block_len_per_layer)),
-            sorted(set(region_stripes)),
+            sorted(set(region_stripes), key=repr),
         )
         # Each address names its card's bank, so one device ID serves all.
         self.device_id = 0

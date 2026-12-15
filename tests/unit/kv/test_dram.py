@@ -615,5 +615,16 @@ class TestNdShardedDram:
         )
         assert rm_layout.regions[LAYER] == tile_layout.regions[LAYER]
         assert rm_layout.region_stripes[LAYER] != tile_layout.region_stripes[LAYER]
-        assert rm_layout.region_stripes[LAYER][0][1] == "row_major"
+        assert rm_layout.region_stripes[LAYER][0][1] == ("row_major",)
         assert tile_layout.region_stripes[LAYER][0][1] == ("tile", (32, 32))
+        assert (
+            len(
+                sorted(
+                    set(
+                        rm_layout.region_stripes[LAYER]
+                        + tile_layout.region_stripes[LAYER]
+                    )
+                )
+            )
+            == 2
+        )

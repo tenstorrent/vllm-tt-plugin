@@ -86,7 +86,7 @@ class KVDramLayout(NamedTuple):
         ``regions[name]``: ``("interleaved", layout_tag, page_bytes)`` for
         interleaved tensors, or ``("nd_round_robin_1d", layout_tag,
         shard_bytes, block_shape, shard_shape, page_bytes)`` for ND-sharded
-        tensors, where ``layout_tag`` is ``"row_major"`` or
+        tensors, where ``layout_tag`` is ``("row_major",)`` or
         ``("tile", (tile_h, tile_w))``. Peers must match so identical byte
         counts cannot hide incompatible bank-to-page or within-page ordering.
     """
@@ -213,8 +213,8 @@ def _grid_coords(grid: Any, orientation: Any) -> list[tuple[int, int]]:
     return coords
 
 
-def _layout_tag(name: str, tensor: Any) -> Any:
-    """Canonical physical page-layout tag: ``"row_major"`` or ``("tile", (h, w))``.
+def _layout_tag(name: str, tensor: Any) -> tuple[Any, ...]:
+    """Canonical physical page-layout tag: ``("row_major",)`` or ``("tile", (h, w))``.
 
     Included in ``KVDramLayout.region_stripes`` so a ``ROW_MAJOR_LAYOUT`` and a
     ``TILE_LAYOUT`` tensor with identical shard shape and byte size (for
@@ -223,7 +223,7 @@ def _layout_tag(name: str, tensor: Any) -> Any:
     """
     layout = getattr(tensor, "layout", None)
     if layout == ttnn.ROW_MAJOR_LAYOUT:
-        return "row_major"
+        return ("row_major",)
     if layout == ttnn.TILE_LAYOUT:
         get_tile = getattr(tensor, "get_tile", None)
         if callable(get_tile):
@@ -242,7 +242,7 @@ def _nd_page_shapes(
     tensor: Any,
     shape: tuple[int, ...],
     shard_shape: tuple[int, ...],
-) -> tuple[tuple[int, ...], tuple[int, ...], Any]:
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[Any, ...]]:
     """Convert ``shape`` and ``shard_shape`` to page units matching tt-metal.
 
     tt-metal's ``BufferDistributionSpec::from_shard_spec`` converts both shapes
@@ -257,7 +257,7 @@ def _nd_page_shapes(
       tile height and width.
     """
     layout_tag = _layout_tag(name, tensor)
-    if layout_tag == "row_major":
+    if layout_tag[0] == "row_major":
         if shard_shape[-1] != shape[-1]:
             raise ValueError(
                 f"Layer {name}: ROW_MAJOR NdShardSpec shard_shape {shard_shape} "
