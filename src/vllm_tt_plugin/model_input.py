@@ -146,7 +146,8 @@ class TTModelInput:
 
     # Lists preserve the sampling-helper interface; each independent runner and
     # each merged lane step supplies one element.
-    # If not used, [None]. ``[rows, W]`` packed for a step that commits one
+    # Builds set [None]; ``TTModelRunner._apply_grammar_to_input`` attaches the
+    # mask at sample time. ``[rows, W]`` packed for a step that commits one
     # token per row; ``[rows, 1+K, W]``, one row per candidate column, for a
     # verify.
     grammar_bitmask: list[torch.Tensor | None]

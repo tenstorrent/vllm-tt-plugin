@@ -194,6 +194,10 @@ fixture local and use the real `TTModelInput` and `TTSamplingParams` data classe
 The logprob unit and integration modules import their shared ranked payload from
 `support/logprobs.py`.
 
+Device-grammar integration tests (`integration/device_grammar/`) call
+real runner and controller methods on fake runners. They build real step inputs,
+submissions and grammar output with `support/device_grammar.py`.
+
 Parser registration integration tests use the real vLLM managers with copied
 eager and lazy registries, restored after each test. They replace model
 registration when exercising the general entry point so the check stays focused

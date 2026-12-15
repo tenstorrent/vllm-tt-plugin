@@ -36,6 +36,8 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
+from tests.support.device_grammar import model_input as _model_input
+from tests.support.device_grammar import sync_forward as _sync_forward
 from tests.support.kv_cache import (
     BANKS,
     TILE_BYTES,
@@ -46,7 +48,6 @@ from tests.support.kv_cache import (
 from tests.test_block_scheduler import BLOCK_SIZE, _request
 from tests.test_block_scheduler import _runner_output as _block_runner_output
 from tests.test_block_scheduler import _scheduler as _real_scheduler
-from tests.test_sample_time_grammar import _model_input, _sync_forward
 from vllm_tt_plugin.async_decode import AsyncTTModelRunnerOutput
 from vllm_tt_plugin.kv.dram import DramRegion, KVDramLayout, kv_dram_layout
 from vllm_tt_plugin.kv.layout import KVLayout, KVPart
@@ -166,7 +167,7 @@ def _runner(vllm_config, calls: list[str], *, async_decode: bool) -> SimpleNames
     model_input = _model_input()
     scheduled: list[str] = []
 
-    def build_model_input(scheduler_output, _grammar):
+    def build_model_input(scheduler_output):
         scheduled[:] = scheduler_output.num_scheduled_tokens
         return model_input if scheduled else None
 

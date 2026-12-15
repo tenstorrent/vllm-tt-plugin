@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
@@ -36,12 +36,10 @@ from vllm_tt_plugin.spec_decode import ACCEPT_MODE_LOGITS
 from vllm_tt_plugin.structured_output import (
     check_decode_structured_rows,
     get_scheduled_structured_req_ids,
-    grammar_mask_stride,
-    reorder_grammar_bitmask,
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.core.sched.output import SchedulerOutput
 
     from vllm_tt_plugin.lane_scheduler import TTStepPlan
     from vllm_tt_plugin.model_runner import TTModelRunner
@@ -1544,31 +1542,6 @@ class TTLaneInputBatch(InputBatch):
             self.sampling, torch.as_tensor(rows, dtype=torch.long)
         )
 
-    def slot_grammar_bitmask(
-        self,
-        grammar_output: "GrammarOutput | None",
-        batch_length: int,
-        expected_structured_output_request_ids: Collection[str] | None = None,
-        mask_stride: int = 1,
-    ) -> torch.Tensor | None:
-        """Reorder the scheduler grammar bitmask into a full slot-batch tensor.
-
-        Each structured-output request's bitmask row is placed at its device
-        slot row; every other slot is left all-ones (all tokens allowed), so the
-        mask lines up with the full slot logits the host sampler reads.
-        """
-        if grammar_output is None or grammar_output.grammar_bitmask is None:
-            return None
-        bitmask = torch.from_numpy(grammar_output.grammar_bitmask)
-        return reorder_grammar_bitmask(
-            bitmask=bitmask,
-            bitmask_req_ids=grammar_output.structured_output_request_ids,
-            row_req_ids=self.req_ids[:batch_length],
-            num_rows=batch_length,
-            required_req_ids=(expected_structured_output_request_ids),
-            mask_stride=mask_stride,
-        )
-
     # ------------------------------------------------------------------
     # Merged model-input assembly (decode/prefill) and output extraction
     # ------------------------------------------------------------------
@@ -1583,21 +1556,17 @@ class TTLaneInputBatch(InputBatch):
         self,
         runner: "TTModelRunner",
         scheduler_output: "SchedulerOutput",
-        grammar_output: "GrammarOutput | None",
         plan: "TTStepPlan",
     ) -> TTModelInput:
         """Build the merged device input for one lane step (decode or prefill)."""
         if plan.is_decode:
-            return self._build_decode_input(
-                runner, scheduler_output, grammar_output, plan
-            )
-        return self._build_prefill_input(runner, scheduler_output, grammar_output, plan)
+            return self._build_decode_input(runner, scheduler_output, plan)
+        return self._build_prefill_input(runner, scheduler_output, plan)
 
     def _build_decode_input(
         self,
         runner: "TTModelRunner",
         scheduler_output: "SchedulerOutput",
-        grammar_output: "GrammarOutput | None",
         plan: "TTStepPlan",
     ) -> TTModelInput:
         """Build the merged decode input straight from the slot-ordered batch.
@@ -1659,11 +1628,6 @@ class TTLaneInputBatch(InputBatch):
         rows_all = list(range(total))
         tt_sampling_params = lane_batch.slot_sampling_params(rows_all)
 
-        bitmask = lane_batch.slot_grammar_bitmask(
-            grammar_output,
-            total,
-            mask_stride=grammar_mask_stride(runner._num_speculative_tokens),
-        )
         scheduled_structured_req_ids = get_scheduled_structured_req_ids(
             runner.requests,
             scheduler_output,
@@ -1726,7 +1690,7 @@ class TTLaneInputBatch(InputBatch):
             tt_sampling_params=tt_sampling_params,
             multi_modal_kwargs={},
             perform_device_sampling=perform_device_sampling,
-            grammar_bitmask=[bitmask],
+            grammar_bitmask=[None],
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
             decode_layout_changed=decode_layout_changed,
@@ -1766,7 +1730,6 @@ class TTLaneInputBatch(InputBatch):
         self,
         runner: "TTModelRunner",
         scheduler_output: "SchedulerOutput",
-        grammar_output: "GrammarOutput | None",
         plan: "TTStepPlan",
     ) -> TTModelInput:
         """Build the prefill input for the requests scheduled this step.
@@ -1825,11 +1788,6 @@ class TTLaneInputBatch(InputBatch):
         tt_sampling_params = lane_batch.slot_sampling_params(rows)
         batch_size_per_dp = list(plan.batch_size_per_dp)
 
-        bitmask = lane_batch.slot_grammar_bitmask(
-            grammar_output,
-            lane_batch.max_num_reqs,
-            mask_stride=grammar_mask_stride(runner._num_speculative_tokens),
-        )
         scheduled_structured_req_ids = get_scheduled_structured_req_ids(
             runner.requests,
             scheduler_output,
@@ -1879,7 +1837,7 @@ class TTLaneInputBatch(InputBatch):
             tt_sampling_params=tt_sampling_params,
             multi_modal_kwargs=multi_modal_kwargs,
             perform_device_sampling=perform_device_sampling,
-            grammar_bitmask=[bitmask],
+            grammar_bitmask=[None],
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
             decode_layout_changed=False,

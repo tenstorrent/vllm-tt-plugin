@@ -173,7 +173,7 @@ def _step(runner: SimpleNamespace, drafts: list[int] | None = None):
         num_computed_tokens=[int(runner.input_batch.num_tokens[row])],
         num_output_tokens=[0],
     )
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
     submission = TTAsyncDecodeController(runner).submit_decode(
         model_input, read_from_device=True
     )
@@ -395,7 +395,7 @@ def test_two_rows_with_different_drafts_each_commit_their_own_sequence():
         ],
         num_output_tokens=[0, 0],
     )
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
     submission = TTAsyncDecodeController(runner).submit_decode(
         model_input, read_from_device=True
     )

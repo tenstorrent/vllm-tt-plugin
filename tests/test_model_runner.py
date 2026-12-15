@@ -233,7 +233,7 @@ def _prepare(runner, *rows):
         num_computed_tokens=[c for _, _, c, _ in rows],
         num_output_tokens=[o for *_, o in rows],
     )
-    return TTModelRunner._prepare_model_inputs(runner, out, None)
+    return TTModelRunner._prepare_model_inputs(runner, out)
 
 
 # endregion Test helpers
@@ -268,7 +268,7 @@ def test_cached_chunked_prefill_classification(
         num_computed_tokens=[num_computed_tokens],
         num_output_tokens=[0],
     )
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
     assert model_input is not None
     assert model_input.prompt_lens.tolist() == [
@@ -364,7 +364,7 @@ def test_resumed_replay_past_prompt_length_remains_prefill():
         num_output_tokens=[6],
     )
 
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
     assert model_input is not None
     # A decode step would set `prompt_lens=None` and sample a token.
@@ -512,7 +512,7 @@ def test_completed_cached_request_builds_decode_input(output_len: int):
         num_output_tokens=[output_len],
     )
 
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
     assert model_input is not None
     assert model_input.prompt_lens is None

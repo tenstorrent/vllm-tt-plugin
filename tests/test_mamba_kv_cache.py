@@ -836,7 +836,6 @@ def test_prefill_and_decode_get_each_rows_state_block_per_group():
             new=[_new_request("a", 1500, blocks_a), _new_request("b", 700, blocks_b)],
             zero=[20, 21, 40],
         ),
-        None,
     )
 
     assert model.calls == [
@@ -867,7 +866,6 @@ def test_prefill_and_decode_get_each_rows_state_block_per_group():
 
     decode = runner.build_model_input(
         _step({"a": 1, "b": 1}, cached=[("a", 1500, None), ("b", 700, None)]),
-        None,
     )
     assert decode.prompt_lens is None
     assert decode.mamba_state.intermediate_prefill_mask is None
@@ -902,12 +900,10 @@ def test_page_table_is_the_attention_groups_table():
             {"a": 1500, "b": 700},
             new=[_new_request("a", 1500, blocks_a), _new_request("b", 700, blocks_b)],
         ),
-        None,
     )
     runner.submit_prefill(prefill, [2])
     decode = runner.build_model_input(
         _step({"a": 1, "b": 1}, cached=[("a", 1500, None), ("b", 700, None)]),
-        None,
     )
     runner.async_decode.submit_decode(decode, read_from_device=True)
 
@@ -941,7 +937,6 @@ def test_mamba_model_refuses_block_copies(mode):
                 zero=[20],
                 copies=[KVCacheBlockCopy(src_block_id=5, dst_block_id=6)],
             ),
-            None,
         )
     assert model.calls == []
 
@@ -968,7 +963,6 @@ def test_align_prefix_hit_reads_the_cached_block_and_writes_the_next_column():
             new=[_new_request("a", 2500, blocks_a, num_computed_tokens=2048)],
             zero=[42],
         ),
-        None,
     )
 
     assert model.calls == [
@@ -983,7 +977,7 @@ def test_align_prefix_hit_reads_the_cached_block_and_writes_the_next_column():
 
     def decode(computed, new_block_ids=None):
         return runner.build_model_input(
-            _step({"a": 1}, cached=[("a", computed, new_block_ids)]), None
+            _step({"a": 1}, cached=[("a", computed, new_block_ids)])
         )
 
     steady = decode(2500)
@@ -1016,7 +1010,7 @@ def test_attention_only_model_without_hooks_is_unchanged():
     runner = _live_runner(cfg, specs, model)
 
     model_input = runner.build_model_input(
-        _step({"a": 100}, new=[_new_request("a", 100, ([5],))], zero=[5]), None
+        _step({"a": 100}, new=[_new_request("a", 100, ([5],))], zero=[5])
     )
     runner.submit_prefill(model_input, [1])
 
