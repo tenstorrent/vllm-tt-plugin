@@ -98,6 +98,30 @@ def peek_model_home(request_id, prompt_token_ids, num_tokens: int, finished_ids=
         return None
 
 
+def prepare_model_hit(
+    request_id, prompt_token_ids, num_tokens: int, mm=None, salt=None
+) -> bool:
+    """Ask the model to compute ahead what its coming ``plan_hit`` for this waiting
+    request needs (DSV41_ADMIT_PREHASH: key tokens and the hashed chain, in a decode
+    round's device wait). A hint only: nothing is planned, pinned or reserved, and
+    ``plan_model_hit`` returns the same without it. -> True when the model queued
+    the work (False: no hook, a hook without ``prepare``, a failure)."""
+    hook = get_prefix_hook()
+    prep = getattr(hook, "prepare", None)
+    if prep is None or request_id is None or num_tokens <= 0:
+        return False
+    try:
+        extra = {}
+        if mm:
+            extra["mm"] = mm
+        if salt:
+            extra["salt"] = salt
+        return bool(prep(request_id, prompt_token_ids, int(num_tokens), **extra))
+    except Exception:  # noqa: BLE001
+        logger.exception("model prefix hook prepare failed for %s", request_id)
+        return False
+
+
 # ---- restart from position 0 (pone, coordinator 12-03) -----------------------------------------------------------------------------------------------------
 # A model may find, inside its prefill call, that it cannot serve a request from the start the scheduler gave it: DeepSeek-V4.1's P-only prefill with an image
 # request whose vLLM prefix hit it cannot honour (vLLM stripped the pixels of images inside the hit, and the model would have to compute them: the 10-31 bug).

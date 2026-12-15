@@ -42,7 +42,15 @@ from vllm_tt_plugin.prefill_policy import Cand as _PolicyCand
 from vllm_tt_plugin.prefill_policy import Holder as _PolicyHolder
 from vllm_tt_plugin.prefill_policy import PolicyKnobs
 from vllm_tt_plugin.prefill_policy import choose as _policy_choose
-from vllm_tt_plugin.prefix_hooks import cancel_model_hit, peek_model_home, plan_model_hit, take_restarts, take_retries
+from vllm_tt_plugin import admit_tl
+from vllm_tt_plugin.prefix_hooks import (
+    cancel_model_hit,
+    peek_model_home,
+    plan_model_hit,
+    prepare_model_hit,
+    take_restarts,
+    take_retries,
+)
 from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHOD
 
 if TYPE_CHECKING:
@@ -504,6 +512,23 @@ class TTScheduler(AsyncScheduler):
         self._prebind_stats: dict[str, int] = {}
         self._prebind_cancels: list[tuple[str, str]] = []  # (to the runner on the next step's output: model.pone_prebind_cancel)
         self._prebind_cancel_at: dict[str, int] = {}  # request id -> schedule() call of its cancel: no plan / admission in that call (re-plan at the next one)
+        # DSV41_ADMIT_* (default off, model-owned prefix cache only): admission work
+        # moved under a decode round's device time. PREHASH: every schedule() hands
+        # the model the first waiting requests' plan inputs, computed in the next
+        # round's wait (``prepare_model_hit``, a hint). LEAD (with TT_PREFILL_PREBIND):
+        # a prefill step that would admit a pre-bindable waiting request with P idle
+        # becomes a decode step carrying that request's pre-bind (the plan the prefill
+        # step would have made, made now); its first piece follows at the next step,
+        # and the model binds it under that decode round (DSV41_ADMIT_SHADOW).
+        model_hits = self._prefix_hit_policy == "model"
+        env = os.environ.get
+        self._admit_prehash = env("DSV41_ADMIT_PREHASH", "0") == "1" and model_hits
+        self._admit_prehash_k = int(env("DSV41_ADMIT_PREHASH_K", "8") or 8)
+        self._admit_prepared: dict[str, int] = {}  # request id -> its prepared length
+        self._admit_lead = env("DSV41_ADMIT_LEAD", "0") == "1" and self._prebind_on
+        self._admit_lead_min = int(env("DSV41_ADMIT_LEAD_MIN_HIT", "0") or 0)
+        self._admit_led: dict[str, int] = {}  # request id -> schedule() call
+        self._admit_stats: dict[str, int] = {}
         self._sched_calls = 0
         # DSV41_SCHED_KEEP_PREV=1 (default off): an empty prefill-only pass keeps
         # ``prev_step_scheduled_req_ids`` (see ``schedule``). Without it the decode
@@ -1074,6 +1099,7 @@ class TTScheduler(AsyncScheduler):
         # NOTE: `throttle_prefills` accepted for interface compatibility with the base
         #        scheduler but unused - TT separates prefill/decode explicitly.
         self._sched_calls = getattr(self, "_sched_calls", 0) + 1
+        self._admit_tl_t = time.perf_counter() if admit_tl.ON else None
         self._apply_restarts()
         self._apply_retries()
         has_pending_prefill = self._has_pending_prefill()
@@ -1117,6 +1143,10 @@ class TTScheduler(AsyncScheduler):
                 result = self._schedule_decode_only()
                 self._maybe_prebind(result)
                 return self._finalize_scheduler_output(result, is_decode=True)
+            if getattr(self, "_admit_lead", False) and has_running_decode:
+                lead = self._admit_lead_step()
+                if lead is not None:
+                    return lead
             keep = getattr(self, "_keep_prev_on_empty_prefill", False)
             keep_prev = (
                 set(self.prev_step_scheduled_req_ids)
@@ -1163,6 +1193,17 @@ class TTScheduler(AsyncScheduler):
     def _finalize_scheduler_output(
         self, scheduler_output: SchedulerOutput, *, is_decode: bool
     ) -> SchedulerOutput:
+        if getattr(self, "_admit_prehash", False):
+            self._admit_prepare_waiting()
+        if admit_tl.ON and scheduler_output.total_num_scheduled_tokens:
+            t_in = getattr(self, "_admit_tl_t", None)
+            if is_decode:
+                admit_tl.note_decode_step()
+                if t_in is not None:
+                    admit_tl.mark_at("sched_in_decode", t_in)
+            else:
+                admit_tl.open_record("prefill", t_open=t_in)
+            admit_tl.mark("sched_out_decode" if is_decode else "sched_out_prefill")
         if is_decode:
             rows = len(scheduler_output.num_scheduled_tokens)
             if rows > getattr(self, "_widest_decode_batch_size", 0):
@@ -1963,6 +2004,105 @@ class TTScheduler(AsyncScheduler):
         set_tt_scheduler_output_field(result, _TT_PONE_PREBIND_ATTR, [(rid, -1, int(hit), int(head.num_tokens))])
         if st["emitted"] in (1, 10) or st["emitted"] % 100 == 0:
             logger.info("TT scheduler: pre-bind %s (hit %d of %d, home row %d); pre-bind counters %s", rid, hit, head.num_tokens, int(home), dict(st))
+        return True
+
+    def _admit_prepare_waiting(self) -> None:
+        """DSV41_ADMIT_PREHASH: hand the model the plan inputs of the first waiting
+        requests not yet prepared at their current length (``prepare_model_hit``: a
+        hint computed in the next decode round's wait; no scheduler state reads it)."""
+        prepared = self._admit_prepared
+        for rid in [r for r in prepared if r not in self.requests]:
+            del prepared[rid]
+        for k, r in enumerate(self.waiting):
+            if k >= self._admit_prehash_k:
+                break
+            rid = r.request_id
+            if r.num_computed_tokens > 0 or prepared.get(rid) == int(r.num_tokens):
+                continue
+            tokens = getattr(r, "all_token_ids", None)
+            if tokens is None:
+                tokens = r.prompt_token_ids
+            ok = prepare_model_hit(rid, tokens, r.num_tokens, **_mm_hook_args(r))
+            prepared[rid] = int(r.num_tokens)
+            key = "prehash_handed" if ok else "prehash_declined"
+            self._admit_stats[key] = self._admit_stats.get(key, 0) + 1
+
+    def _admit_lead_candidate(self):
+        """the request the next prefill step would admit, when it is pre-bindable now
+        (``_maybe_prebind``'s rules; read-only: the peek plans and pins nothing)
+        -> (request, resident hit) or None"""
+        running = self.running
+        partial = any(r.is_prefill_chunk for r in running)
+        if self._prebound or not self.waiting or partial:
+            return None
+        align = getattr(self, "_prefill_chunk_alignment", 0)
+        n_max = int(self.max_num_running_reqs)
+        cap = min(n_max, int(getattr(self, "max_num_active_reqs", n_max)))
+        if not align or len(running) >= cap:
+            return None
+        head = self.waiting.peek_request()
+        if getattr(self, "_policy", None) is not None and self._step_requests == 1:
+            n_dec = sum(1 for r in running if not r.is_prefill_chunk)
+            stamp = dict(self._step_stamp)
+            seq = self._step_seq + 1
+            got = self._pick_by_policy([], n_dec, True, seq, stamp, dry=True)
+            if got is None or not got[1]:
+                return None
+            head = got[0]
+        rid = head.request_id
+        now = self._sched_calls
+        if (
+            rid in self._admit_led
+            or head.num_computed_tokens > 0
+            or head.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            or rid in getattr(self, "_no_hit_once", ())
+            or rid in getattr(self, "_restart_pending", ())
+            or rid in getattr(self, "_retry_pending", ())
+            or self._prebind_cancel_at.get(rid, -1) >= now
+            or getattr(head, "mm_features", None)
+        ):
+            return None
+        tokens = getattr(head, "all_token_ids", None)
+        if tokens is None:
+            tokens = head.prompt_token_ids
+        finished = set(getattr(self, "finished_req_ids", ()) or ())
+        info = peek_model_home(
+            rid, tokens, head.num_tokens, finished_ids=finished, **_mm_hook_args(head)
+        )
+        if info is None:
+            return None
+        resident, home, free = info
+        if int(resident or 0) < max(align, self._admit_lead_min):
+            return None
+        if home is None or not 0 <= int(home) < len(free) or not free[int(home)]:
+            return None
+        return head, int(resident)
+
+    def _admit_lead_step(self) -> SchedulerOutput | None:
+        """DSV41_ADMIT_LEAD: the decode step that carries the pre-bind of the request
+        the next prefill step admits (see ``__init__``), or None when there is no
+        candidate (the prefill step runs as without the flag). One lead per request."""
+        st = self._admit_stats
+        for rid in [r for r in self._admit_led if r not in self.requests]:
+            del self._admit_led[rid]
+        cand = self._admit_lead_candidate()
+        if cand is None:
+            return None
+        head, _resident = cand
+        self._admit_led[head.request_id] = self._sched_calls
+        self._decode_interleave.record_step(is_decode=True, prefill_pending=True)
+        result = self._schedule_decode_only()
+        emitted = bool(self._maybe_prebind(result))
+        key = "lead_emitted" if emitted else "lead_no_prebind"
+        st[key] = st.get(key, 0) + 1
+        if st[key] in (1, 10) or st[key] % 100 == 0:
+            logger.info(
+                "TT scheduler: admission lead step for %s (%s); admit counters %s",
+                head.request_id,
+                key,
+                dict(st),
+            )
+        return self._finalize_scheduler_output(result, is_decode=True)
 
     def _maybe_preunpark(self, result: SchedulerOutput, count) -> None:
         """TT_PREFILL_PREUNPARK=1 (default off; needs the switching policy knobs and wire's c6 PPrefill.preunpark, PONE_WIRE_DEFER_REBUILD=1): on a decode step
@@ -2330,11 +2470,16 @@ class TTScheduler(AsyncScheduler):
                 scheduler_output
             )
         self._collect_restarts(model_runner_output)
+        if admit_tl.ON:
+            admit_tl.mark("upd_in")
         try:
             return super().update_from_output(scheduler_output, model_runner_output)
         finally:
             self._committing_block_step_decisions = {}
             self.tt_release_output_frames(scheduler_output)
+            if admit_tl.ON:
+                admit_tl.mark("upd_out")
+                admit_tl.close_if_done()
 
     def _collect_restarts(self, model_runner_output: ModelRunnerOutput) -> None:
         """The model asked (during the step being committed) to restart requests from position 0: their rows of this step produced nothing usable, so their

@@ -35,6 +35,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
+from vllm_tt_plugin import admit_tl
 from vllm_tt_plugin.config import (
     TT_SCHEDULER_CLS,
     get_tt_config,
@@ -515,6 +516,12 @@ class TTWorker(WorkerBase):
         the worker does not need to know which is active.
         """
         assert self.is_driver_worker, "There should only be one Worker for TT"
+        if admit_tl.ON:
+            admit_tl.mark("exec_in")
+            try:
+                return self.model_runner.execute_model(scheduler_output)
+            finally:
+                admit_tl.mark("exec_out")
         return self.model_runner.execute_model(scheduler_output)
 
     def sample_tokens(
@@ -529,6 +536,12 @@ class TTWorker(WorkerBase):
         wrapper for overlapped decode, otherwise a completed output.
         """
         assert self.is_driver_worker, "There should only be one Worker for TT"
+        if admit_tl.ON:
+            admit_tl.mark("sample_in")
+            try:
+                return self.model_runner.sample_tokens(grammar_output)
+            finally:
+                admit_tl.mark("sample_out")
         return self.model_runner.sample_tokens(grammar_output)
 
     def check_health(self) -> None:
