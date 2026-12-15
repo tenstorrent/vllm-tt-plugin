@@ -199,7 +199,11 @@ class TestModelLoad:
 
     @staticmethod
     def load(
-        monkeypatch: pytest.MonkeyPatch, model: object, mode: str | None = "decode_only"
+        monkeypatch: pytest.MonkeyPatch,
+        model: object,
+        mode: str | None = "decode_only",
+        *,
+        output_tokens_per_step: int = 1,
     ) -> SimpleNamespace:
         """Load the adapter with device grammar eligible for device sampling."""
 
@@ -219,7 +223,8 @@ class TestModelLoad:
             vllm_config=object(),
             model_config=object(),
             sample_on_device_mode=mode,
-            supports_device_grammar=mode is not None,
+            supports_device_grammar=mode is not None and output_tokens_per_step == 1,
+            _output_tokens_per_step=output_tokens_per_step,
             _spec_supports_narrow_decode=False,
         )
         TTModelRunner.load_model(runner)
@@ -266,6 +271,25 @@ class TestModelLoad:
         with pytest.raises(ValueError, match="Adapter.*max_device_top_k") as error:
             self.load(monkeypatch, adapter)
         assert repr(bound) in str(error.value)
+
+    @pytest.mark.parametrize("bound", [0, 32])
+    def test_block_output_rejects_instance_sampling_bound(
+        self, monkeypatch: pytest.MonkeyPatch, bound: int
+    ) -> None:
+        """A loaded block-output adapter cannot introduce host fallback."""
+
+        class Adapter(SimpleNamespace):
+            """Declare a block width and no class-level sampling bound."""
+
+            model_capabilities = {
+                "supports_sample_on_device": True,
+                "output_tokens_per_step": 4,
+            }
+
+        loaded = {**Adapter.model_capabilities, "max_device_top_k": bound}
+        adapter = Adapter(model_capabilities=loaded)
+        with pytest.raises(ValueError, match="Adapter.*max_device_top_k.*block-output"):
+            self.load(monkeypatch, adapter, mode="all", output_tokens_per_step=4)
 
     @pytest.mark.parametrize("support", [True, False])
     @pytest.mark.parametrize("bound", [None, 0, 1, 32])

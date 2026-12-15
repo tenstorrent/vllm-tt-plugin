@@ -616,7 +616,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         Raises
         ------
         ValueError
-            If the loaded adapter declares an invalid stochastic top-k limit.
+            If the loaded adapter declares an invalid stochastic top-k limit
+            or a block-output adapter declares any such limit.
         """
         loader = TTModelLoader(self.load_config)
         # As upstream's loader: a model reads the config when it builds its pooler.
@@ -632,6 +633,12 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             raise ValueError(
                 f"{type(self.model).__name__} declares max_device_top_k={limit!r}, "
                 "expected None or a nonnegative integer"
+            )
+        if limit is not None and self._output_tokens_per_step > 1:
+            raise ValueError(
+                f"{type(self.model).__name__} declares max_device_top_k={limit!r}, "
+                "which requires host sampling fallback unavailable to block-output "
+                f"models (output_tokens_per_step={self._output_tokens_per_step})"
             )
         if not _device_sampler_capabilities(self.model):
             if self.sample_on_device_mode is not None:
