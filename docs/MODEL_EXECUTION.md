@@ -301,6 +301,8 @@ can rank on device returns an object with `sampled_logprobs` and
 logprob tensor; a bare tensor reports rank `-1`. Exact payload handling is in
 [logprobs.py](../src/vllm_tt_plugin/logprobs.py).
 
+GPT-OSS returns 32 top-k logprobs on device (`_DEVICE_LOGPROB_WIDTH`), so the runner uses host sampling when a request asks for more than 32 scores or for the entire vocabulary.
+
 The optional `supports_selective_host_readback` declaration allows the plugin to select scheduled rows before a lane-DP host read. The [selective-read contract](DECODE_RELOAD_CONTRACT.md#host-sampling-output-and-selective-reads) defines `sample_rows`, output order, buffer ownership and both callbacks. Adapters return all slots when the plugin omits `sample_rows`.
 
 ## Sampling and device grammar

@@ -611,15 +611,36 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         )
 
     def load_model(self) -> None:
+        """Load the adapter and resolve runtime sampling support before warmup.
+
+        Raises
+        ------
+        ValueError
+            If the loaded adapter declares an invalid stochastic top-k limit.
+        """
         loader = TTModelLoader(self.load_config)
         # As upstream's loader: a model reads the config when it builds its pooler.
         with set_current_vllm_config(self.vllm_config):
             self.model = loader.load_model(
                 vllm_config=self.vllm_config, model_config=self.model_config
             )
-        if self.supports_device_grammar and not _device_sampler_capabilities(
-            self.model
+        capabilities = getattr(self.model, "model_capabilities", None) or {}
+        limit = capabilities.get("max_device_top_k")
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 0
         ):
+            raise ValueError(
+                f"{type(self.model).__name__} declares max_device_top_k={limit!r}, "
+                "expected None or a nonnegative integer"
+            )
+        if not _device_sampler_capabilities(self.model):
+            if self.sample_on_device_mode is not None:
+                logger.warning(
+                    "Loaded %s has no device sampler for sample_on_device_mode=%r, "
+                    "using host sampling",
+                    type(self.model).__name__,
+                    self.sample_on_device_mode,
+                )
             self.supports_device_grammar = False
         if self.supports_device_grammar:
             activate = getattr(self.model, "enable_device_grammar", None)

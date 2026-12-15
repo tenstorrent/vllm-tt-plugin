@@ -10,6 +10,7 @@ routes each step. The load and step checks use fake runners that carry only
 the attributes they read.
 """
 
+import logging
 from functools import partial
 from types import SimpleNamespace
 
@@ -20,6 +21,7 @@ from vllm.sampling_params import SamplingParams
 from tests.support.device_grammar import build_lane_decode, request_state
 from tests.support.platform import LOCAL_MODEL_CONFIG, StubModel, stub_model_resolution
 from tests.support.sampling_routing import routing_runner
+from vllm_tt_plugin import model_runner
 from vllm_tt_plugin.config import get_tt_supports_device_grammar
 from vllm_tt_plugin.model_runner import TTModelRunner
 
@@ -196,8 +198,10 @@ class TestModelLoad:
     """Checks device-grammar activation when the runner loads the model."""
 
     @staticmethod
-    def load(monkeypatch: pytest.MonkeyPatch, model: object) -> SimpleNamespace:
-        """Load ``model`` into a runner that declared device grammar."""
+    def load(
+        monkeypatch: pytest.MonkeyPatch, model: object, mode: str | None = "decode_only"
+    ) -> SimpleNamespace:
+        """Load the adapter with device grammar eligible for device sampling."""
 
         class Loader:
             """Returns ``model`` from ``load_model``."""
@@ -214,15 +218,59 @@ class TestModelLoad:
             load_config=object(),
             vllm_config=object(),
             model_config=object(),
-            supports_device_grammar=True,
+            sample_on_device_mode=mode,
+            supports_device_grammar=mode is not None,
             _spec_supports_narrow_decode=False,
         )
         TTModelRunner.load_model(runner)
         return runner
 
+    @pytest.mark.parametrize("mode", ["all", "decode_only", None])
+    def test_missing_sampler_warns_only_for_device_requests(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        mode: str | None,
+    ) -> None:
+        """Warn at load when the adapter cannot honor the requested sampling mode."""
+        monkeypatch.setattr(model_runner.logger, "handlers", [caplog.handler])
+        monkeypatch.setattr(model_runner.logger, "propagate", False)
+        caplog.set_level(logging.WARNING, logger=model_runner.logger.name)
+        adapter = SimpleNamespace(
+            model_capabilities={"supports_sample_on_device": False}
+        )
+        runner = self.load(monkeypatch, adapter, mode)
+        assert not runner.supports_device_grammar
+        warnings = [r for r in caplog.records if r.name == model_runner.logger.name]
+        if mode is None:
+            assert not warnings
+        else:
+            [warning] = warnings
+            message = warning.getMessage()
+            assert "SimpleNamespace" in message and mode in message
+            assert "host sampling" in message
+
+    @pytest.mark.parametrize("bound", [-1, True, False, "32", 1.5])
+    def test_invalid_loaded_sampling_bound(
+        self, monkeypatch: pytest.MonkeyPatch, bound: object
+    ) -> None:
+        """Reject invalid instance limits before activating device grammar."""
+
+        class Adapter(SimpleNamespace):
+            """Override the valid class limit on the loaded instance."""
+
+            model_capabilities = {**DEVICE_GRAMMAR, "max_device_top_k": 32}
+
+        loaded = {**Adapter.model_capabilities, "max_device_top_k": bound}
+        adapter = Adapter(model_capabilities=loaded)
+        with pytest.raises(ValueError, match="Adapter.*max_device_top_k") as error:
+            self.load(monkeypatch, adapter)
+        assert repr(bound) in str(error.value)
+
     @pytest.mark.parametrize("support", [True, False])
+    @pytest.mark.parametrize("bound", [None, 0, 1, 32])
     def test_activation_requires_loaded_device_sampling(
-        self, monkeypatch: pytest.MonkeyPatch, support: bool
+        self, monkeypatch: pytest.MonkeyPatch, support: bool, bound: int | None
     ) -> None:
         """Only a loaded device sampler can enable device grammar."""
         events: list[str] = []
@@ -230,7 +278,10 @@ class TestModelLoad:
         class Model:
             """Enables device grammar when asked."""
 
-            model_capabilities = {"supports_sample_on_device": support}
+            model_capabilities = {
+                "supports_sample_on_device": support,
+                "max_device_top_k": bound,
+            }
             device_grammar_enabled = False
 
             def enable_device_grammar(self) -> None:
