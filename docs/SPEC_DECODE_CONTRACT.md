@@ -979,7 +979,9 @@ block is not allocated, and the model drops the queued round.
 `TT_SPEC_EXTRA_LOOKAHEAD=N` adds `N` slots to the model-owned drafter's
 reservation (`spec_extra_lookahead_tokens`). It changes nothing for a launch
 whose `spec_lookahead_tokens` is zero. A negative or non-integer value raises
-`ValueError` when the scheduler is built. It is unset by default.
+`ValueError` when the scheduler is built. It is unset by default. `tt_run_launch`
+copies it into every MPI engine rank by default (`DEFAULT_ENV_PASSTHROUGH` in
+`launcher.py`); a TT config that sets its own `env_passthrough` must list it.
 
 **A `fused_sample` call that commits past its drafts.** On a `custom_class`
 launch the reservation is `effective_k + 1` positions past the step's own

@@ -336,7 +336,11 @@ def test_without_an_admitted_plan_the_crossing_block_is_absent():
 EXTRA_LOOKAHEAD = 8
 
 
-def test_the_extra_lookahead_adds_to_the_model_owned_reservation(monkeypatch):
+def test_the_extra_lookahead_adds_to_the_model_owned_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``TT_SPEC_EXTRA_LOOKAHEAD`` adds to the model-owned ``K + 1`` reservation,
+    and only when a model-owned plan is admitted."""
     monkeypatch.setenv("TT_SPEC_EXTRA_LOOKAHEAD", str(EXTRA_LOOKAHEAD))
     assert (
         _scheduler(admitted=True).num_lookahead_tokens == WRITE_EXTENT + EXTRA_LOOKAHEAD
@@ -345,7 +349,9 @@ def test_the_extra_lookahead_adds_to_the_model_owned_reservation(monkeypatch):
     assert _scheduler(admitted=False).num_lookahead_tokens == 0
 
 
-def test_the_extra_lookahead_allocates_the_queued_rounds_block(monkeypatch):
+def test_the_extra_lookahead_allocates_the_queued_rounds_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """c = 50 with K = 5: the step and its proposal reach position 61, inside
     block 0. A round queued ahead writes up to 8 positions further, into
     block 1, which only the extra lookahead allocates."""
@@ -370,7 +376,11 @@ def test_the_extra_lookahead_allocates_the_queued_rounds_block(monkeypatch):
 
 
 @pytest.mark.parametrize("value", ["-1", "eight"])
-def test_an_invalid_extra_lookahead_is_refused(monkeypatch, value):
+def test_an_invalid_extra_lookahead_is_refused(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """A negative or non-integer ``TT_SPEC_EXTRA_LOOKAHEAD`` raises ``ValueError``
+    naming the variable, rather than silently reserving nothing."""
     monkeypatch.setenv("TT_SPEC_EXTRA_LOOKAHEAD", value)
     with pytest.raises(ValueError, match="TT_SPEC_EXTRA_LOOKAHEAD"):
         _scheduler(admitted=True)
@@ -463,3 +473,11 @@ def test_a_commit_past_the_drafts_under_a_queued_step_is_refused(committed):
         return
     with pytest.raises(RuntimeError, match="already scheduled"):
         scheduler.update_from_output(step_a, output)
+
+
+def test_the_extra_lookahead_reaches_mpi_engine_ranks() -> None:
+    """``tt_run_launch`` copies ``TT_SPEC_EXTRA_LOOKAHEAD`` into every MPI engine
+    rank by default, so each rank's scheduler reserves the same extra slots."""
+    from vllm_tt_plugin.launcher import DEFAULT_ENV_PASSTHROUGH
+
+    assert "TT_SPEC_EXTRA_LOOKAHEAD" in DEFAULT_ENV_PASSTHROUGH
