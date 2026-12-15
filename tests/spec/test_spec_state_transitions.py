@@ -217,7 +217,7 @@ def _decode_step(runner, *req_ids, drafts=None):
         runner.input_batch.num_computed_tokens_cpu[row] = runner.input_batch.num_tokens[
             row
         ]
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
     submission = TTAsyncDecodeController(runner).submit_decode(
         model_input, read_from_device=True
     )
@@ -367,7 +367,7 @@ def test_a_resumed_request_speculates_from_a_reset_count():
     resumed = _scheduler_output(new=[record], scheduled=["a"])
     runner._update_states(resumed)
     # A prefill step: what the scheduler schedules for a resumed request.
-    TTModelRunner._prepare_model_inputs(runner, resumed, None)
+    TTModelRunner._prepare_model_inputs(runner, resumed)
 
     assert "a" not in runner._req_accepted_counts
 

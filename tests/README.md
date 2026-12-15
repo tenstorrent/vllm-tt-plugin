@@ -17,8 +17,10 @@ area is reorganized.
 | [integration/test_decode_logprobs.py](integration/test_decode_logprobs.py) | Decode controller and runner cooperating on host logprob payloads |
 | [integration/test_logprob_token_ids.py](integration/test_logprob_token_ids.py) | `SamplingParams.logprob_token_ids` through the input batches, host-sampling routing, and `TTHostSampler`, including batches that mix named-id rows with top-N rows |
 | [support/logprobs.py](support/logprobs.py) | Ranked-payload test data shared by those two modules |
-| [unit/test_kv_layout.py](unit/test_kv_layout.py) | Default and model-declared KV transfer layouts, and the caches the default refuses |
-| [support/kv_cache.py](support/kv_cache.py) | A fake paged KV cache, shared by the KV tests |
+| [unit/kv/test_layout.py](unit/kv/test_layout.py) | Default and model-declared KV transfer layouts, and the caches the default refuses |
+| [unit/kv/test_dram.py](unit/kv/test_dram.py) | KV in DRAM banks: each region read back from simulated banks, a 1-chip server in parts against a 2-chip server, and the KV that NIXL cannot address |
+| [unit/kv/test_push.py](unit/kv/test_push.py) | Chunked KV push eligibility and launch constraints |
+| [support/kv_cache.py](support/kv_cache.py) | A fake paged KV cache and the cluster facts around it (cards, DRAM bank tables), shared by the KV tests |
 | [support/front_packed.py](support/front_packed.py), [support/lane.py](support/lane.py), [support/platform.py](support/platform.py), [support/sampling_routing.py](support/sampling_routing.py) | Runner fakes, scheduler outputs, step plans, and config stubs shared by the custom logits processor tests and older root-level tests |
 | [tt/test_logprobs.py](tt/test_logprobs.py) | Logprobs returned by a live server on TT hardware |
 | [tt/test_systemone.py](tt/test_systemone.py) | `/v1/systemone` structured decisions on a live server; skips on models vLLM does not serve it for |
@@ -82,13 +84,14 @@ Check the import origin before running:
 "$VIRTUAL_ENV/bin/python" -m pytest tests/ --ignore=tests/tt
 ```
 
-Run the executable examples in the exception, KV layout, logger, logprobs, and parser modules:
+Run the executable examples in the exception, KV layout, logger, logprobs,
+parser, and structured-output modules:
 
 ```bash
 PYTHONPATH=tests/host-stubs "$VIRTUAL_ENV/bin/python" -m pytest --doctest-modules \
-  src/vllm_tt_plugin/exceptions.py src/vllm_tt_plugin/kv_layout.py \
+  src/vllm_tt_plugin/exceptions.py src/vllm_tt_plugin/kv/layout.py \
   src/vllm_tt_plugin/logger.py src/vllm_tt_plugin/logprobs.py \
-  src/vllm_tt_plugin/parsers
+  src/vllm_tt_plugin/parsers src/vllm_tt_plugin/structured_output.py
 ```
 
 To narrow a run, replace the suite directory with a file or node ID, retaining
@@ -190,6 +193,10 @@ patches and platform state. Decode/logprob integration tests keep their model-in
 fixture local and use the real `TTModelInput` and `TTSamplingParams` data classes.
 The logprob unit and integration modules import their shared ranked payload from
 `support/logprobs.py`.
+
+Device-grammar integration tests (`integration/device_grammar/`) call
+real runner and controller methods on fake runners. They build real step inputs,
+submissions and grammar output with `support/device_grammar.py`.
 
 Parser registration integration tests use the real vLLM managers with copied
 eager and lazy registries, restored after each test. They replace model

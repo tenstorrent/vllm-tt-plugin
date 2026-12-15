@@ -293,7 +293,7 @@ def _spec_token_filters(
             "a logits verify was handed a grammar bitmask of shape "
             f"{tuple(bitmask.shape)}; a verify reads one packed row per "
             "candidate column, [rows, 1+K, W], which "
-            "spec_grammar_bitmask_for_tt_batch builds"
+            "unpack_spec_grammar_bitmask builds"
         )
     allowed = model_input.allowed_token_ids_mask_list[0]
     src_bad_words = model_input.bad_words_token_ids_list[0]

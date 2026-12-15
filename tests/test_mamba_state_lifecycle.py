@@ -730,10 +730,10 @@ class _Harness:
         out = self.scheduler.schedule()
         self.preempted.update(out.preempted_req_ids or ())
         if not out.total_num_scheduled_tokens:
-            self.runner.build_model_input(out, None)
+            self.runner.build_model_input(out)
             return bool(self.scheduler.requests)
         self.model.calls.clear()
-        model_input = self.runner.build_model_input(out, None)
+        model_input = self.runner.build_model_input(out)
         for name, kwargs in self.model.calls:
             if name == "zero_kv_cache_blocks":
                 self.ledger.zero(self.groups, kwargs["block_ids"])
