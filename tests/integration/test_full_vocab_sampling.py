@@ -57,6 +57,31 @@ def runner() -> SimpleNamespace:
     return runner
 
 
+@pytest.mark.parametrize("trace_mode", ["none", "decode_only", "all"])
+def test_prefill_warmup_survives_until_first_request(
+    runner: SimpleNamespace, trace_mode: str
+) -> None:
+    """Only reopen prefill warmup when the runner will capture prefill."""
+    runner.trace_mode = trace_mode
+    runner.max_num_blocks_per_req = 4
+    runner.tt_max_batch_size = runner.input_batch.max_num_reqs
+    model = runner.model
+    model.already_warmed_up_prefill = False
+    model.warmup_model_decode = Mock()
+    passes: list[bool] = []
+
+    def warmup(*, enable_trace: bool, **kwargs: object) -> None:
+        """Record the passes a generator would actually execute."""
+        if not model.already_warmed_up_prefill:
+            passes.append(enable_trace)
+            model.already_warmed_up_prefill = True
+
+    model.warmup_model_prefill = warmup
+    TTModelRunner.warmup_model(runner)
+    assert model.already_warmed_up_prefill
+    assert passes == ([False, True] if trace_mode == "all" else [False])
+
+
 def _admit(runner: SimpleNamespace, *params: SamplingParams) -> SchedulerOutput:
     """Admit requests to the persistent batch and return their prefill step."""
     requests = [new_request(str(index)) for index in range(len(params))]

@@ -5482,8 +5482,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         return runner_output
 
     def warmup_model(self) -> None:
-        # Two-phase warmup: eager preparation, then trace-enabled warmup.
-        #
+        """Warm up eagerly, then repeat only the phases that need traces."""
         # Phase 1 warms the eager prefill/decode paths without capturing
         # traces. Generators own preparation of the programs and persistent
         # buffers their traces need. Keep prefill first in Phase 2 because
@@ -5527,10 +5526,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         self.model.warmup_model_prefill(enable_trace=False, **prefill_kwargs)
         self.model.warmup_model_decode(enable_trace=False, **decode_kwargs)
 
-        # Reset prefill warmup flag so Phase 2 re-runs with tracing
-        if hasattr(self.model, "already_warmed_up_prefill"):
-            self.model.already_warmed_up_prefill = False
-
         # Phase 2: capture prefill before decode. Custom adapters such as
         # Qwen can defer persistent prefill allocations / compilation until
         # this trace-enabled warmup; they must not run behind decode traces.
@@ -5538,6 +5533,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # restoring this order does not require allocating them after prefill
         # capture. Older tt-metal revisions lack that protection (see #122).
         if trace_prefill_mode:
+            # Reset only for recapture. A pending warmup at the first request
+            # could consume live page-table rows.
+            if hasattr(self.model, "already_warmed_up_prefill"):
+                self.model.already_warmed_up_prefill = False
             self.model.warmup_model_prefill(enable_trace=True, **prefill_kwargs)
         if trace_decode_mode:
             self.model.warmup_model_decode(enable_trace=True, **decode_kwargs)
