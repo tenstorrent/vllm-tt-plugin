@@ -14,6 +14,7 @@ def register() -> None:
     _register_tt_reasoning_parsers()
     _register_tt_tool_parsers()
     _install_prestream_validation()
+    _install_dsv41_literal_text()
 
 
 # Parsers for TT-served models that upstream vLLM lacks. Registered lazily and
@@ -57,6 +58,17 @@ def _install_prestream_validation() -> None:
     # before the engine call).
     tool_result_validation.install()
     tool_arg_typing.install()
+
+
+def _install_dsv41_literal_text() -> None:
+    """1214 prompt encoding for tokenizer-mode deepseek_v41.
+
+    Opt-in with DSV41_PARSER_LITERAL_TEXT=1.
+    """
+    from vllm_tt_plugin import deepseek_v41_literal_text
+
+    if deepseek_v41_literal_text.enabled():
+        deepseek_v41_literal_text.install()
 
 
 def _register_tt_reasoning_parsers() -> None:
