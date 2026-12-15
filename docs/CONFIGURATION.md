@@ -44,7 +44,7 @@ The plugin checks the loaded adapter's [sampling capabilities](MODEL_CAPABILITIE
 | Greedy, or positive temperature with `top_k=32` | Device | Device |
 | Positive temperature with `top_k=65` | Host | Device |
 | Positive temperature with `top_k=0` (unrestricted), including `top_p=0.9` | Host | Device |
-| Positive `min_p` | Host | Host |
+| Positive `min_p` | Host | Device for ordinary decode with the updated TT-Metal sampling payload. Host for prefill. |
 
 The table assumes the operator enables device sampling for the phase and the batch has no other incompatible settings. The plugin chooses one sampler for all rows submitted together. For example, on a bounded adapter a single request with `top_k=65` can move 31 greedy companions to the host. A full-vocabulary adapter can keep all 32 on the device.
 

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
@@ -45,6 +45,15 @@ if TYPE_CHECKING:
     from vllm_tt_plugin.model_runner import TTModelRunner
 
 logger = init_tt_logger(__name__)
+
+# Older TT-Metal releases lack the min_p field on the shared sampling payload.
+# Check the package schema once. Never infer the wire format from an adapter.
+try:
+    from models.common.sampling.sampling_params import SamplingParams as _MetalParams
+except ImportError:
+    _metal_sampling_fields: set[str] = set()
+else:
+    _metal_sampling_fields = {field.name for field in fields(_MetalParams)}
 
 # Sentinel value for None seed. vLLM treats -1 as equivalent to None
 # (see SamplingParams.__post_init__), so we use -1 as the sentinel.
@@ -345,8 +354,22 @@ class SamplingInputBatch:
         # their full-vocabulary logprobs, not for a top-N.
         self.logprob_token_ids: dict[int, list[int]] = {}
 
+    @property
+    def min_p(self) -> torch.Tensor | None:
+        """Share the host processor's persistent slot order and request lifetime."""
+        if "min_p" not in _metal_sampling_fields:
+            return None
+        for proc in self.logitsprocs.all:
+            if isinstance(proc, MinPLogitsProcessor) and proc.min_p_count:
+                return proc.min_p_cpu_tensor
+        return None
+
     def has_active_logitsprocs(
-        self, include_min_tokens: bool = True, *, rows: Sequence[int] | None = None
+        self,
+        include_min_tokens: bool = True,
+        *,
+        rows: Sequence[int] | None = None,
+        include_min_p: bool = True,
     ) -> bool:
         """Check custom processors globally and built-ins on the submitted rows.
 
@@ -357,7 +380,8 @@ class SamplingInputBatch:
             return True
         for proc in self.logitsprocs.all:
             if (
-                isinstance(proc, MinPLogitsProcessor)
+                include_min_p
+                and isinstance(proc, MinPLogitsProcessor)
                 and proc.min_p_count
                 and (rows is None or any(proc.min_p_cpu[row] for row in rows))
             ):
@@ -850,7 +874,11 @@ class InputBatch:
         return len(self.sampling.has_allowed_token_ids) == 0
 
     def requires_host_processing(
-        self, rows: Sequence[int] | None, *, token_masks: bool
+        self,
+        rows: Sequence[int] | None,
+        *,
+        token_masks: bool,
+        full_vocab_decode: bool = False,
     ) -> bool:
         """Check submitted rows for host-only token filters and named logprobs.
 
@@ -869,7 +897,9 @@ class InputBatch:
             ):
                 return True
         return sampling.has_active_logitsprocs(
-            include_min_tokens=not token_masks, rows=rows
+            include_min_tokens=not token_masks,
+            rows=rows,
+            include_min_p=not (full_vocab_decode and "min_p" in _metal_sampling_fields),
         )
 
     def max_num_logprobs_for_rows(self, rows: Sequence[int] | None) -> int | None:

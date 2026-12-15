@@ -84,6 +84,7 @@ from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
 from vllm_tt_plugin.mamba_state import MambaCacheGroups, mamba_cache_groups
 from vllm_tt_plugin.model_input import (
+    TTMinPSamplingParams,
     TTModelInput,
     TTSamplingParams,
     live_row_index,
@@ -1421,7 +1422,14 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             return torch.cat([local, defaults[name][:pad_count]])
 
         num_logprobs = take("num_logprobs")
-        return TTSamplingParams(
+        min_p = sample_params.min_p
+        cls = TTMinPSamplingParams if min_p is not None else TTSamplingParams
+        extra = {}
+        if min_p is not None:
+            values = min_p[req_indices][:pad_to]
+            extra["min_p"] = torch.nn.functional.pad(values, (0, pad_to - len(values)))
+        return cls(
+            **extra,
             temperature=take("temperature"),
             top_k=take("top_k"),
             top_p=take("top_p"),
@@ -4693,7 +4701,11 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         device_penalties = capabilities.get("supports_device_penalties", True)
         if not device_penalties and input_batch.has_penalties_for_rows(sampling_rows):
             return False
-        if input_batch.requires_host_processing(sampling_rows, token_masks=token_masks):
+        if input_batch.requires_host_processing(
+            sampling_rows,
+            token_masks=token_masks,
+            full_vocab_decode=is_decode and max_top_k is None and not token_masks,
+        ):
             return False
 
         # Prefill stays on host so its first token is grammar-safe.
@@ -4768,7 +4780,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 None if s == SEED_NONE_SENTINEL else s
                 for s in sampling_param_dict["seed"]
             ]
-            kwargs["sampling_params"] = TTSamplingParams(**sampling_param_dict)
+            kwargs["sampling_params"] = type(sampling_params)(**sampling_param_dict)
         # The slots go to the model whenever the build supplied them: a stateful
         # model's ``range(N)`` default clobbers live state, DP=1 included.
         empty_slots = model_input.prefill_empty_slots

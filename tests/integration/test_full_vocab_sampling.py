@@ -137,6 +137,72 @@ def test_controls_follow_prefill_compaction_and_steady_decode(
         assert [call.kwargs[command] for call in calls] == [True, False, True]
 
 
+@pytest.mark.parametrize("top_k", [1, 32, 64, 65, -1])
+@pytest.mark.parametrize("threshold", [0.05, 1.0])
+def test_decode_min_p_compacts_and_clears(
+    runner: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    top_k: int,
+    threshold: float,
+) -> None:
+    """Move a threshold to a new slot, then remove it on a live decode."""
+    monkeypatch.setattr("vllm_tt_plugin.input_batch._metal_sampling_fields", {"min_p"})
+    prefill = _admit(
+        runner,
+        SamplingParams(top_k=32),
+        SamplingParams(top_k=5),
+        SamplingParams(top_k=top_k, min_p=threshold, top_p=0.9, seed=7),
+    )
+    assert not runner._prepare_model_inputs(prefill, None).perform_device_sampling
+    for finished, live, expected in [
+        ([], ["0", "1", "2"], [0, 0, threshold, 0]),
+        (["0"], ["1", "2"], [threshold, 0, 0, 0]),
+        (["2"], ["1"], None),
+    ]:
+        decode = step(finished=finished, scheduled={r: 1 for r in live})
+        runner._update_states(decode)
+        inputs = runner._prepare_model_inputs(decode, None)
+        assert inputs.perform_device_sampling
+        runner.async_decode.submit_decode(inputs, read_from_device=True)
+        args = runner.model.decode_forward.call_args.kwargs
+        assert args["reload_sampling_params"]
+        params = args["sampling_params"]
+        if expected is None:
+            assert params.min_p is None
+        else:
+            assert params.min_p == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "reason", ["legacy", "bounded", "bias", "seed", "allowlist", "named"]
+)
+def test_min_p_keeps_host_filters(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """One unsupported control keeps all rows on CPU, including the min_p processor."""
+    monkeypatch.setattr(
+        "vllm_tt_plugin.input_batch._metal_sampling_fields",
+        set() if reason == "legacy" else {"min_p"},
+    )
+    if reason == "bounded":
+        runner.model.model_capabilities["max_device_top_k"] = 32
+    if reason == "seed":
+        runner.seeded_sampling_policy = "host"
+    other = {
+        "bias": dict(logit_bias={1: 0.3}),
+        "seed": dict(seed=7),
+        "allowlist": dict(allowed_token_ids=[1]),
+        "named": dict(logprob_token_ids=[3]),
+    }
+    _admit(
+        runner,
+        SamplingParams(top_k=32, min_p=0.1),
+        SamplingParams(top_k=32, **other.get(reason, {})),
+    )
+    assert not runner.check_perform_device_sampling(True, False)
+    assert runner.input_batch.sampling.has_active_logitsprocs(rows=[0])
+
+
 def test_wide_rows_keep_their_controls_when_sliced(runner: SimpleNamespace) -> None:
     """Select noncontiguous rows in the order the adapter consumes them."""
     _admit(
@@ -176,8 +242,9 @@ def test_bounded_adapter_retains_host_fallback(
     [
         pytest.param(dict(seed=0), True, id="seeded-device"),
         pytest.param(dict(frequency_penalty=0.2), True, id="device-penalty"),
-        pytest.param(dict(seed=17, min_p=0.1), False, id="seeded-min-p"),
-        pytest.param(dict(min_p=0.05), False, id="min-p"),
+        pytest.param(
+            dict(seed=17, min_p=0.1, logit_bias={1: 1.0}), False, id="seeded-min-p-bias"
+        ),
         pytest.param(dict(logprobs=0), False, id="sampled-logprob"),
         pytest.param(dict(logprob_token_ids=[3]), False, id="named-logprob"),
         pytest.param(dict(logit_bias={1: 0.3}), False, id="logit-bias"),
