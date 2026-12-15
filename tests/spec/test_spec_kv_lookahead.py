@@ -389,6 +389,25 @@ def test_a_declared_write_extent_allocates_the_queued_rounds_block() -> None:
     assert len(_allocated_blocks(extended, request)) == 2
 
 
+@pytest.mark.parametrize(("write_extent", "blocks"), [(13, 1), (14, 2)])
+def test_the_write_extent_counts_from_the_scheduled_end(
+    write_extent: int, blocks: int
+) -> None:
+    """A row with no drafts schedules one token at position 50, so its
+    scheduled tokens end at 51. The extent counts from there, not from any
+    position a commit reaches: 51 + 13 = 64 fits block 0, and 51 + 14 = 65
+    needs block 1."""
+    computed = 50
+    scheduler = _scheduler(admitted=True, write_extent=write_extent)
+    request = _prefilled(scheduler, computed)
+    request.spec_token_ids = []
+    scheduler.schedule()
+    assert len(_allocated_blocks(scheduler, request)) == _blocks_for(
+        computed + 1 + write_extent
+    )
+    assert len(_allocated_blocks(scheduler, request)) == blocks
+
+
 def test_a_negative_write_extent_is_refused() -> None:
     """A negative ``drafter_write_extent_tokens`` raises ``ValueError`` when the
     plan is built, rather than silently reserving ``K + 1``."""

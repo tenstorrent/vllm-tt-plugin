@@ -204,8 +204,9 @@ class SpecPlan:
     # stays ``1 + effective_k`` wide either way. Empty means ``effective_k`` at
     # every batch size.
     k_by_rows: tuple[tuple[int, int], ...] = ()
-    # KV positions a model-owned drafter writes past a step's last committed
-    # position. The scheduler reserves ``max(effective_k + 1, this)``, so the
+    # KV positions a model-owned drafter writes past the end of a step's own
+    # scheduled ``1 + d`` tokens, the point the default ``K + 1`` also counts
+    # from. The scheduler reserves ``max(effective_k + 1, this)``, so the
     # default 0 keeps the ``K + 1`` an anchor plus K drafts need. A model that
     # writes further, for example one that queues its next round on device
     # before the host collects the current one, declares how far it writes.

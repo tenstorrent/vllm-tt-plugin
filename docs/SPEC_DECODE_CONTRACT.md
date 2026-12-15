@@ -969,7 +969,9 @@ in `SpecPlan.drafter_write_extent_tokens`, and the reservation becomes
 `max(K + 1, drafter_write_extent_tokens)`. The default, 0, keeps `K + 1`. A
 negative value raises `ValueError` when the plan is built. Nothing detects an
 overrun at run time, so the declared extent must cover every position the
-drafter writes past the step's last committed position.
+drafter writes past the end of the step's own scheduled `1 + d` tokens, the
+same point `K + 1` counts from. A `fused_sample` commit past those tokens
+(below) eats into the extent; it does not move its start.
 
 One example is a model that queues its next round on device before the host
 collects the current one, such as gpt-oss batched DFlash with
