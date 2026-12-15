@@ -15,7 +15,7 @@ Three Tenstorrent pieces make the direct transfer possible:
 - tt-metal gives that dma-buf to Python (`ttnn._ttnn.operations.experimental.DramBankDmabuf`, private while its API may still change).
 - NIXL's Tenstorrent build, with UCX 1.23.0 and a small UCX patch, registers dma-buf memory with the network card.
 
-> **Status: experimental, not merged.** The P/D code is not yet on the `main` branches of tt-metal and vllm-tt-plugin, and NIXL's Tenstorrent build is not yet in a Tenstorrent repository. This page installs them from where they are today ([Code locations](#code-locations)). Push mode with these commits has not run on our hardware yet ([Tested configurations](#tested-configurations)).
+> **Status: experimental.** The tt-metal `DramBankDmabuf` export ([tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101)) and the plugin NIXL DRAM and chunked-push stack ([tenstorrent/vllm-tt-plugin#377](https://github.com/tenstorrent/vllm-tt-plugin/pull/377), [#412](https://github.com/tenstorrent/vllm-tt-plugin/pull/412)) are on `main`. NIXL's Tenstorrent build (`nixl-tt`) is not yet in a Tenstorrent release package; `docs/pd-install.sh` builds it from its current fork ([Code locations](#code-locations)). Single-Galaxy push and pull runs are verified ([Tested models](#tested-models)); two-host push on switches without PFC has not been run on `ttt_compat` models.
 
 ## How a request flows (push)
 
@@ -47,7 +47,7 @@ vllm-router learns that P pushes from P's first answer (`"transfer_mode": "push"
 | Area | Supported | Not supported or not tested |
 |---|---|---|
 | Hardware | Blackhole Galaxy with a Broadcom BCM57608 RoCE network card. P and D on different chips of one Galaxy, or on two Galaxies | Wormhole. Blackhole chips with 7 DRAM banks (P100a, Bin6 Galaxy): refused at server start. Mellanox network cards (not run). LoudBox and QuietBox (not run). Any host without an RDMA network card: there is no TCP fallback, also not for P and D on one host |
-| Models | Llama-3.1-8B-Instruct, TP=1 and TP=4 | MLA models (DeepSeek) and models with Mamba or GDN state: refused at server start. Models with more than one KV cache group. Any other model passes the start checks if it has one KV cache group, but has not run |
+| Models | Verified in [Tested models](#tested-models): `meta-llama/Llama-3.1-8B-Instruct` (TP=1, TP=4) and `Qwen/Qwen3-32B` (`P150x4`, TP=4) | MLA models (DeepSeek) and models with Mamba or GDN state: refused at server start on `main`. Models with `supports_prefix_caching` false or `confirms_prefix_cache_hits` true: refused. Models with more than one KV cache group fall back from chunked push to one end-of-prefill write and have not run on hardware. Other single-group DRAM-interleaved models pass startup checks when `pages % 8 == 0`, but have not run |
 | Chunk-by-chunk push | When the KV block size divides `prefill_chunk_alignment` (128 tokens by default) | Otherwise the server logs `NixlPushConnector sends each request's KV in one write when its prefill ends, not chunk by chunk: <reason>` and sends the KV after the prefill |
 | Topology | 1 P to 1 D, 2 P to 1 D, 1 P to 2 D, the same chip count on P and D | Data parallelism (standard or lane): refused at server start. Different chip counts on P and D (`tt_kv_parts`): not run. Pipeline parallelism: refused |
 | Software | vLLM 0.34.0, vllm-router 0.1.17 | Other vLLM versions |
@@ -71,24 +71,22 @@ Every P and D host needs all of these. `bash docs/pd-check-host.sh` checks each 
 
 ## Install
 
-The first two steps are the normal plugin install, at the commits that have the P/D code. Step 3 adds the P/D parts. Do steps 1 to 4 on every P and D host, or once on a shared file system.
+The first two steps are the normal plugin install from `main`. Step 3 adds the P/D parts. Do steps 1 to 4 on every P and D host, or once on a shared file system.
 
-1. **tt-metal with the dma-buf export** ([tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101)). Follow tt-metal's [INSTALLING.md](https://github.com/tenstorrent/tt-metal/blob/main/INSTALLING.md) to build from source, at this commit and with Python 3.12 (vLLM 0.34 needs it):
+1. **tt-metal with `DramBankDmabuf`** (merged in [tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101)). Follow tt-metal's [INSTALLING.md](https://github.com/tenstorrent/tt-metal/blob/main/INSTALLING.md) to build from source on `main` with Python 3.12 (vLLM 0.34 needs it):
 
    ```bash
    git clone https://github.com/tenstorrent/tt-metal.git && cd tt-metal
-   git fetch origin 6e8f42724731b28afe4a9296f6f0373e76094188 && git checkout FETCH_HEAD
    git submodule update --init --recursive
    ./create_venv.sh --python-version 3.12 --force
    ./build_metal.sh
    source python_env/bin/activate
    ```
 
-2. **vLLM and the plugin with the P/D code**, as in [Installation](INSTALLATION.md), at this commit:
+2. **vLLM and `vllm-tt-plugin`** (direct card-DRAM NIXL and chunked push merged in [tenstorrent/vllm-tt-plugin#377](https://github.com/tenstorrent/vllm-tt-plugin/pull/377) and [#412](https://github.com/tenstorrent/vllm-tt-plugin/pull/412)), as in [Installation](INSTALLATION.md):
 
    ```bash
    git clone https://github.com/tenstorrent/vllm-tt-plugin.git vllm-tt-plugin-pd && cd vllm-tt-plugin-pd
-   git fetch origin efb38f683b844a3a5f5086b8991e289d4dff221c && git checkout FETCH_HEAD
    source docs/install-vllm-tt.sh
    ```
 
@@ -172,7 +170,7 @@ About every 10 seconds, vLLM logs a sum of the transfers so far, for example:
 KV Transfer metrics: Num successful transfers=19, Avg xfer time (ms)=21.784, ... Throughput (MB/s)=...
 ```
 
-In pull mode D logs it. In push mode the transfers run on P, so look in P's log as well as D's (not yet checked on hardware). A line with `Num failed transfers` greater than 0 means a transfer failed. In push mode the transfer time of chunk writes reads too high: NIXL stops the clock of a chunk write only when the prefill ends.
+In pull mode D logs `KV Transfer metrics`. In push mode the transfers run on P, so P logs `KV Transfer metrics` (D logs 0 transfers). A line with `Num failed transfers` greater than 0 means a transfer failed. In push mode the transfer time of chunk writes reads too high: NIXL stops the clock of a chunk write only when the prefill ends.
 
 ### Settings that `serve.sh` makes
 
@@ -218,22 +216,30 @@ In push mode, D fails a request whose KV does not arrive within `push_registrati
 | `tt-smi -r` refused, or a new server cannot open the cards | A server or its `VLLM::EngineCore` still runs | Stop it, see [Operating rules](#operating-rules) |
 | Building NIXL by hand fails in meson with an Abseil error | Ubuntu 22.04's `libabsl-dev` is too old | Use `docs/pd-install.sh`, which builds NIXL's own Abseil |
 
+## Tested models
+
+Models verified end to end with direct card-DRAM P/D disaggregation on `vllm-tt-plugin` `main`:
+
+| Model | Adapter class | Topology / mesh | Block size | Modes verified | Required launch overrides and notes |
+|---|---|---|---|---|---|
+| `meta-llama/Llama-3.1-8B-Instruct` | `models.ttt_compat.tt.generator_vllm:LlamaForCausalLM` | `P150` (TP=1), `P150x4` (TP=4), 1 or 2 BH Galaxies | `64` | `pull` (1 and 2 Galaxies) | `trace_region_size: 76000000`, `sample_on_device_mode: all`, `fabric_config: FABRIC_1D` (TP=4); UCX read limits (`UCX_RC_VERBS_TX_NUM_GET_BYTES=512K`, `UCX_RC_VERBS_MAX_GET_ZCOPY=64K`) on switches without PFC |
+| `Qwen/Qwen3-32B` | `models.ttt_compat.tt.generator_vllm:QwenForCausalLM` | `P150x4` (TP=4), 1 BH Galaxy (P chips `0,1,2,3`, D chips `27,26,25,24`) | `64` | `push` (chunk-by-chunk) and `pull` | `trace_region_size: 402653184`, `sample_on_device_mode: all`, `fabric_config: FABRIC_1D`, `--enable-prefix-caching --enable-chunked-prefill --max-num-batched-tokens 2048 --max-model-len 16384`; `8/8` push-vs-pull greedy parity, `7/8` vs single-server ref (same prompt-5 nondeterminism as ref cold vs cached), `16/16` parallel HTTP 200, `0` failed transfers |
+
 ## Tested configurations
 
-**Push mode with the commits on this page has not run on our hardware yet.** These runs used the earlier version of the same design in pull mode (plugin `e9d007c`, tt-metal `a957cfe0c9b`, NIXL `27370351`: registration as `DRAM`, with a DRAM barrier on D after each pull):
-
-| Test | Hosts | Result |
+| Test | Stack and hosts | Result |
 |---|---|---|
-| Two Galaxies, Llama-3.1-8B-Instruct TP=4, P on one Galaxy and D on the other; 13 server starts (1P:1D, 2P:1D, 1P:2D), each with vllm-router 0.1.17 and with vLLM's toy proxy; 2, 4 and 6 requests/s of 2048 prompt and 256 output tokens, and bursts of 64 requests with 8192-token prompts | 2x Exabox BH Galaxy, tt-kmd 2.11.0, card firmware 19.16.0.0, Broadcom BCM57608, RoCE v2 100 Gb/s, routed, UCX read limits | Every request answered; about 29,000 KV pulls, 0 failed; 1P:1D at 2 requests/s: TTFT p50 345 ms, TPOT p50 14.8 ms, equal with both front ends |
-| One Galaxy, Llama-3.1-8B-Instruct TP=4, chips 0 to 3 and 27 to 24; server stops with SIGTERM and SIGKILL, and restarts behind vllm-router | 1x Exabox BH Galaxy, same versions | No host reset; the behavior in [Operating rules](#operating-rules) |
-| One Galaxy, the steps of this page in pull mode with `serve.sh` and vllm-router | 1x Exabox BH Galaxy, same versions | 3 correct answers, 16 of 16 parallel requests, 19 pulls, 0 failed |
+| One Galaxy, `Qwen/Qwen3-32B` `P150x4` (TP=4, `--block-size 64`), P on chips `0,1,2,3` and D on chips `27,26,25,24`, both `NixlPushConnector` (chunk-by-chunk push) and `NixlConnector` (pull) behind `vllm-router` 0.1.17; 8 greedy prompts up to 9,714 tokens compared against single-server reference + 16 parallel requests per mode | 1x Exabox BH Galaxy (`bh-glx-110-a09u14`), plugin `b6ae0ae` (`main`), tt-metal `d495e2504a7` (`DramBankDmabuf`), `nixl-tt 1.5.0`, vLLM `0.34.0`, tt-kmd `2.11.0`, Broadcom BCM57608 (`bnxt_re 237.1.137.0`, fw `237.1.148.0`) | Push vs pull `8/8` bit-exact; both `7/8` vs single-server ref (prompt 5 also differed between ref cold and ref cached; all 4 box-color lookups correct); `16/16` parallel HTTP 200 in both modes; push: `50` transfers on P (chunked push active, `0` failed, `+0` `rx_roce_discards`); pull: `24` transfers on D (`0` failed, up to `3,841.7 MB/s`, `+0` `rx_roce_discards`); `0` server errors |
+| Two Galaxies, `meta-llama/Llama-3.1-8B-Instruct` TP=4, P on one Galaxy and D on the other; 13 server starts (1P:1D, 2P:1D, 1P:2D), each with `vllm-router` 0.1.17 and with vLLM's toy proxy; 2, 4 and 6 requests/s of 2048 prompt and 256 output tokens, and bursts of 64 requests with 8192-token prompts (pull mode) | 2x Exabox BH Galaxy, earlier pull build (plugin `e9d007c`, tt-metal `a957cfe0c9b`, NIXL `27370351`), tt-kmd `2.11.0`, card firmware `19.16.0.0`, Broadcom BCM57608, RoCE v2 100 Gb/s, routed, UCX read limits | Every request answered; about 29,000 KV pulls, `0` failed; 1P:1D at 2 requests/s: TTFT p50 345 ms, TPOT p50 14.8 ms, equal with both front ends |
+| One Galaxy, `meta-llama/Llama-3.1-8B-Instruct` TP=4, chips `0,1,2,3` and `27,26,25,24`; server stops with SIGTERM and SIGKILL, and restarts behind `vllm-router` (pull mode) | 1x Exabox BH Galaxy, same versions as above | No host reset; the behavior in [Operating rules](#operating-rules) |
+| One Galaxy, `meta-llama/Llama-3.1-8B-Instruct` TP=4 with `serve.sh` and `vllm-router` (pull mode) | 1x Exabox BH Galaxy, same versions as above | 3 correct answers, 16 of 16 parallel requests, 19 pulls, `0` failed |
 
 ## Code locations
 
-| Component | Location today | Commit | Planned location |
+| Component | Location today | Status / pin | Planned location |
 |---|---|---|---|
-| tt-metal: `ttnn._ttnn.operations.experimental.DramBankDmabuf` | [tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101) | `6e8f42724731b28afe4a9296f6f0373e76094188` | tenstorrent/tt-metal `main` |
-| vllm-tt-plugin: KV layout, DRAM regions, NIXL registration, chunked push | [tenstorrent/vllm-tt-plugin#377](https://github.com/tenstorrent/vllm-tt-plugin/pull/377) on [#369](https://github.com/tenstorrent/vllm-tt-plugin/pull/369) | `efb38f683b844a3a5f5086b8991e289d4dff221c` | this repository, `main` |
+| tt-metal: `ttnn._ttnn.operations.experimental.DramBankDmabuf` | `tenstorrent/tt-metal` `main` ([tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101)) | Merged on `main` | `tenstorrent/tt-metal` `main` |
+| vllm-tt-plugin: `vllm_tt_plugin.kv` (layout, DRAM regions, NIXL registration, chunked push) | `tenstorrent/vllm-tt-plugin` `main` ([tenstorrent/vllm-tt-plugin#377](https://github.com/tenstorrent/vllm-tt-plugin/pull/377), [#412](https://github.com/tenstorrent/vllm-tt-plugin/pull/412)) | Merged on `main` | `tenstorrent/vllm-tt-plugin` `main` |
 | NIXL 1.5.0 with dma-buf memory in its UCX backend, and the UCX 1.23.0 patch | [lingjunwenTT/nixl](https://github.com/lingjunwenTT/nixl/tree/tt/dmabuf-1.5.0-rebuild) | `252e5f4886ba4be404194c76cbb0d4c73fbab5ae` | a Tenstorrent repository, tagged |
-| UCX | release tarball 1.23.0, downloaded by the NIXL build | | unchanged |
-| vllm-router | PyPI | 0.1.17 | unchanged |
+| UCX | release tarball 1.23.0, downloaded by `docs/pd-install.sh` | `1.23.0` | unchanged |
+| vllm-router | PyPI | `0.1.17` | unchanged |

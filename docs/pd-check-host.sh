@@ -251,8 +251,8 @@ elif v.startswith("0.34."):
 else:
     say("FAIL", f"vLLM {v}: the P/D commits need vLLM 0.34.0")
 
-if find("vllm_tt_plugin.kv_push") is None:
-    say("FAIL", "this vllm_tt_plugin has no P/D code (vllm_tt_plugin.kv_push); install the P/D plugin commit")
+if find("vllm_tt_plugin.kv.push") is None:
+    say("FAIL", "this vllm_tt_plugin has no P/D code (vllm_tt_plugin.kv.push); install a commit with PR #377 and #412")
 else:
     say("PASS", "vllm_tt_plugin has the P/D code")
 
