@@ -61,6 +61,7 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.host_sampler import create_host_sampler
 from vllm_tt_plugin.input_batch import (
+    LOGPROBS_NONE_SENTINEL,
     SEED_NONE_SENTINEL,
     InputBatch,
     TTCachedRequestState,
@@ -423,6 +424,9 @@ class TTModelRunner:
         # that have been scheduled before, only the diff is received from
         # the scheduler output.
         self.requests: dict[str, TTCachedRequestState] = {}
+        self._structured_output_reqs: set[str] = set()
+        self._greedy_sampling_cache: dict[int, TTSamplingParams] = {}
+        self._device_sp_cache: dict[int, TTSamplingParams] = {}
 
         # Cache the arange needed for unpacking structured output bitmask
         self.structured_output_arange = torch.arange(0, 32)
@@ -758,6 +762,7 @@ class TTModelRunner:
             self._layer_to_group_idx = mapping  # type: ignore[assignment]
 
         self.kv_caches = self._allocate_kv_caches(kv_cache_config)
+        self.input_batch.no_kv_cache = not self.kv_caches
 
     @staticmethod
     def _validate_kv_cache_groups(kv_cache_groups: list) -> None:
@@ -997,11 +1002,57 @@ class TTModelRunner:
         input tensors for the model.
         Based on _update_states for GPU/TPU backends.
         """
+        input_batch = self.input_batch
+        req_data = scheduler_output.scheduled_cached_reqs
+        no_kv_cache = (
+            not getattr(self, "kv_caches", None)
+            and len(input_batch.block_table.block_tables) == 1
+        )
+        # Steady-state decode fast path: no finishes, no new/resumed/preempted requests,
+        # and every cached request already holds a resident row in ``input_batch``.
+        if (
+            not scheduler_output.finished_req_ids
+            and not scheduler_output.scheduled_new_reqs
+            and not scheduler_output.preempted_req_ids
+            and not scheduler_output.free_encoder_mm_hashes
+            and not req_data.resumed_req_ids
+            and len(req_data.req_ids) == input_batch.num_reqs
+            and len(scheduler_output.num_scheduled_tokens) == input_batch.num_reqs
+        ):
+            req_id_to_index = input_batch.req_id_to_index
+            requests = self.requests
+            num_comp_cpu = input_batch.num_computed_tokens_cpu
+            req_ids = req_data.req_ids
+            num_comp_list = req_data.num_computed_tokens
+            new_blk_list = req_data.new_block_ids
+            if all(r in req_id_to_index for r in req_ids):
+                if no_kv_cache:
+                    for req_id, n_comp in zip(req_ids, num_comp_list):
+                        requests[req_id].num_computed_tokens = n_comp
+                        num_comp_cpu[req_id_to_index[req_id]] = n_comp
+                else:
+                    block_table = input_batch.block_table
+                    for req_id, n_comp, new_blks in zip(
+                        req_ids, num_comp_list, new_blk_list
+                    ):
+                        req_state = requests[req_id]
+                        req_state.num_computed_tokens = n_comp
+                        req_idx = req_id_to_index[req_id]
+                        num_comp_cpu[req_idx] = n_comp
+                        if new_blks is not None:
+                            for blk_ids, new_ids in zip(req_state.block_ids, new_blks):
+                                blk_ids.extend(new_ids)
+                            block_table.append_row(new_blks, req_idx)
+                if input_batch.sampling.logitsprocs.all:
+                    input_batch.refresh_logitsprocs()
+                return
+
         persistent_batch_layout_changed = False
 
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
+            self._structured_output_reqs.discard(req_id)
 
         # Remove the finished requests from the persistent batch.
         # Upstream input processing gives resubmissions fresh internal IDs, but
@@ -1049,16 +1100,26 @@ class TTModelRunner:
         resumed_req_ids = scheduler_output.scheduled_cached_reqs.resumed_req_ids
         scheduled_req_ids = scheduler_output.num_scheduled_tokens.keys()
         cached_req_ids = self.input_batch.req_id_to_index.keys()
-        unscheduled_req_ids = cached_req_ids - (scheduled_req_ids - resumed_req_ids)
-        # NOTE(woosuk): The persistent batch optimization assumes that
-        # consecutive batches contain mostly the same requests. If batches
-        # have low request overlap (e.g., alternating between two distinct
-        # sets of requests), this optimization becomes very inefficient.
-        for req_id in unscheduled_req_ids:
-            req_index = self.input_batch.remove_request(req_id)
-            assert req_index is not None
-            removed_req_indices.append(req_index)
-            persistent_batch_layout_changed = True
+        # On a pure-prefill step (no cached/preempted requests), keep running
+        # decode requests resident in the persistent batch so we don't evict and
+        # re-insert ~90 active decode rows on every prefill/decode transition.
+        keep_resident_for_prefill = (
+            bool(scheduler_output.scheduled_new_reqs)
+            and not scheduler_output.scheduled_cached_reqs.req_ids
+            and not scheduler_output.preempted_req_ids
+            and not self.async_decode_scheduling
+            and (
+                self.input_batch.num_reqs + len(scheduler_output.scheduled_new_reqs)
+                <= self.input_batch.max_num_reqs
+            )
+        )
+        if not keep_resident_for_prefill:
+            unscheduled_req_ids = cached_req_ids - (scheduled_req_ids - resumed_req_ids)
+            for req_id in unscheduled_req_ids:
+                req_index = self.input_batch.remove_request(req_id)
+                assert req_index is not None
+                removed_req_indices.append(req_index)
+                persistent_batch_layout_changed = True
 
         req_ids_to_add: list[str] = []
         # Add new requests to the cached states.
@@ -1082,33 +1143,62 @@ class TTModelRunner:
                 supports_stage_inputs=self.supports_stage_inputs,
                 held=self.requests.get(req_id),
             )
+            if (
+                new_req_data.sampling_params is not None
+                and new_req_data.sampling_params.structured_outputs is not None
+            ):
+                self._structured_output_reqs.add(req_id)
+            else:
+                self._structured_output_reqs.discard(req_id)
             req_ids_to_add.append(req_id)
 
         # Update the states of the running/resumed requests.
         req_data = scheduler_output.scheduled_cached_reqs
-        for i, req_id in enumerate(req_data.req_ids):
-            req_state = self.requests[req_id]
-            num_computed_tokens = req_data.num_computed_tokens[i]
-            new_block_ids = req_data.new_block_ids[i]
-            resumed_from_preemption = req_id in req_data.resumed_req_ids
+        if req_data.req_ids:
+            if no_kv_cache and not req_data.resumed_req_ids:
+                requests_map = self.requests
+                req_id_to_index_get = self.input_batch.req_id_to_index.get
+                num_comp_cpu = self.input_batch.num_computed_tokens_cpu
+                for req_id, num_computed_tokens in zip(
+                    req_data.req_ids, req_data.num_computed_tokens
+                ):
+                    requests_map[req_id].num_computed_tokens = num_computed_tokens
+                    req_index = req_id_to_index_get(req_id)
+                    if req_index is None:
+                        req_ids_to_add.append(req_id)
+                    else:
+                        num_comp_cpu[req_index] = num_computed_tokens
+            else:
+                for i, req_id in enumerate(req_data.req_ids):
+                    req_state = self.requests[req_id]
+                    num_computed_tokens = req_data.num_computed_tokens[i]
+                    new_block_ids = req_data.new_block_ids[i]
+                    resumed_from_preemption = req_id in req_data.resumed_req_ids
 
-            # Update the cached states.
-            apply_cached_req_state_update(
-                req_state, num_computed_tokens, new_block_ids, resumed_from_preemption
-            )
+                    # Update the cached states.
+                    apply_cached_req_state_update(
+                        req_state,
+                        num_computed_tokens,
+                        new_block_ids,
+                        resumed_from_preemption,
+                    )
 
-            req_index = self.input_batch.req_id_to_index.get(req_id)
-            if req_index is None:
-                # The request is not in the persistent batch.
-                # The request was either preempted and resumed later, or was not
-                # scheduled in the previous step and needs to be added again.
-                req_ids_to_add.append(req_id)
-                continue
+                    req_index = self.input_batch.req_id_to_index.get(req_id)
+                    if req_index is None:
+                        # The request is not in the persistent batch.
+                        # The request was either preempted and resumed later, or was not
+                        # scheduled in the previous step and needs to be added again.
+                        req_ids_to_add.append(req_id)
+                        continue
 
-            # Update the persistent batch.
-            self.input_batch.num_computed_tokens_cpu[req_index] = num_computed_tokens
-            if new_block_ids is not None:
-                self.input_batch.block_table.append_row(new_block_ids, req_index)
+                    # Update the persistent batch.
+                    self.input_batch.num_computed_tokens_cpu[req_index] = (
+                        num_computed_tokens
+                    )
+                    if new_block_ids is not None and not no_kv_cache:
+                        self.input_batch.block_table.append_row(
+                            new_block_ids, req_index
+                        )
 
         # Add the new or resumed requests to the persistent batch.
         # The smaller empty indices are filled first.
@@ -1130,7 +1220,8 @@ class TTModelRunner:
             self._decode_layout_changed_since_last_decode = True
 
         # Refresh logits processors with batch state changes
-        self.input_batch.refresh_logitsprocs()
+        if self.input_batch.sampling.logitsprocs.all:
+            self.input_batch.refresh_logitsprocs()
 
     def _validate_mm_feature(self, mm_feature: MultiModalFeatureSpec) -> None:
         """Validate the multimodal feature is a modality TT models consume.
@@ -1261,6 +1352,37 @@ class TTModelRunner:
 
         return multi_modal_kwargs
 
+    def _get_cached_greedy_sampling_params(self, target_rows: int) -> TTSamplingParams:
+        cached = self._greedy_sampling_cache.get(target_rows)
+        if cached is not None:
+            return cached
+        cached = TTSamplingParams(
+            temperature=torch.zeros(target_rows, dtype=torch.float32),
+            top_k=torch.full((target_rows,), self.vocab_size, dtype=torch.int32),
+            top_p=torch.ones(target_rows, dtype=torch.float32),
+            presence_penalty=torch.zeros(target_rows, dtype=torch.float32),
+            frequency_penalty=torch.zeros(target_rows, dtype=torch.float32),
+            repetition_penalty=torch.ones(target_rows, dtype=torch.float32),
+            seed=torch.full((target_rows,), SEED_NONE_SENTINEL, dtype=torch.int64),
+            num_logprobs=torch.full(
+                (target_rows,), LOGPROBS_NONE_SENTINEL, dtype=torch.int32
+            ),
+            enable_log_probs=torch.zeros(target_rows, dtype=torch.bool),
+        )
+        self._greedy_sampling_cache[target_rows] = cached
+        self._device_sp_cache[id(cached)] = TTSamplingParams(
+            temperature=[0.0] * target_rows,
+            top_k=[self.vocab_size] * target_rows,
+            top_p=[1.0] * target_rows,
+            presence_penalty=[0.0] * target_rows,
+            frequency_penalty=[0.0] * target_rows,
+            repetition_penalty=[1.0] * target_rows,
+            seed=[None] * target_rows,
+            num_logprobs=[LOGPROBS_NONE_SENTINEL] * target_rows,
+            enable_log_probs=[False] * target_rows,
+        )
+        return cached
+
     def _sampling_params_for_padded_decode(
         self,
         sample_params,
@@ -1272,7 +1394,10 @@ class TTModelRunner:
         Decode inputs are padded to the wire capacity, so the sampling rows must
         be padded to match; the padding rows carry neutral defaults.
         """
-        defaults = sample_params.create_default_tensors()
+        defaults = getattr(self, "_cached_default_sampling_tensors", None)
+        if defaults is None:
+            defaults = sample_params.create_default_tensors()
+            self._cached_default_sampling_tensors = defaults
 
         def take(name: str) -> torch.Tensor:
             local = getattr(sample_params, name)[req_indices]
@@ -1349,8 +1474,12 @@ class TTModelRunner:
             if req_id not in prefilling and req_id in self.requests
         }
         slots: list[int] = []
+        req_id_to_index = getattr(getattr(self, "input_batch", None), "req_id_to_index", None)
         for row, req_id in enumerate(row_req_ids):
-            if row not in held:
+            preferred = req_id_to_index.get(req_id, row) if req_id_to_index is not None else row
+            if 0 <= preferred < n_slots and preferred not in held:
+                slot = preferred
+            elif row not in held:
                 slot = row
             else:
                 free = [s for s in range(n_slots) if s not in held]
@@ -2372,10 +2501,22 @@ class TTModelRunner:
         batch_num_reqs = input_batch.num_reqs
         assert batch_num_reqs > 0
 
-        # The whole local batch.
-        req_indices = list(range(batch_num_reqs))
-        num_reqs = len(req_indices)
-        row_req_ids = [input_batch.req_ids[i] for i in req_indices]
+        # Select scheduled rows (subset of persistent batch on pure-prefill steps
+        # where running decode rows stay resident; whole batch otherwise).
+        scheduled_req_ids = scheduler_output.num_scheduled_tokens
+        all_batch_rows = len(scheduled_req_ids) >= batch_num_reqs
+        if not all_batch_rows:
+            req_indices = [
+                input_batch.req_id_to_index[r]
+                for r in scheduled_req_ids
+                if r in input_batch.req_id_to_index
+            ]
+            num_reqs = len(req_indices)
+            row_req_ids = [input_batch.req_ids[i] for i in req_indices]
+        else:
+            req_indices = list(range(batch_num_reqs))
+            num_reqs = batch_num_reqs
+            row_req_ids = input_batch.req_ids[:batch_num_reqs]
 
         # Pad decode to the per-rank wire capacity, which outside lane mode is
         # the whole engine capacity.
@@ -2410,9 +2551,18 @@ class TTModelRunner:
         # under-wide ones from hybrid kv-cache groups whose native
         # block-table widths differ after upstream page-size unification.
         target_width = self.max_num_blocks_per_req
-        block_tables_per_group = input_batch.block_tables_for_rows(
-            req_indices, target_width
-        )
+        no_kv_cache = not getattr(self, "kv_caches", None) and len(input_batch.block_table.block_tables) == 1
+        if no_kv_cache:
+            dummy_bt = getattr(self, "_dummy_block_table", None)
+            need_rows = max(num_reqs, decode_pad_to)
+            if dummy_bt is None or dummy_bt.shape[0] < need_rows or dummy_bt.shape[1] != target_width:
+                dummy_bt = torch.zeros((need_rows, target_width), dtype=torch.int32)
+                self._dummy_block_table = dummy_bt
+            block_tables_per_group = [dummy_bt[:num_reqs]]
+        else:
+            block_tables_per_group = input_batch.block_tables_for_rows(
+                req_indices, target_width
+            )
 
         # Group-0 view kept on TTModelInput.block_tables for back-compat with
         # the single-tensor consumers (decode_forward page_table arg). Hybrid
@@ -2426,45 +2576,46 @@ class TTModelRunner:
         # all decodes.
         cached_reqs = scheduler_output.scheduled_cached_reqs
         num_scheduled = scheduler_output.num_scheduled_tokens
-
-        def _is_still_prefilling(req_id: str) -> bool:
-            # Any uncomputed PROMPT token is prefill work, including a final
-            # chunk of exactly one token: prompt work must dispatch through
-            # the prefill path, which owns chunk bookkeeping (e.g. the
-            # intermediate-prefill mask and vision rope state). Past the
-            # prompt, a steady-state step legitimately has exactly one output
-            # width outstanding (the sampled token for AR, one whole canvas
-            # for block models); only MORE than that means uncomputed history
-            # (preemption-resume replay). A plain ``computed < total``
-            # comparison dispatched every post-first block step as prompt
-            # work, re-encoding the entire session per canvas: quadratic
-            # prefill and decode never ran.
-            row = input_batch.req_id_to_index[req_id]
-            # ``num_computed_tokens`` is the scheduler's pre-step snapshot.
-            num_computed = input_batch.num_computed_tokens_cpu[row]
-            return (
-                num_computed < input_batch.num_prompt_tokens[row]
-                or num_computed + self._output_tokens_per_step
-                < input_batch.num_tokens[row]
-            )
-
-        # A "prefill" step can contain:
-        # - brand new requests (scheduled_new_reqs), and/or
-        # - resumed-from-preemption requests (scheduled_cached_reqs with
-        #   resumed_req_ids set) that need to replay tokens to rebuild KV,
-        #   and/or
-        # - chunked-prefill continuations: cached requests that have not
-        #   computed all their prompt tokens yet.
-        has_chunked_continuation = any(
-            _is_still_prefilling(req_id)
-            for req_id in cached_reqs.req_ids
-            if req_id not in cached_reqs.resumed_req_ids
+        fast_decode = (
+            bool(getattr(scheduler_output, "_tt_fast_decode", False))
+            and not scheduler_output.scheduled_new_reqs
+            and not cached_reqs.resumed_req_ids
         )
-        is_prompt = (
+
+        if fast_decode:
+            is_prompt = False
+        elif (
             len(scheduler_output.scheduled_new_reqs) > 0
             or bool(cached_reqs.resumed_req_ids)
-            or has_chunked_continuation
-        )
+        ):
+            is_prompt = True
+        elif all_batch_rows and len(cached_reqs.req_ids) == batch_num_reqs:
+            is_prompt = bool(
+                (
+                    input_batch.num_computed_tokens_cpu[:batch_num_reqs]
+                    < input_batch.num_prompt_tokens[:batch_num_reqs]
+                ).any()
+                or (
+                    input_batch.num_computed_tokens_cpu[:batch_num_reqs]
+                    + self._output_tokens_per_step
+                    < input_batch.num_tokens[:batch_num_reqs]
+                ).any()
+            )
+        else:
+            def _is_still_prefilling(req_id: str) -> bool:
+                row = input_batch.req_id_to_index[req_id]
+                num_computed = input_batch.num_computed_tokens_cpu[row]
+                return (
+                    num_computed < input_batch.num_prompt_tokens[row]
+                    or num_computed + self._output_tokens_per_step
+                    < input_batch.num_tokens[row]
+                )
+
+            is_prompt = any(
+                _is_still_prefilling(req_id)
+                for req_id in cached_reqs.req_ids
+                if req_id not in cached_reqs.resumed_req_ids
+            )
         sample_params = input_batch.sampling
         intermediate_prefill_mask: torch.Tensor | None = None
         num_valid_drafts: torch.Tensor | None = None
@@ -2493,15 +2644,16 @@ class TTModelRunner:
             intermediate_prefill_mask = torch.from_numpy(
                 prompt_lens < input_batch.num_tokens[req_indices]
             )
-            log_prefill_chunks(
-                input_batch,
-                req_indices,
-                input_positions,
-                prompt_lens,
-                intermediate_prefill_mask,
-                cached_reqs,
-                self._output_tokens_per_step,
-            )
+            if bool(intermediate_prefill_mask.any()) or bool(cached_reqs.req_ids):
+                log_prefill_chunks(
+                    input_batch,
+                    req_indices,
+                    input_positions,
+                    prompt_lens,
+                    intermediate_prefill_mask,
+                    cached_reqs,
+                    self._output_tokens_per_step,
+                )
             max_prefill_tokens = int(prompt_lens.max())
             input_tokens = input_batch.token_ids_cpu_tensor[
                 req_indices, :max_prefill_tokens
@@ -2510,23 +2662,61 @@ class TTModelRunner:
             self._reset_spec_state_for_prefill(row_req_ids)
             device_sampled = None  # a prefill step decides at its submission
         else:
-            positions_np = input_batch.num_tokens[req_indices] - 1
-            input_positions = torch.from_numpy(positions_np)
-            input_tokens = input_batch.token_ids_cpu_tensor[
-                req_indices, positions_np
-            ].view(-1, 1)
+            if all_batch_rows:
+                positions_np = input_batch.num_tokens[:num_reqs] - 1
+                ar_rows = getattr(self, "_cached_arange_rows", None)
+                if ar_rows is None or ar_rows.shape[0] < num_reqs:
+                    ar_rows = torch.arange(
+                        max(num_reqs, decode_pad_to), dtype=torch.long
+                    )
+                    self._cached_arange_rows = ar_rows
+                input_positions = torch.from_numpy(positions_np)
+                input_tokens = input_batch.token_ids_cpu_tensor[
+                    ar_rows[:num_reqs], input_positions
+                ].view(-1, 1)
+            else:
+                positions_np = input_batch.num_tokens[req_indices] - 1
+                input_positions = torch.from_numpy(positions_np)
+                input_tokens = input_batch.token_ids_cpu_tensor[
+                    req_indices, positions_np
+                ].view(-1, 1)
             prompt_lens = None
             # Record whether the padded decode layout changed since the previous
             # decode. The controller translates this lifecycle fact into either
             # explicit contract commands or the legacy ``reset_batch`` keyword.
             decode_layout_changed = self._decode_layout_changed_since_last_decode
+            steady_decode = (
+                not decode_layout_changed
+                and all_batch_rows
+                and grammar_output is None
+                and not self._num_speculative_tokens
+                and not self.async_decode_scheduling
+                and self._pending_state_slot_settle is None
+            )
             # Whether this step samples on the device, decided once, before
             # the block: on a model declaring ``spec_ids_are_sampled`` that is
             # what lets the id walk certify a sampled request, and the
             # submission below applies its own overrides on top of it.
-            device_sampled = self._decode_device_sampled(
-                scheduler_output, grammar_output, req_indices
-            )
+            if (
+                steady_decode
+                and fast_decode
+                and getattr(self, "_cached_steady_decode_device_sampled", None) is not None
+                and getattr(self, "_cached_steady_decode_num_reqs", -1) == num_reqs
+                and getattr(self, "_cached_steady_decode_pad_to", -1) == decode_pad_to
+            ):
+                device_sampled = self._cached_steady_decode_device_sampled
+            elif fast_decode and grammar_output is None:
+                device_sampled = bool(
+                    self.check_perform_device_sampling(
+                        is_decode=True,
+                        has_structured_outputs=False,
+                        sampling_rows=req_indices,
+                    )
+                )
+            else:
+                device_sampled = self._decode_device_sampled(
+                    scheduler_output, grammar_output, req_indices
+                )
             # The live rows alone; the padding below widens with the block.
             spec = self._spec_decode_rows(
                 scheduler_output,
@@ -2597,13 +2787,16 @@ class TTModelRunner:
                 # are active. Keep ``block_tables`` aliased to the (now padded)
                 # group-0 view, matching the alias set up where
                 # ``block_tables_per_group`` is built.
-                block_tables_per_group = [
-                    torch.cat(
-                        [bt, torch.zeros(batch_pad, bt.shape[1], dtype=bt.dtype)],
-                        dim=0,
-                    )
-                    for bt in block_tables_per_group
-                ]
+                if no_kv_cache:
+                    block_tables_per_group = [self._dummy_block_table[:decode_pad_to]]
+                else:
+                    block_tables_per_group = [
+                        torch.cat(
+                            [bt, torch.zeros(batch_pad, bt.shape[1], dtype=bt.dtype)],
+                            dim=0,
+                        )
+                        for bt in block_tables_per_group
+                    ]
                 block_tables = block_tables_per_group[0]
                 # Sampling parameters are intentionally NOT padded here. The
                 # per-row wire tensors are built below by
@@ -2612,15 +2805,45 @@ class TTModelRunner:
                 # defaults. The persistent ``input_batch.sampling`` tail is
                 # never read, so there is nothing to default in place.
 
-        row_req_ids = [input_batch.req_ids[i] for i in req_indices]
-
-        tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
-        if not is_prompt and input_tokens.shape[0] > len(req_indices):
+        if input_batch.all_default_greedy:
+            tt_sampling_params = self._get_cached_greedy_sampling_params(
+                input_tokens.shape[0]
+            )
+            if not is_prompt and all_batch_rows and grammar_output is None:
+                self._cached_steady_decode_sampling_params = tt_sampling_params
+                self._cached_steady_decode_device_sampled = device_sampled
+                self._cached_steady_decode_num_reqs = num_reqs
+                self._cached_steady_decode_pad_to = input_tokens.shape[0]
+        elif (
+            not is_prompt
+            and steady_decode
+            and getattr(self, "_cached_steady_decode_sampling_params", None) is not None
+            and getattr(self, "_cached_steady_decode_num_reqs", -1) == num_reqs
+            and getattr(self, "_cached_steady_decode_pad_to", -1) == input_tokens.shape[0]
+        ):
+            tt_sampling_params = self._cached_steady_decode_sampling_params
+        elif not is_prompt and input_tokens.shape[0] > len(req_indices):
             # Decode inputs are padded to the rank batch size; pad the sampling
             # params to match, right-filling padding rows with neutral defaults.
             tt_sampling_params = self._sampling_params_for_padded_decode(
                 sample_params, req_indices, input_tokens.shape[0]
             )
+            if not is_prompt and all_batch_rows and grammar_output is None:
+                self._cached_steady_decode_sampling_params = tt_sampling_params
+                self._cached_steady_decode_device_sampled = device_sampled
+                self._cached_steady_decode_num_reqs = num_reqs
+                self._cached_steady_decode_pad_to = input_tokens.shape[0]
+        else:
+            tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
+            if not is_prompt and all_batch_rows and grammar_output is None:
+                self._cached_steady_decode_sampling_params = tt_sampling_params
+                self._cached_steady_decode_device_sampled = device_sampled
+                self._cached_steady_decode_num_reqs = num_reqs
+                self._cached_steady_decode_pad_to = input_tokens.shape[0]
+        if is_prompt or decode_layout_changed:
+            if is_prompt:
+                self._cached_steady_decode_sampling_params = None
+                self._cached_steady_decode_device_sampled = None
 
         if self.model_config.is_multimodal_model and is_prompt:
             multi_modal_kwargs = self._gather_multi_modal_inputs(
@@ -2637,29 +2860,35 @@ class TTModelRunner:
 
         # If we're not using structured outputs, grammar_bitmask is None.
         bitmask = grammar_output.grammar_bitmask if grammar_output is not None else None
-        has_structured = has_structured_outputs(
-            self.requests, scheduler_output, bitmask
-        )
-        scheduled_structured_req_ids = scheduled_structured_output_request_ids(
-            self.requests,
-            scheduler_output,
-        )
-        has_scheduled_structured = bool(scheduled_structured_req_ids)
-        if is_prompt:
-            structured_output_req_ids = frozenset(
-                req_id
-                for row, req_id in enumerate(row_req_ids)
-                if req_id in scheduled_structured_req_ids
-                and (
-                    intermediate_prefill_mask is None
-                    or not bool(intermediate_prefill_mask[row])
-                )
-            )
+        if bitmask is None and (fast_decode or not self._structured_output_reqs):
+            has_structured = False
+            scheduled_structured_req_ids: frozenset[str] = frozenset()
+            has_scheduled_structured = False
+            structured_output_req_ids = frozenset()
         else:
-            structured_output_req_ids = capture_structured_decode_request_ids(
-                scheduled_structured_req_ids,
-                row_req_ids,
+            has_structured = has_structured_outputs(
+                self.requests, scheduler_output, bitmask
             )
+            scheduled_structured_req_ids = scheduled_structured_output_request_ids(
+                self.requests,
+                scheduler_output,
+            )
+            has_scheduled_structured = bool(scheduled_structured_req_ids)
+            if is_prompt:
+                structured_output_req_ids = frozenset(
+                    req_id
+                    for row, req_id in enumerate(row_req_ids)
+                    if req_id in scheduled_structured_req_ids
+                    and (
+                        intermediate_prefill_mask is None
+                        or not bool(intermediate_prefill_mask[row])
+                    )
+                )
+            else:
+                structured_output_req_ids = capture_structured_decode_request_ids(
+                    scheduled_structured_req_ids,
+                    row_req_ids,
+                )
         if bitmask is not None:
             # Using torch tensor instead of numpy array for consistency
             # because we need it as tensor for gather.
@@ -2801,7 +3030,7 @@ class TTModelRunner:
         slot_remap = None
         if is_prompt:
             prefill_empty_slots = self._alloc_prefill_state_slots(row_req_ids)
-        else:
+        elif not steady_decode:
             # Advances the ownership map to the post-gather layout, so the returned
             # remap has to reach the device: dropping it would leave the map claiming
             # a move that never happened.
@@ -2851,6 +3080,11 @@ class TTModelRunner:
             spec_mode=spec_mode if spec_drafts is not None else None,
             grammar_rows_per_request=grammar_rows_per_request,
             spec_min_tokens=spec_min_tokens,
+            prefetch_stage_inputs=(
+                None
+                if is_prompt
+                else getattr(scheduler_output, "_tt_prefetch_stage_inputs", None)
+            ),
         )
 
     def _structured_drafts(
@@ -3878,12 +4112,13 @@ class TTModelRunner:
             return self.apply_and_build_runner_output(
                 torch.tensor([], dtype=torch.int32), None
             )
-        fwd = replace(
-            fwd,
-            model_input=self._apply_grammar_to_input(
-                fwd.model_input, grammar_output, lane_total=None
-            ),
-        )
+        if grammar_output is not None:
+            fwd = replace(
+                fwd,
+                model_input=self._apply_grammar_to_input(
+                    fwd.model_input, grammar_output, lane_total=None
+                ),
+            )
         if fwd.model_input.spec_mode is not None:
             return self._finish_spec_decode(fwd)
 
@@ -4068,7 +4303,10 @@ class TTModelRunner:
         # allowed_token_ids, min_tokens require host sampling.
         input_batch = self.input_batch
         max_top_k = self.model.model_capabilities.get("max_device_top_k")
-        if max_top_k is not None or self.seeded_sampling_policy == "host":
+        need_seed_check = (
+            self.seeded_sampling_policy == "host" and not input_batch.no_seeds
+        )
+        if max_top_k is not None or need_seed_check:
             sampling = input_batch.sampling
             # Prefill can submit only a subset of the resident lane requests.
             # An unscheduled decode request must not change its sampling route.
@@ -4082,7 +4320,7 @@ class TTModelRunner:
             # every submitted seeded request keeps host RNG ownership through
             # prefill and decode, including when its companions change.
             if (
-                self.seeded_sampling_policy == "host"
+                need_seed_check
                 and (sampling.seed[rows] != SEED_NONE_SENTINEL).any()
             ):
                 return False
@@ -4167,19 +4405,24 @@ class TTModelRunner:
             kwargs["stage_inputs"] = model_input.stage_inputs
         if model_input.perform_device_sampling:
             sampling_params = model_input.tt_sampling_params
-            sampling_param_dict = {
-                field.name: (
-                    getattr(sampling_params, field.name).tolist()
-                    if getattr(sampling_params, field.name) is not None
-                    else None
-                )
-                for field in fields(sampling_params)
-            }
-            sampling_param_dict["seed"] = [
-                None if s == SEED_NONE_SENTINEL else s
-                for s in sampling_param_dict["seed"]
-            ]
-            kwargs["sampling_params"] = TTSamplingParams(**sampling_param_dict)
+            cached_dev_sp = self._device_sp_cache.get(id(sampling_params))
+            if cached_dev_sp is not None:
+                kwargs["sampling_params"] = cached_dev_sp
+            else:
+                sampling_param_dict = {
+                    field.name: (
+                        getattr(sampling_params, field.name).tolist()
+                        if getattr(sampling_params, field.name) is not None
+                        else None
+                    )
+                    for field in fields(sampling_params)
+                }
+                sampling_param_dict["seed"] = [
+                    None if s == SEED_NONE_SENTINEL else s
+                    for s in sampling_param_dict["seed"]
+                ]
+                dev_sp = TTSamplingParams(**sampling_param_dict)
+                kwargs["sampling_params"] = dev_sp
         # The slots go to the model whenever the build supplied them: a stateful
         # model's ``range(N)`` default clobbers live state, DP=1 included.
         empty_slots = model_input.prefill_empty_slots
@@ -4346,7 +4589,82 @@ class TTModelRunner:
             # Active requests are packed at the front of each rank's segment,
             # so this rank's rows are the contiguous ``[start, start + sz)``
             # range.
-            rows = torch.arange(start, start + sz, dtype=torch.long)
+            end = start + sz
+            if perform_device_sampling:
+                assert model_input.grammar_bitmask[dp_rank] is None, (
+                    "grammar bitmask is set but device sampling can't apply it"
+                )
+                if (
+                    not is_decode
+                    and model_input.intermediate_prefill_mask is not None
+                    and bool(model_input.intermediate_prefill_mask[start:end].all())
+                ):
+                    assert self._output_tokens_per_step == 1, (
+                        "Intermediate-prefill suppression assumes one sampled token "
+                        "per request"
+                    )
+                    next_token_ids = torch.zeros(sz, dtype=torch.int32)
+                    logprobs_per_dp.append(None)
+                else:
+                    output_shape = tuple(tt_out.shape)
+                    if not output_shape or output_shape[0] < end:
+                        raise ValueError(
+                            f"TT device-sampled {'decode' if is_decode else 'prefill'} "
+                            f"output has shape={output_shape}, but DP segment {dp_rank} "
+                            f"requires rows [{start}, {end}); "
+                            f"batch_size_per_dp={batch_size_per_dp}, "
+                            "submitted_request_ids="
+                            f"{getattr(model_input, 'row_req_ids', None)}"
+                        )
+                    next_token_ids = tt_out[start:end].reshape(sz, -1)
+                    decode_k = int(getattr(self.model, "decode_steps_per_iter", 1))
+                    if is_decode and decode_k > 1:
+                        allowed_widths = (1, decode_k)
+                    elif self._is_adaptive_block_output:
+                        allowed_widths = (1, self._output_tokens_per_step)
+                    else:
+                        allowed_widths = (self._output_tokens_per_step,)
+                    if next_token_ids.shape[1] not in allowed_widths:
+                        raise ValueError(
+                            "Model output width violates output_tokens_per_step: "
+                            f"{next_token_ids.shape[1]} not in {allowed_widths}"
+                        )
+                    rank_max_num_logprobs = model_input.max_num_logprobs[dp_rank]
+                    if rank_max_num_logprobs is None:
+                        logprobs_per_dp.append(None)
+                    else:
+                        assert isinstance(sampling_params.enable_log_probs, torch.Tensor)
+                        rank_enable_lp = sampling_params.enable_log_probs[start:end]
+                        if rank_enable_lp.any():
+                            if next_token_ids.shape[1] != 1:
+                                raise ValueError(
+                                    "Device logprobs support one output token per step; "
+                                    "block-output requests must reject logprobs"
+                                )
+                            if tt_log_probs is None:
+                                raise ValueError(
+                                    "Model did not return device logprobs for a request "
+                                    "that enabled them"
+                                )
+                            rows = torch.arange(start, end, dtype=torch.long)
+                            logprobs_per_dp.append(
+                                build_device_logprobs(
+                                    tt_log_probs=tt_log_probs,
+                                    sampled_token_ids=next_token_ids.reshape(sz),
+                                    rows=rows,
+                                    max_num_logprobs=rank_max_num_logprobs or 0,
+                                )
+                            )
+                        else:
+                            logprobs_per_dp.append(None)
+                sampled_token_ids_per_dp.append(next_token_ids)
+                if is_decode:
+                    start += self.tt_per_lane_max_num_seqs
+                else:
+                    start += sz
+                continue
+
+            rows = torch.arange(start, end, dtype=torch.long)
 
             def _take(tensor: torch.Tensor, _rows: torch.Tensor = rows) -> torch.Tensor:
                 return tensor[_rows]
@@ -4515,11 +4833,13 @@ class TTModelRunner:
                     )
 
                 next_token_ids = _take(tt_out).reshape(sz, -1)
-                allowed_widths = (
-                    (1, self._output_tokens_per_step)
-                    if self._is_adaptive_block_output
-                    else (self._output_tokens_per_step,)
-                )
+                decode_k = int(getattr(self.model, "decode_steps_per_iter", 1))
+                if is_decode and decode_k > 1:
+                    allowed_widths = (1, decode_k)
+                elif self._is_adaptive_block_output:
+                    allowed_widths = (1, self._output_tokens_per_step)
+                else:
+                    allowed_widths = (self._output_tokens_per_step,)
                 if next_token_ids.shape[1] not in allowed_widths:
                     raise ValueError(
                         "Model output width violates output_tokens_per_step: "
@@ -4643,6 +4963,7 @@ class TTModelRunner:
         req_ids: list[str] | None = None,
         req_id_to_index: dict[str, int] | None = None,
         stage_outputs: dict[str, TTStageFrame] | None = None,
+        sampled_token_id_lists: list[list[int]] | None = None,
     ) -> ModelRunnerOutput:
         num_reqs = len(req_ids) if req_ids is not None else self.input_batch.num_reqs
         output_req_ids = (
@@ -4653,22 +4974,22 @@ class TTModelRunner:
         output_req_id_to_index = (
             dict(req_id_to_index)
             if req_id_to_index is not None
-            else {req_id: idx for idx, req_id in enumerate(output_req_ids)}
+            else (
+                self.input_batch.req_id_to_index.copy()
+                if req_ids is None
+                else {req_id: idx for idx, req_id in enumerate(output_req_ids)}
+            )
         )
-        sampled_token_ids = _coerce_output_block(
-            sampled_token_ids, num_reqs, self._tt_committed_width(sampled_token_ids)
-        )
+        if sampled_token_id_lists is None:
+            sampled_token_ids = _coerce_output_block(
+                sampled_token_ids, num_reqs, self._tt_committed_width(sampled_token_ids)
+            )
+            sampled_token_ids_np = sampled_token_ids.numpy()
+            if sampled_token_ids_np.dtype != np.int32:
+                sampled_token_ids_np = sampled_token_ids_np.astype(np.int32, copy=False)
+            sampled_token_id_lists = sampled_token_ids_np.tolist()
 
-        sampled_token_ids_np = sampled_token_ids.numpy()
-        if sampled_token_ids_np.dtype != np.int32:
-            sampled_token_ids_np = sampled_token_ids_np.astype(np.int32, copy=False)
-
-        prompt_logprobs_dict: dict[str, LogprobsTensors | None] = dict.fromkeys(
-            (output_req_ids[i] for i in range(num_reqs)), None
-        )
-        sampled_token_id_lists = [
-            [int(token_id) for token_id in row] for row in sampled_token_ids_np.tolist()
-        ]
+        prompt_logprobs_dict: dict[str, LogprobsTensors | None] = {}
 
         output = ModelRunnerOutput(
             req_ids=output_req_ids,
@@ -4686,7 +5007,7 @@ class TTModelRunner:
         sampled_token_ids: torch.Tensor,
         req_ids: list[str] | None = None,
         skip_req_ids: set[str] | None = None,
-    ) -> None:
+    ) -> list[list[int]] | None:
         # A deferred async step resolves its write row live from
         # ``req_id_to_index`` (below), not from the row it was submitted at. A
         # resume between submit and apply can move the request to another row;
@@ -4726,31 +5047,100 @@ class TTModelRunner:
                 # only the slice that fits; the scheduler's stop check then
                 # finishes the request length-capped through the normal output
                 # path instead of this raise killing the engine.
-                logger.warning(
-                    "Block canvas exceeds max_model_len=%d for request(s) %s; "
-                    "keeping only the slice that fits",
-                    max_model_len,
-                    ", ".join(
-                        self.input_batch.req_ids[i]
-                        for i in range(num_reqs)
-                        if int(end_idxs[i]) > max_model_len
-                    ),
-                )
+                if int(getattr(self.model, "decode_steps_per_iter", 1)) <= 1:
+                    logger.warning(
+                        "Block canvas exceeds max_model_len=%d for request(s) %s; "
+                        "keeping only the slice that fits",
+                        max_model_len,
+                        ", ".join(
+                            self.input_batch.req_ids[i]
+                            for i in range(num_reqs)
+                            if int(end_idxs[i]) > max_model_len
+                        ),
+                    )
                 end_idxs = np.maximum(np.minimum(end_idxs, max_model_len), start_idxs)
 
-            for req_idx in range(num_reqs):
-                start_idx = int(start_idxs[req_idx])
-                end_idx = int(end_idxs[req_idx])
-                block = sampled_token_ids_np[req_idx][: end_idx - start_idx]
-                self.input_batch.token_ids_cpu[req_idx, start_idx:end_idx] = block
-                output_token_ids = self.input_batch.req_output_token_ids[req_idx]
-                assert output_token_ids is not None
-                output_token_ids.extend(int(token_id) for token_id in block)
+            sampled_token_id_lists = sampled_token_ids_np.tolist()
+            token_ids_cpu = self.input_batch.token_ids_cpu
+            skip_history = (
+                self.input_batch.no_kv_cache
+                and self.input_batch.all_default_greedy
+                and not self.input_batch.sampling.logitsprocs.all
+                and not self._num_speculative_tokens
+            )
+            if max_end <= max_model_len:
+                if num_out_tokens == 1:
+                    token_ids_cpu[rows, start_idxs] = sampled_token_ids_np[:, 0]
+                elif skip_history:
+                    token_ids_cpu[rows, end_idxs - 1] = sampled_token_ids_np[:, -1]
+                else:
+                    ar_k = getattr(self, "_cached_arange_k", None)
+                    if ar_k is None or ar_k.shape[0] < num_out_tokens:
+                        ar_k = np.arange(num_out_tokens, dtype=start_idxs.dtype)
+                        self._cached_arange_k = ar_k
+                    token_ids_cpu[rows[:, None], start_idxs[:, None] + ar_k[:num_out_tokens]] = sampled_token_ids_np
+                if not skip_history:
+                    req_out_lists = self.input_batch.req_output_token_ids
+                    for out_list, toks in zip(req_out_lists, sampled_token_id_lists):
+                        out_list.extend(toks)
+            else:
+                req_out_lists = self.input_batch.req_output_token_ids
+                for req_idx in range(num_reqs):
+                    s_i = int(start_idxs[req_idx])
+                    e_i = int(end_idxs[req_idx])
+                    n_tok = e_i - s_i
+                    token_ids_cpu[req_idx, s_i:e_i] = sampled_token_ids_np[req_idx, :n_tok]
+                    if not skip_history:
+                        req_out_lists[req_idx].extend(sampled_token_id_lists[req_idx][:n_tok])
             self.input_batch.num_tokens[rows] = end_idxs
-            return
+            return sampled_token_id_lists
 
         assert req_ids is not None
         captured_req_ids = req_ids
+        if num_out_tokens == 1 and skip_req_ids is None:
+            sampled_token_id_lists = sampled_token_ids_np.tolist()
+            req_id_to_index = self.input_batch.req_id_to_index
+            token_ids_cpu = self.input_batch.token_ids_cpu
+            num_tokens_arr = self.input_batch.num_tokens
+            requests_map = self.requests
+            skip_history = (
+                self.input_batch.no_kv_cache
+                and self.input_batch.all_default_greedy
+                and not self.input_batch.sampling.logitsprocs.all
+                and not self._num_speculative_tokens
+            )
+            # Single-pass validate-then-write for 1-token prefill commits.
+            rows_found: list[int | None] = []
+            for req_id in captured_req_ids:
+                req_state = requests_map.get(req_id)
+                assert req_state is not None, (
+                    "captured request missing from runner state while applying "
+                    f"sampled tokens: req_id={req_id!r}"
+                )
+                current_row = req_id_to_index.get(req_id)
+                if current_row is not None and int(num_tokens_arr[current_row]) + 1 > max_model_len:
+                    raise ValueError(
+                        "Sampled token IDs exceed the max model length. "
+                        f"Total number of tokens: {int(num_tokens_arr[current_row]) + 1} > max_model_len: "
+                        f"{max_model_len}"
+                    )
+                rows_found.append(current_row)
+            if skip_history:
+                for req_idx, current_row in enumerate(rows_found):
+                    if current_row is not None:
+                        s_i = int(num_tokens_arr[current_row])
+                        token_ids_cpu[current_row, s_i] = sampled_token_ids_np[req_idx, 0]
+                        num_tokens_arr[current_row] = s_i + 1
+            else:
+                for req_idx, (req_id, current_row) in enumerate(zip(captured_req_ids, rows_found)):
+                    tok = sampled_token_id_lists[req_idx][0]
+                    if current_row is not None:
+                        s_i = int(num_tokens_arr[current_row])
+                        token_ids_cpu[current_row, s_i] = tok
+                        num_tokens_arr[current_row] = s_i + 1
+                    requests_map[req_id].output_token_ids.append(tok)
+            return sampled_token_id_lists
+
         if num_out_tokens == 1:
             # Autoregressive overflow means scheduler accounting corrupted;
             # validate every live row before mutating any of them, so the
@@ -4776,17 +5166,23 @@ class TTModelRunner:
                             f"{max_model_len}"
                         )
 
+        sampled_token_id_lists = sampled_token_ids_np.tolist()
+        req_id_to_index = self.input_batch.req_id_to_index
+        token_ids_cpu = self.input_batch.token_ids_cpu
+        num_tokens_arr = self.input_batch.num_tokens
+        requests_map = self.requests
+
         for req_idx, req_id in enumerate(captured_req_ids):
             if skip_req_ids is not None and req_id in skip_req_ids:
                 continue
-            req_state = self.requests.get(req_id)
+            req_state = requests_map.get(req_id)
             assert req_state is not None, (
                 "captured request missing from runner state while applying sampled "
                 f"tokens: req_id={req_id!r}"
             )
-            current_row = self.input_batch.req_id_to_index.get(req_id)
+            current_row = req_id_to_index.get(req_id)
             if current_row is not None:
-                start_idx = int(self.input_batch.num_tokens[current_row])
+                start_idx = int(num_tokens_arr[current_row])
                 end_idx = start_idx + num_out_tokens
                 if end_idx > max_model_len:
                     logger.warning(
@@ -4796,13 +5192,13 @@ class TTModelRunner:
                         req_id,
                     )
                     end_idx = max(start_idx, max_model_len)
-                block = sampled_token_ids_np[req_idx][: end_idx - start_idx]
-                self.input_batch.token_ids_cpu[current_row, start_idx:end_idx] = block
-                self.input_batch.num_tokens[current_row] = end_idx
+                n_tok = end_idx - start_idx
+                token_ids_cpu[current_row, start_idx:end_idx] = sampled_token_ids_np[req_idx][:n_tok]
+                num_tokens_arr[current_row] = end_idx
+                req_state.output_token_ids.extend(sampled_token_id_lists[req_idx][:n_tok])
             else:
-                block = sampled_token_ids_np[req_idx]
-
-            req_state.output_token_ids.extend(int(token_id) for token_id in block)
+                req_state.output_token_ids.extend(sampled_token_id_lists[req_idx])
+        return sampled_token_id_lists
 
     def _tt_committed_width(self, sampled_token_ids: torch.Tensor) -> int:
         """Resolve one step's committed output width.
@@ -4813,6 +5209,13 @@ class TTModelRunner:
         placeholder for those steps, so the emitted row length IS the step's
         contract. Any other width still fails _coerce_output_block.
         """
+        decode_k = int(getattr(self.model, "decode_steps_per_iter", 1))
+        if (
+            decode_k > 1
+            and sampled_token_ids.dim() == 2
+            and sampled_token_ids.shape[1] in (1, decode_k)
+        ):
+            return int(sampled_token_ids.shape[1])
         if (
             self._is_adaptive_block_output
             and sampled_token_ids.dim() == 2
@@ -4834,7 +5237,7 @@ class TTModelRunner:
         Updates persistent runner state from sampled tokens and returns the
         `ModelRunnerOutput` consumed by the rest of vLLM.
         """
-        self._apply_sampled_tokens_to_state(
+        sampled_token_id_lists = self._apply_sampled_tokens_to_state(
             sampled_token_ids=sampled_token_ids,
             req_ids=req_ids,
         )
@@ -4844,6 +5247,7 @@ class TTModelRunner:
             req_ids=req_ids,
             req_id_to_index=req_id_to_index,
             stage_outputs=stage_outputs,
+            sampled_token_id_lists=sampled_token_id_lists,
         )
 
     def _enqueue_deferred_state_apply(

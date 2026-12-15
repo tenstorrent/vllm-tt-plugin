@@ -1434,19 +1434,24 @@ class TTAsyncDecodeController:
         if model_input.accepted_counts is not None:
             kwargs["accepted_counts"] = model_input.accepted_counts
         if perform_device_sampling:
-            sampling_param_dict = {
-                field.name: (
-                    getattr(sampling_params, field.name).tolist()
-                    if getattr(sampling_params, field.name) is not None
-                    else None
-                )
-                for field in fields(sampling_params)
-            }
-            sampling_param_dict["seed"] = [
-                None if s == SEED_NONE_SENTINEL else s
-                for s in sampling_param_dict["seed"]
-            ]
-            device_sampling_params = type(sampling_params)(**sampling_param_dict)
+            if getattr(self, "_cached_sp_src", None) is sampling_params:
+                device_sampling_params = self._cached_sp_dev
+            else:
+                sampling_param_dict = {
+                    field.name: (
+                        getattr(sampling_params, field.name).tolist()
+                        if getattr(sampling_params, field.name) is not None
+                        else None
+                    )
+                    for field in fields(sampling_params)
+                }
+                sampling_param_dict["seed"] = [
+                    None if s == SEED_NONE_SENTINEL else s
+                    for s in sampling_param_dict["seed"]
+                ]
+                device_sampling_params = type(sampling_params)(**sampling_param_dict)
+                self._cached_sp_src = sampling_params
+                self._cached_sp_dev = device_sampling_params
             if deferred_device_sampling:
                 kwargs["defer_device_sampling"] = True
             else:
@@ -1455,6 +1460,8 @@ class TTAsyncDecodeController:
                 assert model_input.output_tokens is not None
                 kwargs["prompt_tokens"] = model_input.prompt_tokens
                 kwargs["output_tokens"] = model_input.output_tokens
+        if model_input.prefetch_stage_inputs is not None:
+            kwargs["prefetch_stage_inputs"] = model_input.prefetch_stage_inputs
         # Standalone-plugin models already receive state-slot remaps in both
         # sampling modes. Preserve that behavior for legacy adapters too.
         if model_input.slot_remap is not None:

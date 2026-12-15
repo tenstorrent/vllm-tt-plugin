@@ -57,6 +57,15 @@ def register() -> None:
             arch,
             "models.demos.audio.qwen3_asr.tt.generator_vllm:Qwen3ForcedAlignerDiarizer",
         )
+    from vllm_tt_plugin.platform import (
+        COHERE_ASR_V2_ARCHS,
+        COHERE_ASR_V2_TARGET,
+        register_cohere_asr_v2_hf_config,
+    )
+
+    if register_cohere_asr_v2_hf_config():
+        for arch in COHERE_ASR_V2_ARCHS:
+            OmniModelRegistry.register_model(arch, COHERE_ASR_V2_TARGET)
     register_tt_pipelines()
 
     from vllm_tt_plugin.omni.diarization import install as install_diarization

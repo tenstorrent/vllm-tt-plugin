@@ -356,6 +356,10 @@ class InputBatch:
         self.presence_penalties_reqs: set[str] = set()
         self.frequency_penalties_reqs: set[str] = set()
         self.repetition_penalties_reqs: set[str] = set()
+        self.logprobs_reqs: set[str] = set()
+        self.seeded_reqs: set[str] = set()
+        self.nondefault_greedy_reqs: set[str] = set()
+        self.no_kv_cache: bool = False
 
         # TODO(woosuk): This buffer could be too large if max_model_len is big.
         # Find a way to reduce the CPU memory usage.
@@ -385,16 +389,20 @@ class InputBatch:
 
         # Sampling-related.
         self.sampling = SamplingInputBatch(max_num_reqs, logitsprocs=logitsprocs)
+        self._slot_default_greedy = bytearray(max_num_reqs)
 
         # Condense-move remap: remap[i] = j means slot i's data came from slot j.
         # ``condense`` is the only writer and ``TTLaneInputBatch`` overrides it to a
         # no-op, so ``pop_slot_remap``'s one caller always reads the identity; the
         # non-lane path resets it and uses ``_req_state_slot``, which subsumes it.
         self._slot_remap = torch.arange(max_num_reqs, dtype=torch.int32)
+        self._slot_remap_dirty = False
 
     def reset_slot_remap(self) -> None:
         """Drop any pending slot remap; the identity from here."""
-        self._slot_remap = torch.arange(self.max_num_reqs, dtype=torch.int32)
+        if self._slot_remap_dirty:
+            self._slot_remap = torch.arange(self.max_num_reqs, dtype=torch.int32)
+            self._slot_remap_dirty = False
 
     def pop_slot_remap(self) -> torch.Tensor:
         """Return pending slot remap and reset to identity."""
@@ -426,6 +434,21 @@ class InputBatch:
             and len(self.repetition_penalties_reqs) == 0
         )
 
+    @property
+    def no_logprobs(self) -> bool:
+        """True iff no active request asks for logprobs."""
+        return len(self.logprobs_reqs) == 0
+
+    @property
+    def no_seeds(self) -> bool:
+        """True iff no active request carries a per-request seed."""
+        return len(self.seeded_reqs) == 0
+
+    @property
+    def all_default_greedy(self) -> bool:
+        """True iff every active request uses plain default greedy sampling."""
+        return len(self.nondefault_greedy_reqs) == 0
+
     def add_request(
         self,
         request: "CachedRequestState",
@@ -453,14 +476,16 @@ class InputBatch:
         num_prompt_tokens = len(prompt_token_ids)
         self.num_prompt_tokens[req_index] = num_prompt_tokens
         self.token_ids_cpu[req_index, :num_prompt_tokens] = prompt_token_ids
-        start_idx = num_prompt_tokens
-        end_idx = start_idx + len(request.output_token_ids)
-        self.token_ids_cpu[req_index, start_idx:end_idx] = request.output_token_ids
+        if request.output_token_ids:
+            start_idx = num_prompt_tokens
+            end_idx = start_idx + len(request.output_token_ids)
+            self.token_ids_cpu[req_index, start_idx:end_idx] = request.output_token_ids
         # Number of token ids in token_ids_cpu.
         self.num_tokens[req_index] = request.num_tokens
 
         self.num_computed_tokens_cpu[req_index] = request.num_computed_tokens
-        self.block_table.add_row(request.block_ids, req_index)
+        if not self.no_kv_cache:
+            self.block_table.add_row(request.block_ids, req_index)
 
         # Sampling-related.
         sampling_params = request.sampling_params
@@ -487,19 +512,19 @@ class InputBatch:
         # freed earlier in the same step is still in ``removed``, and vLLM's
         # builtin processors apply ``added`` before ``removed``, so the row must
         # leave ``removed`` or the new request's per-row state is cleared.
-        builder = self.sampling.batch_update_builder
-        if req_index in builder._removed:
-            builder._removed.remove(req_index)
-        builder.added.append(
-            (
-                req_index,
-                sampling_params,
-                request.prompt_token_ids,
-                request.output_token_ids,
+        if self.sampling.logitsprocs.all:
+            builder = self.sampling.batch_update_builder
+            if req_index in builder._removed:
+                builder._removed.remove(req_index)
+            builder.added.append(
+                (
+                    req_index,
+                    sampling_params,
+                    request.prompt_token_ids,
+                    request.output_token_ids,
+                )
             )
-        )
 
-        self.sampling.temperature[req_index] = sampling_params.temperature
         top_p = sampling_params.top_p
         top_k = sampling_params.top_k
         if not (0 < top_k < self.vocab_size):
@@ -517,56 +542,90 @@ class InputBatch:
         # RNG-independent. Per-request, so mixed-k batches are unaffected.
         if top_k == 1:
             top_p = 0.0
-        self.sampling.top_p[req_index] = top_p
-        self.sampling.top_k[req_index] = top_k
-        self.sampling.presence_penalty[req_index] = sampling_params.presence_penalty
-        self.sampling.frequency_penalty[req_index] = sampling_params.frequency_penalty
-        self.sampling.repetition_penalty[req_index] = sampling_params.repetition_penalty
-        # Store seed, using sentinel value for None
-        self.sampling.seed[req_index] = (
-            sampling_params.seed
-            if sampling_params.seed is not None
-            else SEED_NONE_SENTINEL
+        is_default_greedy = (
+            sampling_params.temperature == 0.0
+            and top_k == self.vocab_size
+            and top_p == 1.0
+            and sampling_params.presence_penalty == 0.0
+            and sampling_params.frequency_penalty == 0.0
+            and sampling_params.repetition_penalty == 1.0
+            and sampling_params.seed is None
+            and (self.disable_logprobs or sampling_params.logprobs is None)
         )
-
-        # Update fast-path bookkeeping sets.
-        # NOTE: Use `discard()` because `req_id` can be reused (abort+resubmit)
-        # and slots can be overwritten.
-        if sampling_params.temperature == 0.0:
-            self.random_reqs.discard(req_id)
+        if is_default_greedy:
+            if not self._slot_default_greedy[req_index]:
+                self.sampling.temperature[req_index] = 0.0
+                self.sampling.top_p[req_index] = 1.0
+                self.sampling.top_k[req_index] = top_k
+                self.sampling.presence_penalty[req_index] = 0.0
+                self.sampling.frequency_penalty[req_index] = 0.0
+                self.sampling.repetition_penalty[req_index] = 1.0
+                self.sampling.seed[req_index] = SEED_NONE_SENTINEL
+                self.sampling.num_logprobs[req_index] = LOGPROBS_NONE_SENTINEL
+                self._slot_default_greedy[req_index] = 1
+            if self.random_reqs:
+                self.random_reqs.discard(req_id)
+            if self.presence_penalties_reqs:
+                self.presence_penalties_reqs.discard(req_id)
+            if self.frequency_penalties_reqs:
+                self.frequency_penalties_reqs.discard(req_id)
+            if self.repetition_penalties_reqs:
+                self.repetition_penalties_reqs.discard(req_id)
+            if self.seeded_reqs:
+                self.seeded_reqs.discard(req_id)
+            if self.logprobs_reqs:
+                self.logprobs_reqs.discard(req_id)
+            if self.nondefault_greedy_reqs:
+                self.nondefault_greedy_reqs.discard(req_id)
         else:
-            self.random_reqs.add(req_id)
-        if sampling_params.presence_penalty == 0.0:
-            self.presence_penalties_reqs.discard(req_id)
-        else:
-            self.presence_penalties_reqs.add(req_id)
-        if sampling_params.frequency_penalty == 0.0:
-            self.frequency_penalties_reqs.discard(req_id)
-        else:
-            self.frequency_penalties_reqs.add(req_id)
-        if sampling_params.repetition_penalty == 1.0:
-            self.repetition_penalties_reqs.discard(req_id)
-        else:
-            self.repetition_penalties_reqs.add(req_id)
-
-        # Generator for random sampling
-        if request.generator is not None:
-            self.sampling.generators[req_index] = request.generator
-
-        # Block-output models cannot return per-token logprobs. Keep this
-        # worker-side guard even if a prebuilt EngineCoreRequest bypasses the
-        # frontend validation.
-        if self.disable_logprobs:
-            self.sampling.num_logprobs[req_index] = LOGPROBS_NONE_SENTINEL
-        # Logprobs (-1 means all vocab logprobs, remap to vocab_size)
-        elif sampling_params.logprobs is not None:
-            self.sampling.num_logprobs[req_index] = (
-                self.vocab_size
-                if sampling_params.logprobs == -1
-                else sampling_params.logprobs
+            self._slot_default_greedy[req_index] = 0
+            self.sampling.temperature[req_index] = sampling_params.temperature
+            self.sampling.top_p[req_index] = top_p
+            self.sampling.top_k[req_index] = top_k
+            self.sampling.presence_penalty[req_index] = sampling_params.presence_penalty
+            self.sampling.frequency_penalty[req_index] = sampling_params.frequency_penalty
+            self.sampling.repetition_penalty[req_index] = sampling_params.repetition_penalty
+            self.sampling.seed[req_index] = (
+                sampling_params.seed
+                if sampling_params.seed is not None
+                else SEED_NONE_SENTINEL
             )
-        else:
-            self.sampling.num_logprobs[req_index] = LOGPROBS_NONE_SENTINEL
+            if sampling_params.temperature == 0.0:
+                self.random_reqs.discard(req_id)
+            else:
+                self.random_reqs.add(req_id)
+            if sampling_params.presence_penalty == 0.0:
+                self.presence_penalties_reqs.discard(req_id)
+            else:
+                self.presence_penalties_reqs.add(req_id)
+            if sampling_params.frequency_penalty == 0.0:
+                self.frequency_penalties_reqs.discard(req_id)
+            else:
+                self.frequency_penalties_reqs.add(req_id)
+            if sampling_params.repetition_penalty == 1.0:
+                self.repetition_penalties_reqs.discard(req_id)
+            else:
+                self.repetition_penalties_reqs.add(req_id)
+            if sampling_params.seed is None:
+                self.seeded_reqs.discard(req_id)
+            else:
+                self.seeded_reqs.add(req_id)
+            if request.generator is not None:
+                self.sampling.generators[req_index] = request.generator
+            if self.disable_logprobs:
+                self.sampling.num_logprobs[req_index] = LOGPROBS_NONE_SENTINEL
+                self.logprobs_reqs.discard(req_id)
+            elif sampling_params.logprobs is not None:
+                self.sampling.num_logprobs[req_index] = (
+                    self.vocab_size
+                    if sampling_params.logprobs == -1
+                    else sampling_params.logprobs
+                )
+                self.logprobs_reqs.add(req_id)
+            else:
+                self.sampling.num_logprobs[req_index] = LOGPROBS_NONE_SENTINEL
+                self.logprobs_reqs.discard(req_id)
+            self.nondefault_greedy_reqs.add(req_id)
 
         # Allowed token IDs
         if sampling_params.allowed_token_ids:
@@ -602,24 +661,40 @@ class InputBatch:
         req_index = self.req_id_to_index.pop(req_id, None)
         if req_index is None:
             return None
-        self.sampling.batch_update_builder.removed_append(req_index)
+        if self.sampling.logitsprocs.all:
+            self.sampling.batch_update_builder.removed_append(req_index)
         self._req_ids[req_index] = None
         self.req_output_token_ids[req_index] = None
 
-        # Update fast-path bookkeeping sets.
-        self.random_reqs.discard(req_id)
-        self.presence_penalties_reqs.discard(req_id)
-        self.frequency_penalties_reqs.discard(req_id)
-        self.repetition_penalties_reqs.discard(req_id)
+        # Update fast-path bookkeeping sets (skip empty sets in greedy workloads).
+        if not self.all_default_greedy:
+            if self.random_reqs:
+                self.random_reqs.discard(req_id)
+            if self.presence_penalties_reqs:
+                self.presence_penalties_reqs.discard(req_id)
+            if self.frequency_penalties_reqs:
+                self.frequency_penalties_reqs.discard(req_id)
+            if self.repetition_penalties_reqs:
+                self.repetition_penalties_reqs.discard(req_id)
+            if self.logprobs_reqs:
+                self.logprobs_reqs.discard(req_id)
+            if self.seeded_reqs:
+                self.seeded_reqs.discard(req_id)
+            if self.nondefault_greedy_reqs:
+                self.nondefault_greedy_reqs.discard(req_id)
 
         # Clean up host-only sampling param tracking
-        self.sampling.generators.pop(req_index, None)
-        self.sampling.has_allowed_token_ids.discard(req_id)
-        self.sampling.bad_words_token_ids.pop(req_index, None)
+        sampling = self.sampling
+        if sampling.generators:
+            sampling.generators.pop(req_index, None)
+        if sampling.has_allowed_token_ids:
+            sampling.has_allowed_token_ids.discard(req_id)
+        if sampling.bad_words_token_ids:
+            sampling.bad_words_token_ids.pop(req_index, None)
         # Clear the allowlist mask row so a stale "disallowed" set can never
         # survive into a request that later reuses this slot.
-        if self.sampling.allowed_token_ids_mask is not None:
-            self.sampling.allowed_token_ids_mask[req_index] = False
+        if sampling.allowed_token_ids_mask is not None:
+            sampling.allowed_token_ids_mask[req_index] = False
 
         return req_index
 
@@ -639,9 +714,28 @@ class InputBatch:
         # NOTE(woosuk): This function assumes that the empty_req_indices
         # is sorted in descending order.
         last_req_index = num_reqs + len(empty_req_indices) - 1
+        empty_set = set(empty_req_indices)
+        has_logitsprocs = bool(self.sampling.logitsprocs.all)
+        no_kv_cache = self.no_kv_cache
+        sampling = self.sampling
+        fast_greedy_move = (
+            self.all_default_greedy
+            and not sampling.generators
+            and not sampling.bad_words_token_ids
+            and sampling.allowed_token_ids_mask is None
+        )
+        req_ids = self._req_ids
+        req_out_ids = self.req_output_token_ids
+        req_id_to_idx = self.req_id_to_index
+        slot_remap = self._slot_remap
+        token_ids_cpu = self.token_ids_cpu
+        num_tokens_arr = self.num_tokens
+        num_prompt_arr = self.num_prompt_tokens
+        num_comp_arr = self.num_computed_tokens_cpu
+        slot_dg = self._slot_default_greedy
         while empty_req_indices:
             # Find the largest non-empty index.
-            while last_req_index in empty_req_indices:
+            while last_req_index in empty_set:
                 last_req_index -= 1
 
             # Find the smallest empty index.
@@ -650,66 +744,74 @@ class InputBatch:
                 break
 
             # Track the move for logits processors
-            self.sampling.batch_update_builder.moved.append(
-                (last_req_index, empty_index, MoveDirectionality.UNIDIRECTIONAL)
-            )
+            if has_logitsprocs:
+                sampling.batch_update_builder.moved.append(
+                    (last_req_index, empty_index, MoveDirectionality.UNIDIRECTIONAL)
+                )
             # Condense-move tracking (see ``self._slot_remap``): the only write.
-            self._slot_remap[empty_index] = self._slot_remap[last_req_index]
+            slot_remap[empty_index] = slot_remap[last_req_index]
+            self._slot_remap_dirty = True
 
             # Swap the states.
-            req_id = self._req_ids[last_req_index]
-            output_token_ids = self.req_output_token_ids[last_req_index]
+            req_id = req_ids[last_req_index]
+            output_token_ids = req_out_ids[last_req_index]
             assert req_id is not None
-            self._req_ids[empty_index] = req_id
-            self._req_ids[last_req_index] = None
-            self.req_output_token_ids[empty_index] = output_token_ids
-            self.req_output_token_ids[last_req_index] = None
-            self.req_id_to_index[req_id] = empty_index
+            req_ids[empty_index] = req_id
+            req_ids[last_req_index] = None
+            req_out_ids[empty_index] = output_token_ids
+            req_out_ids[last_req_index] = None
+            req_id_to_idx[req_id] = empty_index
 
-            num_tokens = self.num_tokens[last_req_index]
-            self.token_ids_cpu[empty_index, :num_tokens] = self.token_ids_cpu[
-                last_req_index, :num_tokens
-            ]
-            self.num_tokens[empty_index] = num_tokens
-            self.num_prompt_tokens[empty_index] = self.num_prompt_tokens[last_req_index]
-            self.num_computed_tokens_cpu[empty_index] = self.num_computed_tokens_cpu[
-                last_req_index
-            ]
-            self.block_table.move_row(last_req_index, empty_index)
+            num_tokens = num_tokens_arr[last_req_index]
+            if no_kv_cache and fast_greedy_move and num_tokens > 0:
+                token_ids_cpu[empty_index, num_tokens - 1] = token_ids_cpu[
+                    last_req_index, num_tokens - 1
+                ]
+            else:
+                token_ids_cpu[empty_index, :num_tokens] = token_ids_cpu[
+                    last_req_index, :num_tokens
+                ]
+            num_tokens_arr[empty_index] = num_tokens
+            num_prompt_arr[empty_index] = num_prompt_arr[last_req_index]
+            num_comp_arr[empty_index] = num_comp_arr[last_req_index]
+            if not no_kv_cache:
+                self.block_table.move_row(last_req_index, empty_index)
 
-            # Sampling-related.
-            sampling = self.sampling
-            sampling.temperature[empty_index] = sampling.temperature[last_req_index]
-            sampling.top_p[empty_index] = sampling.top_p[last_req_index]
-            sampling.top_k[empty_index] = sampling.top_k[last_req_index]
-            sampling.presence_penalty[empty_index] = sampling.presence_penalty[
-                last_req_index
-            ]
-            sampling.frequency_penalty[empty_index] = sampling.frequency_penalty[
-                last_req_index
-            ]
-            sampling.repetition_penalty[empty_index] = sampling.repetition_penalty[
-                last_req_index
-            ]
-            sampling.seed[empty_index] = sampling.seed[last_req_index]
-            sampling.num_logprobs[empty_index] = sampling.num_logprobs[last_req_index]
+            if not fast_greedy_move:
+                # Sampling-related.
+                if not (slot_dg[empty_index] and slot_dg[last_req_index]):
+                    sampling.temperature[empty_index] = sampling.temperature[last_req_index]
+                    sampling.top_p[empty_index] = sampling.top_p[last_req_index]
+                    sampling.top_k[empty_index] = sampling.top_k[last_req_index]
+                    sampling.presence_penalty[empty_index] = sampling.presence_penalty[
+                        last_req_index
+                    ]
+                    sampling.frequency_penalty[empty_index] = sampling.frequency_penalty[
+                        last_req_index
+                    ]
+                    sampling.repetition_penalty[empty_index] = sampling.repetition_penalty[
+                        last_req_index
+                    ]
+                    sampling.seed[empty_index] = sampling.seed[last_req_index]
+                    sampling.num_logprobs[empty_index] = sampling.num_logprobs[last_req_index]
+                    slot_dg[empty_index] = slot_dg[last_req_index]
 
-            # Move host-only sampling params
-            if last_req_index in self.sampling.generators:
-                self.sampling.generators[empty_index] = self.sampling.generators.pop(
-                    last_req_index
-                )
+                # Move host-only sampling params
+                if last_req_index in sampling.generators:
+                    sampling.generators[empty_index] = sampling.generators.pop(
+                        last_req_index
+                    )
 
-            if last_req_index in self.sampling.bad_words_token_ids:
-                self.sampling.bad_words_token_ids[empty_index] = (
-                    self.sampling.bad_words_token_ids.pop(last_req_index)
-                )
+                if last_req_index in sampling.bad_words_token_ids:
+                    sampling.bad_words_token_ids[empty_index] = (
+                        sampling.bad_words_token_ids.pop(last_req_index)
+                    )
 
-            # Move allowed_token_ids_mask row
-            if self.sampling.allowed_token_ids_mask is not None:
-                self.sampling.allowed_token_ids_mask[empty_index] = (
-                    self.sampling.allowed_token_ids_mask[last_req_index]
-                )
+                # Move allowed_token_ids_mask row
+                if sampling.allowed_token_ids_mask is not None:
+                    sampling.allowed_token_ids_mask[empty_index] = (
+                        sampling.allowed_token_ids_mask[last_req_index]
+                    )
 
             # Decrement last_req_index since it is now empty.
             last_req_index -= 1
@@ -721,7 +823,7 @@ class InputBatch:
     @property
     def max_num_logprobs(self) -> int | None:
         """Returns the max logprobs across requests, or None if none need logprobs."""
-        if self.num_reqs == 0:
+        if self.num_reqs == 0 or not self.logprobs_reqs:
             return None
         max_val = int(self.sampling.num_logprobs[: self.num_reqs].max().item())
         if max_val < 0:

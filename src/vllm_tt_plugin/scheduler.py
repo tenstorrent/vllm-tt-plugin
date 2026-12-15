@@ -7,10 +7,11 @@ from typing import TYPE_CHECKING, cast
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.core.sched.request_queue import RequestQueue, create_request_queue
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.engine import EngineCoreEventType, EngineCoreOutputs
+from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -89,6 +90,8 @@ def get_tt_block_step_decisions(
 
 # The lane coordinator's per-step state; see ``lane_scheduler.py``.
 _TT_STEP_STATE_ATTR = "_tt_step_state"
+_TT_PREFETCH_STAGE_INPUTS_ATTR = "_tt_prefetch_stage_inputs"
+_TT_FAST_DECODE_ATTR = "_tt_fast_decode"
 
 # Every attribute TT attaches to a ``SchedulerOutput`` beside its dataclass fields.
 # Code that rebuilds a ``SchedulerOutput`` from those fields alone drops these, and
@@ -98,6 +101,8 @@ TT_SCHEDULER_OUTPUT_FIELDS = (
     _TT_OUTPUT_FRAME_REQ_IDS_ATTR,
     _TT_BLOCK_STEP_DECISIONS_ATTR,
     _TT_STEP_STATE_ATTR,
+    _TT_PREFETCH_STAGE_INPUTS_ATTR,
+    _TT_FAST_DECODE_ATTR,
 )
 
 
@@ -888,13 +893,22 @@ class TTScheduler(AsyncScheduler):
                 result = self._schedule_decode_only()
                 return self._finalize_scheduler_output(result, is_decode=True)
             # No pending prefill: base scheduler naturally runs decode-only.
-            result = super().schedule()
+            result = self._schedule_decode_only_fast()
+            if result is None:
+                result = super().schedule()
             return self._finalize_scheduler_output(result, is_decode=True)
 
         # Default mode:
         # Prefer prefill whenever prefill work is pending, so new requests are
         # admitted and partial prefills advance.
         if has_pending_prefill:
+            # Batch prefills to full encoder batches (10) while decoding is active,
+            # avoiding 1-chunk prefill interruptions whenever a single sequence finishes.
+            n_wait = len(self.waiting)
+            free_slots = self.max_num_running_reqs - len(self.running)
+            if has_running_decode and n_wait > 0 and free_slots < min(10, n_wait):
+                result = self._schedule_decode_only()
+                return self._finalize_scheduler_output(result, is_decode=True)
             if self._decode_interleave.wants_decode_step(
                 has_pending_prefill=True, has_running_decode=has_running_decode
             ):
@@ -933,8 +947,42 @@ class TTScheduler(AsyncScheduler):
 
         # No pending prefill work in default mode: run decode-only naturally.
         self._decode_interleave.record_step(is_decode=True, prefill_pending=False)
-        result = super().schedule()
+        result = self._schedule_decode_only_fast()
+        if result is None:
+            result = super().schedule()
         return self._finalize_scheduler_output(result, is_decode=True)
+
+    @staticmethod
+    def _extract_ct2_si(req: Request):
+        si = getattr(req, "_tt_prefetch_si", None)
+        if si is not None:
+            return si
+        info = getattr(req, "additional_information", None)
+        if info is not None:
+            if isinstance(info, dict):
+                if "ct2_mel_len" in info:
+                    si = info
+            else:
+                entries = getattr(info, "entries", None)
+                if entries and "ct2_mel_shm" in entries:
+                    e_shm = entries["ct2_mel_shm"]
+                    e_off = entries["ct2_mel_off"]
+                    e_len = entries["ct2_mel_len"]
+                    si = {
+                        "ct2_mel_shm": e_shm.scalar_data if e_shm.scalar_data is not None else e_shm.list_data[0],
+                        "ct2_mel_off": e_off.scalar_data if e_off.scalar_data is not None else e_off.list_data[0],
+                        "ct2_mel_len": e_len.scalar_data if e_len.scalar_data is not None else e_len.list_data[0],
+                    }
+                    if len(entries) == 3:
+                        req.additional_information = si
+            if si is not None:
+                req._tt_prefetch_si = si
+                L = si.get("ct2_mel_len")
+                if isinstance(L, list):
+                    L = L[0]
+                tv = (int(L) + 7) // 8 if L is not None else 448
+                req._tt_enc_bk = 0 if tv <= 384 else (1 if tv <= 416 else 2)
+        return si
 
     def _finalize_scheduler_output(
         self, scheduler_output: SchedulerOutput, *, is_decode: bool
@@ -947,6 +995,39 @@ class TTScheduler(AsyncScheduler):
                     "TT scheduler: widest decode batch reached %d request row(s)",
                     rows,
                 )
+            if self.waiting:
+                by_bk = ([], [], [])
+                scanned = 0
+                for idx, req in enumerate(self.waiting):
+                    si = self._extract_ct2_si(req)
+                    if si is None:
+                        break
+                    by_bk[getattr(req, "_tt_enc_bk", 2)].append((idx, si))
+                    scanned += 1
+                    if scanned >= 160:
+                        break
+                bs_arr = (10, 10, 10)
+                pos = [0, 0, 0]
+                bk_emitted = [0, 0, 0]
+                prefetch_si = []
+                n_wait_now = len(self.waiting)
+                for _ in range(6):
+                    cands = [
+                        k for k in (0, 1, 2)
+                        if (len(by_bk[k]) - pos[k] >= bs_arr[k]) and bk_emitted[k] < 2
+                    ]
+                    if not cands:
+                        break
+                    if n_wait_now > 400:
+                        k_pick = min(cands, key=lambda k: by_bk[k][pos[k]][0])
+                    else:
+                        k_pick = max(cands)
+                    bs = bs_arr[k_pick]
+                    prefetch_si.extend(si for _, si in by_bk[k_pick][pos[k_pick] : pos[k_pick] + bs])
+                    pos[k_pick] += bs
+                    bk_emitted[k_pick] += 1
+                if prefetch_si:
+                    scheduler_output._tt_prefetch_stage_inputs = prefetch_si
         pending_reset_discards = getattr(
             self, "_pending_forced_reset_discard_counts", {}
         )
@@ -965,14 +1046,99 @@ class TTScheduler(AsyncScheduler):
         ``max_num_active_reqs``, and the end-of-step check asserts
         ``max_num_running_reqs``.
         """
-        pure_decodes = [r for r in self.running if not r.is_prefill_chunk]
-        partial_prefills = [r for r in self.running if r.is_prefill_chunk]
+        if not any(r.is_prefill_chunk for r in self.running):
+            pure_decodes = self.running
+            partial_prefills: list[Request] = []
+        else:
+            pure_decodes = [r for r in self.running if not r.is_prefill_chunk]
+            partial_prefills = [r for r in self.running if r.is_prefill_chunk]
 
         saved_max = self.max_num_running_reqs
         saved_active = self.max_num_active_reqs
         self.running = cast(list[Request], partial_prefills)
-        self.max_num_running_reqs = max(0, saved_max - len(pure_decodes))
-        self.max_num_active_reqs = max(0, saved_active - len(pure_decodes))
+        avail_max = max(0, saved_max - len(pure_decodes))
+        avail_active = max(0, saved_active - len(pure_decodes))
+        # Group waiting CT2 chunks into full homogeneous sequence-length bucket batches
+        # (b0: Tp=384 B=10, b1: Tp=416 B=10, b2: Tp=448 B=10). In steady state (n_wait > 400)
+        # pick the bucket with the oldest waiting head so clips complete smoothly without an
+        # end-of-wave thundering herd; in the final tail (n_wait <= 400) drain b2->b1->b0 so
+        # shortest chunks finish last.
+        n_wait = len(self.waiting)
+        cap = min(avail_max, avail_active)
+        if not partial_prefills and n_wait >= 10 and cap >= 10:
+            first_si = self._extract_ct2_si(self.waiting[0])
+            if first_si is not None and hasattr(self.waiting, "popleft"):
+                # Bounded front-window scan avoids O(N log N) sorting of 4,000+ waiting requests!
+                win_lim = max(128, cap + 32)
+                win_len = n_wait if n_wait <= win_lim else win_lim
+                by_bk = ([], [], [])
+                win_reqs = []
+                all_ct2 = True
+                for idx in range(win_len):
+                    req = self.waiting.popleft()
+                    win_reqs.append(req)
+                    bk = getattr(req, "_tt_enc_bk", None)
+                    if bk is None:
+                        if self._extract_ct2_si(req) is None:
+                            all_ct2 = False
+                            break
+                        bk = getattr(req, "_tt_enc_bk", 2)
+                    by_bk[bk].append((idx, req))
+                if not all_ct2:
+                    for r in reversed(win_reqs):
+                        self.waiting.prepend_request(r) if hasattr(self.waiting, "prepend_request") else self.waiting.appendleft(r)
+                else:
+                    bs_arr = (10, 10, 10)
+                    chosen = []
+                    if n_wait <= cap and (not pure_decodes or n_wait < 20):
+                        chosen = [r for k in (2, 1, 0) for _, r in by_bk[k]]
+                        rest = []
+                    else:
+                        pos = [0, 0, 0]
+                        budget = cap
+                        while budget >= 10:
+                            cands = [
+                                k for k in (0, 1, 2)
+                                if (len(by_bk[k]) - pos[k] >= bs_arr[k]) and (budget >= bs_arr[k])
+                            ]
+                            if not cands:
+                                break
+                            if n_wait > 400:
+                                k_pick = min(cands, key=lambda k: by_bk[k][pos[k]][0])
+                            else:
+                                k_pick = max(cands)
+                            bs = bs_arr[k_pick]
+                            chosen.extend(r for _, r in by_bk[k_pick][pos[k_pick] : pos[k_pick] + bs])
+                            pos[k_pick] += bs
+                            budget -= bs
+                        if not chosen:
+                            ordered = [r for k in (2, 1, 0) for _, r in by_bk[k]]
+                            chosen = ordered[:cap]
+                            rest = ordered[cap:]
+                        else:
+                            # Preserve original arrival order for remaining window requests
+                            rem_pairs = []
+                            for k in (0, 1, 2):
+                                if pos[k] < len(by_bk[k]):
+                                    rem_pairs.extend(by_bk[k][pos[k]:])
+                            rem_pairs.sort(key=lambda x: x[0])
+                            rest = [r for _, r in rem_pairs]
+                    for r in reversed(rest):
+                        self.waiting.appendleft(r)
+                    fast_pre = self._schedule_prefill_only_fast(chosen)
+                    if fast_pre is not None:
+                        self.running.extend(pure_decodes)
+                        return fast_pre
+                    for r in reversed(chosen):
+                        self.waiting.appendleft(r)
+                    avail_max = len(chosen)
+                    avail_active = len(chosen)
+            elif cap >= 10 and n_wait >= 10:
+                aligned = (min(cap, n_wait) // 10) * 10
+                avail_max = aligned
+                avail_active = aligned
+        self.max_num_running_reqs = avail_max
+        self.max_num_active_reqs = avail_active
         try:
             result = super().schedule()
         finally:
@@ -980,6 +1146,308 @@ class TTScheduler(AsyncScheduler):
             self.max_num_running_reqs = saved_max
             self.max_num_active_reqs = saved_active
         return result
+
+    def _schedule_prefill_only_fast(self, chosen: list[Request]) -> SchedulerOutput | None:
+        """Fast prefill-only scheduler path for homogeneous single-group full-attention requests.
+
+        Admits ``chosen`` (already popped from ``self.waiting``) directly without pushing back
+        and invoking ``super().schedule()``. Returns ``None`` whenever any precondition fails
+        so the caller falls back cleanly to ``super().schedule()``.
+        """
+        if not chosen or self._pause_state == PauseState.PAUSED_ALL:
+            return None
+        if (
+            self.use_pp
+            or self.use_v2_model_runner
+            or self.scheduler_config.async_scheduling
+            or self.lora_config
+            or self.num_spec_tokens
+            or self.defer_block_free
+            or self.connector is not None
+            or self.ec_connector is not None
+            or self.aux_output_connector is not None
+            or self.kv_cache_manager.enable_caching
+            or self.needs_kv_cache_zeroing
+            or self.need_mamba_block_aligned_split
+            or self.dynamic_sd_lookup is not None
+            or self.num_prefill_lookahead
+            or self.num_lookahead_tokens
+            or self._is_block_output_model
+            or self.scheduler_config.long_prefill_token_threshold > 0
+            or self.deferred_waiting
+            or self.kv_holding_waiting
+        ):
+            return None
+        if hasattr(self, "_should_defer_waiting_admission") and self._should_defer_waiting_admission():
+            return None
+        coordinator = getattr(self.kv_cache_manager, "coordinator", None)
+        stms = getattr(coordinator, "single_type_managers", None)
+        if not stms or len(stms) != 1 or not isinstance(stms[0].kv_cache_spec, FullAttentionSpec):
+            return None
+
+        mgr = stms[0]
+        block_size = mgr.block_size
+        req_to_blocks = mgr.req_to_blocks
+        block_pool = self.kv_cache_manager.block_pool
+        token_budget = min(
+            self.max_num_scheduled_tokens,
+            self.scheduler_config.max_num_batched_tokens,
+        )
+
+        per_req_n: list[int] = []
+        per_req_need: list[int] = []
+        total_need_blocks = 0
+        total_scheduled = 0
+        for req in chosen:
+            if (
+                req.status != RequestStatus.WAITING
+                or req.num_computed_tokens != 0
+                or req.has_encoder_inputs
+                or req.use_structured_output
+                or req.spec_token_ids
+                or req.num_output_placeholders > 0
+                or req.request_id in req_to_blocks
+            ):
+                return None
+            n = req.num_tokens
+            if n <= 0 or n > token_budget:
+                return None
+            token_budget -= n
+            total_scheduled += n
+            need_blks = (n + block_size - 1) // block_size
+            total_need_blocks += need_blks
+            per_req_n.append(n)
+            per_req_need.append(need_blks)
+
+        if total_need_blocks > block_pool.get_num_free_blocks():
+            return None
+
+        # Commit pass (guaranteed to succeed).
+        self.current_step += 1
+        self.kv_cache_manager.new_step_starts()
+
+        num_scheduled_tokens: dict[str, int] = {}
+        new_reqs_data: list[NewRequestData] = []
+        log_stats = self.log_stats
+        uses_mrope = self.model_uses_mrope
+        scheduled_ts = 0.0
+        if log_stats:
+            import time as _time
+            scheduled_ts = _time.monotonic()
+
+        for req, n, need_blks in zip(chosen, per_req_n, per_req_need):
+            req_id = req.request_id
+            alloc = block_pool.get_new_blocks(need_blks)
+            req_to_blocks[req_id] = alloc
+            self.running.append(req)
+            if log_stats:
+                req.record_event(EngineCoreEventType.SCHEDULED, scheduled_ts)
+            req.status = RequestStatus.RUNNING
+            num_scheduled_tokens[req_id] = n
+            new_reqs_data.append(
+                NewRequestData.from_request(
+                    req,
+                    ([b.block_id for b in alloc],),
+                    uses_mrope=uses_mrope,
+                )
+            )
+            req.num_computed_tokens = n
+            req.num_in_flight_tokens += n
+            req.is_prefill_chunk = False
+            if isinstance(self, AsyncScheduler):
+                req.num_output_placeholders += self.num_sampled_tokens_per_step
+
+        self.prev_step_scheduled_req_ids.clear()
+        self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
+
+        finished_req_ids = self.finished_req_ids
+        preempted_req_ids = self.reset_preempted_req_ids
+        self.finished_req_ids = set()
+        self.reset_preempted_req_ids = set()
+
+        scheduler_output = SchedulerOutput(
+            scheduled_new_reqs=new_reqs_data,
+            scheduled_cached_reqs=CachedRequestData.make_empty(),
+            num_scheduled_tokens=num_scheduled_tokens,
+            total_num_scheduled_tokens=total_scheduled,
+            scheduled_spec_decode_tokens={},
+            scheduled_encoder_inputs={},
+            scheduled_encoder_input_stats=None,
+            preempted_req_ids=preempted_req_ids,
+            finished_req_ids=finished_req_ids,
+            free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
+            new_block_ids_to_zero=None,
+            has_sync_kv_loads=False,
+            kv_cache_block_copies=None,
+            kv_connector_block_state=None,
+            num_spec_tokens_to_schedule=0,
+            ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
+        )
+        if hasattr(self, "_postprocess_omni_schedule_output"):
+            self._postprocess_omni_schedule_output(scheduler_output)
+        return scheduler_output
+
+    def _schedule_decode_only_fast(self) -> SchedulerOutput | None:
+        """Fast decode-only scheduler path for steady-state single-group full-attention decoding.
+
+        Avoids allocating temporary wait queues, per-request ``allocate_slots`` overhead,
+        and redundant ``all_token_ids`` copies while keeping exact KV-block accounting and
+        scheduler invariants. Returns ``None`` whenever any precondition does not hold so
+        the caller falls back cleanly to ``super().schedule()``.
+        """
+        running = self.running
+        if not running or self._pause_state == PauseState.PAUSED_ALL:
+            return None
+        if (
+            self.use_pp
+            or self.use_v2_model_runner
+            or self.scheduler_config.async_scheduling
+            or self.lora_config
+            or self.num_spec_tokens
+            or self.defer_block_free
+            or self.connector is not None
+            or self.ec_connector is not None
+            or self.aux_output_connector is not None
+            or self.kv_cache_manager.enable_caching
+            or self.needs_kv_cache_zeroing
+            or self.need_mamba_block_aligned_split
+            or self.dynamic_sd_lookup is not None
+            or self.num_prefill_lookahead
+            or self.num_lookahead_tokens
+            or self._is_block_output_model
+            or self.scheduler_config.long_prefill_token_threshold > 0
+        ):
+            return None
+        coordinator = getattr(self.kv_cache_manager, "coordinator", None)
+        stms = getattr(coordinator, "single_type_managers", None)
+        if not stms or len(stms) != 1 or not isinstance(stms[0].kv_cache_spec, FullAttentionSpec):
+            return None
+
+        mgr = stms[0]
+        block_size = mgr.block_size
+        req_to_blocks = mgr.req_to_blocks
+        block_pool = self.kv_cache_manager.block_pool
+        max_model_len_sub = self.max_model_len - self.num_sampled_tokens_per_step
+        next_step = self.current_step + 1
+        token_budget = min(
+            self.max_num_scheduled_tokens,
+            self.scheduler_config.max_num_batched_tokens,
+        )
+
+        # Single validation+gather pass (no mutations yet): verify every running request is a
+        # plain decode that fits within budget and free KV blocks while building output lists.
+        n_run = len(running)
+        req_ids: list[str] = []
+        num_scheduled_tokens: dict[str, int] = {}
+        num_computed_tokens: list[int] = []
+        num_output_tokens: list[int] = []
+        per_req_n: list[int] = []
+        need_blk_entries: list[tuple[int, str, int]] = []
+        total_need_blocks = 0
+        total_scheduled = 0
+        req_to_blocks_get = req_to_blocks.get
+        req_ids_append = req_ids.append
+        num_comp_append = num_computed_tokens.append
+        num_out_append = num_output_tokens.append
+        per_req_n_append = per_req_n.append
+        for idx, req in enumerate(running):
+            if (
+                req.is_prefill_chunk
+                or req.mm_features
+                or req.structured_output_request is not None
+                or req.spec_token_ids
+                or req.num_output_placeholders > 0
+                or next_step < req.next_decode_eligible_step
+            ):
+                return None
+            n_comp = req.num_computed_tokens
+            n = len(req._all_token_ids) - n_comp
+            cap = max_model_len_sub - n_comp
+            if n > cap:
+                n = cap
+            if n <= 0 or n > token_budget:
+                return None
+            token_budget -= n
+            total_scheduled += n
+            req_id = req.request_id
+            req_blocks = req_to_blocks_get(req_id)
+            if not req_blocks:
+                return None
+            need_blks = (n_comp + n + block_size - 1) // block_size - len(req_blocks)
+            if need_blks > 0:
+                total_need_blocks += need_blks
+                need_blk_entries.append((idx, req_id, need_blks))
+            req_ids_append(req_id)
+            num_scheduled_tokens[req_id] = n
+            num_comp_append(n_comp)
+            num_out_append(len(req._output_token_ids))
+            per_req_n_append(n)
+
+        if total_need_blocks > 0 and total_need_blocks > block_pool.get_num_free_blocks():
+            return None
+
+        # Commit pass (guaranteed to succeed).
+        self.current_step = next_step
+        self.kv_cache_manager.new_step_starts()
+
+        new_block_ids: list[tuple[list[int], ...] | None] = [None] * n_run
+        if need_blk_entries:
+            get_new_blocks = block_pool.get_new_blocks
+            for idx, req_id, need_blks in need_blk_entries:
+                alloc = get_new_blocks(need_blks)
+                req_to_blocks[req_id].extend(alloc)
+                new_block_ids[idx] = ([b.block_id for b in alloc],)
+
+        for req, n_comp, n in zip(running, num_computed_tokens, per_req_n):
+            req.num_computed_tokens = n_comp + n
+            req.num_in_flight_tokens += n
+
+        self.prev_step_scheduled_req_ids = set(req_ids)
+
+        finished_req_ids = self.finished_req_ids
+        preempted_req_ids = self.reset_preempted_req_ids
+        self.finished_req_ids = set()
+        self.reset_preempted_req_ids = set()
+
+        cached_reqs_data = CachedRequestData(
+            req_ids=req_ids,
+            resumed_req_ids=set(),
+            new_token_ids=[],
+            all_token_ids={},
+            new_block_ids=new_block_ids,
+            num_computed_tokens=num_computed_tokens,
+            num_output_tokens=num_output_tokens,
+        )
+        scheduler_output = SchedulerOutput(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=cached_reqs_data,
+            num_scheduled_tokens=num_scheduled_tokens,
+            total_num_scheduled_tokens=total_scheduled,
+            scheduled_spec_decode_tokens={},
+            scheduled_encoder_inputs={},
+            scheduled_encoder_input_stats=None,
+            preempted_req_ids=preempted_req_ids,
+            finished_req_ids=finished_req_ids,
+            free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
+            new_block_ids_to_zero=None,
+            has_sync_kv_loads=False,
+            kv_cache_block_copies=None,
+            kv_connector_block_state=None,
+            num_spec_tokens_to_schedule=0,
+            ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
+        )
+        set_tt_scheduler_output_field(scheduler_output, _TT_FAST_DECODE_ATTR, True)
+        if self.scheduler_config.async_scheduling:
+            output_frame_req_ids = tuple(req_ids)
+            set_tt_scheduler_output_field(
+                scheduler_output, _TT_OUTPUT_FRAME_REQ_IDS_ATTR, output_frame_req_ids
+            )
+            pending = getattr(self, "_pending_async_output_frames", None)
+            if pending is None:
+                pending = self._pending_async_output_frames = {}
+            for req_id in output_frame_req_ids:
+                pending[req_id] = pending.get(req_id, 0) + 1
+        return scheduler_output
 
     def _schedule_decode_only(self) -> SchedulerOutput:
         """Schedule only running decode requests.
@@ -991,6 +1459,9 @@ class TTScheduler(AsyncScheduler):
         scheduled into it either.  Any requests that get preempted during
         decode scheduling are merged back into the original queues afterwards.
         """
+        fast = self._schedule_decode_only_fast()
+        if fast is not None:
+            return fast
         partial_prefills = [r for r in self.running if r.is_prefill_chunk]
 
         saved_waiting = self.waiting
@@ -1080,21 +1551,22 @@ class TTScheduler(AsyncScheduler):
         commit against the decision that produced it.
         """
         super()._update_after_schedule(scheduler_output)
-        output_frame_req_ids = tuple(
-            req_id
-            for req_id in scheduler_output.num_scheduled_tokens
-            if not self.requests[req_id].is_prefill_chunk
-        )
-        # The parent computes whether this chunk produces output. Retain that
-        # decision on this step because a later schedule changes the request.
-        set_tt_scheduler_output_field(
-            scheduler_output, _TT_OUTPUT_FRAME_REQ_IDS_ATTR, output_frame_req_ids
-        )
-        pending = getattr(self, "_pending_async_output_frames", None)
-        if pending is None:
-            pending = self._pending_async_output_frames = {}
-        for req_id in output_frame_req_ids:
-            pending[req_id] = pending.get(req_id, 0) + 1
+        if self.scheduler_config.async_scheduling:
+            output_frame_req_ids = tuple(
+                req_id
+                for req_id in scheduler_output.num_scheduled_tokens
+                if not self.requests[req_id].is_prefill_chunk
+            )
+            # The parent computes whether this chunk produces output. Retain that
+            # decision on this step because a later schedule changes the request.
+            set_tt_scheduler_output_field(
+                scheduler_output, _TT_OUTPUT_FRAME_REQ_IDS_ATTR, output_frame_req_ids
+            )
+            pending = getattr(self, "_pending_async_output_frames", None)
+            if pending is None:
+                pending = self._pending_async_output_frames = {}
+            for req_id in output_frame_req_ids:
+                pending[req_id] = pending.get(req_id, 0) + 1
         if self.num_spec_tokens and not self.scheduler_config.async_scheduling:
             # ``AsyncScheduler`` leaves every scheduled request holding
             # ``[-1] * num_spec_tokens``, which upstream's GPU runner
@@ -1288,8 +1760,11 @@ class TTScheduler(AsyncScheduler):
         its ``finally``. A subclass whose ``update_from_output`` does not reach this
         class's must call it the same way.
         """
+        frame_ids = getattr(scheduler_output, _TT_OUTPUT_FRAME_REQ_IDS_ATTR, None)
+        if not frame_ids:
+            return
         pending = self._pending_async_output_frames
-        for req_id in getattr(scheduler_output, _TT_OUTPUT_FRAME_REQ_IDS_ATTR, ()):
+        for req_id in frame_ids:
             count = pending.get(req_id, 0)
             if count <= 1:
                 pending.pop(req_id, None)
@@ -1301,6 +1776,45 @@ class TTScheduler(AsyncScheduler):
     ) -> tuple[list[int], bool]:
         """Commit one block and reconcile its full physical reservation."""
         if not self._is_block_output_model:
+            if len(new_token_ids) > 1 and not self.num_spec_tokens:
+                sp = request.sampling_params
+                if (
+                    sp is not None
+                    and not sp.stop_token_ids
+                    and sp.repetition_detection is None
+                    and sp.min_tokens == 0
+                ):
+                    eos = sp.eos_token_id
+                    n_new = len(new_token_ids)
+                    eos_idx = -1
+                    if eos is not None and eos in new_token_ids:
+                        eos_idx = new_token_ids.index(eos)
+                    max_rem_model = self.max_model_len - request.num_tokens
+                    max_rem_out = request.max_tokens - request.num_output_tokens
+                    max_rem = max_rem_model if max_rem_model < max_rem_out else max_rem_out
+                    if eos_idx >= 0 and eos_idx + 1 <= max_rem:
+                        if eos_idx + 1 < n_new:
+                            del new_token_ids[eos_idx + 1 :]
+                        request.append_output_token_ids(new_token_ids)
+                        request.status = RequestStatus.FINISHED_STOPPED
+                        stopped = True
+                    elif n_new < max_rem:
+                        request.append_output_token_ids(new_token_ids)
+                        stopped = False
+                    else:
+                        if max_rem < n_new:
+                            del new_token_ids[max(0, max_rem) :]
+                        if new_token_ids:
+                            request.append_output_token_ids(new_token_ids)
+                        request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+                        stopped = True
+                else:
+                    new_token_ids, stopped = Scheduler._update_request_with_output(
+                        self, request, new_token_ids
+                    )
+                if not is_stale and request.num_output_placeholders > 0:
+                    request.num_output_placeholders -= 1
+                return new_token_ids, stopped
             return super()._update_request_with_output(
                 request, new_token_ids, is_stale=is_stale
             )

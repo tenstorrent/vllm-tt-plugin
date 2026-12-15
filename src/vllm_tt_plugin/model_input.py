@@ -249,6 +249,8 @@ class TTModelInput:
     # time, because the walk may run on the readback thread after the
     # request's output has grown.
     spec_min_tokens: dict[int, tuple[int, tuple[int, ...]]] | None = None
+    # Decode-only: upcoming waiting requests' stage_inputs for overlapped /dev/shm prefetch.
+    prefetch_stage_inputs: list[Any] | None = None
 
 
 def live_row_index(

@@ -1049,6 +1049,9 @@ def device_params_from_tt_config(tt_config, trace_mode):
     if tt_config and "l1_small_size" in tt_config:
         device_params["l1_small_size"] = tt_config["l1_small_size"]
 
+    if tt_config and "num_command_queues" in tt_config:
+        device_params["num_command_queues"] = int(tt_config["num_command_queues"])
+
     return device_params
 
 
@@ -1111,6 +1114,8 @@ def open_mesh_device(
 
     num_devices_requested = mesh_grid[0] * mesh_grid[1]
     with _device_open_lock():
+        # Avoid idle RT profiler background polling threads competing for host CPUs
+        os.environ.setdefault("CT2_DISABLE_RT_PROFILER", "1")
         # Set fabric before opening the device
         set_fabric(tt_config, num_devices_requested, model_fabric_config)
 
