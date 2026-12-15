@@ -19,6 +19,17 @@ the V4.1 tokenizer renders and tokenizes chat prompts with that encoder; the
 request handling (roles, content parts, tools, thinking switches, reasoning
 effort) stays the vLLM one. Prompts without control-token spellings in their
 text get the same token ids either way.
+
+The served chat path (``OnlineRenderer.preprocess_chat`` for chat completions,
+responses and ``/tokenize``) asks for ``tokenize=False`` and tokenizes the
+returned string itself with added-token parsing, which would undo the spans.
+The rendered string therefore carries its 1214 token ids, and the DeepSeek V4
+renderer hands those ids to the engine instead of re-tokenizing.
+
+A typed image placeholder is served as plain text instead of the reference's
+error: the reference rejects it because a string-tokenized prompt would turn it
+into an image slot with no image behind it. Here it is encoded with the added
+tokens disabled like any other control spelling, so it cannot become a slot.
 """
 
 from __future__ import annotations
@@ -80,6 +91,51 @@ def reference_messages(
     return conversation
 
 
+def _strings(value: Any):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            yield from _strings(item)
+
+
+def _hide_image_placeholders(conversation: list[dict[str, Any]]) -> str | None:
+    """Swap typed image placeholders for a same-length stand-in the encoder accepts.
+
+    Only the fields the encoder rejects the placeholder in are touched; they are
+    copied into the prompt verbatim, so the stand-in comes back unchanged and at
+    the same offsets. Returns the stand-in, or None when nothing was swapped.
+    """
+    from vllm_tt_plugin import deepseek_v41_encoding_1214 as enc
+
+    placeholder = enc.IMAGE_PLACEHOLDER
+    if not any(placeholder in text for text in _strings(conversation)):
+        return None
+    used = set().union(*(set(text) for text in _strings(conversation)))
+    # A private-use character absent from the request: every stand-in in the
+    # rendered prompt is then one of ours (the templates use none).
+    char = next(chr(c) for c in range(0xE000, 0xF900) if chr(c) not in used)
+    stand_in = char * len(placeholder)
+
+    def hide(text: Any) -> Any:
+        return text.replace(placeholder, stand_in) if isinstance(text, str) else text
+
+    for message in conversation:
+        content = message.get("content")
+        if isinstance(content, str):
+            message["content"] = hide(content)
+        elif isinstance(content, list):
+            for block in content:
+                if block.get("type") == "text":
+                    block["text"] = hide(block.get("text"))
+        if "reasoning_content" in message:
+            message["reasoning_content"] = hide(message["reasoning_content"])
+    return stand_in
+
+
 def encode_prompt(
     messages: list[Any],
     tools: list[dict[str, Any]] | None,
@@ -96,12 +152,33 @@ def encode_prompt(
     # vLLM accepts more effort aliases than the reference ("xhigh"); pass the budget.
     if isinstance(reasoning_effort, str):
         reasoning_effort = REASONING_EFFORT_MAPPINGS[reasoning_effort]
-    return enc.encode_messages(
-        reference_messages(messages, tools),
+    conversation = reference_messages(messages, tools)
+    stand_in = _hide_image_placeholders(conversation)
+    prompt = enc.encode_messages(
+        conversation,
         thinking_mode="thinking" if thinking else "chat",
         drop_thinking=drop_thinking,
         reasoning_effort=reasoning_effort,
     )
+    if stand_in is None:
+        return prompt
+    return enc._Prompt(
+        str(prompt).replace(stand_in, enc.IMAGE_PLACEHOLDER), prompt.special_spans
+    )
+
+
+class LiteralPrompt(str):
+    """A rendered chat prompt that carries its 1214 token ids."""
+
+    prompt_token_ids: list[int]
+
+    def __new__(cls, text: str, prompt_token_ids: list[int]) -> LiteralPrompt:
+        result = super().__new__(cls, text)
+        result.prompt_token_ids = prompt_token_ids
+        return result
+
+    def __reduce__(self):
+        return LiteralPrompt, (str(self), self.prompt_token_ids)
 
 
 def _upstream_factory():
@@ -133,18 +210,45 @@ def wrap_tokenizer(wrapped, tokenizer):
                 reasoning_effort=effort,
                 drop_thinking=kwargs.get("drop_thinking", True),
             )
-            if not kwargs.get("tokenize", True):
-                return str(prompt)
             from vllm_tt_plugin import deepseek_v41_encoding_1214 as enc
 
-            return enc.tokenize_prompt(prompt, self)
+            token_ids = enc.tokenize_prompt(prompt, self)
+            if kwargs.get("tokenize", True):
+                return token_ids
+            return LiteralPrompt(str(prompt), token_ids)
 
         def __reduce__(self):
             return _rebuild, (tokenizer,)
 
     _LiteralTextTokenizer.__name__ = base.__name__
     wrapped.__class__ = _LiteralTextTokenizer
+    # Here rather than at plugin registration: the renderer module pulls in
+    # most of vLLM, and its renderer is built from this tokenizer.
+    _install_renderer_hook()
     return wrapped
+
+
+def _install_renderer_hook() -> None:
+    """Make the DeepSeek V4 renderer use a ``LiteralPrompt``'s token ids."""
+    import vllm.renderers.deepseek_v4 as renderer
+
+    original = renderer.parse_dec_only_prompt
+    if getattr(original, _PATCHED_ATTR, False):
+        return
+
+    def parse_dec_only_prompt(prompt):
+        if isinstance(prompt, LiteralPrompt):
+            # Token ids skip the renderer's own tokenization; the text stays
+            # for logging and echo, as with a re-tokenized prompt.
+            return {
+                "prompt_token_ids": list(prompt.prompt_token_ids),
+                "prompt": str(prompt),
+            }
+        return original(prompt)
+
+    parse_dec_only_prompt.__wrapped__ = original
+    setattr(parse_dec_only_prompt, _PATCHED_ATTR, True)
+    renderer.parse_dec_only_prompt = parse_dec_only_prompt
 
 
 def wrap_get_tokenizer(original):
