@@ -1005,6 +1005,40 @@ class TTModelRunner:
         if slot is not None and callable(release):
             release(slot)
 
+    def _drop_uncommitted_outputs(self, req_state, req_data, i: int, req_index) -> None:
+        """A resumed request's output tokens are the scheduler's count, not this
+        runner's (DSV41_ADMIT_RESUME_SYNC=1, on with DSV41_ADMIT_LEAD=1).
+
+        A final piece the model refused (retry later, restart from 0) commits its
+        sampled token here before ``update_from_output`` drops it in the
+        scheduler. Kept, the resumed request reaches the model one token longer
+        than the scheduler's: its last piece runs as a non-final chunk, its row
+        returns no token, and P holds the request waiting for a piece that is
+        never scheduled. The surplus tokens are the tail of the list (the drop
+        happens on the step's newest token)."""
+        env = os.environ.get
+        if env("DSV41_ADMIT_RESUME_SYNC", env("DSV41_ADMIT_LEAD", "0")) != "1":
+            return
+        counts = getattr(req_data, "num_output_tokens", None)
+        if not counts or i >= len(counts):
+            return
+        keep = int(counts[i])
+        surplus = len(req_state.output_token_ids) - keep
+        if keep < 0 or surplus <= 0:
+            return
+        del req_state.output_token_ids[keep:]
+        if req_index is not None:
+            self.input_batch.num_tokens[req_index] = req_state.num_tokens
+        n = self._resume_sync_drops = getattr(self, "_resume_sync_drops", 0) + 1
+        if n <= 8 or n % 100 == 0:
+            logger.warning(
+                "request %s resumed with %d output token(s) the scheduler did not "
+                "commit (a refused final piece): dropped (resume sync #%d)",
+                req_state.req_id,
+                surplus,
+                n,
+            )
+
     def _update_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update the cached states and the persistent batch with the
         scheduler output.
@@ -1102,6 +1136,8 @@ class TTModelRunner:
             )
 
             req_index = self.input_batch.req_id_to_index.get(req_id)
+            if resumed_from_preemption:
+                self._drop_uncommitted_outputs(req_state, req_data, i, req_index)
             if req_index is None:
                 # The request is not in the persistent batch.
                 # The request was either preempted and resumed later, or was not

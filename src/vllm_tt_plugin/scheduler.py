@@ -1264,6 +1264,10 @@ class TTScheduler(AsyncScheduler):
         self._step_seq += 1
         seq = self._step_seq
         stamp = self._step_stamp
+        if waiting and getattr(self, "_admit_lead", False):
+            pinned = self._admit_prebound_pick(partials, n_decodes)
+            if pinned is not None:
+                return pinned
         if getattr(self, "_policy", None) is not None and self._step_requests == 1:
             for rid in [r for r in stamp if r not in self.requests]:
                 del stamp[rid]
@@ -1301,6 +1305,42 @@ class TTScheduler(AsyncScheduler):
             else:
                 admit = min(free, self._step_requests - len(chosen))
         return chosen, admit
+
+    def _admit_prebound_pick(self, partials: list[Request], n_decodes: int):
+        """DSV41_ADMIT_LEAD: the prefill step after a pre-bind admits the pre-bound
+        request. The model gave it P's only slot at the pre-bind; a request that
+        arrived since and now wins the policy would find P busy and be handed back
+        (retry later) on every step until the pre-bind's TTL, while the pre-bound
+        request waits behind it. Without the lead step the pre-bound request was
+        the policy's pick at the prefill step the lead step replaced, so this keeps
+        that admission order. -> ([], 1) with the request at the head of the
+        waiting queue, or None (no pre-bound request waiting, no free slot)."""
+        prebound = getattr(self, "_prebound", None)
+        if not prebound or partials or not self.waiting:
+            return None
+        n_max = int(self.max_num_running_reqs)
+        cap = min(n_max, int(getattr(self, "max_num_active_reqs", n_max)))
+        if cap - n_decodes <= 0:
+            return None
+        r = next(
+            (
+                x
+                for x in self.waiting
+                if x.request_id in prebound
+                and x.num_computed_tokens == 0
+                and x.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            ),
+            None,
+        )
+        if r is None:
+            return None
+        st = self._admit_stats
+        if self.waiting.peek_request() is not r:
+            self.waiting.remove_request(r)
+            self.waiting.prepend_request(r)
+            st["lead_pinned_moved"] = st.get("lead_pinned_moved", 0) + 1
+        st["lead_pinned"] = st.get("lead_pinned", 0) + 1
+        return [], 1
 
     def _pick_by_policy(self, partials: list[Request], n_decodes: int, waiting: bool, seq: int, stamp: dict, dry: bool = False):
         """``_pick_step_unit`` under the switching policy knobs (``vllm_tt_plugin.prefill_policy.choose``, the function the offline simulator runs): every
