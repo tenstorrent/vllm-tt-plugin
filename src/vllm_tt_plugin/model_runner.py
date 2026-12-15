@@ -720,6 +720,9 @@ class TTModelRunner:
                 disable_logprobs=self._is_block_output_model,
                 output_tokens_per_step=self._output_tokens_per_step,
             )
+            self.input_batch.skip_block_table = bool(
+                getattr(self.model, "model_capabilities", {}).get("no_page_table", False)
+            )
 
         # The block tables in the persistent input batch have
         # max_num_blocks_per_req = cdiv(max_model_len, block_size) but this
@@ -998,7 +1001,122 @@ class TTModelRunner:
         Based on _update_states for GPU/TPU backends.
         """
         persistent_batch_layout_changed = False
+        self._last_update_no_rebuilds = not scheduler_output.scheduled_new_reqs
+        self._last_update_pure_shrink = False
+        self._last_update_old_ctx = None
+        self._last_update_finished_ids = None
 
+        # Ultra-fast path for steady decode AND pure-shrink decode steps (0 new/resumed/preempted reqs):
+        # works in ANY request order (even after condense swaps!) and avoids 210x function calls & set diffs.
+        req_data = scheduler_output.scheduled_cached_reqs
+        if (
+            not scheduler_output.scheduled_new_reqs
+            and not scheduler_output.preempted_req_ids
+            and not req_data.resumed_req_ids
+            and not scheduler_output.free_encoder_mm_hashes
+            and not self.input_batch.sampling.has_active_logitsprocs()
+        ):
+            finished = scheduler_output.finished_req_ids
+            removed_req_indices: list[int] = []
+            if finished:
+                requests_map = self.requests
+                ib = self.input_batch
+                for req_id in finished:
+                    requests_map.pop(req_id, None)
+                    self._release_model_request(req_id)
+                    req_index = ib.remove_request(req_id)
+                    if req_index is not None:
+                        removed_req_indices.append(req_index)
+                        persistent_batch_layout_changed = True
+                self._release_dead_state_slots(scheduler_output)
+                if removed_req_indices:
+                    removed_req_indices.sort(reverse=True)
+                    ib.condense(removed_req_indices)
+                    persistent_batch_layout_changed = True
+
+            n_reqs = self.input_batch.num_reqs
+            if len(req_data.req_ids) == n_reqs:
+                r2i = self.input_batch.req_id_to_index
+                req_ids_sched = req_data.req_ids
+                num_comp_cpu = self.input_batch.num_computed_tokens_cpu
+                num_comp_list = req_data.num_computed_tokens
+                new_blks_list = req_data.new_block_ids
+                up_cache = getattr(self, "_steady_upst_cache", None)
+                if (
+                    not persistent_batch_layout_changed
+                    and up_cache is not None
+                    and up_cache[0] == req_ids_sched
+                    and not any(new_blks_list)
+                ):
+                    _, idx_np, rs_tuple = up_cache
+                    num_comp_cpu[idx_np] = num_comp_list
+                    for rs, nc in zip(rs_tuple, num_comp_list):
+                        rs.num_computed_tokens = nc
+                    self._last_update_layout_changed = False
+                    return
+                if len(r2i) == n_reqs:
+                    requests_map = self.requests
+                    try:
+                        idx_list = list(map(r2i.__getitem__, req_ids_sched))
+                        rs_list = list(map(requests_map.__getitem__, req_ids_sched))
+                    except KeyError:
+                        idx_list = None
+                else:
+                    idx_list = None
+                if idx_list is not None:
+                    idx_np = np.asarray(idx_list, dtype=np.intp)
+                    num_comp_cpu[idx_np] = num_comp_list
+                    if not any(new_blks_list):
+                        for rs, nc in zip(rs_list, num_comp_list):
+                            rs.num_computed_tokens = nc
+                    else:
+                        block_table = self.input_batch.block_table
+                        skip_bt = self.input_batch.skip_block_table
+                        for i in range(n_reqs):
+                            rs = rs_list[i]
+                            rs.num_computed_tokens = num_comp_list[i]
+                            nb = new_blks_list[i]
+                            if nb is not None:
+                                for b_ids, n_ids in zip(rs.block_ids, nb):
+                                    b_ids.extend(n_ids)
+                                if not skip_bt:
+                                    block_table.append_row(nb, idx_list[i])
+                    self._steady_upst_cache = (list(req_ids_sched), idx_np, tuple(rs_list))
+                    if persistent_batch_layout_changed:
+                        self._last_update_pure_shrink = n_reqs > 0 and not any(new_blks_list)
+                        self._last_update_old_ctx = self._cached_step_ctx_parts
+                        self._last_update_finished_ids = finished
+                        self._cached_step_ctx_parts = None
+                        self._cached_steady_model_input = None
+                        # All-greedy uniform decode sampling params are invariant to pure shrink
+                        if not (
+                            self.input_batch.no_penalties
+                            and self.input_batch.max_num_logprobs is None
+                            and self.input_batch.all_greedy
+                        ):
+                            self._cached_decode_sp = None
+                        pure_shrink = (
+                            bool(
+                                getattr(self.model, "model_capabilities", {}).get(
+                                    "supports_shrink_async_decode", False
+                                )
+                            )
+                            and n_reqs > 0
+                        )
+                        if not pure_shrink:
+                            self._decode_layout_changed_since_last_decode = True
+                    self._last_update_layout_changed = persistent_batch_layout_changed
+                    return
+            self._steady_upst_cache = None
+            self._cached_steady_model_input = None
+            # Rare fallback if unscheduled cached reqs existed: re-run slow path from clean state
+            if finished:
+                # finished already popped & condensed above; continue with remaining slow path
+                pass
+
+            # Slow path entered: invalidate steady caches
+            self._steady_upst_cache = None
+            self._cached_steady_model_input = None
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
@@ -1126,8 +1244,23 @@ class TTModelRunner:
             persistent_batch_layout_changed = True
         # Mark decode layout changed if persistent batch changed. This is
         # sticky across steps and will be consumed by the next decode batch.
+        # Models advertising supports_shrink_async_decode keep physical device slots
+        # fixed across request removal/compaction (slot_remap only permutes host maps),
+        # so a pure shrink (no new/resumed/added requests and non-empty batch) keeps
+        # resident device inputs valid and stays overlap-safe.
         if persistent_batch_layout_changed:
-            self._decode_layout_changed_since_last_decode = True
+            self._cached_step_ctx_parts = None
+            self._cached_decode_sp = None
+            pure_shrink = (
+                bool(getattr(self.model, "model_capabilities", {}).get("supports_shrink_async_decode", False))
+                and not req_ids_to_add
+                and not scheduler_output.scheduled_new_reqs
+                and not resumed_req_ids
+                and self.input_batch.num_reqs > 0
+            )
+            if not pure_shrink:
+                self._decode_layout_changed_since_last_decode = True
+        self._last_update_layout_changed = persistent_batch_layout_changed
 
         # Refresh logits processors with batch state changes
         self.input_batch.refresh_logitsprocs()
@@ -1272,7 +1405,9 @@ class TTModelRunner:
         Decode inputs are padded to the wire capacity, so the sampling rows must
         be padded to match; the padding rows carry neutral defaults.
         """
-        defaults = sample_params.create_default_tensors()
+        defaults = getattr(sample_params, "_default_tensors_cache", None)
+        if defaults is None:
+            defaults = sample_params.create_default_tensors()
 
         def take(name: str) -> torch.Tensor:
             local = getattr(sample_params, name)[req_indices]
@@ -1383,17 +1518,24 @@ class TTModelRunner:
                 "slots"
             )
         want: list[int] = []
-        for req_id in row_req_ids:
-            slot = self._req_state_slot.get(req_id)
-            # Every decoding request got a slot at prefill. Inventing one here is how
-            # a second request ends up recorded at an owned slot.
+        req_state_slot = self._req_state_slot
+        is_identity = True
+        for i, req_id in enumerate(row_req_ids):
+            slot = req_state_slot.get(req_id)
             if slot is None:
                 raise RuntimeError(
                     f"decoding request {req_id!r} has no device state slot: "
                     f"map={self._req_state_slot}"
                 )
+            if slot != i:
+                is_identity = False
             want.append(slot)
-        if len(set(want)) != len(want) or any(not 0 <= s < n_slots for s in want):
+        if is_identity:
+            self._pending_state_slot_settle = None
+            self._pending_state_slot_moves = None
+            return None
+        taken = set(want)
+        if len(taken) != len(want) or min(taken) < 0 or max(taken) >= n_slots:
             # Refusing the remap is not the safe option: no gather goes out for the
             # WHOLE batch, so every off-row request reads another's state.
             duplicates = sorted({s for s in want if want.count(s) > 1})
@@ -1402,29 +1544,26 @@ class TTModelRunner:
                 f"duplicated={duplicates}, capacity={n_slots}, "
                 f"map={self._req_state_slot}"
             )
-        taken = set(want)
         remap = want + [s for s in range(n_slots) if s not in taken]
-        # The gather moves every slot, not just the batch rows: ownership must follow.
-        # Build the new map whole and swap it in, so no read sees it half-written.
-        by_slot: dict[int, list[str]] = {}
-        for req_id, slot in self._req_state_slot.items():
-            by_slot.setdefault(slot, []).append(req_id)
-        moved = dict(self._req_state_slot)
-        for row, slot in enumerate(remap):
-            for req_id in by_slot.get(slot, ()):
-                moved[req_id] = row
+        # Fast path when every owned state slot belongs to a live decode row (100% of shrink steps):
+        # avoids building a 600-list by_slot dict + double loop.
+        if len(req_state_slot) == len(row_req_ids):
+            moved = {req_id: i for i, req_id in enumerate(row_req_ids)}
+        else:
+            by_slot: dict[int, list[str]] = {}
+            for req_id, slot in req_state_slot.items():
+                by_slot.setdefault(slot, []).append(req_id)
+            moved = dict(req_state_slot)
+            for row, slot in enumerate(remap):
+                for req_id in by_slot.get(slot, ()):
+                    moved[req_id] = row
         self._pending_state_slot_settle = moved
-        # Slot-level view of the SAME permutation, for the model's own per-slot
-        # state: row ``i`` reads slot ``remap[i]``, so slot ``remap[i]`` becomes
-        # slot ``i``. Handed over whole, not applied one pair at a time -- a
-        # sequential walk over a permutation can move the same state twice.
-        self._pending_state_slot_moves = {
-            remap[i]: i for i in range(n_slots) if remap[i] != i
-        }
-        if all(remap[i] == i for i in range(n_slots)):
-            self._pending_state_slot_settle = None
+        if hasattr(self.model, "note_state_slots_moved"):
+            self._pending_state_slot_moves = {
+                s: i for i, s in enumerate(remap) if s != i
+            }
+        else:
             self._pending_state_slot_moves = None
-            return None
         return torch.tensor(remap, dtype=torch.int32)
 
     def note_decode_state_slots_settled(self) -> None:
@@ -2342,6 +2481,8 @@ class TTModelRunner:
         self,
         scheduler_output: SchedulerOutput,
         grammar_output: GrammarOutput | None,
+        *,
+        steady_decode_candidate: bool = False,
     ) -> TTModelInput:
         """Build a ``TTModelInput`` for one prefill or decode step.
 
@@ -2371,6 +2512,102 @@ class TTModelRunner:
         input_batch = self.input_batch
         batch_num_reqs = input_batch.num_reqs
         assert batch_num_reqs > 0
+
+        # Ultra-fast path for steady device-sampled decode when reload_inputs=False and
+        # model manages its own KV caches (no_page_table=True): skips 210-request scans,
+        # block table gathers, token/position padding, and 25 tensor allocations per step!
+        if (
+            steady_decode_candidate
+            and grammar_output is None
+            and not self._num_speculative_tokens
+            and not self.supports_stage_outputs
+            and getattr(self.model, "model_capabilities", {}).get("no_page_table", False)
+            and self.async_decode.will_skip_decode_reload()
+            and not getattr(self.model, "tt_supported_decode_batch_sizes", None)
+        ):
+            layout_changed = getattr(self, "_last_update_layout_changed", True)
+            if not layout_changed:
+                cached_mi = getattr(self, "_cached_steady_model_input", None)
+                if cached_mi is not None and cached_mi.unpadded_batch_size == batch_num_reqs:
+                    input_batch.reset_slot_remap()
+                    return cached_mi
+            decode_pad_to = self.tt_per_lane_max_num_seqs
+            target_width = self.max_num_blocks_per_req
+            cached_parts = getattr(self, "_cached_step_ctx_parts", None)
+            if cached_parts is not None and len(cached_parts[0]) == batch_num_reqs:
+                row_req_ids = cached_parts[0]
+            else:
+                row_req_ids = list(input_batch.req_ids[:batch_num_reqs])
+            dummy_key = (decode_pad_to, target_width)
+            dummy_cache = getattr(self, "_cached_dummy_decode_tensors", None)
+            if dummy_cache is None or dummy_cache[0] != dummy_key:
+                d_toks = torch.zeros((decode_pad_to, 1), dtype=torch.int32)
+                d_pos = torch.zeros((decode_pad_to,), dtype=torch.int64)
+                n_groups = max(1, len(input_batch.block_table.block_tables))
+                d_bt = torch.zeros((decode_pad_to, target_width), dtype=torch.int32)
+                d_bt_grp = [d_bt] * n_groups
+                d_bt_layer = self._block_tables_per_layer(d_bt_grp)
+                dummy_cache = (dummy_key, d_toks, d_pos, d_bt, d_bt_grp, d_bt_layer)
+                self._cached_dummy_decode_tensors = dummy_cache
+            _, input_tokens, input_positions, block_tables, block_tables_per_group, block_tables_per_layer = dummy_cache
+
+            cached_sp = getattr(self, "_cached_decode_sp", None)
+            if cached_sp is not None and cached_sp[0] == decode_pad_to:
+                tt_sampling_params = cached_sp[1]
+            else:
+                req_indices = list(range(batch_num_reqs))
+                if decode_pad_to > batch_num_reqs:
+                    tt_sampling_params = self._sampling_params_for_padded_decode(
+                        input_batch.sampling, req_indices, decode_pad_to
+                    )
+                else:
+                    tt_sampling_params = slice_tt_sampling_params(input_batch.sampling, req_indices)
+                self._cached_decode_sp = (decode_pad_to, tt_sampling_params)
+
+            input_batch.reset_slot_remap()
+            slot_remap = (
+                self._decode_state_slot_remap(row_req_ids)
+                if getattr(self, "_last_update_layout_changed", True)
+                else None
+            )
+            mi = TTModelInput(
+                input_tokens=input_tokens,
+                input_positions=input_positions,
+                prompt_lens=None,
+                block_tables=block_tables,
+                block_tables_per_group=block_tables_per_group,
+                block_tables_per_layer=block_tables_per_layer,
+                unpadded_batch_size=batch_num_reqs,
+                row_req_ids=row_req_ids,
+                stage_inputs=None,
+                tt_sampling_params=tt_sampling_params,
+                multi_modal_kwargs={},
+                perform_device_sampling=True,
+                grammar_bitmask=[None],
+                prompt_tokens=None,
+                output_tokens=None,
+                decode_layout_changed=False,
+                slot_remap=slot_remap,
+                allowed_token_ids_mask_list=[None],
+                bad_words_token_ids_list=[{}],
+                max_num_logprobs=[None],
+                logitsprocs_list=[input_batch.sampling.logitsprocs],
+                generators_list=[{}],
+                prefill_empty_slots=None,
+                intermediate_prefill_mask=None,
+                defer_device_sampling=False,
+                structured_output_req_ids=frozenset(),
+                grammar_row_req_ids=(),
+                num_valid_drafts=None,
+                accepted_counts=None,
+                draft_token_ids=None,
+                spec_mode=None,
+                grammar_rows_per_request=None,
+                spec_min_tokens=None,
+            )
+            if slot_remap is None:
+                self._cached_steady_model_input = mi
+            return mi
 
         # The whole local batch.
         req_indices = list(range(batch_num_reqs))
@@ -2410,17 +2647,27 @@ class TTModelRunner:
         # under-wide ones from hybrid kv-cache groups whose native
         # block-table widths differ after upstream page-size unification.
         target_width = self.max_num_blocks_per_req
-        block_tables_per_group = input_batch.block_tables_for_rows(
-            req_indices, target_width
-        )
-
-        # Group-0 view kept on TTModelInput.block_tables for back-compat with
-        # the single-tensor consumers (decode_forward page_table arg). Hybrid
-        # models additionally consume ``block_tables_per_group`` via the
-        # ``page_tables_per_group`` kwarg in submit_prefill / submit_decode; the
-        # legacy generator_vllm wrappers strip it on the way through and raise
-        # loudly if the list has more than one entry.
-        block_tables = block_tables_per_group[0]
+        no_page_table = input_batch.skip_block_table
+        if no_page_table:
+            dummy_key = (decode_pad_to, target_width)
+            dummy_cache = getattr(self, "_cached_dummy_decode_tensors", None)
+            if dummy_cache is None or dummy_cache[0] != dummy_key:
+                d_toks = torch.zeros((decode_pad_to, 1), dtype=torch.int32)
+                d_pos = torch.zeros((decode_pad_to,), dtype=torch.int64)
+                n_groups = max(1, len(input_batch.block_table.block_tables))
+                d_bt = torch.zeros((decode_pad_to, target_width), dtype=torch.int32)
+                d_bt_grp = [d_bt] * n_groups
+                d_bt_layer = self._block_tables_per_layer(d_bt_grp)
+                dummy_cache = (dummy_key, d_toks, d_pos, d_bt, d_bt_grp, d_bt_layer)
+                self._cached_dummy_decode_tensors = dummy_cache
+            _, _, _, d_bt, d_bt_grp, _ = dummy_cache
+            block_tables_per_group = [bt[:num_reqs] for bt in d_bt_grp]
+            block_tables = d_bt[:num_reqs]
+        else:
+            block_tables_per_group = input_batch.block_tables_for_rows(
+                req_indices, target_width
+            )
+            block_tables = block_tables_per_group[0]
 
         # NOTE: We assume that all sequences in the group are all prompts or
         # all decodes.
@@ -2455,11 +2702,18 @@ class TTModelRunner:
         #   and/or
         # - chunked-prefill continuations: cached requests that have not
         #   computed all their prompt tokens yet.
-        has_chunked_continuation = any(
-            _is_still_prefilling(req_id)
-            for req_id in cached_reqs.req_ids
-            if req_id not in cached_reqs.resumed_req_ids
-        )
+        if not cached_reqs.resumed_req_ids and len(cached_reqs.req_ids) == num_reqs:
+            nc_slice = input_batch.num_computed_tokens_cpu[:num_reqs]
+            has_chunked_continuation = bool(
+                (nc_slice < input_batch.num_prompt_tokens[:num_reqs]).any()
+                or (nc_slice + self._output_tokens_per_step < input_batch.num_tokens[:num_reqs]).any()
+            )
+        else:
+            has_chunked_continuation = any(
+                _is_still_prefilling(req_id)
+                for req_id in cached_reqs.req_ids
+                if req_id not in cached_reqs.resumed_req_ids
+            )
         is_prompt = (
             len(scheduler_output.scheduled_new_reqs) > 0
             or bool(cached_reqs.resumed_req_ids)
@@ -2510,11 +2764,11 @@ class TTModelRunner:
             self._reset_spec_state_for_prefill(row_req_ids)
             device_sampled = None  # a prefill step decides at its submission
         else:
-            positions_np = input_batch.num_tokens[req_indices] - 1
+            positions_np = input_batch.num_tokens[:num_reqs] - 1
             input_positions = torch.from_numpy(positions_np)
-            input_tokens = input_batch.token_ids_cpu_tensor[
-                req_indices, positions_np
-            ].view(-1, 1)
+            input_tokens = torch.from_numpy(
+                input_batch.token_ids_cpu[np.arange(num_reqs), positions_np]
+            ).view(-1, 1)
             prompt_lens = None
             # Record whether the padded decode layout changed since the previous
             # decode. The controller translates this lifecycle fact into either
@@ -2597,14 +2851,18 @@ class TTModelRunner:
                 # are active. Keep ``block_tables`` aliased to the (now padded)
                 # group-0 view, matching the alias set up where
                 # ``block_tables_per_group`` is built.
-                block_tables_per_group = [
-                    torch.cat(
-                        [bt, torch.zeros(batch_pad, bt.shape[1], dtype=bt.dtype)],
-                        dim=0,
-                    )
-                    for bt in block_tables_per_group
-                ]
-                block_tables = block_tables_per_group[0]
+                if no_page_table:
+                    block_tables_per_group = self._cached_dummy_decode_tensors[4]
+                    block_tables = self._cached_dummy_decode_tensors[3]
+                else:
+                    block_tables_per_group = [
+                        torch.cat(
+                            [bt, torch.zeros(batch_pad, bt.shape[1], dtype=bt.dtype)],
+                            dim=0,
+                        )
+                        for bt in block_tables_per_group
+                    ]
+                    block_tables = block_tables_per_group[0]
                 # Sampling parameters are intentionally NOT padded here. The
                 # per-row wire tensors are built below by
                 # ``_sampling_params_for_padded_decode``, which takes this
@@ -2614,13 +2872,36 @@ class TTModelRunner:
 
         row_req_ids = [input_batch.req_ids[i] for i in req_indices]
 
-        tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
-        if not is_prompt and input_tokens.shape[0] > len(req_indices):
-            # Decode inputs are padded to the rank batch size; pad the sampling
-            # params to match, right-filling padding rows with neutral defaults.
-            tt_sampling_params = self._sampling_params_for_padded_decode(
-                sample_params, req_indices, input_tokens.shape[0]
-            )
+        if not is_prompt:
+            cached_sp = getattr(self, "_cached_decode_sp", None)
+            if (
+                cached_sp is not None
+                and cached_sp[0] == input_tokens.shape[0]
+                and input_batch.no_penalties
+                and input_batch.all_greedy
+                and input_batch.max_num_logprobs is None
+            ):
+                tt_sampling_params = cached_sp[1]
+            elif input_tokens.shape[0] > len(req_indices):
+                tt_sampling_params = self._sampling_params_for_padded_decode(
+                    sample_params, req_indices, input_tokens.shape[0]
+                )
+                if (
+                    input_batch.no_penalties
+                    and input_batch.all_greedy
+                    and input_batch.max_num_logprobs is None
+                ):
+                    self._cached_decode_sp = (input_tokens.shape[0], tt_sampling_params)
+            else:
+                tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
+                if (
+                    input_batch.no_penalties
+                    and input_batch.all_greedy
+                    and input_batch.max_num_logprobs is None
+                ):
+                    self._cached_decode_sp = (input_tokens.shape[0], tt_sampling_params)
+        else:
+            tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
 
         if self.model_config.is_multimodal_model and is_prompt:
             multi_modal_kwargs = self._gather_multi_modal_inputs(
@@ -2637,14 +2918,16 @@ class TTModelRunner:
 
         # If we're not using structured outputs, grammar_bitmask is None.
         bitmask = grammar_output.grammar_bitmask if grammar_output is not None else None
-        has_structured = has_structured_outputs(
-            self.requests, scheduler_output, bitmask
-        )
         scheduled_structured_req_ids = scheduled_structured_output_request_ids(
             self.requests,
             scheduler_output,
         )
         has_scheduled_structured = bool(scheduled_structured_req_ids)
+        has_structured = (
+            bitmask is not None
+            or bool(scheduler_output.pending_structured_output_tokens)
+            or has_scheduled_structured
+        )
         if is_prompt:
             structured_output_req_ids = frozenset(
                 req_id
@@ -2898,6 +3181,8 @@ class TTModelRunner:
         self,
         scheduler_output: SchedulerOutput,
         grammar_output: GrammarOutput | None,
+        *,
+        steady_decode_candidate: bool = False,
     ) -> TTModelInput | None:
         """
         Update internal state with the scheduler output and build
@@ -2907,25 +3192,22 @@ class TTModelRunner:
         For data parallel, this function is called by each DP rank to build
         TTModelInput from it's own scheduler output.
         """
-        # Update scheduler-owned state before accepting any older async result.
-        # Reject late results for request IDs already reported finished. The
-        # result that finished the request was accepted earlier. Ordinary
-        # preemption or resume keeps a completed token valid for replay. Only a
-        # forced prefix-cache reset marks an in-flight result for discard.
         self._update_states(scheduler_output)
         if (
             self.async_decode.decode_input_update_contract_version() < 1
             and self._decode_layout_changed_since_last_decode
         ):
-            # Preserve the legacy path's drain point: version-0 adapters still
-            # own reload policy and receive reset_batch after batch mutation.
             self.async_decode.wait_for_all_pending_async_steps()
         self.async_decode.apply_completed_decode_steps_before_build(scheduler_output)
         if not scheduler_output.total_num_scheduled_tokens:
             return None
 
         # Prepare model inputs only
-        model_input = self._prepare_model_inputs(scheduler_output, grammar_output)
+        model_input = self._prepare_model_inputs(
+            scheduler_output,
+            grammar_output,
+            steady_decode_candidate=steady_decode_candidate,
+        )
         return model_input
 
     # All lane-specific input/output shaping lives in ``TTLaneInputBatch``
@@ -3263,7 +3545,20 @@ class TTModelRunner:
             self.async_decode.wait_for_all_pending_async_steps()
 
         # Grammar is applied at sample time, so the forward builds without it.
-        model_input = self.build_model_input(scheduler_output, None)
+        self._update_states(scheduler_output)
+        if (
+            self.async_decode.decode_input_update_contract_version() < 1
+            and self._decode_layout_changed_since_last_decode
+        ):
+            self.async_decode.wait_for_all_pending_async_steps()
+        self.async_decode.apply_completed_decode_steps_before_build(scheduler_output)
+        if not scheduler_output.total_num_scheduled_tokens:
+            return EMPTY_MODEL_RUNNER_OUTPUT
+        model_input = self._prepare_model_inputs(
+            scheduler_output,
+            None,
+            steady_decode_candidate=steady_decode_candidate,
+        )
         if model_input is None:
             return EMPTY_MODEL_RUNNER_OUTPUT
 
@@ -3779,7 +4074,7 @@ class TTModelRunner:
             req_id_to_index={req: idx for idx, req in enumerate(row_req_ids)},
             sampled_token_ids=[list(prefix) for prefix in prefixes],
             logprobs=logprobs,
-            prompt_logprobs_dict=dict.fromkeys(row_req_ids, None),
+            prompt_logprobs_dict={},
             pooler_output=[],
         )
 
@@ -3997,13 +4292,13 @@ class TTModelRunner:
         runner_output = ModelRunnerOutput(
             req_ids=req_ids,
             req_id_to_index=(
-                dict(req_id_to_index)
+                req_id_to_index
                 if req_id_to_index is not None
                 else {req_id: idx for idx, req_id in enumerate(req_ids)}
             ),
             sampled_token_ids=sampled_token_id_lists,
             logprobs=logprobs,
-            prompt_logprobs_dict=dict.fromkeys(req_ids, None),
+            prompt_logprobs_dict={},
             pooler_output=[],
         )
         if defer_state_apply and final_tokens is not None:
@@ -4068,7 +4363,11 @@ class TTModelRunner:
         # allowed_token_ids, min_tokens require host sampling.
         input_batch = self.input_batch
         max_top_k = self.model.model_capabilities.get("max_device_top_k")
-        if max_top_k is not None or self.seeded_sampling_policy == "host":
+        seeded_reqs = getattr(input_batch, "seeded_reqs", None)
+        check_seeded = self.seeded_sampling_policy == "host" and (
+            seeded_reqs is None or bool(seeded_reqs)
+        )
+        if max_top_k is not None or check_seeded:
             sampling = input_batch.sampling
             # Prefill can submit only a subset of the resident lane requests.
             # An unscheduled decode request must not change its sampling route.
@@ -4081,10 +4380,7 @@ class TTModelRunner:
             # One forward has one sampler. Under the explicit host policy,
             # every submitted seeded request keeps host RNG ownership through
             # prefill and decode, including when its companions change.
-            if (
-                self.seeded_sampling_policy == "host"
-                and (sampling.seed[rows] != SEED_NONE_SENTINEL).any()
-            ):
+            if check_seeded and (sampling.seed[rows] != SEED_NONE_SENTINEL).any():
                 return False
         if max_top_k is not None:
             temperature = sampling.temperature[rows]
@@ -4646,12 +4942,12 @@ class TTModelRunner:
     ) -> ModelRunnerOutput:
         num_reqs = len(req_ids) if req_ids is not None else self.input_batch.num_reqs
         output_req_ids = (
-            list(req_ids)
+            req_ids
             if req_ids is not None
             else list(self.input_batch.req_ids[:num_reqs])
         )
         output_req_id_to_index = (
-            dict(req_id_to_index)
+            req_id_to_index
             if req_id_to_index is not None
             else {req_id: idx for idx, req_id in enumerate(output_req_ids)}
         )
@@ -4663,12 +4959,8 @@ class TTModelRunner:
         if sampled_token_ids_np.dtype != np.int32:
             sampled_token_ids_np = sampled_token_ids_np.astype(np.int32, copy=False)
 
-        prompt_logprobs_dict: dict[str, LogprobsTensors | None] = dict.fromkeys(
-            (output_req_ids[i] for i in range(num_reqs)), None
-        )
-        sampled_token_id_lists = [
-            [int(token_id) for token_id in row] for row in sampled_token_ids_np.tolist()
-        ]
+        prompt_logprobs_dict: dict[str, LogprobsTensors | None] = {}
+        sampled_token_id_lists = sampled_token_ids_np.tolist()
 
         output = ModelRunnerOutput(
             req_ids=output_req_ids,
@@ -4686,16 +4978,8 @@ class TTModelRunner:
         sampled_token_ids: torch.Tensor,
         req_ids: list[str] | None = None,
         skip_req_ids: set[str] | None = None,
+        request_states: tuple[Any, ...] | None = None,
     ) -> None:
-        # A deferred async step resolves its write row live from
-        # ``req_id_to_index`` (below), not from the row it was submitted at. A
-        # resume between submit and apply can move the request to another row;
-        # lane mode, for example, re-places a resumed request wherever the
-        # coordinator's free list sends it. The live row is still the right
-        # target, because ``InputBatch.add_request`` re-derives ``num_tokens``
-        # from the request state when it places the request. ``skip_req_ids``
-        # (finished requests and forced-reset frames) is checked before any
-        # row is resolved.
         use_captured_req_ids = req_ids is not None
         num_reqs = len(req_ids) if req_ids is not None else self.input_batch.num_reqs
         num_out_tokens = self._tt_committed_width(sampled_token_ids)
@@ -4708,6 +4992,116 @@ class TTModelRunner:
             sampled_token_ids_np = sampled_token_ids_np.astype(np.int32, copy=False)
 
         max_model_len = self.model_config.max_model_len
+
+        # Fast path for 1-token AR decode (handles both steady AND pure-shrink steps in ONE pass!)
+        if use_captured_req_ids and num_out_tokens == 1 and num_reqs > 0:
+            cached_parts = getattr(self, "_cached_step_ctx_parts", None)
+            toks_1d = sampled_token_ids_np[:, 0]
+            toks_list = toks_1d.tolist()
+            if (
+                not skip_req_ids
+                and cached_parts is not None
+                and req_ids is cached_parts[0]
+                and num_reqs == self.input_batch.num_reqs
+            ):
+                start_idxs = self.input_batch.num_tokens[:num_reqs]
+                if int(start_idxs.max()) + 1 > max_model_len:
+                    raise ValueError(
+                        "Sampled token IDs exceed the max model length. "
+                        f"Total number of tokens: {int(start_idxs.max()) + 1} > max_model_len: "
+                        f"{max_model_len}"
+                    )
+                self.input_batch.token_ids_cpu[np.arange(num_reqs), start_idxs] = toks_1d
+                self.input_batch.num_tokens[:num_reqs] = start_idxs + 1
+                states = request_states if request_states is not None else cached_parts[2]
+                for i in range(num_reqs):
+                    states[i].output_token_ids.append(toks_list[i])
+                return
+
+            # Fast path for pure-shrink decode steps: input_batch._slot_remap[:cur_n] ALREADY
+            # maps each surviving new_row -> its old_row in req_ids/toks_1d (zero 600-iter dict lookups!).
+            old_ctx = getattr(self, "_last_update_old_ctx", None)
+            cur_n = self.input_batch.num_reqs
+            if (
+                getattr(self, "_last_update_pure_shrink", False)
+                and cur_n > 0
+                and old_ctx is not None
+                and req_ids is old_ctx[0]
+                and self.input_batch._slot_remap_dirty
+                and (not skip_req_ids or skip_req_ids == getattr(self, "_last_update_finished_ids", None))
+            ):
+                remap_np = self.input_batch._slot_remap[:cur_n].numpy()
+                live_toks_np = toks_1d[remap_np]
+                start_idxs = self.input_batch.num_tokens[:cur_n]
+                if int(start_idxs.max()) + 1 > max_model_len:
+                    raise ValueError(
+                        "Sampled token IDs exceed the max model length. "
+                        f"Total number of tokens: {int(start_idxs.max()) + 1} > max_model_len: "
+                        f"{max_model_len}"
+                    )
+                arange_buf = getattr(self, "_arange_np_buf", None)
+                if arange_buf is None or len(arange_buf) < cur_n:
+                    arange_buf = np.arange(max(cur_n, self.tt_max_batch_size), dtype=np.intp)
+                    self._arange_np_buf = arange_buf
+                self.input_batch.token_ids_cpu[arange_buf[:cur_n], start_idxs] = live_toks_np
+                self.input_batch.num_tokens[:cur_n] = start_idxs + 1
+                states = request_states if request_states is not None else old_ctx[2]
+                for old_i, tok in zip(remap_np.tolist(), live_toks_np.tolist()):
+                    states[old_i].output_token_ids.append(tok)
+                return
+
+            # Single-pass vectorized fast path when req_ids changed (e.g. pure shrink step with 1-5 finished reqs)
+            r2i = self.input_batch.req_id_to_index
+            num_tokens_arr = self.input_batch.num_tokens
+            tok_cpu = self.input_batch.token_ids_cpu
+            requests_map = self.requests
+            skip = skip_req_ids
+            live_rows: list[int] = []
+            live_toks: list[int] = []
+            r2i_get = r2i.get
+            if request_states is not None:
+                if skip:
+                    for rid, rs, tok in zip(req_ids, request_states, toks_list):
+                        if rid in skip:
+                            continue
+                        if rs is None:
+                            rs = requests_map[rid]
+                        row = r2i_get(rid)
+                        if row is not None:
+                            live_rows.append(row)
+                            live_toks.append(tok)
+                        rs.output_token_ids.append(tok)
+                else:
+                    for rid, rs, tok in zip(req_ids, request_states, toks_list):
+                        if rs is None:
+                            rs = requests_map[rid]
+                        row = r2i_get(rid)
+                        if row is not None:
+                            live_rows.append(row)
+                            live_toks.append(tok)
+                        rs.output_token_ids.append(tok)
+            else:
+                for rid, tok in zip(req_ids, toks_list):
+                    if skip is not None and rid in skip:
+                        continue
+                    rs = requests_map[rid]
+                    row = r2i_get(rid)
+                    if row is not None:
+                        live_rows.append(row)
+                        live_toks.append(tok)
+                    rs.output_token_ids.append(tok)
+            if live_rows:
+                rows_np = np.asarray(live_rows, dtype=np.intp)
+                pos_np = num_tokens_arr[rows_np]
+                if int(pos_np.max()) + 1 > max_model_len:
+                    raise ValueError(
+                        "Sampled token IDs exceed the max model length. "
+                        f"Total number of tokens: {int(pos_np.max()) + 1} > max_model_len: "
+                        f"{max_model_len}"
+                    )
+                tok_cpu[rows_np, pos_np] = live_toks
+                num_tokens_arr[rows_np] = pos_np + 1
+            return
 
         if not use_captured_req_ids:
             rows = np.arange(num_reqs)

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
 import sys
+from collections import deque
 from enum import Enum
 from typing import TYPE_CHECKING, cast
 
@@ -18,6 +19,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm_tt_plugin.config import (
     get_tt_adaptive_block_max_prompt_tokens,
     get_tt_block_kv_extent_tokens,
+    get_tt_config,
     get_tt_decode_interleave_config,
     get_tt_output_tokens_per_step,
     get_tt_prefill_chunk_alignment,
@@ -407,6 +409,12 @@ class TTScheduler(AsyncScheduler):
         self._spec_session_owner: str | None = None
         self._pending_async_output_frames: dict[str, int] = {}
         self._widest_decode_batch_size = 0
+        self._min_prefill_batch_size = max(
+            1, int(get_tt_config(self.vllm_config).get("min_prefill_batch_size", 1) or 1)
+        )
+        self._prefill_batch_multiple = max(
+            1, int(get_tt_config(self.vllm_config).get("prefill_batch_multiple", 1) or 1)
+        )
         self._prefill_chunk_alignment = (
             get_tt_prefill_chunk_alignment(self.vllm_config)
             if self.scheduler_config.enable_chunked_prefill
@@ -780,7 +788,7 @@ class TTScheduler(AsyncScheduler):
         return (
             bool(self.waiting)
             or bool(self.kv_holding_waiting)
-            or any(request.is_prefill_chunk for request in self.running)
+            or (bool(self._inflight_prefills) and any(request.is_prefill_chunk for request in self.running))
         )
 
     # vLLM runs ``_mamba_block_aligned_split`` on every prefill chunk when
@@ -870,8 +878,9 @@ class TTScheduler(AsyncScheduler):
         has_pending_prefill = self._has_pending_prefill()
         # A partial prefill occupies ``running`` but cannot produce a decode
         # token, so it must not make the decode fallback below look viable.
-        has_running_decode = any(
-            not request.is_prefill_chunk for request in self.running
+        has_running_decode = bool(self.running) and (
+            not self._inflight_prefills
+            or any(not request.is_prefill_chunk for request in self.running)
         )
         mode = self._forced_mode
 
@@ -895,6 +904,42 @@ class TTScheduler(AsyncScheduler):
         # Prefer prefill whenever prefill work is pending, so new requests are
         # admitted and partial prefills advance.
         if has_pending_prefill:
+            # Refill batching: when decodes are already running and no partial prefill
+            # is in progress, defer refilling until enough free slots accumulate to
+            # saturate both chips' batched encoder (e.g. min_prefill_batch_size=8 -> B=4/chip),
+            # unless fewer waiting requests remain than free slots.
+            min_pf = getattr(self, "_min_prefill_batch_size", 1)
+            if (
+                min_pf > 1
+                and has_running_decode
+                and not self.kv_holding_waiting
+                and (
+                    not self.scheduler_config.enable_chunked_prefill
+                    or not self._inflight_prefills
+                    or not any(r.is_prefill_chunk for r in self.running)
+                )
+            ):
+                free_slots = max(0, self.max_num_running_reqs - len(self.running))
+                n_waiting = len(self.waiting)
+                target_batch = min(min_pf, n_waiting)
+                defer_for_burst = False
+                if free_slots >= target_batch and n_waiting < min_pf:
+                    prev_w, stall_steps = getattr(self, "_pf_wait_state", (-1, 0))
+                    if n_waiting != prev_w:
+                        self._pf_wait_state = (n_waiting, 1)
+                        defer_for_burst = True
+                    elif n_waiting < 20 and stall_steps < 3:
+                        self._pf_wait_state = (n_waiting, stall_steps + 1)
+                        defer_for_burst = True
+                    else:
+                        self._pf_wait_state = (-1, 0)
+                if free_slots < target_batch or defer_for_burst:
+                    self._decode_interleave.record_step(
+                        is_decode=True, prefill_pending=True
+                    )
+                    result = self._schedule_decode_only()
+                    return self._finalize_scheduler_output(result, is_decode=True)
+            self._pf_wait_state = (-1, 0)
             if self._decode_interleave.wants_decode_step(
                 has_pending_prefill=True, has_running_decode=has_running_decode
             ):
@@ -966,13 +1011,30 @@ class TTScheduler(AsyncScheduler):
         ``max_num_running_reqs``.
         """
         pure_decodes = [r for r in self.running if not r.is_prefill_chunk]
-        partial_prefills = [r for r in self.running if r.is_prefill_chunk]
+        partial_prefills = (
+            [r for r in self.running if r.is_prefill_chunk]
+            if self._inflight_prefills
+            else []
+        )
 
         saved_max = self.max_num_running_reqs
         saved_active = self.max_num_active_reqs
         self.running = cast(list[Request], partial_prefills)
-        self.max_num_running_reqs = max(0, saved_max - len(pure_decodes))
-        self.max_num_active_reqs = max(0, saved_active - len(pure_decodes))
+        avail = max(0, saved_max - len(pure_decodes))
+        mult = getattr(self, "_prefill_batch_multiple", 1)
+        if mult > 1 and not partial_prefills and not self.kv_holding_waiting:
+            n_wait = len(self.waiting)
+            if avail >= mult and n_wait >= mult:
+                avail = (min(avail, n_wait) // mult) * mult
+            if (
+                mult >= 20
+                and isinstance(self.waiting, deque)
+                and n_wait > avail
+                and avail >= 20
+            ):
+                self._pack_waiting_by_mel_bucket(avail)
+        self.max_num_running_reqs = avail
+        self.max_num_active_reqs = min(max(0, saved_active - len(pure_decodes)), avail)
         try:
             result = super().schedule()
         finally:
@@ -980,6 +1042,82 @@ class TTScheduler(AsyncScheduler):
             self.max_num_running_reqs = saved_max
             self.max_num_active_reqs = saved_active
         return result
+
+    def _pack_waiting_by_mel_bucket(self, avail: int) -> None:
+        """Pack waiting CT2 audio chunks into pure Tp=(448, 416, 384) 20-chunk blocks (LPT order).
+
+        Admitting pure length buckets eliminates cross-bucket padding waste (so all <=384 chunks hit
+        the 63.9 ms bucket and all 385..416 chunks hit the 71.1 ms bucket), while scheduling longest
+        chunks first and shortest chunks last minimizes the final decode straggler tail.
+        """
+        b448: list[Request] = []
+        b416: list[Request] = []
+        b384: list[Request] = []
+        other: list[Request] = []
+        for req in self.waiting:
+            ml = getattr(req, "_ct2_mel_len", None)
+            if ml is None:
+                ml = 0
+                ai = getattr(req, "additional_information", None)
+                if ai is not None:
+                    entries = getattr(ai, "entries", None)
+                    if isinstance(entries, dict):
+                        entry = entries.get("ct2_mel_shm")
+                        if entry is not None:
+                            ld = getattr(entry, "list_data", None)
+                            if ld and len(ld) >= 3:
+                                ml = int(ld[2])
+                    elif isinstance(ai, dict):
+                        sd = ai.get("ct2_mel_shm")
+                        if sd and len(sd) >= 3:
+                            ml = int(sd[2])
+                setattr(req, "_ct2_mel_len", ml)
+            if ml > 3328:
+                b448.append(req)
+            elif ml > 3072:
+                b416.append(req)
+            elif ml > 0:
+                b384.append(req)
+            else:
+                other.append(req)
+        if not b448 and not b416 and not b384:
+            return
+        buckets = (b448, b416, b384)
+        offs = [0, 0, 0]
+        front: list[Request] = []
+        rem = avail
+        # First pass: take pure 20-chunk (2 * B_enc) bucket blocks in LPT order (448 -> 416 -> 384).
+        for bi, bk in enumerate(buckets):
+            if rem < 20:
+                break
+            take = (min(rem, len(bk)) // 20) * 20
+            if take > 0:
+                front.extend(bk[:take])
+                offs[bi] = take
+                rem -= take
+        # Second pass: fill any remaining slots < avail in LPT order.
+        if rem > 0:
+            for bi, bk in enumerate(buckets):
+                if rem <= 0:
+                    break
+                left = len(bk) - offs[bi]
+                if left > 0:
+                    take = min(rem, left)
+                    front.extend(bk[offs[bi] : offs[bi] + take])
+                    offs[bi] += take
+                    rem -= take
+            if rem > 0 and other:
+                take = min(rem, len(other))
+                front.extend(other[:take])
+                other = other[take:]
+        # Append all remaining unselected requests in LPT bucket order.
+        for bi, bk in enumerate(buckets):
+            if offs[bi] < len(bk):
+                front.extend(bk[offs[bi] :])
+        if other:
+            front.extend(other)
+        self.waiting.clear()
+        self.waiting.extend(front)
 
     def _schedule_decode_only(self) -> SchedulerOutput:
         """Schedule only running decode requests.
@@ -991,12 +1129,24 @@ class TTScheduler(AsyncScheduler):
         scheduled into it either.  Any requests that get preempted during
         decode scheduling are merged back into the original queues afterwards.
         """
-        partial_prefills = [r for r in self.running if r.is_prefill_chunk]
+        partial_prefills = (
+            [r for r in self.running if r.is_prefill_chunk]
+            if self._inflight_prefills
+            else []
+        )
 
         saved_waiting = self.waiting
         saved_kv_holding = self.kv_holding_waiting
-        self.waiting = create_request_queue(self.policy)
-        self.kv_holding_waiting = create_request_queue(self.policy)
+        empty_w = getattr(self, "_empty_waiting_q", None)
+        if empty_w is None:
+            empty_w = create_request_queue(self.policy)
+            self._empty_waiting_q = empty_w
+        empty_kv = getattr(self, "_empty_kv_holding_q", None)
+        if empty_kv is None:
+            empty_kv = create_request_queue(self.policy)
+            self._empty_kv_holding_q = empty_kv
+        self.waiting = empty_w
+        self.kv_holding_waiting = empty_kv
         if partial_prefills:
             self.running = [r for r in self.running if not r.is_prefill_chunk]
         try:
@@ -1004,8 +1154,10 @@ class TTScheduler(AsyncScheduler):
         finally:
             if self.waiting:
                 saved_waiting.prepend_requests(self.waiting)
+                self._empty_waiting_q = create_request_queue(self.policy)
             if self.kv_holding_waiting:
                 saved_kv_holding.prepend_requests(self.kv_holding_waiting)
+                self._empty_kv_holding_q = create_request_queue(self.policy)
             self.waiting = saved_waiting
             self.kv_holding_waiting = saved_kv_holding
             if partial_prefills:
@@ -1080,21 +1232,22 @@ class TTScheduler(AsyncScheduler):
         commit against the decision that produced it.
         """
         super()._update_after_schedule(scheduler_output)
-        output_frame_req_ids = tuple(
-            req_id
-            for req_id in scheduler_output.num_scheduled_tokens
-            if not self.requests[req_id].is_prefill_chunk
-        )
-        # The parent computes whether this chunk produces output. Retain that
-        # decision on this step because a later schedule changes the request.
-        set_tt_scheduler_output_field(
-            scheduler_output, _TT_OUTPUT_FRAME_REQ_IDS_ATTR, output_frame_req_ids
-        )
-        pending = getattr(self, "_pending_async_output_frames", None)
-        if pending is None:
-            pending = self._pending_async_output_frames = {}
-        for req_id in output_frame_req_ids:
-            pending[req_id] = pending.get(req_id, 0) + 1
+        if self.kv_cache_manager.enable_caching or self._is_block_output_model:
+            output_frame_req_ids = tuple(
+                req_id
+                for req_id in scheduler_output.num_scheduled_tokens
+                if not self.requests[req_id].is_prefill_chunk
+            )
+            # The parent computes whether this chunk produces output. Retain that
+            # decision on this step because a later schedule changes the request.
+            set_tt_scheduler_output_field(
+                scheduler_output, _TT_OUTPUT_FRAME_REQ_IDS_ATTR, output_frame_req_ids
+            )
+            pending = getattr(self, "_pending_async_output_frames", None)
+            if pending is None:
+                pending = self._pending_async_output_frames = {}
+            for req_id in output_frame_req_ids:
+                pending[req_id] = pending.get(req_id, 0) + 1
         if self.num_spec_tokens and not self.scheduler_config.async_scheduling:
             # ``AsyncScheduler`` leaves every scheduled request holding
             # ``[-1] * num_spec_tokens``, which upstream's GPU runner
@@ -1288,8 +1441,11 @@ class TTScheduler(AsyncScheduler):
         its ``finally``. A subclass whose ``update_from_output`` does not reach this
         class's must call it the same way.
         """
+        frame_req_ids = getattr(scheduler_output, _TT_OUTPUT_FRAME_REQ_IDS_ATTR, None)
+        if not frame_req_ids:
+            return
         pending = self._pending_async_output_frames
-        for req_id in getattr(scheduler_output, _TT_OUTPUT_FRAME_REQ_IDS_ATTR, ()):
+        for req_id in frame_req_ids:
             count = pending.get(req_id, 0)
             if count <= 1:
                 pending.pop(req_id, None)

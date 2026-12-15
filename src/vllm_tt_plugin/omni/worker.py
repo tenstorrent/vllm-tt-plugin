@@ -16,6 +16,14 @@ class TTOmniARWorker(OmniWorkerMixin, TTWorker):
     # with this one.
     tt_scheduler_cls = TTOmniARScheduler
 
+    def align_timestamps(
+        self,
+        input_ids: list[int],
+        mel_bytes: bytes,
+        mel_shape: list[int],
+    ) -> dict:
+        return self.model_runner.align_timestamps(input_ids, mel_bytes, mel_shape)
+
 
 class TTOmniGenerationWorker(OmniWorkerMixin, TTWorker):
     model_runner_cls = TTOmniGenerationModelRunner

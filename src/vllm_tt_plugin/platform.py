@@ -1456,6 +1456,35 @@ def _builtin_models_enabled() -> bool:
     return val.strip().lower() not in ("0", "false", "no", "off")
 
 
+# Cohere Transcribe 2 (cohere_asr_v2, Nano and 2B): the model class is
+# ct2/generator_vllm.py of tt-metal's models/demos/audio/cohere_transcribe_2,
+# whose serve.sh puts that directory on PYTHONPATH so that ``ct2`` is a
+# top-level package. vLLM resolves the HF name before the TT platform prefixes
+# it, so both spellings are registered, here and in vLLM-Omni's registry.
+COHERE_ASR_V2_ARCHS = (
+    "TTCohereAsrV2ForConditionalGeneration",
+    "CohereAsrV2ForConditionalGeneration",
+)
+COHERE_ASR_V2_TARGET = "ct2.generator_vllm:CohereAsrV2ForConditionalGeneration"
+
+
+def register_cohere_asr_v2_hf_config() -> bool:
+    """Register the cohere_asr_v2 config class; False when ct2 is not importable.
+
+    The checkpoint's ``model_type: cohere_asr_v2`` has no Transformers config
+    class and no auto_map, so the config load fails before any architecture
+    lookup unless the type is registered in every process (general plugins run
+    in all of them), as for Kolibri-1.
+    """
+    try:
+        from ct2.generator_vllm import register_hf_config
+    except ImportError as exc:
+        logger.debug("cohere_asr_v2 is not available: %s", exc)
+        return False
+    register_hf_config()
+    return True
+
+
 # vLLM-Omni validates stage architectures against its own registry, so
 # ``vllm_tt_plugin.omni.entrypoints.register`` registers this one there too.
 TT_QWEN3_TTS_TALKER_ARCH = "TTQwen3TTSTalkerForConditionalGeneration"
@@ -1628,6 +1657,11 @@ def register_tt_models(register_test_models=False) -> None:
             arch,
             "models.demos.audio.qwen3_asr.tt.generator_vllm:Qwen3ForcedAlignerDiarizer",
         )
+
+    # Cohere Transcribe 2 - Speech to text (see COHERE_ASR_V2_TARGET).
+    if register_cohere_asr_v2_hf_config():
+        for arch in COHERE_ASR_V2_ARCHS:
+            _register_model_if_missing(ModelRegistry, arch, COHERE_ASR_V2_TARGET)
 
     # Mistral - Text only
     _register_model_if_missing(

@@ -6,6 +6,11 @@
 talker is the final output, and the client gets the codec frames, not audio. It
 exercises the TT AR stage end to end before a TT code2wav stage exists. A deploy
 config selects it with ``pipeline: tt_qwen3_tts_talker``.
+
+``cohere_asr_v2`` is Cohere Transcribe 2 (Nano or 2B) as one autoregressive stage
+whose text is the final output, selected by the checkpoint's model_type or by
+``pipeline: cohere_asr_v2``. The stage takes no multimodal data: the audio of a
+chunk reaches the model as ``additional_information`` (see ct2/generator_vllm.py).
 """
 
 from vllm_omni.config.pipeline_registry import register_pipeline
@@ -34,5 +39,26 @@ TT_QWEN3_TTS_TALKER_PIPELINE = PipelineConfig(
 )
 
 
+COHERE_ASR_V2_PIPELINE = PipelineConfig(
+    model_type="cohere_asr_v2",
+    model_arch="CohereAsrV2ForConditionalGeneration",
+    stages=(
+        StagePipelineConfig(
+            stage_id=0,
+            model_stage="asr",
+            execution_type=StageExecutionType.LLM_AR,
+            input_sources=(),
+            final_output=True,
+            final_output_type="text",
+            owns_tokenizer=True,
+            engine_output_type="text",
+            model_arch="CohereAsrV2ForConditionalGeneration",
+            sampling_constraints={"detokenize": True},
+        ),
+    ),
+)
+
+
 def register_tt_pipelines() -> None:
     register_pipeline(TT_QWEN3_TTS_TALKER_PIPELINE)
+    register_pipeline(COHERE_ASR_V2_PIPELINE)

@@ -259,6 +259,7 @@ class SamplingInputBatch:
         self.max_num_reqs = max_num_reqs
         # Initialize sampling parameter tensors with default values.
         default_tensors = self.create_default_tensors()
+        self._default_tensors_cache = {k: v.clone() for k, v in default_tensors.items()}
         # Set attributes explicitly for each parameter.
         self.temperature = default_tensors["temperature"]
         self.top_p = default_tensors["top_p"]
@@ -268,6 +269,15 @@ class SamplingInputBatch:
         self.repetition_penalty = default_tensors["repetition_penalty"]
         self.seed = default_tensors["seed"]
         self.num_logprobs = default_tensors["num_logprobs"]
+        # Zero-copy NumPy views for fast per-request updates (avoids PyTorch tensor __setitem__ overhead)
+        self._temperature_np = self.temperature.numpy()
+        self._top_p_np = self.top_p.numpy()
+        self._top_k_np = self.top_k.numpy()
+        self._presence_penalty_np = self.presence_penalty.numpy()
+        self._frequency_penalty_np = self.frequency_penalty.numpy()
+        self._repetition_penalty_np = self.repetition_penalty.numpy()
+        self._seed_np = self.seed.numpy()
+        self._num_logprobs_np = self.num_logprobs.numpy()
         # Asserting that all defaults have corresponding attributes.
         for name in self.DEFAULTS:
             assert hasattr(self, name), (
@@ -287,6 +297,16 @@ class SamplingInputBatch:
         # Loaded logits processors (builtin + optional custom), initialized by
         # the model runner and passed in here.
         self.logitsprocs = logitsprocs or LogitsProcessors()
+        self._lp_ever_active = (
+            any(
+                not isinstance(
+                    p,
+                    (MinPLogitsProcessor, LogitBiasLogitsProcessor, MinTokensLogitsProcessor),
+                )
+                for p in self.logitsprocs.all
+            )
+            or self.has_active_logitsprocs()
+        )
 
         # Allowed token IDs tracking
         self.has_allowed_token_ids: set[str] = set()
@@ -356,6 +376,9 @@ class InputBatch:
         self.presence_penalties_reqs: set[str] = set()
         self.frequency_penalties_reqs: set[str] = set()
         self.repetition_penalties_reqs: set[str] = set()
+        self.logprobs_reqs: set[str] = set()
+        self.seeded_reqs: set[str] = set()
+        self.structured_reqs: set[str] = set()
 
         # TODO(woosuk): This buffer could be too large if max_model_len is big.
         # Find a way to reduce the CPU memory usage.
@@ -385,16 +408,20 @@ class InputBatch:
 
         # Sampling-related.
         self.sampling = SamplingInputBatch(max_num_reqs, logitsprocs=logitsprocs)
+        self.skip_block_table = False
 
         # Condense-move remap: remap[i] = j means slot i's data came from slot j.
         # ``condense`` is the only writer and ``TTLaneInputBatch`` overrides it to a
         # no-op, so ``pop_slot_remap``'s one caller always reads the identity; the
         # non-lane path resets it and uses ``_req_state_slot``, which subsumes it.
         self._slot_remap = torch.arange(max_num_reqs, dtype=torch.int32)
+        self._slot_remap_dirty = False
 
     def reset_slot_remap(self) -> None:
         """Drop any pending slot remap; the identity from here."""
-        self._slot_remap = torch.arange(self.max_num_reqs, dtype=torch.int32)
+        if self._slot_remap_dirty:
+            self._slot_remap = torch.arange(self.max_num_reqs, dtype=torch.int32)
+            self._slot_remap_dirty = False
 
     def pop_slot_remap(self) -> torch.Tensor:
         """Return pending slot remap and reset to identity."""
@@ -452,19 +479,38 @@ class InputBatch:
         assert prompt_token_ids is not None, "prompt_embeds are not supported for TT"
         num_prompt_tokens = len(prompt_token_ids)
         self.num_prompt_tokens[req_index] = num_prompt_tokens
-        self.token_ids_cpu[req_index, :num_prompt_tokens] = prompt_token_ids
         start_idx = num_prompt_tokens
-        end_idx = start_idx + len(request.output_token_ids)
-        self.token_ids_cpu[req_index, start_idx:end_idx] = request.output_token_ids
+        out_toks = request.output_token_ids
+        end_idx = start_idx + len(out_toks)
+        sampling_params = request.sampling_params
+        assert sampling_params is not None, "pooling requests not supported yet"
+        if (
+            request.num_computed_tokens >= num_prompt_tokens
+            and self.output_tokens_per_step == 1
+            and sampling_params.presence_penalty == 0.0
+            and sampling_params.frequency_penalty == 0.0
+            and sampling_params.repetition_penalty == 1.0
+            and not getattr(sampling_params, "repetition_detection", None)
+        ):
+            # Decode re-add with no penalties only reads the current decode token (end_idx-1 / num_computed_tokens).
+            if out_toks:
+                self.token_ids_cpu[req_index, end_idx - 1] = out_toks[-1]
+                nc = request.num_computed_tokens
+                if num_prompt_tokens <= nc < end_idx - 1:
+                    self.token_ids_cpu[req_index, nc] = out_toks[nc - num_prompt_tokens]
+            elif num_prompt_tokens > 0:
+                self.token_ids_cpu[req_index, num_prompt_tokens - 1] = prompt_token_ids[-1]
+        else:
+            self.token_ids_cpu[req_index, :num_prompt_tokens] = prompt_token_ids
+            self.token_ids_cpu[req_index, start_idx:end_idx] = out_toks
         # Number of token ids in token_ids_cpu.
         self.num_tokens[req_index] = request.num_tokens
 
         self.num_computed_tokens_cpu[req_index] = request.num_computed_tokens
-        self.block_table.add_row(request.block_ids, req_index)
+        if not self.skip_block_table:
+            self.block_table.add_row(request.block_ids, req_index)
 
         # Sampling-related.
-        sampling_params = request.sampling_params
-        assert sampling_params is not None, "pooling requests not supported yet"
 
         # Block-output models commit a full canvas per step. Keep this
         # worker-side clamp even if a prebuilt EngineCoreRequest bypasses the
@@ -483,23 +529,32 @@ class InputBatch:
             if sampling_params.max_tokens != fitted:
                 sampling_params.max_tokens = fitted
 
-        # Register with batch update builder for logits processors. A row
-        # freed earlier in the same step is still in ``removed``, and vLLM's
-        # builtin processors apply ``added`` before ``removed``, so the row must
-        # leave ``removed`` or the new request's per-row state is cleared.
-        builder = self.sampling.batch_update_builder
-        if req_index in builder._removed:
-            builder._removed.remove(req_index)
-        builder.added.append(
-            (
-                req_index,
-                sampling_params,
-                request.prompt_token_ids,
-                request.output_token_ids,
+        # Register with batch update builder for logits processors only when any
+        # logitsproc is active (or activated by this request); avoids O(N^2) list
+        # scans of builder._removed on large decode/prefill reloads.
+        sampling = self.sampling
+        if not sampling._lp_ever_active:
+            if (
+                sampling_params.min_p != 0.0
+                or sampling_params.logit_bias
+                or sampling_params.min_tokens != 0
+            ):
+                sampling._lp_ever_active = True
+        if sampling._lp_ever_active:
+            builder = sampling.batch_update_builder
+            if req_index in builder._removed:
+                builder._removed.remove(req_index)
+            builder.added.append(
+                (
+                    req_index,
+                    sampling_params,
+                    request.prompt_token_ids,
+                    request.output_token_ids,
+                )
             )
-        )
 
-        self.sampling.temperature[req_index] = sampling_params.temperature
+        temp = sampling_params.temperature
+        sampling._temperature_np[req_index] = temp
         top_p = sampling_params.top_p
         top_k = sampling_params.top_k
         if not (0 < top_k < self.vocab_size):
@@ -517,13 +572,16 @@ class InputBatch:
         # RNG-independent. Per-request, so mixed-k batches are unaffected.
         if top_k == 1:
             top_p = 0.0
-        self.sampling.top_p[req_index] = top_p
-        self.sampling.top_k[req_index] = top_k
-        self.sampling.presence_penalty[req_index] = sampling_params.presence_penalty
-        self.sampling.frequency_penalty[req_index] = sampling_params.frequency_penalty
-        self.sampling.repetition_penalty[req_index] = sampling_params.repetition_penalty
+        sampling._top_p_np[req_index] = top_p
+        sampling._top_k_np[req_index] = top_k
+        pres_p = sampling_params.presence_penalty
+        freq_p = sampling_params.frequency_penalty
+        rep_p = sampling_params.repetition_penalty
+        sampling._presence_penalty_np[req_index] = pres_p
+        sampling._frequency_penalty_np[req_index] = freq_p
+        sampling._repetition_penalty_np[req_index] = rep_p
         # Store seed, using sentinel value for None
-        self.sampling.seed[req_index] = (
+        sampling._seed_np[req_index] = (
             sampling_params.seed
             if sampling_params.seed is not None
             else SEED_NONE_SENTINEL
@@ -532,41 +590,52 @@ class InputBatch:
         # Update fast-path bookkeeping sets.
         # NOTE: Use `discard()` because `req_id` can be reused (abort+resubmit)
         # and slots can be overwritten.
-        if sampling_params.temperature == 0.0:
+        if temp == 0.0:
             self.random_reqs.discard(req_id)
         else:
             self.random_reqs.add(req_id)
-        if sampling_params.presence_penalty == 0.0:
+        if pres_p == 0.0:
             self.presence_penalties_reqs.discard(req_id)
         else:
             self.presence_penalties_reqs.add(req_id)
-        if sampling_params.frequency_penalty == 0.0:
+        if freq_p == 0.0:
             self.frequency_penalties_reqs.discard(req_id)
         else:
             self.frequency_penalties_reqs.add(req_id)
-        if sampling_params.repetition_penalty == 1.0:
+        if rep_p == 1.0:
             self.repetition_penalties_reqs.discard(req_id)
         else:
             self.repetition_penalties_reqs.add(req_id)
+        if sampling_params.seed is None:
+            self.seeded_reqs.discard(req_id)
+        else:
+            self.seeded_reqs.add(req_id)
+        if sampling_params.structured_outputs is None:
+            self.structured_reqs.discard(req_id)
+        else:
+            self.structured_reqs.add(req_id)
 
         # Generator for random sampling
         if request.generator is not None:
-            self.sampling.generators[req_index] = request.generator
+            sampling.generators[req_index] = request.generator
 
         # Block-output models cannot return per-token logprobs. Keep this
         # worker-side guard even if a prebuilt EngineCoreRequest bypasses the
         # frontend validation.
         if self.disable_logprobs:
-            self.sampling.num_logprobs[req_index] = LOGPROBS_NONE_SENTINEL
+            sampling._num_logprobs_np[req_index] = LOGPROBS_NONE_SENTINEL
+            self.logprobs_reqs.discard(req_id)
         # Logprobs (-1 means all vocab logprobs, remap to vocab_size)
         elif sampling_params.logprobs is not None:
-            self.sampling.num_logprobs[req_index] = (
+            sampling._num_logprobs_np[req_index] = (
                 self.vocab_size
                 if sampling_params.logprobs == -1
                 else sampling_params.logprobs
             )
+            self.logprobs_reqs.add(req_id)
         else:
-            self.sampling.num_logprobs[req_index] = LOGPROBS_NONE_SENTINEL
+            sampling._num_logprobs_np[req_index] = LOGPROBS_NONE_SENTINEL
+            self.logprobs_reqs.discard(req_id)
 
         # Allowed token IDs
         if sampling_params.allowed_token_ids:
@@ -602,7 +671,8 @@ class InputBatch:
         req_index = self.req_id_to_index.pop(req_id, None)
         if req_index is None:
             return None
-        self.sampling.batch_update_builder.removed_append(req_index)
+        if self.sampling._lp_ever_active:
+            self.sampling.batch_update_builder.removed_append(req_index)
         self._req_ids[req_index] = None
         self.req_output_token_ids[req_index] = None
 
@@ -611,6 +681,9 @@ class InputBatch:
         self.presence_penalties_reqs.discard(req_id)
         self.frequency_penalties_reqs.discard(req_id)
         self.repetition_penalties_reqs.discard(req_id)
+        self.logprobs_reqs.discard(req_id)
+        self.seeded_reqs.discard(req_id)
+        self.structured_reqs.discard(req_id)
 
         # Clean up host-only sampling param tracking
         self.sampling.generators.pop(req_index, None)
@@ -639,9 +712,14 @@ class InputBatch:
         # NOTE(woosuk): This function assumes that the empty_req_indices
         # is sorted in descending order.
         last_req_index = num_reqs + len(empty_req_indices) - 1
+        empty_set = set(empty_req_indices)
+        no_penalties = self.no_penalties
+        sampling = self.sampling
+        lp_active = sampling._lp_ever_active
+        skip_bt = self.skip_block_table
         while empty_req_indices:
             # Find the largest non-empty index.
-            while last_req_index in empty_req_indices:
+            while last_req_index in empty_set:
                 last_req_index -= 1
 
             # Find the smallest empty index.
@@ -650,11 +728,13 @@ class InputBatch:
                 break
 
             # Track the move for logits processors
-            self.sampling.batch_update_builder.moved.append(
-                (last_req_index, empty_index, MoveDirectionality.UNIDIRECTIONAL)
-            )
+            if lp_active:
+                sampling.batch_update_builder.moved.append(
+                    (last_req_index, empty_index, MoveDirectionality.UNIDIRECTIONAL)
+                )
             # Condense-move tracking (see ``self._slot_remap``): the only write.
             self._slot_remap[empty_index] = self._slot_remap[last_req_index]
+            self._slot_remap_dirty = True
 
             # Swap the states.
             req_id = self._req_ids[last_req_index]
@@ -667,32 +747,35 @@ class InputBatch:
             self.req_id_to_index[req_id] = empty_index
 
             num_tokens = self.num_tokens[last_req_index]
-            self.token_ids_cpu[empty_index, :num_tokens] = self.token_ids_cpu[
-                last_req_index, :num_tokens
-            ]
+            n_prompt = self.num_prompt_tokens[last_req_index]
+            n_comp = self.num_computed_tokens_cpu[last_req_index]
+            if no_penalties and n_comp >= n_prompt and num_tokens > 0:
+                self.token_ids_cpu[empty_index, num_tokens - 1] = self.token_ids_cpu[
+                    last_req_index, num_tokens - 1
+                ]
+                if n_comp < num_tokens - 1:
+                    self.token_ids_cpu[empty_index, n_comp] = self.token_ids_cpu[
+                        last_req_index, n_comp
+                    ]
+            else:
+                self.token_ids_cpu[empty_index, :num_tokens] = self.token_ids_cpu[
+                    last_req_index, :num_tokens
+                ]
             self.num_tokens[empty_index] = num_tokens
-            self.num_prompt_tokens[empty_index] = self.num_prompt_tokens[last_req_index]
-            self.num_computed_tokens_cpu[empty_index] = self.num_computed_tokens_cpu[
-                last_req_index
-            ]
-            self.block_table.move_row(last_req_index, empty_index)
+            self.num_prompt_tokens[empty_index] = n_prompt
+            self.num_computed_tokens_cpu[empty_index] = n_comp
+            if not skip_bt:
+                self.block_table.move_row(last_req_index, empty_index)
 
-            # Sampling-related.
-            sampling = self.sampling
-            sampling.temperature[empty_index] = sampling.temperature[last_req_index]
-            sampling.top_p[empty_index] = sampling.top_p[last_req_index]
-            sampling.top_k[empty_index] = sampling.top_k[last_req_index]
-            sampling.presence_penalty[empty_index] = sampling.presence_penalty[
-                last_req_index
-            ]
-            sampling.frequency_penalty[empty_index] = sampling.frequency_penalty[
-                last_req_index
-            ]
-            sampling.repetition_penalty[empty_index] = sampling.repetition_penalty[
-                last_req_index
-            ]
-            sampling.seed[empty_index] = sampling.seed[last_req_index]
-            sampling.num_logprobs[empty_index] = sampling.num_logprobs[last_req_index]
+            # Sampling-related (zero-copy NumPy views).
+            sampling._temperature_np[empty_index] = sampling._temperature_np[last_req_index]
+            sampling._top_p_np[empty_index] = sampling._top_p_np[last_req_index]
+            sampling._top_k_np[empty_index] = sampling._top_k_np[last_req_index]
+            sampling._presence_penalty_np[empty_index] = sampling._presence_penalty_np[last_req_index]
+            sampling._frequency_penalty_np[empty_index] = sampling._frequency_penalty_np[last_req_index]
+            sampling._repetition_penalty_np[empty_index] = sampling._repetition_penalty_np[last_req_index]
+            sampling._seed_np[empty_index] = sampling._seed_np[last_req_index]
+            sampling._num_logprobs_np[empty_index] = sampling._num_logprobs_np[last_req_index]
 
             # Move host-only sampling params
             if last_req_index in self.sampling.generators:
@@ -721,7 +804,7 @@ class InputBatch:
     @property
     def max_num_logprobs(self) -> int | None:
         """Returns the max logprobs across requests, or None if none need logprobs."""
-        if self.num_reqs == 0:
+        if not self.logprobs_reqs or self.num_reqs == 0:
             return None
         max_val = int(self.sampling.num_logprobs[: self.num_reqs].max().item())
         if max_val < 0:
@@ -735,7 +818,8 @@ class InputBatch:
 
     def refresh_logitsprocs(self) -> None:
         """Update logits processors with batch state changes."""
-
+        if not self.sampling._lp_ever_active:
+            return
         # For non-pooling models - generate and apply logitsprocs update;
         # reset batch update tracking.
         # Update sampling metadata if batch state is changed.

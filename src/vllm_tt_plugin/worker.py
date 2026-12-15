@@ -1049,6 +1049,9 @@ def device_params_from_tt_config(tt_config, trace_mode):
     if tt_config and "l1_small_size" in tt_config:
         device_params["l1_small_size"] = tt_config["l1_small_size"]
 
+    if tt_config and "num_command_queues" in tt_config:
+        device_params["num_command_queues"] = int(tt_config["num_command_queues"])
+
     return device_params
 
 

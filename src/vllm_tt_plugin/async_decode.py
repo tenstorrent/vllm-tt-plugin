@@ -498,14 +498,31 @@ class TTAsyncDecodeController:
             or not decode_trace_enabled
         )
         sampling_reset = device_sampling and transition
+        no_page_table = bool(model_capabilities.get("no_page_table", False))
         return TTDecodeReloadPlan(
             reload_inputs=reload_inputs,
             reload_page_table=(
-                not reload_inputs and self._page_tables_changed(model_input)
+                not reload_inputs
+                and not no_page_table
+                and self._page_tables_changed(model_input)
             ),
             reload_sampling_params=sampling_reset,
             reset_sampling_state=sampling_reset,
         )
+
+    def will_skip_decode_reload(self) -> bool:
+        """True iff the next plain device-sampled steady decode will have reload_inputs=False."""
+        runner = self.runner
+        if runner._decode_layout_changed_since_last_decode:
+            return False
+        if not self._decode_chain_valid or self._previous_device_sampling is not True:
+            return False
+        if self._previous_submission_verified or self._previous_submission_host_answered:
+            return False
+        if runner.trace_mode not in ("all", "decode_only"):
+            return False
+        model_capabilities = getattr(runner.model, "model_capabilities", {}) or {}
+        return bool(model_capabilities.get("supports_async_decode", False))
 
     def commit_decode_submission(
         self,
@@ -525,7 +542,8 @@ class TTAsyncDecodeController:
         self._previous_device_sampling = model_input.perform_device_sampling
         self._previous_submission_verified = model_input.spec_mode is not None
         self._previous_submission_host_answered = host_answered
-        if (
+        model_capabilities = getattr(self.runner.model, "model_capabilities", {}) or {}
+        if not model_capabilities.get("no_page_table", False) and (
             reload_plan.reload_inputs
             or reload_plan.reload_page_table
             or self._submitted_page_tables is None
@@ -536,9 +554,13 @@ class TTAsyncDecodeController:
         self, scheduler_output: SchedulerOutput
     ) -> bool:
         """Predict front-packed batch membership before state mutation."""
-        current_req_ids = set(self.runner.input_batch.req_id_to_index)
-        scheduled_req_ids = set(scheduler_output.num_scheduled_tokens)
-        return current_req_ids == scheduled_req_ids
+        current_keys = self.runner.input_batch.req_id_to_index.keys()
+        scheduled_keys = scheduler_output.num_scheduled_tokens.keys()
+        if getattr(self.runner.model, "model_capabilities", {}).get(
+            "supports_shrink_async_decode", False
+        ):
+            return bool(scheduled_keys) and scheduled_keys <= current_keys
+        return current_keys == scheduled_keys
 
     @staticmethod
     def scheduler_output_has_prefill_work(
@@ -554,9 +576,7 @@ class TTAsyncDecodeController:
         cached_reqs = scheduler_output.scheduled_cached_reqs
         if scheduler_output.scheduled_new_reqs or cached_reqs.resumed_req_ids:
             return True
-        return any(
-            cached_reqs.is_context_phase(req_id) for req_id in cached_reqs.req_ids
-        )
+        return 0 in cached_reqs.num_output_tokens
 
     @staticmethod
     def suppressed_output_req_ids(scheduler_output: SchedulerOutput) -> set[str]:
@@ -582,11 +602,27 @@ class TTAsyncDecodeController:
         """
         runner = self.runner
         if req_ids is None:
+            cached = getattr(runner, "_cached_step_ctx_parts", None)
+            if cached is not None:
+                c_req_ids, c_req_id_to_index, c_req_states = cached
+                return SubmittedStepContext(
+                    req_ids=c_req_ids,
+                    req_id_to_index=c_req_id_to_index,
+                    submit_time_ns=time.perf_counter_ns(),
+                    request_states=c_req_states,
+                )
             num_reqs = runner.input_batch.num_reqs
             req_ids = list(runner.input_batch.req_ids[:num_reqs])
-            req_id_to_index = dict(runner.input_batch.req_id_to_index)
-        else:
-            req_id_to_index = {rid: i for i, rid in enumerate(req_ids)}
+            req_id_to_index = runner.input_batch.req_id_to_index.copy()
+            req_states = tuple(map(runner.requests.get, req_ids))
+            runner._cached_step_ctx_parts = (req_ids, req_id_to_index, req_states)
+            return SubmittedStepContext(
+                req_ids=req_ids,
+                req_id_to_index=req_id_to_index,
+                submit_time_ns=time.perf_counter_ns(),
+                request_states=req_states,
+            )
+        req_id_to_index = {rid: i for i, rid in enumerate(req_ids)}
         return SubmittedStepContext(
             req_ids=req_ids,
             req_id_to_index=req_id_to_index,
@@ -647,13 +683,23 @@ class TTAsyncDecodeController:
 
         # Grammar is supplied at sample time. Check device-grammar admission
         # from request/scheduler state before building a mask or a model input.
-        has_structured = has_structured_outputs(runner.requests, scheduler_output, None)
-        if has_structured and not has_scheduled_structured_outputs(
-            runner.requests, scheduler_output
+        structured_reqs = getattr(input_batch, "structured_reqs", None)
+        if (
+            structured_reqs is not None
+            and not structured_reqs
+            and not scheduler_output.pending_structured_output_tokens
         ):
-            # Pending flag without a submitted structured request does not enter
-            # deferred device sampling.
-            return False
+            has_structured = False
+        else:
+            has_structured = has_structured_outputs(
+                runner.requests, scheduler_output, None
+            )
+            if has_structured and not has_scheduled_structured_outputs(
+                runner.requests, scheduler_output
+            ):
+                # Pending flag without a submitted structured request does not enter
+                # deferred device sampling.
+                return False
 
         if not input_batch.no_penalties:
             return False
@@ -911,12 +957,37 @@ class TTAsyncDecodeController:
         # reads.
         self.prune_finished_async_events()
         completed_steps = self.drain_completed_decode_steps()
-        suppressed = set(suppress_output_req_ids or ())
-        discard_counts = forced_reset_discard_counts or {}
+        if not completed_steps:
+            return
+        suppressed = set(suppress_output_req_ids) if suppress_output_req_ids else None
+        discard_counts = forced_reset_discard_counts
+
+        if not discard_counts:
+            # Fast path when no forced prefix-cache reset discards exist (99.99% of steps):
+            # skip Counter + published_req_ids scans over the entire batch.
+            requests = self.runner.requests
+            no_rebuilds = getattr(self.runner, "_last_update_no_rebuilds", False)
+            for completed in completed_steps:
+                rebuilt = None if no_rebuilds else completed.context.rebuilt_req_ids(requests)
+                if suppressed and rebuilt:
+                    skip_ids: set[str] | None = suppressed | rebuilt
+                elif suppressed:
+                    skip_ids = suppressed
+                elif rebuilt:
+                    skip_ids = rebuilt
+                else:
+                    skip_ids = None
+                self.apply_completed_decode_step(
+                    completed,
+                    suppress_output_req_ids=suppressed,
+                    skip_state_req_ids=skip_ids,
+                )
+            return
 
         # Results are ordered from oldest to newest. vLLM accepted the older
         # results before the reset. The discard count applies to the newest
         # results that were in flight during the reset.
+        suppressed_set = suppressed or set()
         remaining_results: Counter[str] = Counter()
         for completed in completed_steps:
             if completed.runner_output is None:
@@ -957,9 +1028,9 @@ class TTAsyncDecodeController:
             }
             self.apply_completed_decode_step(
                 completed,
-                suppress_output_req_ids=suppressed,
+                suppress_output_req_ids=suppressed_set,
                 skip_state_req_ids=(
-                    suppressed
+                    suppressed_set
                     | forced_reset_req_ids
                     | completed.context.rebuilt_req_ids(self.runner.requests)
                 ),
@@ -1191,16 +1262,36 @@ class TTAsyncDecodeController:
         suppress_output_req_ids: set[str] | None = None,
         skip_state_req_ids: set[str] | None = None,
     ) -> None:
-        suppressed = set(suppress_output_req_ids or ())
-        skipped_state = set(skip_state_req_ids or ())
-        # The batch-queue loop schedules the current step before consuming the
-        # previous future. Scrub late results for request IDs already reported
-        # finished before scheduler.update_from_output observes that cached
-        # output. The result that finished the request was already accepted.
-        # These results arrived after finish or raced with an abort.
-        # Forced-reset results stay intact because the scheduler must see them
-        # to drain ``num_stale_output_tokens``.
-        if completed.runner_output is not None:
+        suppressed = set(suppress_output_req_ids) if suppress_output_req_ids else None
+        skipped_state = set(skip_state_req_ids) if skip_state_req_ids else None
+        if getattr(self.runner.model, "model_capabilities", {}).get(
+            "supports_shrink_async_decode", False
+        ):
+            # Fast check: when the completed step's req_ids match the current cached batch
+            # identity (exact pointer match), every request is guaranteed live in runner.requests.
+            cached_parts = getattr(self.runner, "_cached_step_ctx_parts", None)
+            if cached_parts is None or completed.context.req_ids is not cached_parts[0]:
+                # Fast check: when no new/preempted requests occurred and every removed request
+                # is already accounted for by suppressed (len(ctx) - len(suppressed) == len(requests)),
+                # skip the O(600) set difference!
+                n_ctx = len(completed.context.req_ids)
+                n_sup = len(suppressed) if suppressed else 0
+                if not (
+                    getattr(self.runner, "_last_update_no_rebuilds", False)
+                    and n_sup > 0
+                    and n_ctx - n_sup == len(self.runner.requests)
+                ):
+                    missing = completed.context.req_id_to_index.keys() - self.runner.requests.keys()
+                    if missing:
+                        if suppressed is None:
+                            suppressed = set(missing)
+                        else:
+                            suppressed.update(missing)
+                        if skipped_state is None:
+                            skipped_state = set(missing)
+                        else:
+                            skipped_state.update(missing)
+        if suppressed and completed.runner_output is not None:
             assert self.runner.scheduler_config.async_scheduling, (
                 "mutating a published runner output is only ordered correctly "
                 "under the batch-queue step loop"
@@ -1210,11 +1301,6 @@ class TTAsyncDecodeController:
                 if req_idx is not None:
                     completed.runner_output.sampled_token_ids[req_idx] = []
         if isinstance(completed, CompletedSpecDecodeStep):
-            # The commit and the next proposal, on the engine thread, for the
-            # step whose acceptance was walked at completion. The lifecycle
-            # sets above apply unchanged: a request finished, aborted or
-            # force-reset since submission is skipped here rather than having
-            # its tokens written and a continuation of them drafted.
             self.runner.commit_spec_acceptance(
                 completed.model_input,
                 completed.committed,
@@ -1227,6 +1313,7 @@ class TTAsyncDecodeController:
             sampled_token_ids=completed.sampled_token_ids,
             req_ids=completed.context.req_ids,
             skip_req_ids=skipped_state,
+            request_states=completed.context.request_states,
         )
         if self.runner._num_speculative_tokens and completed.model_input is not None:
             # A speculating launch's draftless decode step is an ordinary step
@@ -1273,10 +1360,23 @@ class TTAsyncDecodeController:
         # Its own submission over an outstanding step is a different matter,
         # planned before the forward on the steady terms: a steady decode the
         # drafter happened to answer overlapped nothing unsafely.
+        # A plain device-sampled decode under contract >= 1 leaves resident device
+        # inputs valid for the NEXT step even when THIS step itself reloaded inputs
+        # (e.g., first decode after a prefill), so the next steady decode may overlap it!
+        next_overlap_ok = (
+            steady_decode_fast_path
+            or (
+                self.decode_input_update_contract_version() >= 1
+                and model_input.perform_device_sampling
+                and model_input.spec_mode is None
+                and self.steady_decode_base_enabled()
+                and self._decode_chain_valid
+            )
+        )
         self.register_pending_async_step(
             step,
             steady=steady_decode_fast_path,
-            overlap_ok=steady_decode_fast_path and not submission.host_answered,
+            overlap_ok=next_overlap_ok and not submission.host_answered,
         )
         return step
 
@@ -1420,45 +1520,11 @@ class TTAsyncDecodeController:
         # kwarg.
         if model_input.block_tables_per_layer is not None:
             kwargs["page_tables_per_layer"] = model_input.block_tables_per_layer
-        device_sampling_params = None
-        # Speculative side tensors, sent only on a speculating decode step so a
-        # model that never speculates keeps its present call shape. A verify
-        # carries all three: a model needs the count to know which candidate
-        # state to continue from, not only the draft count to know how much of
-        # the block is real. An ordinary decode carries ``accepted_counts``
-        # alone, and only while a row's previous step committed more than one
-        # token, for the same reason.
         if model_input.num_valid_drafts is not None:
             kwargs["num_valid_drafts"] = model_input.num_valid_drafts
             kwargs["spec_mode"] = model_input.spec_mode
         if model_input.accepted_counts is not None:
             kwargs["accepted_counts"] = model_input.accepted_counts
-        if perform_device_sampling:
-            sampling_param_dict = {
-                field.name: (
-                    getattr(sampling_params, field.name).tolist()
-                    if getattr(sampling_params, field.name) is not None
-                    else None
-                )
-                for field in fields(sampling_params)
-            }
-            sampling_param_dict["seed"] = [
-                None if s == SEED_NONE_SENTINEL else s
-                for s in sampling_param_dict["seed"]
-            ]
-            device_sampling_params = type(sampling_params)(**sampling_param_dict)
-            if deferred_device_sampling:
-                kwargs["defer_device_sampling"] = True
-            else:
-                kwargs["sampling_params"] = device_sampling_params
-            if model_input.prompt_tokens is not None:
-                assert model_input.output_tokens is not None
-                kwargs["prompt_tokens"] = model_input.prompt_tokens
-                kwargs["output_tokens"] = model_input.output_tokens
-        # Standalone-plugin models already receive state-slot remaps in both
-        # sampling modes. Preserve that behavior for legacy adapters too.
-        if model_input.slot_remap is not None:
-            kwargs["slot_remap"] = model_input.slot_remap
 
         # Versioned compatibility seam. Refactored tt-metal adapters opt into
         # the four explicit commands; legacy adapters keep their old call shape.
@@ -1473,6 +1539,43 @@ class TTAsyncDecodeController:
             )
         elif perform_device_sampling:
             kwargs["reset_batch"] = model_input.decode_layout_changed
+
+        device_sampling_params = None
+        if perform_device_sampling:
+            cached_dsp = getattr(self, "_cached_device_sampling_params", None)
+            if (
+                reload_plan is not None
+                and not reload_plan.reload_sampling_params
+                and cached_dsp is not None
+            ):
+                device_sampling_params = cached_dsp
+            else:
+                sampling_param_dict = {
+                    field.name: (
+                        getattr(sampling_params, field.name).tolist()
+                        if getattr(sampling_params, field.name) is not None
+                        else None
+                    )
+                    for field in fields(sampling_params)
+                }
+                sampling_param_dict["seed"] = [
+                    None if s == SEED_NONE_SENTINEL else s
+                    for s in sampling_param_dict["seed"]
+                ]
+                device_sampling_params = type(sampling_params)(**sampling_param_dict)
+                self._cached_device_sampling_params = device_sampling_params
+            if deferred_device_sampling:
+                kwargs["defer_device_sampling"] = True
+            else:
+                kwargs["sampling_params"] = device_sampling_params
+            if model_input.prompt_tokens is not None:
+                assert model_input.output_tokens is not None
+                kwargs["prompt_tokens"] = model_input.prompt_tokens
+                kwargs["output_tokens"] = model_input.output_tokens
+        # Standalone-plugin models already receive state-slot remaps in both
+        # sampling modes. Preserve that behavior for legacy adapters too.
+        if model_input.slot_remap is not None:
+            kwargs["slot_remap"] = model_input.slot_remap
         if contract_version < 1 and not self._legacy_contract_warning_emitted:
             self._legacy_contract_warning_emitted = True
             if getattr(runner, "async_decode_scheduling", False):
