@@ -358,7 +358,7 @@ def test_lane_prefill_reads_logprobs_from_its_own_rows(prefill_logprobs):
         )
     )
 
-    model_input = batch.build_model_input(runner, scheduler_output, None, plan)
+    model_input = batch.build_model_input(runner, scheduler_output, plan)
 
     assert batch.max_num_logprobs == 0
     assert model_input.max_num_logprobs == [prefill_logprobs]
