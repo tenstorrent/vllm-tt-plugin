@@ -23,15 +23,27 @@ _TT_REASONING_PARSERS = {
         "vllm_tt_plugin.kolibri1_reasoning_parser",
         "Kolibri1ReasoningParser",
     ),
+    # DSML parser with strict call boundaries; opt-in by name, see the module.
+    "deepseek_v41_rel10": (
+        "vllm_tt_plugin.deepseek_v41_rel10_parser",
+        "DeepSeekV41Rel10ParserReasoningAdapter",
+    ),
 }
 # Kolibri 1 shares the Hermes `<tool_call>...</tool_call>` format.
 _TT_TOOL_PARSERS = {
     "kolibri1": ("vllm.tool_parsers.hermes_tool_parser", "Hermes2ProToolParser"),
+    "deepseek_v41_rel10": (
+        "vllm_tt_plugin.deepseek_v41_rel10_parser",
+        "DeepSeekV41Rel10ParserToolAdapter",
+    ),
 }
 
 
 def _install_prestream_validation() -> None:
-    """Make a refused streaming request an HTTP error instead of one SSE error event (API-server processes only)."""
+    """Make a refused streaming request an HTTP error instead of one SSE error event.
+
+    API-server processes only.
+    """
     import multiprocessing
 
     name = multiprocessing.current_process().name
@@ -41,7 +53,8 @@ def _install_prestream_validation() -> None:
 
     if prestream.enabled():
         prestream.install()
-    # Installed after prestream, so the tool-result check wraps outermost (it refuses before the engine call).
+    # Installed after prestream, so the tool-result check wraps outermost (it refuses
+    # before the engine call).
     tool_result_validation.install()
     tool_arg_typing.install()
 
