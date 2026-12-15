@@ -268,6 +268,7 @@ class FakeNdShardedCache:
         strategy=None,
         buffer_type=None,
         memory_layout=None,
+        layout=None,
     ) -> None:
         self.frames = frames
         self.layers = layers
@@ -275,6 +276,15 @@ class FakeNdShardedCache:
         self.shard_shape = (1, 1, shard_rows, width)
         self._page_size = page_size
         self._pages_per_shard = pages_per_shard
+        self.layout = (
+            (
+                ttnn.ROW_MAJOR_LAYOUT
+                if pages_per_shard == shard_rows
+                else ttnn.TILE_LAYOUT
+            )
+            if layout is None
+            else layout
+        )
         self.shard_bytes = pages_per_shard * page_size
         self.block_bytes = BANKS * layers * self.shard_bytes
         self.chips = [
@@ -534,4 +544,43 @@ class TestNdShardedDram:
             kv_dram_layout(
                 KVLayout({LAYER: (KVPart(cache, cache.block_bytes, ((0,),)),)}),
                 num_blocks=3,
+            )
+
+    def test_nd_sharded_refuses_row_major_shard_narrower_than_row(self, cluster):
+        """ROW_MAJOR pages span full rows, so shard_shape[-1] < shape[-1] fails."""
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=1,
+            width=656,
+            page_size=704,
+            pages_per_shard=32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        # 4 rows-per-shard groups x 2 width halves = 8 element shards, but
+        # tt-metal counts only 4 page shards because ROW_MAJOR collapses width.
+        cache.shape = (2, 1, 128, 656)
+        cache.shard_shape = (1, 1, 32, 328)
+        cache.buffer_num_pages = lambda: 2 * 128
+        with pytest.raises(ValueError, match="full row width 656"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, 128 * 704, ((0,),)),)}),
+                num_blocks=2,
+            )
+
+    def test_nd_sharded_refuses_page_volume_mismatch(self, cluster):
+        """buffer_num_pages must match total_shards * shard page volume."""
+        cache = FakeNdShardedCache(
+            frames=2,
+            layers=1,
+            width=128,
+            page_size=1088,
+            pages_per_shard=4,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        # TILE (32, 32) shard (1, 1, 32, 128) has 4 pages/shard, not 8.
+        cache.buffer_num_pages = lambda: 2 * BANKS * 8
+        with pytest.raises(ValueError, match="shard page volume 4"):
+            kv_dram_layout(
+                KVLayout({LAYER: (KVPart(cache, cache.block_bytes, ((0,),)),)}),
+                num_blocks=2,
             )

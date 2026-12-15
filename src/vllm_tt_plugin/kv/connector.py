@@ -32,11 +32,11 @@ if TYPE_CHECKING:
 def _loaded_block_ids(metadata: object) -> list[int] | None:
     """Local KV block IDs that the connector may write into card DRAM on this step.
 
-    Checks an explicit ``loaded_block_ids()`` hook first, then identifies
-    ``MultiKVConnectorMetadata`` and ``NixlConnectorMetadata`` by type (so a
-    custom connector with its own ``reqs_to_recv`` schema is never misread as
-    NIXL metadata). Flattens block IDs across KV cache groups. Returns ``None``
-    for unrecognized metadata to trigger conservative full invalidation.
+    Identifies ``MultiKVConnectorMetadata`` and ``NixlConnectorMetadata`` by
+    type (so a custom connector with its own ``reqs_to_recv`` schema is never
+    misread as NIXL metadata) and flattens block IDs across KV cache groups.
+    Returns ``None`` for unrecognized metadata to trigger conservative full
+    invalidation on every step.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
         MultiKVConnectorMetadata,
@@ -45,9 +45,6 @@ def _loaded_block_ids(metadata: object) -> list[int] | None:
         NixlConnectorMetadata,
     )
 
-    custom = getattr(metadata, "loaded_block_ids", None)
-    if callable(custom):
-        return [int(b) for b in custom()]
     if isinstance(metadata, MultiKVConnectorMetadata):
         combined: list[int] = []
         for sub in metadata.metadata:

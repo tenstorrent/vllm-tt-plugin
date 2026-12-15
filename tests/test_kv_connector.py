@@ -1235,8 +1235,8 @@ class TestNixlConnectorOnTT:
 
 def test_kv_connector_notifies_model_of_loaded_blocks(worker_connector):
     """``note_kv_blocks_loaded`` receives local block IDs from pull/push loads,
-    honors custom ``loaded_block_ids()`` even if metadata has ``reqs_to_recv``,
-    recurses into MultiKVConnectorMetadata, and passes ``None`` on unknown metadata."""
+    recurses into MultiKVConnectorMetadata, and passes ``None`` on unrecognized
+    metadata (even when it defines a non-NIXL ``reqs_to_recv`` attribute)."""
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
         MultiKVConnectorMetadata,
     )
@@ -1305,14 +1305,12 @@ def test_kv_connector_notifies_model_of_loaded_blocks(worker_connector):
     )
     assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11]]
 
-    # Custom metadata with BOTH nested non-NIXL reqs_to_recv and loaded_block_ids().
+    # Custom metadata with a non-NIXL reqs_to_recv attribute triggers None
+    # rather than being misread as NIXL metadata.
     class CustomNestedMetadata(KVConnectorMetadata):
         def __init__(self):
             self.reqs_to_recv = {"engine-0": {"req-1": [1]}}
             self.loads = {}
-
-        def loaded_block_ids(self):
-            return [1]
 
     TTModelRunner.kv_connector_no_forward(
         SimpleNamespace(
@@ -1323,16 +1321,16 @@ def test_kv_connector_notifies_model_of_loaded_blocks(worker_connector):
         vllm_config,
         model=model,
     )
-    assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11], [1]]
+    assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11], None]
 
-    # Custom metadata without NIXL type or loaded_block_ids() triggers None.
+    # Other unrecognized custom metadata also triggers None.
     custom_out = SimpleNamespace(
         kv_connector_metadata=FakeKVMetadata({"req-custom": [5]}),
         has_sync_kv_loads=False,
         finished_req_ids=set(),
     )
     TTModelRunner.kv_connector_no_forward(custom_out, vllm_config, model=model)
-    assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11], [1], None]
+    assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11], None, None]
 
 
 def _changed_attributes(worker, register) -> set[str]:

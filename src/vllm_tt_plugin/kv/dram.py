@@ -211,14 +211,79 @@ def _grid_coords(grid: Any, orientation: Any) -> list[tuple[int, int]]:
     return coords
 
 
+def _nd_page_shapes(
+    name: str,
+    tensor: Any,
+    shape: tuple[int, ...],
+    shard_shape: tuple[int, ...],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Convert ``shape`` and ``shard_shape`` to page units matching tt-metal.
+
+    tt-metal's ``BufferDistributionSpec::from_shard_spec`` converts both shapes
+    to pages before counting ND shards:
+
+    - For ``ROW_MAJOR_LAYOUT``, one page is one full row (``shape[-1]``
+      elements). A shard narrower than the row collapses to 1 page along the
+      last axis in tt-metal, which produces fewer ND shards than element-wise
+      division; reject ``shard_shape[-1] != shape[-1]``.
+    - For ``TILE_LAYOUT``, one page is one tile of ``tile_shape`` (default
+      ``(32, 32)``). Both shapes must have rank >= 2 and be divisible by the
+      tile height and width.
+    """
+    layout = getattr(tensor, "layout", None)
+    if layout == ttnn.ROW_MAJOR_LAYOUT:
+        if shard_shape[-1] != shape[-1]:
+            raise ValueError(
+                f"Layer {name}: ROW_MAJOR NdShardSpec shard_shape {shard_shape} "
+                f"does not span the full row width {shape[-1]} of tensor shape "
+                f"{shape}, so tt-metal's page-based ND shard count differs from "
+                "element division."
+            )
+        return (*shape[:-1], 1), (*shard_shape[:-1], 1)
+    if layout == ttnn.TILE_LAYOUT:
+        if len(shape) < 2:
+            raise ValueError(
+                f"Layer {name}: TILE_LAYOUT NdShardSpec requires rank >= 2, "
+                f"got shape {shape}."
+            )
+        get_tile = getattr(tensor, "get_tile", None)
+        if callable(get_tile):
+            tile_h, tile_w = (int(d) for d in get_tile().tile_shape)
+        else:
+            tile_h, tile_w = 32, 32
+        if (
+            shape[-2] % tile_h
+            or shape[-1] % tile_w
+            or shard_shape[-2] % tile_h
+            or shard_shape[-1] % tile_w
+        ):
+            raise ValueError(
+                f"Layer {name}: TILE_LAYOUT tensor shape {shape} and "
+                f"NdShardSpec shard_shape {shard_shape} must be divisible by "
+                f"tile shape {(tile_h, tile_w)}."
+            )
+        tensor_pages = (*shape[:-2], shape[-2] // tile_h, shape[-1] // tile_w)
+        shard_pages = (
+            *shard_shape[:-2],
+            shard_shape[-2] // tile_h,
+            shard_shape[-1] // tile_w,
+        )
+        return tensor_pages, shard_pages
+    raise ValueError(
+        f"Layer {name}: NdShardSpec tensor layout {layout!r} is neither "
+        "ROW_MAJOR_LAYOUT nor TILE_LAYOUT."
+    )
+
+
 def _nd_shard_bytes(
     name: str, part: KVPart, nd_spec: Any, num_blocks: int
 ) -> tuple[int, tuple[int, ...], tuple[int, ...], int]:
     """Shard size and per-block geometry for ``ROUND_ROBIN_1D`` over 8 DRAM banks.
 
     Verifies that every physical shard lies wholly inside one outer-dimension
-    slice (``shard_shape[0] == 1``), each logical block consists of a whole
-    number of complete outer-dimension slices (so no shard or bank range mixes
+    slice (``shard_shape[0] == 1``), shard counts match tt-metal's page-based
+    ``BufferDistributionSpec``, each logical block consists of a whole number
+    of complete outer-dimension slices (so no shard or bank range mixes
     neighboring logical blocks), and ``num_blocks`` logical blocks fit inside
     ``tensor.shape[0]``.
 
@@ -233,11 +298,12 @@ def _nd_shard_bytes(
     ------
     ValueError
         When the strategy is not ``ROUND_ROBIN_1D``, the grid does not cover
-        DRAM banks 0 to 7 in order, the tensor shape is not divisible by the
-        shard shape, a shard spans multiple dim-0 slices, ``part.block_bytes``
-        is not a whole multiple of complete dim-0 slices, ``num_blocks``
-        exceeds the tensor's dim-0 capacity, or pages do not divide evenly over
-        shards.
+        DRAM banks 0 to 7 in order, the tensor layout is unsupported, the
+        tensor shape is not divisible by the shard shape (in elements and
+        pages), a shard spans multiple dim-0 slices, ``part.block_bytes`` is
+        not a whole multiple of complete dim-0 slices, ``num_blocks`` exceeds
+        the tensor's dim-0 capacity, or pages do not match the shard page
+        volume.
     """
     if nd_spec.shard_distribution_strategy != (
         ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
@@ -271,14 +337,24 @@ def _nd_shard_bytes(
             f"shard_shape[0]={shard_shape[0]} != 1, so one shard can span "
             "multiple logical blocks."
         )
-    inner_shards = math.prod(dim // s for dim, s in zip(shape[1:], shard_shape[1:]))
-    total_shards = shape[0] * inner_shards
+    tensor_pages, shard_pages = _nd_page_shapes(name, tensor, shape, shard_shape)
+    if any(tp % sp for tp, sp in zip(tensor_pages, shard_pages)):
+        raise ValueError(
+            f"Layer {name}: tensor page shape {tensor_pages} is not evenly "
+            f"divisible by NdShardSpec shard page shape {shard_pages}."
+        )
+    inner_shards = math.prod(
+        tp // sp for tp, sp in zip(tensor_pages[1:], shard_pages[1:])
+    )
+    total_shards = tensor_pages[0] * inner_shards
+    expected_pages_per_shard = math.prod(shard_pages)
     num_pages = int(tensor.buffer_num_pages())
     pages_per_shard, rest = divmod(num_pages, total_shards)
-    if rest or pages_per_shard <= 0:
+    if rest or pages_per_shard != expected_pages_per_shard:
         raise ValueError(
-            f"Layer {name}: {num_pages} buffer pages do not divide evenly over "
-            f"{total_shards} ND shards."
+            f"Layer {name}: {num_pages} buffer pages over {total_shards} ND "
+            f"shards do not match shard page volume {expected_pages_per_shard} "
+            f"(shard page shape {shard_pages})."
         )
     page_size = int(tensor.buffer_aligned_page_size())
     shard_bytes = pages_per_shard * page_size

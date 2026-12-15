@@ -144,10 +144,10 @@ KV connector starts loading blocks into local card DRAM (`reqs_to_recv` in pull
 mode or `push_registrations` in push mode, including connector-only steps with
 no model forward), `TTModelRunner` calls `note_kv_blocks_loaded(block_ids)`
 with the overwritten local block IDs flattened across KV cache groups (and
-recursing into `MultiKVConnectorMetadata.metadata` when present). A custom
-connector whose metadata provides a `loaded_block_ids()` method reports its
-exact IDs; for an unknown custom metadata type, `TTModelRunner` passes `None`
-so the model can conservatively invalidate its cached workbench state.
+recursing into `MultiKVConnectorMetadata.metadata` when present). For any
+unrecognized connector metadata type, `TTModelRunner` passes `None` on every
+engine step (including steps with no loads) so the model can conservatively
+invalidate its cached workbench state.
 
 ### Model prefill grid hook
 

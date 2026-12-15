@@ -968,11 +968,13 @@ def _install_tt_nixl_dram_registration_patch() -> None:
     closes them, which closes the dma-bufs and releases the address ranges,
     after upstream has deregistered the memory.
 
-    The patched ``add_remote_agent`` refuses a peer whose block size differs
-    before upstream builds any descriptor for it. Upstream pairs a larger
-    block with smaller ones by cutting it into contiguous byte ranges; a TT
-    block is tiles dealt over the DRAM banks, heads first, so those ranges do
-    not hold whole token blocks.
+    The patched ``add_remote_agent`` refuses a peer whose ``block_size``,
+    ``region_names``, per-region ``block_lens``, or ``attn_backend_name``
+    (which carries the physical DRAM bank striping digest) differs before
+    upstream builds any descriptor for it. Upstream pairs a larger block with
+    smaller ones by cutting it into contiguous byte ranges; a TT block is pages
+    or ND shards dealt over the DRAM banks, so mismatched sizes or striping
+    would copy wrong bytes.
 
     Raises
     ------

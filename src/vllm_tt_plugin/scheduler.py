@@ -1262,8 +1262,9 @@ class TTScheduler(AsyncScheduler):
         prompt of a model that declares False never reaches here; see
         ``_multimodal_prefill_grant``). A request whose aligned chunk would be
         empty waits for the next step: only this step's leftover budget can
-        stop it, because a full step reaches the grid from any start
-        (``__init__`` validates the per-step cap to be at least the alignment).
+        stop it, because either the per-step cap is at least the alignment or
+        it is at least ``max_model_len`` so every admissible prompt fits in one
+        step.
         """
         align = getattr(self, "_prefill_chunk_alignment", 0)
         if align <= 1 or num_new_tokens <= 0:
@@ -1283,13 +1284,14 @@ class TTScheduler(AsyncScheduler):
             cap = self._full_step_prefill_cap()
             if num_new_tokens >= cap:
                 # A chunk of at least the alignment always crosses a grid
-                # point, and the cap was validated to be at least the
-                # alignment, so a full step never lands here.
+                # point, and ``_validate_prefill_chunk_alignment`` allows a cap
+                # below the alignment only when ``cap >= max_model_len`` (so
+                # ``end >= request.num_tokens`` returned above).
                 raise RuntimeError(
                     f"a full {num_new_tokens}-token prefill step (per-step cap "
                     f"{cap}) from position {start} misses the {align}-token "
                     "alignment grid; _validate_prefill_chunk_alignment admits "
-                    "no cap below the alignment"
+                    "a cap below the alignment only when cap >= max_model_len"
                 )
             # This step's leftover budget is what stopped the request: it
             # waits for a step whose budget reaches the grid. A chunk that ends
