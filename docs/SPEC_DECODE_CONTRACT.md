@@ -964,24 +964,21 @@ the first token that reads them diverges from an ordinary decode.
 
 `K + 1` is the demonstrated bound for the drafter implementation this was
 measured against. It is not a proof about every adapter. An adapter whose
-`propose_draft_tokens` writes K/V past the anchor plus `K` drafted positions,
-for instance one running extra target layers or a deeper candidate tree, will
-write outside the reservation. The plugin offers no way to declare that: there
-is no capability key for a proposal write extent and `SpecPlan` has no field
-for one. An adapter in that position raises it with the plugin owner before it
-is admitted, because nothing detects the overrun at run time.
+drafter writes K/V past the anchor plus `K` drafted positions declares how far
+in `SpecPlan.drafter_write_extent_tokens`, and the reservation becomes
+`max(K + 1, drafter_write_extent_tokens)`. The default, 0, keeps `K + 1`. A
+negative value raises `ValueError` when the plan is built. Nothing detects an
+overrun at run time, so the declared extent must cover every position the
+drafter writes past the step's last committed position.
 
-A model that queues its next round on device before the host collects the
-current one writes that round's anchor and drafts past the `K + 1` positions
-as well. gpt-oss batched DFlash with `DFLASH_LANE_EARLY` is one example. After
-a round that accepts every draft up to a block end, the queued round's anchor
-block is not allocated, and the model drops the queued round.
-`TT_SPEC_EXTRA_LOOKAHEAD=N` adds `N` slots to the model-owned drafter's
-reservation (`spec_extra_lookahead_tokens`). It changes nothing for a launch
-whose `spec_lookahead_tokens` is zero. A negative or non-integer value raises
-`ValueError` when the scheduler is built. It is unset by default. `tt_run_launch`
-copies it into every MPI engine rank by default (`DEFAULT_ENV_PASSTHROUGH` in
-`launcher.py`); a TT config that sets its own `env_passthrough` must list it.
+One example is a model that queues its next round on device before the host
+collects the current one, such as gpt-oss batched DFlash with
+`DFLASH_LANE_EARLY`. The queued round writes one more anchor plus `K` drafts,
+so the model declares `2K + 2`. Without it, after a round that accepts every
+draft up to a block end, the queued round's anchor block is not allocated and
+the model drops the queued round. Asynchronous scheduling also allocates that
+extent, but it drains each verify before the next step is built, so the round
+can no longer be queued ahead (section 4c).
 
 **A `fused_sample` call that commits past its drafts.** On a `custom_class`
 launch the reservation is `effective_k + 1` positions past the step's own

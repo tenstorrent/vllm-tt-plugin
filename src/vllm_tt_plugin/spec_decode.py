@@ -204,6 +204,12 @@ class SpecPlan:
     # stays ``1 + effective_k`` wide either way. Empty means ``effective_k`` at
     # every batch size.
     k_by_rows: tuple[tuple[int, int], ...] = ()
+    # KV positions a model-owned drafter writes past a step's last committed
+    # position. The scheduler reserves ``max(effective_k + 1, this)``, so the
+    # default 0 keeps the ``K + 1`` an anchor plus K drafts need. A model that
+    # writes further, for example one that queues its next round on device
+    # before the host collects the current one, declares how far it writes.
+    drafter_write_extent_tokens: int = 0
 
     def __post_init__(self) -> None:
         if self.effective_k < 1:
@@ -216,7 +222,11 @@ class SpecPlan:
                 "SpecPlan.lanes_per_request must be at least 1, got "
                 f"{self.lanes_per_request}"
             )
-        for name in ("extra_bytes_per_seq", "extra_bytes_per_token"):
+        for name in (
+            "extra_bytes_per_seq",
+            "extra_bytes_per_token",
+            "drafter_write_extent_tokens",
+        ):
             value = getattr(self, name)
             if value < 0:
                 raise ValueError(f"SpecPlan.{name} must not be negative, got {value}")

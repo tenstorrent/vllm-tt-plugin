@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
 import inspect
-import os
 import sys
 import weakref
 from collections.abc import Callable, Sequence
@@ -162,49 +161,13 @@ def spec_lookahead_tokens(plan, num_spec_tokens: int, method: str | None) -> int
     An ngram launch also carries an admitted plan, but its drafts come from the
     plugin and its target verifies them inside the step's own allocation, so it
     reserves nothing here.
+
+    A model whose drafter writes past the anchor plus K drafts declares how far
+    in ``SpecPlan.drafter_write_extent_tokens``; the larger of the two wins.
     """
     if plan is None or num_spec_tokens <= 0 or method != MODEL_OWNED_DRAFT_METHOD:
         return 0
-    return num_spec_tokens + 1 + spec_extra_lookahead_tokens()
-
-
-SPEC_EXTRA_LOOKAHEAD_ENV = "TT_SPEC_EXTRA_LOOKAHEAD"
-
-
-def spec_extra_lookahead_tokens() -> int:
-    """Extra KV slots a model-owned drafter asks for past the K+1 it writes.
-
-    A model that queues its next speculative round on device before the host
-    collects the current one (gpt-oss batched DFlash with
-    ``DFLASH_LANE_EARLY``) writes that round's anchor and drafts past the
-    positions the K+1 reservation covers. After a round that accepts every
-    draft up to a block end, the queued round's anchor block is not allocated
-    yet, and the model has to drop the queued round. ``TT_SPEC_EXTRA_LOOKAHEAD``
-    adds that many slots to the model-owned drafter's reservation.
-
-    Returns
-    -------
-    int
-        The value of ``TT_SPEC_EXTRA_LOOKAHEAD``, or 0 when it is unset or
-        empty.
-
-    Raises
-    ------
-    ValueError
-        If the variable is not a non-negative integer.
-    """
-    raw = os.environ.get(SPEC_EXTRA_LOOKAHEAD_ENV, "").strip()
-    if not raw:
-        return 0
-    try:
-        extra = int(raw)
-    except ValueError:
-        extra = -1
-    if extra < 0:
-        raise ValueError(
-            f"{SPEC_EXTRA_LOOKAHEAD_ENV} must be a non-negative integer, got {raw!r}"
-        )
-    return extra
+    return max(num_spec_tokens + 1, plan.drafter_write_extent_tokens)
 
 
 class TTDecodeInterleavePolicy:

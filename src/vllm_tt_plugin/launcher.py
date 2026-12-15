@@ -48,16 +48,6 @@ except ImportError:
             )
 
 
-# Environment variables copied from the launch environment into every MPI
-# engine rank when the TT config sets no ``env_passthrough``. The scheduler
-# on each rank reads ``TT_SPEC_EXTRA_LOOKAHEAD`` (``scheduler.py``).
-DEFAULT_ENV_PASSTHROUGH: tuple[str, ...] = (
-    "VLLM_*",
-    "MESH_DEVICE",
-    "TT_SPEC_EXTRA_LOOKAHEAD",
-)
-
-
 class TTLaunchPlan(EngineLaunchPlan):
     rank_binding_file: str | None = None
 
@@ -399,7 +389,8 @@ def tt_run_launch(
     with open(rank_binding_file) as f:
         rb = yaml.safe_load(f)
     rb.setdefault("global_env", {})
-    env_passthrough = tt_config.get("env_passthrough", DEFAULT_ENV_PASSTHROUGH)
+    default_env_patterns = ["VLLM_*", "MESH_DEVICE"]
+    env_passthrough = tt_config.get("env_passthrough", default_env_patterns)
     if isinstance(env_passthrough, (list, tuple)):
         to_inject = {}
         for key, val in os.environ.items():

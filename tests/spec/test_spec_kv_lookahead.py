@@ -107,7 +107,7 @@ def _stub_model_resolution():
         yield
 
 
-def _plan(accept_modes: tuple[str, ...]) -> SpecPlan:
+def _plan(accept_modes: tuple[str, ...], write_extent: int = 0) -> SpecPlan:
     return SpecPlan(
         effective_k=NUM_SPEC_TOKENS,
         lanes_per_request=1,
@@ -116,6 +116,7 @@ def _plan(accept_modes: tuple[str, ...]) -> SpecPlan:
         accept_modes=accept_modes,
         drafter_state=DRAFTER_STATE_INTERNAL,
         supports_narrow_decode=False,
+        drafter_write_extent_tokens=write_extent,
     )
 
 
@@ -124,6 +125,7 @@ def _scheduler(
     admitted: bool,
     async_budget: int | None = None,
     accept_modes: tuple[str, ...] = (ACCEPT_MODE_ARGMAX_IDS,),
+    write_extent: int = 0,
 ) -> TTScheduler:
     """A real TTScheduler over a real KVCacheManager.
 
@@ -175,7 +177,7 @@ def _scheduler(
         target_parallel_config=config.parallel_config,
     )
     if admitted:
-        store_tt_spec_plan(config, _plan(accept_modes))
+        store_tt_spec_plan(config, _plan(accept_modes, write_extent))
     if async_budget is not None:
         config.scheduler_config.async_scheduling = True
         config.scheduler_config.enable_chunked_prefill = True
@@ -331,59 +333,67 @@ def test_without_an_admitted_plan_the_crossing_block_is_absent():
     assert _allocated_blocks(scheduler, request) == [1]
 
 
-# --- TT_SPEC_EXTRA_LOOKAHEAD: a model that queues its next round ahead -------
+# --- drafter_write_extent_tokens: a model that queues its next round ahead --
 
-EXTRA_LOOKAHEAD = 8
+# A round queued before the host collects the current one writes one more
+# anchor plus K drafts past the K + 1 positions: 2K + 2 in all.
+QUEUED_WRITE_EXTENT = 2 * WRITE_EXTENT
 
 
-def test_the_extra_lookahead_adds_to_the_model_owned_reservation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``TT_SPEC_EXTRA_LOOKAHEAD`` adds to the model-owned ``K + 1`` reservation,
-    and only when a model-owned plan is admitted."""
-    monkeypatch.setenv("TT_SPEC_EXTRA_LOOKAHEAD", str(EXTRA_LOOKAHEAD))
+def test_a_declared_write_extent_sets_the_model_owned_reservation() -> None:
+    """``SpecPlan.drafter_write_extent_tokens`` raises the model-owned
+    reservation past ``K + 1``, and only when a model-owned plan is admitted."""
     assert (
-        _scheduler(admitted=True).num_lookahead_tokens == WRITE_EXTENT + EXTRA_LOOKAHEAD
+        _scheduler(admitted=True, write_extent=QUEUED_WRITE_EXTENT).num_lookahead_tokens
+        == QUEUED_WRITE_EXTENT
     )
     # No plan, no model-owned reservation to extend.
-    assert _scheduler(admitted=False).num_lookahead_tokens == 0
+    assert (
+        _scheduler(
+            admitted=False, write_extent=QUEUED_WRITE_EXTENT
+        ).num_lookahead_tokens
+        == 0
+    )
 
 
-def test_the_extra_lookahead_allocates_the_queued_rounds_block(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("write_extent", [0, 1, WRITE_EXTENT])
+def test_a_write_extent_at_or_below_k_plus_one_keeps_k_plus_one(
+    write_extent: int,
 ) -> None:
+    """The reservation never drops below the anchor plus K drafts."""
+    assert (
+        _scheduler(admitted=True, write_extent=write_extent).num_lookahead_tokens
+        == WRITE_EXTENT
+    )
+
+
+def test_a_declared_write_extent_allocates_the_queued_rounds_block() -> None:
     """c = 50 with K = 5: the step and its proposal reach position 61, inside
-    block 0. A round queued ahead writes up to 8 positions further, into
-    block 1, which only the extra lookahead allocates."""
+    block 0. A round queued ahead writes up to 6 positions further, into
+    block 1, which only the declared write extent allocates."""
     computed = 50
-    monkeypatch.delenv("TT_SPEC_EXTRA_LOOKAHEAD", raising=False)
     plain = _scheduler(admitted=True)
     request = _prefilled(plain, computed)
     request.spec_token_ids = list(DRAFT_IDS)
     plain.schedule()
     assert len(_allocated_blocks(plain, request)) == 1
 
-    monkeypatch.setenv("TT_SPEC_EXTRA_LOOKAHEAD", str(EXTRA_LOOKAHEAD))
-    extended = _scheduler(admitted=True)
+    extended = _scheduler(admitted=True, write_extent=QUEUED_WRITE_EXTENT)
     request = _prefilled(extended, computed)
     request.spec_token_ids = list(DRAFT_IDS)
     extended.schedule()
-    # 50 computed + 1 sampled + 5 drafts + 6 written + 8 extra = 70 positions.
+    # 50 computed + 1 sampled + 5 drafts + 12 written = 68 positions.
     assert len(_allocated_blocks(extended, request)) == _blocks_for(
-        computed + 1 + NUM_SPEC_TOKENS + WRITE_EXTENT + EXTRA_LOOKAHEAD
+        computed + 1 + NUM_SPEC_TOKENS + QUEUED_WRITE_EXTENT
     )
     assert len(_allocated_blocks(extended, request)) == 2
 
 
-@pytest.mark.parametrize("value", ["-1", "eight"])
-def test_an_invalid_extra_lookahead_is_refused(
-    monkeypatch: pytest.MonkeyPatch, value: str
-) -> None:
-    """A negative or non-integer ``TT_SPEC_EXTRA_LOOKAHEAD`` raises ``ValueError``
-    naming the variable, rather than silently reserving nothing."""
-    monkeypatch.setenv("TT_SPEC_EXTRA_LOOKAHEAD", value)
-    with pytest.raises(ValueError, match="TT_SPEC_EXTRA_LOOKAHEAD"):
-        _scheduler(admitted=True)
+def test_a_negative_write_extent_is_refused() -> None:
+    """A negative ``drafter_write_extent_tokens`` raises ``ValueError`` when the
+    plan is built, rather than silently reserving ``K + 1``."""
+    with pytest.raises(ValueError, match="drafter_write_extent_tokens"):
+        _plan((ACCEPT_MODE_ARGMAX_IDS,), write_extent=-1)
 
 
 # --- a fused_sample commit past the drafts the step scheduled ---------------
@@ -473,11 +483,3 @@ def test_a_commit_past_the_drafts_under_a_queued_step_is_refused(committed):
         return
     with pytest.raises(RuntimeError, match="already scheduled"):
         scheduler.update_from_output(step_a, output)
-
-
-def test_the_extra_lookahead_reaches_mpi_engine_ranks() -> None:
-    """``tt_run_launch`` copies ``TT_SPEC_EXTRA_LOOKAHEAD`` into every MPI engine
-    rank by default, so each rank's scheduler reserves the same extra slots."""
-    from vllm_tt_plugin.launcher import DEFAULT_ENV_PASSTHROUGH
-
-    assert "TT_SPEC_EXTRA_LOOKAHEAD" in DEFAULT_ENV_PASSTHROUGH
