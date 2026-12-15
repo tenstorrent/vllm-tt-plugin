@@ -1040,6 +1040,8 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                 self.region_names.append(name)
                 self.region_num_blocks.append(num_blocks)
                 self._region_is_mla.append(False)
+        if not base_addresses:
+            raise ValueError("KVDramLayout declares no DRAM regions to register.")
         # Each address names its card's bank, so one device ID serves all.
         self.device_id = 0
         # Descriptor IDs are listed per cache group, in region order.
@@ -1104,7 +1106,9 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
             region_members=self.region_members,
-            layer_group_ids={name: group_by_layer[name] for name in layout.regions},
+            layer_group_ids={
+                name: group_by_layer[name] for name in self._regions_by_layer
+            },
             packed_member_layouts={},
         )
         self.xfer_handshake_metadata = base_worker.NixlHandshakePayload(

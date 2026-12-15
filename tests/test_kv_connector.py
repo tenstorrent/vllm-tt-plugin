@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    SlidingWindowSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -885,6 +886,150 @@ class TestNixlConnectorOnTT:
             with pytest.raises(NotImplementedError, match="block size"):
                 worker.add_remote_agent(_handshake_metadata(prefill))
             assert set(worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
+    def test_kv_shared_sink_layer_with_empty_parts_is_skipped_in_nixl(
+        self, fake_nixl, cluster
+    ):
+        """A KV-shared sink layer declaring ``()`` registers zero NIXL regions so
+        only the source layer transfers its shared DRAM buffer."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
+
+        layer_names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
+
+        def build(kv_role: str):
+            vllm_config = _real_scheduler(output_width=1).vllm_config
+            vllm_config.kv_transfer_config = KVTransferConfig(
+                kv_connector="NixlConnector", kv_role=kv_role, kv_buffer_device="tt"
+            )
+            vllm_config.cache_config.block_size = BLOCK_SIZE
+            model_config = vllm_config.model_config
+            spec = FullAttentionSpec(
+                block_size=BLOCK_SIZE,
+                num_kv_heads=model_config.get_total_num_kv_heads(),
+                head_size=model_config.get_head_size(),
+                dtype=model_config.dtype,
+            )
+            kv_cache_config = KVCacheConfig(
+                num_blocks=NUM_BLOCKS,
+                kv_cache_tensors=[],
+                kv_cache_groups=[KVCacheGroupSpec(layer_names, spec)],
+            )
+            _install_tt_nixl_single_rank_patch()
+            _install_tt_nixl_dmabuf_backend_patch()
+            _install_tt_nixl_dram_registration_patch()
+            return connector.NixlConnector(
+                vllm_config, KVConnectorRole.WORKER, kv_cache_config
+            )
+
+        def make_layout(device_id: int) -> KVDramLayout:
+            (k, v) = _kv_caches(num_layers=1, heads=1, chips=1, block_size=BLOCK_SIZE)[
+                0
+            ]
+            for cache in (k, v):
+                cache.device_ids = [device_id]
+            layout = KVLayout(
+                {
+                    layer_names[0]: (
+                        KVPart(k, k.block_bytes, ((0,),)),
+                        KVPart(v, v.block_bytes, ((0,),)),
+                    ),
+                    layer_names[1]: (),
+                }
+            )
+            return kv_dram_layout(layout, NUM_BLOCKS)
+
+        prefill = build("kv_producer")
+        decode = build("kv_consumer")
+        try:
+            prefill.register_kv_caches(make_layout(0))
+            decode.register_kv_caches(make_layout(1))
+            meta = _handshake_metadata(prefill)
+            assert set(meta.region_names) == {layer_names[0]}
+            assert meta.layer_group_ids == {layer_names[0]: 0}
+            assert layer_names[1] not in meta.region_names
+
+            worker = decode.connector_worker
+            agent_name = worker.add_remote_agent(meta)
+            assert len(worker.nixl_wrapper.prepared[agent_name][0]) == 2 * BANKS
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
+    def test_multi_group_hma_shared_buffer_with_heterogeneous_block_sizes(
+        self, fake_nixl, cluster
+    ):
+        """Sliding and full groups with different block sizes sharing one DRAM
+        buffer register once per bank and handshake cleanly (Gemma 4 HMA)."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
+
+        sliding_name = "model.layers.0.self_attn"
+        full_name = "model.layers.5.self_attn"
+
+        def build(kv_role: str):
+            vllm_config = _real_scheduler(output_width=1).vllm_config
+            vllm_config.kv_transfer_config = KVTransferConfig(
+                kv_connector="NixlConnector", kv_role=kv_role, kv_buffer_device="tt"
+            )
+            vllm_config.cache_config.block_size = BLOCK_SIZE
+            model_config = vllm_config.model_config
+            sliding_spec = SlidingWindowSpec(
+                block_size=BLOCK_SIZE,
+                num_kv_heads=model_config.get_total_num_kv_heads(),
+                head_size=model_config.get_head_size(),
+                dtype=model_config.dtype,
+                sliding_window=1024,
+            )
+            full_spec = FullAttentionSpec(
+                block_size=BLOCK_SIZE * 2,
+                num_kv_heads=max(1, model_config.get_total_num_kv_heads() // 2),
+                head_size=model_config.get_head_size(),
+                dtype=model_config.dtype,
+            )
+            kv_cache_config = KVCacheConfig(
+                num_blocks=NUM_BLOCKS,
+                kv_cache_tensors=[],
+                kv_cache_groups=[
+                    KVCacheGroupSpec([sliding_name], sliding_spec),
+                    KVCacheGroupSpec([full_name], full_spec),
+                ],
+            )
+            _install_tt_nixl_single_rank_patch()
+            _install_tt_nixl_dmabuf_backend_patch()
+            _install_tt_nixl_dram_registration_patch()
+            return connector.NixlConnector(
+                vllm_config, KVConnectorRole.WORKER, kv_cache_config
+            )
+
+        def make_layout(device_id: int) -> KVDramLayout:
+            # Both layers share the same physical K and V DRAM buffers (HMA).
+            (shared_k, shared_v) = _kv_caches(
+                num_layers=1, heads=1, chips=1, block_size=BLOCK_SIZE
+            )[0]
+            for cache in (shared_k, shared_v):
+                cache.device_ids = [device_id]
+            parts = (
+                KVPart(shared_k, shared_k.block_bytes, ((0,),)),
+                KVPart(shared_v, shared_v.block_bytes, ((0,),)),
+            )
+            return kv_dram_layout(
+                KVLayout({sliding_name: parts, full_name: parts}), NUM_BLOCKS
+            )
+
+        prefill = build("kv_producer")
+        decode = build("kv_consumer")
+        try:
+            prefill.register_kv_caches(make_layout(0))
+            decode.register_kv_caches(make_layout(1))
+            worker = decode.connector_worker
+            assert worker._physical_blocks_per_logical_kv_block == 1
+            assert len(worker.tt_dram_banks) == BANKS
+            assert set(worker.region_group_ids) == {0, 1}
+
+            agent_name = worker.add_remote_agent(_handshake_metadata(prefill))
+            assert len(worker.nixl_wrapper.prepared[agent_name][0]) == 4 * BANKS
         finally:
             prefill.shutdown()
             decode.shutdown()
