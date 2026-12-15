@@ -37,3 +37,11 @@ class TestParseOverrides:
         monkeypatch.setenv("TT_MODEL_CLASS_OVERRIDES", raw)
         with pytest.raises(VTTModelRegistryError, match="TT_MODEL_CLASS_OVERRIDES"):
             model_registry._parse_overrides()
+
+
+def test_builtin_registers_tthyv4_for_causal_lm():
+    """``TTHYV4ForCausalLM`` maps to ``HYV4EngineForCausalLM`` by default."""
+    assert model_registry._BUILTIN_MODELS["TTHYV4ForCausalLM"] == (
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine:"
+        "HYV4EngineForCausalLM"
+    )
