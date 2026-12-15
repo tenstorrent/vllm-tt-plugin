@@ -1232,6 +1232,69 @@ class TestNixlConnectorOnTT:
             prefill.shutdown()
             decode.shutdown()
 
+    def test_handshake_refuses_row_major_vs_tile_with_identical_shard_bytes(
+        self, fake_nixl, cluster
+    ):
+        """A ROW_MAJOR and a TILE ND-sharded peer with bf16 (1, 1, 32, 1024)
+        (32 x 2048 B = 65,536 B in both layouts) have identical block_lens and
+        shard_shapes but incompatible within-page byte order; handshake must
+        refuse them."""
+        import ttnn
+
+        from tests.unit.kv.test_dram import FakeNdShardedCache
+
+        layer = LAYER_NAMES[1]
+        prod = FakeNdShardedCache(
+            frames=NUM_BLOCKS,
+            layers=1,
+            width=1024,
+            page_size=2048,
+            pages_per_shard=32,
+            chips=1,
+            address=0x1000,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        prod.device_ids = [0]
+
+        cons = FakeNdShardedCache(
+            frames=NUM_BLOCKS,
+            layers=1,
+            width=1024,
+            page_size=2048,
+            pages_per_shard=32,
+            chips=1,
+            address=0x2000,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        cons.device_ids = [1]
+
+        prefill = _nixl_connector("kv_producer", layer_name=layer)
+        decode = _nixl_connector("kv_consumer", layer_name=layer)
+        try:
+            prefill.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout({layer: (KVPart(prod, prod.block_bytes, ((0,),)),)}),
+                    NUM_BLOCKS,
+                )
+            )
+            decode.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout({layer: (KVPart(cons, cons.block_bytes, ((0,),)),)}),
+                    NUM_BLOCKS,
+                )
+            )
+            p_worker = prefill.connector_worker
+            d_worker = decode.connector_worker
+            assert p_worker.block_len_per_layer == d_worker.block_len_per_layer
+            assert p_worker.compat_hash != d_worker.compat_hash
+
+            with pytest.raises(ValueError, match="bank striping"):
+                d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert set(d_worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
 
 def test_kv_connector_notifies_model_of_loaded_blocks(worker_connector):
     """``note_kv_blocks_loaded`` receives local block IDs from pull/push loads,

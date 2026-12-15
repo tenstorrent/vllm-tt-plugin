@@ -159,7 +159,9 @@ prefill grid) may define an optional classmethod
 `_tt_*` key (outside the user `tt` namespace), `get_tt_prefill_chunk_alignment`
 defaults `tt.prefill_chunk_alignment` to it when unset, and with chunked
 prefill enabled startup refuses explicit alignments that are not positive
-multiples of it as well as step budgets below the resolved alignment. Note that
+multiples of it as well as effective step caps below the resolved alignment
+(except when the effective per-step cap is at least `max_model_len`, where
+every admissible prompt finishes in one step). Note that
 `NixlPushConnector` chunked push requires `block_size` to divide
 `prefill_chunk_alignment`, so a model grid smaller than `block_size` (such as
 4,096 with 8,192-token blocks) uses whole-request push unless the operator sets

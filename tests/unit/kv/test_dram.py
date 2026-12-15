@@ -584,3 +584,36 @@ class TestNdShardedDram:
                 KVLayout({LAYER: (KVPart(cache, cache.block_bytes, ((0,),)),)}),
                 num_blocks=2,
             )
+
+    def test_nd_sharded_distinguishes_row_major_and_tile_with_identical_shard_bytes(
+        self, cluster
+    ):
+        """bf16 (1, 1, 32, 1024) has 32 x 2048 B = 65,536 B in both ROW_MAJOR
+        and TILE layouts; region_stripes must include layout and tile shape."""
+        rm = FakeNdShardedCache(
+            frames=2,
+            layers=1,
+            width=1024,
+            page_size=2048,
+            pages_per_shard=32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        tiled = FakeNdShardedCache(
+            frames=2,
+            layers=1,
+            width=1024,
+            page_size=2048,
+            pages_per_shard=32,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        rm_layout = kv_dram_layout(
+            KVLayout({LAYER: (KVPart(rm, rm.block_bytes, ((0,),)),)}), num_blocks=2
+        )
+        tile_layout = kv_dram_layout(
+            KVLayout({LAYER: (KVPart(tiled, tiled.block_bytes, ((0,),)),)}),
+            num_blocks=2,
+        )
+        assert rm_layout.regions[LAYER] == tile_layout.regions[LAYER]
+        assert rm_layout.region_stripes[LAYER] != tile_layout.region_stripes[LAYER]
+        assert rm_layout.region_stripes[LAYER][0][1] == "row_major"
+        assert tile_layout.region_stripes[LAYER][0][1] == ("tile", (32, 32))

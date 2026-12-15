@@ -83,10 +83,12 @@ class KVDramLayout(NamedTuple):
         tensors, passed to ``DramBankDmabuf(mesh_device, device_id, bank_id)``.
     region_stripes
         Per layer name, one physical striping descriptor tuple per region in
-        ``regions[name]``: ``("interleaved", page_bytes)`` for interleaved
-        tensors, or ``("nd_round_robin_1d", shard_bytes, block_shape,
-        shard_shape, page_bytes)`` for ND-sharded tensors. Peers must match so
-        identical byte counts cannot hide incompatible bank-to-page ordering.
+        ``regions[name]``: ``("interleaved", layout_tag, page_bytes)`` for
+        interleaved tensors, or ``("nd_round_robin_1d", layout_tag,
+        shard_bytes, block_shape, shard_shape, page_bytes)`` for ND-sharded
+        tensors, where ``layout_tag`` is ``"row_major"`` or
+        ``("tile", (tile_h, tile_w))``. Peers must match so identical byte
+        counts cannot hide incompatible bank-to-page or within-page ordering.
     """
 
     regions: dict[str, list[DramRegion]]
@@ -211,12 +213,36 @@ def _grid_coords(grid: Any, orientation: Any) -> list[tuple[int, int]]:
     return coords
 
 
+def _layout_tag(name: str, tensor: Any) -> Any:
+    """Canonical physical page-layout tag: ``"row_major"`` or ``("tile", (h, w))``.
+
+    Included in ``KVDramLayout.region_stripes`` so a ``ROW_MAJOR_LAYOUT`` and a
+    ``TILE_LAYOUT`` tensor with identical shard shape and byte size (for
+    example bf16 ``(1, 1, 32, 1024)`` = 32 x 2048 B in both layouts) cannot
+    match at handshake.
+    """
+    layout = getattr(tensor, "layout", None)
+    if layout == ttnn.ROW_MAJOR_LAYOUT:
+        return "row_major"
+    if layout == ttnn.TILE_LAYOUT:
+        get_tile = getattr(tensor, "get_tile", None)
+        if callable(get_tile):
+            tile_h, tile_w = (int(d) for d in get_tile().tile_shape)
+        else:
+            tile_h, tile_w = 32, 32
+        return ("tile", (tile_h, tile_w))
+    raise ValueError(
+        f"Layer {name}: tensor layout {layout!r} is neither "
+        "ROW_MAJOR_LAYOUT nor TILE_LAYOUT."
+    )
+
+
 def _nd_page_shapes(
     name: str,
     tensor: Any,
     shape: tuple[int, ...],
     shard_shape: tuple[int, ...],
-) -> tuple[tuple[int, ...], tuple[int, ...]]:
+) -> tuple[tuple[int, ...], tuple[int, ...], Any]:
     """Convert ``shape`` and ``shard_shape`` to page units matching tt-metal.
 
     tt-metal's ``BufferDistributionSpec::from_shard_spec`` converts both shapes
@@ -230,8 +256,8 @@ def _nd_page_shapes(
       ``(32, 32)``). Both shapes must have rank >= 2 and be divisible by the
       tile height and width.
     """
-    layout = getattr(tensor, "layout", None)
-    if layout == ttnn.ROW_MAJOR_LAYOUT:
+    layout_tag = _layout_tag(name, tensor)
+    if layout_tag == "row_major":
         if shard_shape[-1] != shape[-1]:
             raise ValueError(
                 f"Layer {name}: ROW_MAJOR NdShardSpec shard_shape {shard_shape} "
@@ -239,45 +265,36 @@ def _nd_page_shapes(
                 f"{shape}, so tt-metal's page-based ND shard count differs from "
                 "element division."
             )
-        return (*shape[:-1], 1), (*shard_shape[:-1], 1)
-    if layout == ttnn.TILE_LAYOUT:
-        if len(shape) < 2:
-            raise ValueError(
-                f"Layer {name}: TILE_LAYOUT NdShardSpec requires rank >= 2, "
-                f"got shape {shape}."
-            )
-        get_tile = getattr(tensor, "get_tile", None)
-        if callable(get_tile):
-            tile_h, tile_w = (int(d) for d in get_tile().tile_shape)
-        else:
-            tile_h, tile_w = 32, 32
-        if (
-            shape[-2] % tile_h
-            or shape[-1] % tile_w
-            or shard_shape[-2] % tile_h
-            or shard_shape[-1] % tile_w
-        ):
-            raise ValueError(
-                f"Layer {name}: TILE_LAYOUT tensor shape {shape} and "
-                f"NdShardSpec shard_shape {shard_shape} must be divisible by "
-                f"tile shape {(tile_h, tile_w)}."
-            )
-        tensor_pages = (*shape[:-2], shape[-2] // tile_h, shape[-1] // tile_w)
-        shard_pages = (
-            *shard_shape[:-2],
-            shard_shape[-2] // tile_h,
-            shard_shape[-1] // tile_w,
+        return (*shape[:-1], 1), (*shard_shape[:-1], 1), layout_tag
+    _, (tile_h, tile_w) = layout_tag
+    if len(shape) < 2:
+        raise ValueError(
+            f"Layer {name}: TILE_LAYOUT NdShardSpec requires rank >= 2, "
+            f"got shape {shape}."
         )
-        return tensor_pages, shard_pages
-    raise ValueError(
-        f"Layer {name}: NdShardSpec tensor layout {layout!r} is neither "
-        "ROW_MAJOR_LAYOUT nor TILE_LAYOUT."
+    if (
+        shape[-2] % tile_h
+        or shape[-1] % tile_w
+        or shard_shape[-2] % tile_h
+        or shard_shape[-1] % tile_w
+    ):
+        raise ValueError(
+            f"Layer {name}: TILE_LAYOUT tensor shape {shape} and "
+            f"NdShardSpec shard_shape {shard_shape} must be divisible by "
+            f"tile shape {(tile_h, tile_w)}."
+        )
+    tensor_pages = (*shape[:-2], shape[-2] // tile_h, shape[-1] // tile_w)
+    shard_pages = (
+        *shard_shape[:-2],
+        shard_shape[-2] // tile_h,
+        shard_shape[-1] // tile_w,
     )
+    return tensor_pages, shard_pages, layout_tag
 
 
 def _nd_shard_bytes(
     name: str, part: KVPart, nd_spec: Any, num_blocks: int
-) -> tuple[int, tuple[int, ...], tuple[int, ...], int]:
+) -> tuple[int, tuple[int, ...], tuple[int, ...], int, Any]:
     """Shard size and per-block geometry for ``ROUND_ROBIN_1D`` over 8 DRAM banks.
 
     Verifies that every physical shard lies wholly inside one outer-dimension
@@ -337,7 +354,9 @@ def _nd_shard_bytes(
             f"shard_shape[0]={shard_shape[0]} != 1, so one shard can span "
             "multiple logical blocks."
         )
-    tensor_pages, shard_pages = _nd_page_shapes(name, tensor, shape, shard_shape)
+    tensor_pages, shard_pages, layout_tag = _nd_page_shapes(
+        name, tensor, shape, shard_shape
+    )
     if any(tp % sp for tp, sp in zip(tensor_pages, shard_pages)):
         raise ValueError(
             f"Layer {name}: tensor page shape {tensor_pages} is not evenly "
@@ -378,7 +397,7 @@ def _nd_shard_bytes(
             f"tensor shape[0]={shape[0]}."
         )
     block_shape = (slices_per_block, *shape[1:])
-    return shard_bytes, block_shape, shard_shape, page_size
+    return shard_bytes, block_shape, shard_shape, page_size, layout_tag
 
 
 def _block_in_bank(
@@ -405,16 +424,18 @@ def _block_in_bank(
     if config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED:
         unit_name = "pages"
         unit_bytes = part.tensor.buffer_aligned_page_size()
-        stripe_tag: tuple[Any, ...] = ("interleaved", int(unit_bytes))
+        layout_tag = _layout_tag(name, part.tensor)
+        stripe_tag: tuple[Any, ...] = ("interleaved", layout_tag, int(unit_bytes))
     elif nd_spec is not None and config.memory_layout == (
         ttnn.TensorMemoryLayout.ND_SHARDED
     ):
         unit_name = "ND shards"
-        unit_bytes, block_shape, shard_shape, page_size = _nd_shard_bytes(
+        unit_bytes, block_shape, shard_shape, page_size, layout_tag = _nd_shard_bytes(
             name, part, nd_spec, num_blocks
         )
         stripe_tag = (
             "nd_round_robin_1d",
+            layout_tag,
             int(unit_bytes),
             block_shape,
             shard_shape,
