@@ -137,6 +137,45 @@ def test_controls_follow_prefill_compaction_and_steady_decode(
         assert [call.kwargs[command] for call in calls] == [True, False, True]
 
 
+@pytest.mark.parametrize("async_decode", [False, True])
+@pytest.mark.parametrize(
+    "mode, limit, device",
+    [(None, None, False), ("decode_only", 32, False), ("decode_only", None, True)],
+)
+def test_mixed_decode_sampling(
+    runner: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str | None,
+    limit: int | None,
+    device: bool,
+    async_decode: bool,
+) -> None:
+    """Keep distinct top_k and min_p values in the same scheduled decode."""
+    monkeypatch.setattr("vllm_tt_plugin.input_batch._metal_sampling_fields", {"min_p"})
+    runner.input_batch.vocab_size = 256
+    runner.sample_on_device_mode = mode
+    runner.async_decode_scheduling = async_decode
+    caps = runner.model.model_capabilities
+    caps["supports_async_decode"] = async_decode
+    if limit is not None:
+        caps["max_device_top_k"] = limit
+    prefill = _admit(
+        runner,
+        SamplingParams(top_k=32),
+        SamplingParams(top_k=100, min_p=0.05),
+        SamplingParams(top_k=0),
+    )
+    assert not runner._prepare_model_inputs(prefill, None).perform_device_sampling
+    decode = step(scheduled={"0": 1, "1": 1, "2": 1})
+    inputs = runner._prepare_model_inputs(decode, None)
+    assert inputs.perform_device_sampling is device
+    if device:
+        runner.async_decode.submit_decode(inputs, read_from_device=True)
+        params = runner.model.decode_forward.call_args.kwargs["sampling_params"]
+        assert params.top_k == [32, 100, 256, 1]
+        assert params.min_p == pytest.approx([0, 0.05, 0, 0])
+
+
 @pytest.mark.parametrize("top_k", [1, 32, 64, 65, -1])
 @pytest.mark.parametrize("threshold", [0.05, 1.0])
 def test_decode_min_p_compacts_and_clears(
@@ -147,6 +186,7 @@ def test_decode_min_p_compacts_and_clears(
 ) -> None:
     """Move a threshold to a new slot, then remove it on a live decode."""
     monkeypatch.setattr("vllm_tt_plugin.input_batch._metal_sampling_fields", {"min_p"})
+    runner.input_batch.vocab_size = 256
     prefill = _admit(
         runner,
         SamplingParams(top_k=32),
