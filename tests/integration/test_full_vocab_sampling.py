@@ -19,7 +19,11 @@ from tests.support.front_packed import (
     step,
 )
 from vllm_tt_plugin.async_decode import TTAsyncDecodeController
-from vllm_tt_plugin.model_input import TTSamplingParams, slice_tt_sampling_params
+from vllm_tt_plugin.model_input import (
+    TTMinPSamplingParams,
+    TTSamplingParams,
+    slice_tt_sampling_params,
+)
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.sample.logits_processor import build_logitsprocs
 
@@ -243,6 +247,19 @@ def test_min_p_keeps_host_filters(
     assert runner.input_batch.sampling.has_active_logitsprocs(rows=[0])
 
 
+def test_padded_decode_omits_unselected_min_p(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exclude a resident threshold when selecting and padding a different row."""
+    monkeypatch.setattr("vllm_tt_plugin.input_batch._metal_sampling_fields", {"min_p"})
+    _admit(runner, SamplingParams(min_p=0.05), SamplingParams(top_k=32))
+    params = runner._sampling_params_for_padded_decode(
+        runner.input_batch.sampling, [1], 4
+    )
+    assert type(params) is TTSamplingParams
+    assert params.top_k.tolist() == [32, 1, 1, 1]
+
+
 def test_wide_rows_keep_their_controls_when_sliced(runner: SimpleNamespace) -> None:
     """Select noncontiguous rows in the order the adapter consumes them."""
     _admit(
@@ -334,14 +351,19 @@ def test_decode_only_and_host_seed_policy(runner: SimpleNamespace) -> None:
     assert runner._prepare_model_inputs(remaining, None).perform_device_sampling
 
 
-def test_wide_structured_decode_defers_sampling(runner: SimpleNamespace) -> None:
-    """Retain the k and p settings until the request's grammar mask arrives."""
+@pytest.mark.parametrize("min_p", [0.0, 0.05])
+def test_wide_structured_decode_defers_sampling(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, min_p: float
+) -> None:
+    """Retain top_k, top_p and min_p until the request's grammar mask arrives."""
+    monkeypatch.setattr("vllm_tt_plugin.input_batch._metal_sampling_fields", {"min_p"})
     runner.supports_device_grammar = True
     prefill = _admit(
         runner,
         SamplingParams(
             top_k=40,
             top_p=0.8,
+            min_p=min_p,
             structured_outputs=StructuredOutputsParams(json_object=True),
         ),
     )
@@ -358,3 +380,9 @@ def test_wide_structured_decode_defers_sampling(runner: SimpleNamespace) -> None
     assert kwargs["grammar_bitmask"] is mask
     assert kwargs["sampling_params"].top_k == [40, 1, 1, 1]
     assert kwargs["sampling_params"].top_p == pytest.approx([0.8, 1, 1, 1])
+    params = kwargs["sampling_params"]
+    if min_p:
+        assert isinstance(params, TTMinPSamplingParams)
+        assert params.min_p == pytest.approx([min_p, 0, 0, 0])
+    else:
+        assert type(params) is TTSamplingParams

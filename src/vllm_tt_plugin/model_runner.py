@@ -90,6 +90,7 @@ from vllm_tt_plugin.model_input import (
     live_row_index,
     penalty_history,
     penalty_prompt_ids,
+    select_min_p,
     slice_tt_sampling_params,
 )
 from vllm_tt_plugin.pooling import execute_pooling_step, supported_pooling_tasks
@@ -1422,12 +1423,11 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             return torch.cat([local, defaults[name][:pad_count]])
 
         num_logprobs = take("num_logprobs")
-        min_p = sample_params.min_p
+        min_p = select_min_p(sample_params.min_p, req_indices[:pad_to])
         cls = TTMinPSamplingParams if min_p is not None else TTSamplingParams
         extra = {}
         if min_p is not None:
-            values = min_p[req_indices][:pad_to]
-            extra["min_p"] = torch.nn.functional.pad(values, (0, pad_to - len(values)))
+            extra["min_p"] = torch.nn.functional.pad(min_p, (0, pad_to - len(min_p)))
         return cls(
             **extra,
             temperature=take("temperature"),
@@ -2969,13 +2969,14 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         row_req_ids = [input_batch.req_ids[i] for i in req_indices]
 
-        tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
         if not is_prompt and input_tokens.shape[0] > len(req_indices):
             # Decode inputs are padded to the rank batch size; pad the sampling
             # params to match, right-filling padding rows with neutral defaults.
             tt_sampling_params = self._sampling_params_for_padded_decode(
                 sample_params, req_indices, input_tokens.shape[0]
             )
+        else:
+            tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
 
         if self.model_config.is_multimodal_model and is_prompt:
             multi_modal_kwargs = self._gather_multi_modal_inputs(
