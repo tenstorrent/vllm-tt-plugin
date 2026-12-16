@@ -139,7 +139,8 @@ model selection, launch settings, and request limits.
 
 With [vLLM-Omni](https://github.com/vllm-project/vllm-omni) installed
 (`source docs/install-vllm-omni.sh`), `vllm serve <model> --omni` runs its stages
-on TT hardware, and any TT LLM serves as a one-stage `tt_llm` pipeline.
+on TT hardware: any TT LLM serves as a one-stage `tt_llm` pipeline, and a TT
+diffusion pipeline class serves through vLLM-Omni's diffusion engine.
 [vLLM-Omni](docs/VLLM_OMNI.md) covers installation, deploy configs, stage
 requirements, and limits.
 

@@ -41,6 +41,36 @@ MESH_DEVICE=P150 vllm serve meta-llama/Llama-3.1-8B-Instruct --omni \
 TT options that plain `vllm serve` takes through `--additional-config` go under
 the stage's `additional_config` in the deploy config.
 
+## Serving a TT diffusion pipeline
+
+vLLM-Omni runs image, video and audio generation on its own diffusion engine,
+which loads a pipeline class and calls it once per request batch. On TT the
+engine runs unchanged, and the pipeline class is the model's: it opens the
+stage's TT device and runs its ttnn pipeline. Name it with vLLM-Omni's
+`--custom-pipeline-args`:
+
+```bash
+vllm serve <model> --omni \
+    --custom-pipeline-args '{"pipeline_class": "<module>.<Class>"}'
+```
+
+The class follows vLLM-Omni's diffusion pipeline contract:
+
+- `__init__(self, *, od_config, prefix="")` builds the pipeline. `od_config.model`
+  is the checkpoint. The process sees only its stage's card, as device 0.
+- `forward(self, req)` takes a `DiffusionRequestBatch` (`req.prompts`,
+  `req.sampling_params_list`) and returns a `DiffusionOutput`, or one per
+  request, whose `output` is what vLLM-Omni's post-processing for the
+  checkpoint's architecture expects.
+- `load_weights(self, weights)` returns the names it loaded. A pipeline that
+  loads its own ttnn weights declares no torch parameters and no
+  `weights_sources`, so it receives none.
+
+The stage runs `TTDiffusionWorker`, vLLM-Omni's `DiffusionWorker` with vLLM's
+process groups opened on the host (`gloo`). The platform answers the worker's
+device queries: torch runs on the host (`get_torch_device` is the CPU) and holds
+no TT device memory, which ttnn owns.
+
 ## Stage requirements
 
 Every TT stage:
@@ -59,6 +89,7 @@ A generation stage, such as an audio decoder, also needs `async_chunk: true`.
 |---|---|---|---|
 | Autoregressive (`ar`) | `TTOmniARWorker` | `TTOmniARScheduler` (Omni's AR scheduler over `TTScheduler`) | `TTOmniARModelRunner` over `TTModelRunner` |
 | Generation | `TTOmniGenerationWorker` | Omni's `OmniGenerationScheduler` | `TTOmniGenerationModelRunner`, no token KV cache |
+| Diffusion | `TTDiffusionWorker` | Omni's diffusion scheduler | Omni's `DiffusionModelRunner` over the model's TT pipeline class |
 
 `TTOmniPlatform` selects the workers; the scheduler pairing replaces the
 scheduler vLLM-Omni writes into each stage with the one its worker declares.
@@ -97,8 +128,8 @@ one entry per scheduled request, and receives finished request IDs through
 
 ## Limits
 
-- No diffusion stages: vLLM-Omni's diffusion engine has its own worker and
-  runner, for which the plugin supplies no TT version.
+- A diffusion stage runs vLLM-Omni's own worker with the model's TT pipeline
+  class; the plugin ships no TT diffusion pipelines itself.
 - Synchronous scheduling only, so TT async decode is off in a vLLM-Omni stage.
 - An autoregressive stage runs one-token steps: no block output and no
   speculative decoding.

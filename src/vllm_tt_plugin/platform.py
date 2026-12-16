@@ -1848,6 +1848,16 @@ class TTPlatform(Platform):
         return torch.no_grad()
 
     @classmethod
+    def get_current_memory_usage(cls, device=None) -> float:
+        """Return the TT device memory torch holds, which is none.
+
+        ttnn allocates TT device memory; torch tensors on TT stay on the host.
+        vLLM's ``DeviceMemoryProfiler`` reads this, which vLLM-Omni's diffusion
+        worker uses around model loading.
+        """
+        return 0
+
+    @classmethod
     def set_device(cls, device) -> None:
         # NixlConnector passes its NIXL device ID before a handshake, for
         # platforms whose threads each need a device context. TT has none.

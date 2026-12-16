@@ -32,4 +32,8 @@ uv pip install --no-deps "vllm-omni==${VLLM_OMNI_VERSION}"
 # onnxruntime: vLLM-Omni's CPU requirements, for its voice-activity detection.
 uv pip install --overrides docs/vllm-overrides.txt -c "$VLLM_OMNI_CONSTRAINTS" \
     -r "$VLLM_OMNI_COMMON_REQUIREMENTS" onnxruntime
+# cosmos-guardrail (Cosmos3 only) pulls the GUI opencv-python, whose cv2 needs
+# libGL and shadows the headless cv2 vLLM pins; vLLM-Omni imports cv2 at start.
+uv pip uninstall opencv-python
+uv pip install --reinstall "opencv-python-headless==4.11.0.86"   # docs/vllm-overrides.txt
 rm -f "$VLLM_OMNI_COMMON_REQUIREMENTS" "$VLLM_OMNI_CONSTRAINTS"

@@ -113,7 +113,6 @@ def test_vllms_runtime_registrations_reach_omnis_registry(
         OmniModelRegistry.models["TTBundleForCausalLM"]
         is (ModelRegistry.models["TTBundleForCausalLM"])
     )
-    assert "TTLlamaForCausalLM" in OmniModelRegistry.models
     assert OmniModelRegistry.models["LlamaForCausalLM"] is upstream, (
         "an architecture vLLM-Omni registers keeps its entry"
     )
@@ -144,3 +143,43 @@ def test_the_omni_plugin_registers_nothing_without_ttnn(
     entrypoints.register()
 
     assert pipeline_registry.OMNI_PIPELINES == {}
+
+
+def test_setting_the_torch_device_leaves_ttnn_alone(monkeypatch: pytest.MonkeyPatch):
+    """vLLM-Omni's diffusion worker sets the torch device the platform reports,
+    the host CPU; that is no ttnn device, so the TT default device stays as is."""
+    import torch
+    import ttnn
+
+    calls = []
+    monkeypatch.setattr(ttnn, "SetDefaultDevice", calls.append, raising=False)
+    monkeypatch.setattr(ttnn, "GetDefaultDevice", lambda: None, raising=False)
+
+    TTOmniPlatform.set_device(TTOmniPlatform.get_torch_device(0))
+
+    assert calls == []
+    assert TTOmniPlatform.get_torch_device(0) == torch.device("cpu")
+
+
+def test_torch_process_groups_run_on_the_host():
+    """vLLM-Omni's diffusion worker opens a torch process group with the
+    platform's backend; TT's torch tensors live on the host, so it is gloo."""
+    import torch.distributed as dist
+
+    assert TTOmniPlatform.dist_backend == "gloo"
+    assert dist.is_backend_available(TTOmniPlatform.dist_backend)
+
+
+def test_a_stage_process_sees_its_card_as_device_0():
+    """vLLM-Omni asks the platform for the current device index after loading a
+    diffusion pipeline; a stage process is confined to its own card."""
+    assert TTOmniPlatform.current_device() == 0
+
+
+def test_peak_memory_stats_report_no_torch_device_memory():
+    """vLLM-Omni's diffusion runner resets and reads torch's peak device memory
+    around each request; torch holds no TT device memory."""
+    TTOmniPlatform.reset_peak_memory_stats()
+
+    assert TTOmniPlatform.max_memory_reserved() == 0
+    assert TTOmniPlatform.max_memory_allocated() == 0

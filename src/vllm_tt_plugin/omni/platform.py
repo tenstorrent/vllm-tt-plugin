@@ -17,10 +17,14 @@ from vllm_tt_plugin.platform import TTPlatform
 
 TT_OMNI_AR_WORKER_CLS = "vllm_tt_plugin.omni.worker.TTOmniARWorker"
 TT_OMNI_GENERATION_WORKER_CLS = "vllm_tt_plugin.omni.worker.TTOmniGenerationWorker"
+TT_DIFFUSION_WORKER_CLS = "vllm_tt_plugin.omni.diffusion_worker.TTDiffusionWorker"
 
 
 class TTOmniPlatform(OmniPlatform, TTPlatform):
     _omni_enum = OmniPlatformEnum.OOT
+    # vLLM-Omni's diffusion worker opens a torch process group; TT's torch
+    # tensors live on the host, so it is the CPU backend.
+    dist_backend = "gloo"
 
     @classmethod
     def get_omni_ar_worker_cls(cls) -> str:
@@ -29,6 +33,10 @@ class TTOmniPlatform(OmniPlatform, TTPlatform):
     @classmethod
     def get_omni_generation_worker_cls(cls) -> str:
         return TT_OMNI_GENERATION_WORKER_CLS
+
+    @classmethod
+    def get_diffusion_worker_cls(cls) -> str:
+        return TT_DIFFUSION_WORKER_CLS
 
     @classmethod
     def get_default_stage_config_path(cls) -> str:
@@ -63,6 +71,39 @@ class TTOmniPlatform(OmniPlatform, TTPlatform):
     def get_torch_device(cls, local_rank: int | None = None) -> torch.device:
         # Torch tensors in the TT path live on the host; ttnn owns the device.
         return torch.device("cpu")
+
+    # Torch's device-memory statistics, which vLLM-Omni's diffusion runner keeps
+    # per request. ttnn allocates TT device memory; torch holds none of it.
+    @classmethod
+    def reset_peak_memory_stats(cls, device=None) -> None:
+        """Nothing to reset: torch holds no TT device memory."""
+
+    @classmethod
+    def max_memory_reserved(cls, device=None) -> int:
+        """Peak torch-reserved TT device memory: none."""
+        return 0
+
+    @classmethod
+    def max_memory_allocated(cls, device=None) -> int:
+        """Peak torch-allocated TT device memory: none."""
+        return 0
+
+    @classmethod
+    def current_device(cls) -> int:
+        """The stage's device index: ``TT_VISIBLE_DEVICES`` shows it its card as 0."""
+        return 0
+
+    @classmethod
+    def set_device(cls, device) -> None:
+        """Make ``device`` current; a torch device is the host and needs nothing.
+
+        vLLM-Omni's diffusion worker sets the torch device
+        :meth:`get_torch_device` reports. A ttnn device still goes to
+        ``TTPlatform.set_device``.
+        """
+        if isinstance(device, torch.device):
+            return
+        super().set_device(device)
 
     @classmethod
     def synchronize(cls) -> None:
