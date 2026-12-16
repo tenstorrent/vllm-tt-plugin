@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    MLAAttentionSpec,
     SlidingWindowSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
@@ -621,6 +622,9 @@ def _nixl_connector(
     block_size: int = BLOCK_SIZE,
     name: str = "NixlConnector",
     role: KVConnectorRole = KVConnectorRole.WORKER,
+    *,
+    use_mla: bool = False,
+    layer_name: str = LAYER_NAMES[1],
 ):
     """One side of a NIXL connector for one attention layer, as a server builds it.
 
@@ -636,16 +640,25 @@ def _nixl_connector(
     )
     vllm_config.cache_config.block_size = block_size
     model_config = vllm_config.model_config
-    spec = FullAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=model_config.get_total_num_kv_heads(),
-        head_size=model_config.get_head_size(),
-        dtype=model_config.dtype,
-    )
+    if use_mla:
+        model_config.model_arch_config.is_deepseek_mla = True
+        spec = MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=model_config.get_head_size(),
+            dtype=model_config.dtype,
+        )
+    else:
+        spec = FullAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=model_config.get_total_num_kv_heads(),
+            head_size=model_config.get_head_size(),
+            dtype=model_config.dtype,
+        )
     kv_cache_config = KVCacheConfig(
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec([LAYER_NAMES[1]], spec)],
+        kv_cache_groups=[KVCacheGroupSpec([layer_name], spec)],
     )
     # The platform config hook installs these in a server.
     _install_tt_nixl_single_rank_patch()
@@ -1034,6 +1047,93 @@ class TestNixlConnectorOnTT:
             prefill.shutdown()
             decode.shutdown()
 
+    def test_multi_group_hma_peer_with_different_group_block_sizes_is_refused(
+        self, fake_nixl, cluster
+    ):
+        """Peers with the same LCM block_size, region_names, block_lens, and
+        striping but different per-group logical block sizes (e.g. Gemma 4 12B
+        P: sliding=128/full=64 vs D: sliding=128/full=128 with tt_kv_parts) are
+        refused in both compat_hash and add_remote_agent."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
+
+        sliding_name = "model.layers.0.self_attn"
+        full_name = "model.layers.5.self_attn"
+
+        def build(kv_role: str, sliding_bs: int, full_bs: int):
+            vllm_config = _real_scheduler(output_width=1).vllm_config
+            vllm_config.kv_transfer_config = KVTransferConfig(
+                kv_connector="NixlConnector", kv_role=kv_role, kv_buffer_device="tt"
+            )
+            vllm_config.cache_config.block_size = min(sliding_bs, full_bs)
+            model_config = vllm_config.model_config
+            sliding_spec = SlidingWindowSpec(
+                block_size=sliding_bs,
+                num_kv_heads=model_config.get_total_num_kv_heads(),
+                head_size=model_config.get_head_size(),
+                dtype=model_config.dtype,
+                sliding_window=1024,
+            )
+            full_spec = FullAttentionSpec(
+                block_size=full_bs,
+                num_kv_heads=max(1, model_config.get_total_num_kv_heads() // 2),
+                head_size=model_config.get_head_size(),
+                dtype=model_config.dtype,
+            )
+            kv_cache_config = KVCacheConfig(
+                num_blocks=NUM_BLOCKS,
+                kv_cache_tensors=[],
+                kv_cache_groups=[
+                    KVCacheGroupSpec([sliding_name], sliding_spec),
+                    KVCacheGroupSpec([full_name], full_spec),
+                ],
+            )
+            _install_tt_nixl_single_rank_patch()
+            _install_tt_nixl_dmabuf_backend_patch()
+            _install_tt_nixl_dram_registration_patch()
+            return connector.NixlConnector(
+                vllm_config, KVConnectorRole.WORKER, kv_cache_config
+            )
+
+        def make_layout(
+            device_ids: list[int], heads: int, parts: int | None
+        ) -> KVDramLayout:
+            (shared_k, shared_v) = _kv_caches(
+                num_layers=1, heads=heads, chips=len(device_ids), block_size=BLOCK_SIZE
+            )[0]
+            for cache in (shared_k, shared_v):
+                cache.device_ids = device_ids
+            shards = tuple((i,) for i in range(len(device_ids)))
+            layer_parts = (
+                KVPart(shared_k, shared_k.block_bytes, shards),
+                KVPart(shared_v, shared_v.block_bytes, shards),
+            )
+            return kv_dram_layout(
+                KVLayout({sliding_name: layer_parts, full_name: layer_parts}),
+                NUM_BLOCKS,
+                parts=parts,
+            )
+
+        # P has sliding=2*B, full=B across 2 chips; D has sliding=2*B, full=2*B
+        # on 1 chip split into parts=2. Both share LCM block_size=2*B, identical
+        # region_names, identical per-region block_lens, and identical striping.
+        prefill = build("kv_producer", BLOCK_SIZE * 2, BLOCK_SIZE)
+        decode = build("kv_consumer", BLOCK_SIZE * 2, BLOCK_SIZE * 2)
+        try:
+            prefill.register_kv_caches(make_layout([0, 1], heads=1, parts=None))
+            decode.register_kv_caches(make_layout([2], heads=2, parts=2))
+            p_worker = prefill.connector_worker
+            d_worker = decode.connector_worker
+            assert p_worker.block_size == d_worker.block_size == BLOCK_SIZE * 2
+            assert p_worker.region_names == d_worker.region_names
+            assert p_worker.block_len_per_layer == d_worker.block_len_per_layer
+            assert p_worker.compat_hash != d_worker.compat_hash
+
+            with pytest.raises(ValueError, match="per-group logical block sizes"):
+                d_worker.add_remote_agent(_handshake_metadata(prefill))
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
     def test_registering_card_dram_records_what_upstream_records_for_tensors(
         self, fake_nixl, cluster
     ):
@@ -1061,6 +1161,471 @@ class TestNixlConnectorOnTT:
         finally:
             upstream.shutdown()
             ours.shutdown()
+
+    def test_mla_packed_pool_registers_and_handshakes_between_peers(
+        self, fake_nixl, cluster
+    ):
+        """MLA with one logical layer carrying packed latent + index parts."""
+        from tests.unit.kv.test_dram import FakeNdShardedCache
+
+        pool_name = "model.hy4.kv_pool"
+
+        def _hy4_layout(device_ids: list[int], latent_layers: int) -> KVDramLayout:
+            latent = FakeNdShardedCache(
+                frames=NUM_BLOCKS,
+                layers=latent_layers,
+                width=656,
+                page_size=704,
+                pages_per_shard=32,
+                chips=len(device_ids),
+                address=0x10000,
+            )
+            index = FakeNdShardedCache(
+                frames=NUM_BLOCKS,
+                layers=21,
+                width=128,
+                page_size=1088,
+                pages_per_shard=4,
+                chips=len(device_ids),
+                address=0x20000000,
+            )
+            latent.device_ids = index.device_ids = device_ids
+            shards = tuple((i,) for i in range(len(device_ids)))
+            layout = KVLayout(
+                {
+                    pool_name: (
+                        KVPart(latent, latent.block_bytes, shards),
+                        KVPart(index, index.block_bytes, shards),
+                    )
+                }
+            )
+            return kv_dram_layout(layout, NUM_BLOCKS)
+
+        prefill = _nixl_connector("kv_producer", use_mla=True, layer_name=pool_name)
+        decode = _nixl_connector("kv_consumer", use_mla=True, layer_name=pool_name)
+        sent = _hy4_layout([0, 1], latent_layers=78)
+        received = _hy4_layout([2, 3], latent_layers=78)
+        try:
+            prefill.register_kv_caches(sent)
+            decode.register_kv_caches(received)
+
+            p_worker = prefill.connector_worker
+            d_worker = decode.connector_worker
+            assert p_worker.transfer_topo.is_mla is True
+            assert d_worker.transfer_topo.is_mla is True
+            assert d_worker._region_is_mla == [True] * (2 * 2 * BANKS)
+            assert p_worker.compat_hash == d_worker.compat_hash
+
+            agent_name = d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert d_worker.nixl_wrapper.prepared[agent_name] == (
+                _rows(cluster, sent, reader=received),
+                "VRAM",
+            )
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
+    def test_handshake_refuses_mismatched_block_lens_before_any_descriptor(
+        self, fake_nixl, cluster
+    ):
+        """A 78-layer P and a 79-layer D (MTP) are refused on per-region block_lens."""
+        from tests.unit.kv.test_dram import FakeNdShardedCache
+
+        pool_name = "model.hy4.kv_pool"
+
+        def _hy4_layout(device_ids: list[int], latent_layers: int) -> KVDramLayout:
+            latent = FakeNdShardedCache(
+                frames=NUM_BLOCKS,
+                layers=latent_layers,
+                width=656,
+                page_size=704,
+                pages_per_shard=32,
+                chips=len(device_ids),
+                address=0x10000,
+            )
+            index = FakeNdShardedCache(
+                frames=NUM_BLOCKS,
+                layers=21,
+                width=128,
+                page_size=1088,
+                pages_per_shard=4,
+                chips=len(device_ids),
+                address=0x20000000,
+            )
+            latent.device_ids = index.device_ids = device_ids
+            shards = tuple((i,) for i in range(len(device_ids)))
+            layout = KVLayout(
+                {
+                    pool_name: (
+                        KVPart(latent, latent.block_bytes, shards),
+                        KVPart(index, index.block_bytes, shards),
+                    )
+                }
+            )
+            return kv_dram_layout(layout, NUM_BLOCKS)
+
+        prefill = _nixl_connector("kv_producer", use_mla=True, layer_name=pool_name)
+        decode = _nixl_connector("kv_consumer", use_mla=True, layer_name=pool_name)
+        try:
+            prefill.register_kv_caches(_hy4_layout([0], latent_layers=78))
+            decode.register_kv_caches(_hy4_layout([1], latent_layers=79))
+            d_worker = decode.connector_worker
+
+            with pytest.raises(ValueError, match="block_lens.*1779712.*1757184"):
+                d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert set(d_worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
+    def test_handshake_refuses_mismatched_region_names_before_any_descriptor(
+        self, fake_nixl, cluster
+    ):
+        prefill = _nixl_connector("kv_producer", layer_name="model.layers.0.self_attn")
+        decode = _nixl_connector("kv_consumer", layer_name="model.hy4.kv_pool")
+        try:
+            k0, v0 = _kv_caches(num_layers=1, heads=1, chips=1)[0]
+            k0.device_ids = v0.device_ids = [0]
+            k1, v1 = _kv_caches(num_layers=1, heads=1, chips=1)[0]
+            k1.device_ids = v1.device_ids = [1]
+            prefill.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout(
+                        {
+                            "model.layers.0.self_attn": (
+                                KVPart(k0, k0.block_bytes, ((0,),)),
+                                KVPart(v0, v0.block_bytes, ((0,),)),
+                            )
+                        }
+                    ),
+                    NUM_BLOCKS,
+                )
+            )
+            decode.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout(
+                        {
+                            "model.hy4.kv_pool": (
+                                KVPart(k1, k1.block_bytes, ((0,),)),
+                                KVPart(v1, v1.block_bytes, ((0,),)),
+                            )
+                        }
+                    ),
+                    NUM_BLOCKS,
+                )
+            )
+            d_worker = decode.connector_worker
+
+            with pytest.raises(
+                ValueError, match="region_names.*model.hy4.kv_pool.*model.layers.0"
+            ):
+                d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert set(d_worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
+    def test_handshake_refuses_different_page_striping_with_equal_block_lens(
+        self, fake_nixl, cluster
+    ):
+        """Interleaved 1-page striping vs ND 2-page striping have equal block_lens
+        but place different pages in each bank; the handshake must refuse them."""
+        from tests.unit.kv.test_dram import FakeNdShardedCache
+
+        layer = LAYER_NAMES[1]
+        # Interleaved producer: 16 pages/block of 2,048 B -> 4,096 B/bank.
+        interleaved = FakeKVCache(
+            blocks=NUM_BLOCKS,
+            heads=4,
+            chips=1,
+            block_size=64,
+            head_dim=64,
+            address=0x1000,
+        )
+        interleaved.buffer_aligned_page_size = lambda: 2048
+        interleaved.block_bytes = 16 * 2048
+        interleaved.device_ids = [0]
+        # ND-sharded consumer: 8 shards/block of 2 pages (4,096 B) -> 4,096 B/bank.
+        nd = FakeNdShardedCache(
+            frames=NUM_BLOCKS,
+            layers=1,
+            width=64,
+            page_size=2048,
+            pages_per_shard=2,
+            chips=1,
+            address=0x2000,
+        )
+        nd.device_ids = [1]
+        assert interleaved.block_bytes == nd.block_bytes
+
+        prefill = _nixl_connector("kv_producer", layer_name=layer)
+        decode = _nixl_connector("kv_consumer", layer_name=layer)
+        try:
+            prefill.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout(
+                        {
+                            layer: (
+                                KVPart(interleaved, interleaved.block_bytes, ((0,),)),
+                            )
+                        }
+                    ),
+                    NUM_BLOCKS,
+                )
+            )
+            decode.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout({layer: (KVPart(nd, nd.block_bytes, ((0,),)),)}),
+                    NUM_BLOCKS,
+                )
+            )
+            p_worker = prefill.connector_worker
+            d_worker = decode.connector_worker
+            assert p_worker.block_len_per_layer == d_worker.block_len_per_layer
+            assert p_worker.compat_hash != d_worker.compat_hash
+            # Default handshake refuses on compatibility_hash mismatch before
+            # add_remote_agent decodes NixlAgentMetadata.
+            assert (
+                p_worker.xfer_handshake_metadata.compatibility_hash
+                != d_worker.compat_hash
+            )
+
+            # Second guard when enforce_handshake_compat=False or direct call.
+            with pytest.raises(ValueError, match="bank striping"):
+                d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert set(d_worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
+    def test_handshake_refuses_equal_byte_nd_shards_with_different_shard_shapes(
+        self, fake_nixl, cluster
+    ):
+        """Two ND-sharded peers with [4, 8, 64, 32] caches and equal 4,096 B shards
+        but shard_shape [1, 1, 64, 32] vs [1, 2, 32, 32] map different pages to each
+        bank and must be refused at handshake."""
+        from tests.unit.kv.test_dram import FakeNdShardedCache
+
+        layer = LAYER_NAMES[1]
+        prod = FakeNdShardedCache(
+            frames=NUM_BLOCKS,
+            layers=1,
+            width=32,
+            page_size=2048,
+            pages_per_shard=2,
+            chips=1,
+            address=0x1000,
+        )
+        prod.shape = (NUM_BLOCKS, 8, 64, 32)
+        prod.shard_shape = (1, 1, 64, 32)
+        prod.block_bytes = 8 * 4096
+        prod.buffer_num_pages = lambda: NUM_BLOCKS * 8 * 2
+        prod.device_ids = [0]
+
+        cons = FakeNdShardedCache(
+            frames=NUM_BLOCKS,
+            layers=1,
+            width=32,
+            page_size=2048,
+            pages_per_shard=2,
+            chips=1,
+            address=0x2000,
+        )
+        cons.shape = (NUM_BLOCKS, 8, 64, 32)
+        cons.shard_shape = (1, 2, 32, 32)
+        cons.block_bytes = 8 * 4096
+        cons.buffer_num_pages = lambda: NUM_BLOCKS * 8 * 2
+        cons.device_ids = [1]
+
+        prefill = _nixl_connector("kv_producer", layer_name=layer)
+        decode = _nixl_connector("kv_consumer", layer_name=layer)
+        try:
+            prefill.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout({layer: (KVPart(prod, prod.block_bytes, ((0,),)),)}),
+                    NUM_BLOCKS,
+                )
+            )
+            decode.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout({layer: (KVPart(cons, cons.block_bytes, ((0,),)),)}),
+                    NUM_BLOCKS,
+                )
+            )
+            p_worker = prefill.connector_worker
+            d_worker = decode.connector_worker
+            assert p_worker.block_len_per_layer == d_worker.block_len_per_layer
+            assert p_worker.compat_hash != d_worker.compat_hash
+
+            with pytest.raises(ValueError, match="bank striping"):
+                d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert set(d_worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
+    def test_handshake_refuses_row_major_vs_tile_with_identical_shard_bytes(
+        self, fake_nixl, cluster
+    ):
+        """A ROW_MAJOR and a TILE ND-sharded peer with bf16 (1, 1, 32, 1024)
+        (32 x 2048 B = 65,536 B in both layouts) have identical block_lens and
+        shard_shapes but incompatible within-page byte order; handshake must
+        refuse them."""
+        import ttnn
+
+        from tests.unit.kv.test_dram import FakeNdShardedCache
+
+        layer = LAYER_NAMES[1]
+        prod = FakeNdShardedCache(
+            frames=NUM_BLOCKS,
+            layers=1,
+            width=1024,
+            page_size=2048,
+            pages_per_shard=32,
+            chips=1,
+            address=0x1000,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        prod.device_ids = [0]
+
+        cons = FakeNdShardedCache(
+            frames=NUM_BLOCKS,
+            layers=1,
+            width=1024,
+            page_size=2048,
+            pages_per_shard=32,
+            chips=1,
+            address=0x2000,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        cons.device_ids = [1]
+
+        prefill = _nixl_connector("kv_producer", layer_name=layer)
+        decode = _nixl_connector("kv_consumer", layer_name=layer)
+        try:
+            prefill.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout({layer: (KVPart(prod, prod.block_bytes, ((0,),)),)}),
+                    NUM_BLOCKS,
+                )
+            )
+            decode.register_kv_caches(
+                kv_dram_layout(
+                    KVLayout({layer: (KVPart(cons, cons.block_bytes, ((0,),)),)}),
+                    NUM_BLOCKS,
+                )
+            )
+            p_worker = prefill.connector_worker
+            d_worker = decode.connector_worker
+            assert p_worker.block_len_per_layer == d_worker.block_len_per_layer
+            assert p_worker.compat_hash != d_worker.compat_hash
+
+            with pytest.raises(ValueError, match="bank striping"):
+                d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert set(d_worker.nixl_wrapper.prepared) == {"NIXL_INIT_AGENT"}
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+
+
+def test_kv_connector_notifies_model_of_loaded_blocks(worker_connector):
+    """``note_kv_blocks_loaded`` receives local block IDs from pull/push loads,
+    recurses into MultiKVConnectorMetadata, and passes ``None`` on unrecognized
+    metadata (even when it defines a non-NIXL ``reqs_to_recv`` attribute)."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiKVConnectorMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    loaded: list[list[int] | None] = []
+
+    class NotifiedModel:
+        def note_kv_blocks_loaded(self, block_ids):
+            loaded.append(None if block_ids is None else list(block_ids))
+
+    meta = NixlConnectorMetadata()
+    meta.add_new_req_to_recv(
+        "req-pull",
+        ([3, 7],),
+        {
+            "remote_block_ids": ([1, 2],),
+            "remote_engine_id": "p0",
+            "remote_request_id": "req-pull",
+            "remote_host": "127.0.0.1",
+            "remote_port": 5555,
+        },
+    )
+    meta.push_registrations["req-push"] = {"local_block_ids": ([9, 11],)}
+    meta.loads = {}
+
+    vllm_config = _real_scheduler(output_width=1).vllm_config
+    sched_out = SimpleNamespace(
+        kv_connector_metadata=meta,
+        has_sync_kv_loads=False,
+        finished_req_ids=set(),
+    )
+    model = NotifiedModel()
+
+    TTModelRunner.kv_connector_no_forward(sched_out, vllm_config, model=model)
+    assert loaded == [[3, 7, 9, 11]]
+
+    # MultiKVConnectorMetadata recurses into sub-connector metadata.
+    empty_nixl = NixlConnectorMetadata()
+    multi_ok = MultiKVConnectorMetadata(metadata=(empty_nixl, meta))
+    multi_ok.loads = {}
+    TTModelRunner.kv_connector_no_forward(
+        SimpleNamespace(
+            kv_connector_metadata=multi_ok,
+            has_sync_kv_loads=False,
+            finished_req_ids=set(),
+        ),
+        vllm_config,
+        model=model,
+    )
+    assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11]]
+
+    # MultiKVConnectorMetadata with no loads triggers no notification.
+    multi_empty = MultiKVConnectorMetadata(metadata=(empty_nixl,))
+    multi_empty.loads = {}
+    TTModelRunner.kv_connector_no_forward(
+        SimpleNamespace(
+            kv_connector_metadata=multi_empty,
+            has_sync_kv_loads=False,
+            finished_req_ids=set(),
+        ),
+        vllm_config,
+        model=model,
+    )
+    assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11]]
+
+    # Custom metadata with a non-NIXL reqs_to_recv attribute triggers None
+    # rather than being misread as NIXL metadata.
+    class CustomNestedMetadata(KVConnectorMetadata):
+        def __init__(self):
+            self.reqs_to_recv = {"engine-0": {"req-1": [1]}}
+            self.loads = {}
+
+    TTModelRunner.kv_connector_no_forward(
+        SimpleNamespace(
+            kv_connector_metadata=CustomNestedMetadata(),
+            has_sync_kv_loads=False,
+            finished_req_ids=set(),
+        ),
+        vllm_config,
+        model=model,
+    )
+    assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11], None]
+
+    # Other unrecognized custom metadata also triggers None.
+    custom_out = SimpleNamespace(
+        kv_connector_metadata=FakeKVMetadata({"req-custom": [5]}),
+        has_sync_kv_loads=False,
+        finished_req_ids=set(),
+    )
+    TTModelRunner.kv_connector_no_forward(custom_out, vllm_config, model=model)
+    assert loaded == [[3, 7, 9, 11], [3, 7, 9, 11], None, None]
 
 
 def _changed_attributes(worker, register) -> set[str]:
