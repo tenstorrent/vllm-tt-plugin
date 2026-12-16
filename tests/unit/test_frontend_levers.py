@@ -6,6 +6,8 @@ patch trims only the priming ids, inside vllm.v1.engine.detokenizer only."""
 import sys
 import types
 
+import pytest
+
 from vllm_tt_plugin import detok_tail, harm_cache
 
 
@@ -20,6 +22,43 @@ def test_off_by_default(monkeypatch):
     assert harm_cache.apply() is False
 
 
+def _fake_detokenizer_module(monkeypatch, decode_stream):
+    """A stand-in vllm.v1.engine.detokenizer: its tokenizers name, and a
+    FastIncrementalDetokenizer that primes a stream the way vLLM's does."""
+    real = types.SimpleNamespace(
+        decoders=types.SimpleNamespace(DecodeStream=decode_stream),
+        other="kept",
+    )
+    det = types.ModuleType("vllm.v1.engine.detokenizer")
+    det.tokenizers = real
+
+    class FastIncrementalDetokenizer:
+        def __init__(self, tokenizer, prompt_ids, skip_special_tokens=False):
+            self.tokenizer = tokenizer._tokenizer
+            self.stream = det.tokenizers.decoders.DecodeStream(
+                ids=prompt_ids, skip_special_tokens=skip_special_tokens
+            )
+
+        def decode_next(self, tid):
+            return self.stream.step(self.tokenizer, tid) or ""
+
+    det.FastIncrementalDetokenizer = FastIncrementalDetokenizer
+    for name in ("vllm", "vllm.v1", "vllm.v1.engine"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "vllm.v1.engine.detokenizer", det)
+    monkeypatch.setattr(
+        sys.modules["vllm.v1.engine"], "detokenizer", det, raising=False
+    )
+    return real, det
+
+
+class _CleanTok:
+    """Every id decodes to one clean character."""
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "x" * len(ids)
+
+
 def test_detok_tail_trims_priming_ids(monkeypatch):
     seen = []
 
@@ -27,25 +66,128 @@ def test_detok_tail_trims_priming_ids(monkeypatch):
         seen.append(kwargs.get("ids"))
         return "stream"
 
-    real = types.SimpleNamespace(
-        decoders=types.SimpleNamespace(DecodeStream=decode_stream),
-        other="kept",
-    )
-    det = types.ModuleType("vllm.v1.engine.detokenizer")
-    det.tokenizers = real
-    for name in ("vllm", "vllm.v1", "vllm.v1.engine"):
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    monkeypatch.setitem(sys.modules, "vllm.v1.engine.detokenizer", det)
-    monkeypatch.setattr(
-        sys.modules["vllm.v1.engine"], "detokenizer", det, raising=False
-    )
+    real, det = _fake_detokenizer_module(monkeypatch, decode_stream)
     monkeypatch.setenv("VLLM_DETOK_PRIME_TAIL", "4")
 
     assert detok_tail.apply() is True
     assert det.tokenizers is not real and det.tokenizers.other == "kept"
-    assert det.tokenizers.decoders.DecodeStream(ids=list(range(10))) == "stream"
-    det.tokenizers.decoders.DecodeStream(ids=[1, 2])
+    wrapper = types.SimpleNamespace(_tokenizer=_CleanTok())
+    det.FastIncrementalDetokenizer(wrapper, list(range(10)))
+    det.FastIncrementalDetokenizer(wrapper, [1, 2])
+    # no tokenizer at hand (a stream built outside the detokenizer): full priming
+    det.tokenizers.decoders.DecodeStream(ids=list(range(10)))
     det.tokenizers.decoders.DecodeStream(skip_special_tokens=False)
-    assert seen == [[6, 7, 8, 9], [1, 2], None]
+    assert seen == [[6, 7, 8, 9], [1, 2], list(range(10)), None]
     assert real.decoders.DecodeStream is decode_stream  # the real module is untouched
     assert detok_tail.apply() is True  # idempotent
+
+
+def _byte_level_tokenizer():
+    tokenizers = pytest.importorskip("tokenizers")
+    tok = tokenizers.Tokenizer(tokenizers.models.BPE())
+    tok.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = tokenizers.decoders.ByteLevel()
+    # bytes only (no merges): every non-ASCII character spans several ids
+    trainer = tokenizers.trainers.BpeTrainer(
+        vocab_size=258,
+        special_tokens=["<|start|>", "<|end|>"],
+        initial_alphabet=tokenizers.pre_tokenizers.ByteLevel.alphabet(),
+    )
+    tok.train_from_iterator(["ab"], trainer)
+    return tok
+
+
+def _stream_text(det, tok, prompt, output, skip):
+    d = det.FastIncrementalDetokenizer(
+        types.SimpleNamespace(_tokenizer=tok), prompt, skip_special_tokens=skip
+    )
+    return "".join(d.decode_next(t) for t in output)
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_detok_tail_output_matches_full_priming(monkeypatch, skip):
+    tokenizers = pytest.importorskip("tokenizers")
+    tok = _byte_level_tokenizer()
+    real_stream = tokenizers.decoders.DecodeStream
+    _, det = _fake_detokenizer_module(monkeypatch, real_stream)
+    monkeypatch.setenv("VLLM_DETOK_PRIME_TAIL", "1")
+    assert detok_tail.apply() is True
+    special = [tok.token_to_id("<|start|>"), tok.token_to_id("<|end|>")]
+
+    def full(prompt, output):
+        stream = real_stream(ids=prompt, skip_special_tokens=skip)
+        return "".join(stream.step(tok, t) or "" for t in output)
+
+    # the reported case: a prompt ending in a two-byte character, then "!"
+    e = tok.encode("caf\u00e9").ids
+    bang = tok.encode("!").ids
+    cases = [(e, bang), (e + special, bang), (special * 3, bang)]
+    # every prompt split point of a mixed string, emoji and CJK included
+    text = tok.encode("r\u00e9sum\u00e9 \u4f60\u597d \U0001f600 na\u00efve!").ids
+    cases += [(text[:k] + special[: k % 3], text[k:]) for k in range(1, len(text))]
+    for prompt, output in cases:
+        assert _stream_text(det, tok, prompt, output, skip) == full(prompt, output), (
+            prompt,
+            output,
+        )
+
+
+def test_prime_ids_grows_to_a_clean_start():
+    tok = types.SimpleNamespace(
+        decode=lambda ids, skip_special_tokens=False: "".join(
+            "\ufffd" if i < 0 else "" if i == 0 else "a" for i in ids
+        )
+    )
+    # a partial character (-1) at the tail start, then an all-special (0) tail
+    assert detok_tail.prime_ids(tok, [5, -1, 5], 2) == [5, -1, 5]
+    assert detok_tail.prime_ids(tok, [5, 5, 0, 0], 2) == [5, 0, 0]
+    assert detok_tail.prime_ids(tok, [-1] * 100, 2) == [-1] * 100  # falls back to full
+    assert detok_tail.prime_ids(None, [1, 2, 3], 1) == [1, 2, 3]
+
+
+def test_harm_cache_stock_render_for_a_later_system_message(monkeypatch):
+    calls = []
+    Role = types.SimpleNamespace(
+        SYSTEM="system", DEVELOPER="developer", USER="user", ASSISTANT="assistant"
+    )
+
+    def msg(role, text):
+        return types.SimpleNamespace(
+            author=types.SimpleNamespace(role=role), to_json=lambda: role + text
+        )
+
+    class Encoding:
+        def render_conversation(self, conv, config=None):
+            return ["H"]
+
+        def render(self, m):
+            return ["M"]
+
+        def render_conversation_for_completion(self, conv, role, config=None):
+            return ["T"]
+
+    def stock(messages):
+        calls.append(len(messages))
+        return ["stock"]
+
+    hu = types.ModuleType("vllm.entrypoints.openai.parser.harmony_utils")
+    hu.render_for_completion = stock
+    hu.get_encoding = Encoding
+    hu.RenderConversationConfig = lambda **kw: None
+    hu._use_legacy_tool_call_headers = lambda ids: ids
+    hu.Role = Role
+    hu.Conversation = types.SimpleNamespace(from_messages=lambda ms: ms)
+    hu.auto_drop_analysis_messages = lambda ms: ms
+    monkeypatch.setitem(sys.modules, harm_cache._HU, hu)
+    for name in harm_cache._BY_NAME:
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setenv("VLLM_HARM_CACHE", "1")
+    assert harm_cache.apply() is True
+
+    leading = [msg("system", "s"), msg("developer", "d"), msg("user", "u")]
+    assert hu.render_for_completion(leading) == ["H", "M", "T"]
+    assert calls == []
+    later = leading + [msg("system", "late")]
+    assert hu.render_for_completion(later) == ["stock"]
+    assert calls == [4]
+    assert hu.render_for_completion.stats["stock"] == 1

@@ -8,19 +8,47 @@ primed with every prompt id. The stream decodes those ids on the first output
 step, on the API server thread, before the first token is sent: about 4 ms at
 8K prompt tokens, 15 ms at 32K and 66 ms at 128K (more in TTFT, from contention
 on that thread). Only the last few ids matter for decoding the next token's
-text, so with ``VLLM_DETOK_PRIME_TAIL=N`` (N > 0) the stream is primed with the
-last N prompt ids. Unset or 0 keeps vLLM's behaviour. ``file:PATH`` reads N
-from a file at each new request (for in-process A/B tests).
+text, so with ``VLLM_DETOK_PRIME_TAIL=N`` (N > 0) the stream is primed with a
+prompt tail of at least N ids. Unset or 0 keeps vLLM's behaviour. ``file:PATH``
+reads N from a file at each new request (for in-process A/B tests).
+
+The tail must decode to clean text, or the first output step can emit text the
+full priming would not (for example a leading U+FFFD when the tail starts in the
+middle of a multi-byte character, or lost context when the tail holds only
+skipped special tokens). So the tail grows from N ids, one id at a time, until
+its decoded text is non-empty and does not start with U+FFFD; past N + 64 ids,
+or with no tokenizer at hand, or when the prompt itself ends inside a
+character, the stream gets every prompt id (vLLM's behaviour).
 
 The patch swaps the ``tokenizers`` name inside ``vllm.v1.engine.detokenizer``
 only, for a proxy whose ``decoders.DecodeStream`` trims a long ``ids``
-argument; every other use of ``tokenizers`` is untouched.
+argument, and wraps ``FastIncrementalDetokenizer.__init__`` there so the proxy
+sees the request's tokenizer; every other use of ``tokenizers`` is untouched.
 """
 
 import os
+import threading
 import types
 
 _ENV = "VLLM_DETOK_PRIME_TAIL"
+_GROW = 64  # ids a tail may grow past N before falling back to full priming
+_local = threading.local()
+
+
+def prime_ids(tokenizer, ids, n, skip_special_tokens=False):
+    """The priming ids for a stream: a tail of at least n ids that decodes to
+    clean text, else every id."""
+    ids = list(ids)
+    if n <= 0 or len(ids) <= n or tokenizer is None:
+        return ids
+    for i in range(n, min(len(ids), n + _GROW) + 1):
+        tail = ids[-i:]
+        text = tokenizer.decode(tail, skip_special_tokens=skip_special_tokens)
+        if text.endswith("\ufffd"):
+            return ids  # the prompt ends inside a character: keep vLLM's priming
+        if text and not text.startswith("\ufffd"):
+            return tail
+    return ids
 
 
 def _tail(raw: str) -> int:
@@ -55,8 +83,27 @@ def apply(logger=None) -> bool:
         ids = kwargs.get("ids")
         n = _tail(raw)
         if n > 0 and ids is not None and len(ids) > n:
-            kwargs["ids"] = list(ids[-n:])
+            kwargs["ids"] = prime_ids(
+                getattr(_local, "tokenizer", None),
+                ids,
+                n,
+                bool(kwargs.get("skip_special_tokens", False)),
+            )
         return real_stream(*args, **kwargs)
+
+    fast = getattr(det, "FastIncrementalDetokenizer", None)
+    if fast is not None and not getattr(fast.__init__, "_tt_detok_tail", False):
+        real_init = fast.__init__
+
+        def __init__(self, tokenizer, *args, **kwargs):
+            _local.tokenizer = getattr(tokenizer, "_tokenizer", None)
+            try:
+                real_init(self, tokenizer, *args, **kwargs)
+            finally:
+                _local.tokenizer = None
+
+        __init__._tt_detok_tail = True
+        fast.__init__ = __init__
 
     decoders = types.SimpleNamespace(
         **{

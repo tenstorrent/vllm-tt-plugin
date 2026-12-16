@@ -10,8 +10,11 @@ request at long histories, in TTFT). With ``VLLM_HARM_CACHE=1`` the
 conversation renders as its leading system / developer messages together, then
 each later message on its own, then the completion header; each piece (with
 vLLM's legacy tool-call header rewrite, which never crosses a message) is cached
-by the message JSON, so a request re-renders only its new messages. The result
-is token-identical to the one-shot render; ``VLLM_HARM_CACHE=2`` checks that on
+by the message JSON, so a request re-renders only its new messages. A system
+or developer message after the leading ones renders with conversation-wide
+context (for example whether the conversation has function tools), so a request
+with one falls back to the stock render. The result is token-identical to the
+one-shot render; ``VLLM_HARM_CACHE=2`` checks that on
 every request (renders both, serves the stock one, logs mismatches). Unset or 0
 keeps vLLM's behaviour; ``file:PATH`` reads the mode from a file per request.
 
@@ -58,7 +61,16 @@ def apply(logger=None) -> bool:
     stock = hu.render_for_completion
     cache = collections.OrderedDict()
     chars = [0]
-    stats = {"hit": 0, "miss": 0, "verify_ok": 0, "verify_bad": 0}
+    stats = {"hit": 0, "miss": 0, "stock": 0, "verify_ok": 0, "verify_bad": 0}
+    preamble = (hu.Role.SYSTEM, hu.Role.DEVELOPER)
+
+    def cacheable(messages):
+        """Only leading system / developer messages: a later one renders with
+        conversation-wide context (module doc)."""
+        n = 0
+        while n < len(messages) and messages[n].author.role in preamble:
+            n += 1
+        return all(m.author.role not in preamble for m in messages[n:])
 
     def get(key, make):
         v = cache.get(key)
@@ -113,7 +125,11 @@ def apply(logger=None) -> bool:
         mode = _mode(raw)
         if not mode:
             return stock(messages)
-        ids = render_cached(hu.auto_drop_analysis_messages(messages))
+        dropped = hu.auto_drop_analysis_messages(messages)
+        if not cacheable(dropped):
+            stats["stock"] += 1
+            return stock(messages)
+        ids = render_cached(dropped)
         if mode != 2:
             return ids
         ref = stock(messages)
