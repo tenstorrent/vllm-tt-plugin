@@ -426,7 +426,8 @@ class TTWorker(WorkerBase):
                ) -> dict[str, KVCacheSpec] | None:
                    ...
 
-           The returned dict maps a layer name to its per-layer spec. This
+           The returned dict maps a layer name to its per-layer spec, which
+           the model builds with ``vllm_tt_plugin.kv_cache_layers``. This
            lets upstream's hybrid kv cache manager pack each attention type
            into its own group with its own per-request block budget.
 
