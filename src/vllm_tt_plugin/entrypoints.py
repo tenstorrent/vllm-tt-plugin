@@ -17,7 +17,31 @@ def register() -> None:
     from vllm_tt_plugin.parsers.registration import register_parsers
 
     _activate_models()
+    _apply_detok_prime_tail()
+    _apply_harm_cache()
     register_parsers()
+
+
+def _apply_detok_prime_tail() -> None:
+    """VLLM_DETOK_PRIME_TAIL=N (default off): prime the API server's detokenizer
+    with the last N prompt ids only (see detok_tail)."""
+    try:
+        from vllm_tt_plugin.detok_tail import apply
+
+        apply(logger)
+    except Exception as exc:  # never block serving on this optimisation
+        logger.warning("VLLM_DETOK_PRIME_TAIL not applied: %s", exc)
+
+
+def _apply_harm_cache() -> None:
+    """VLLM_HARM_CACHE=1 (default off): cache the API server's Harmony render
+    per message (see harm_cache)."""
+    try:
+        from vllm_tt_plugin.harm_cache import apply
+
+        apply(logger)
+    except Exception as exc:  # never block serving on this optimisation
+        logger.warning("VLLM_HARM_CACHE not applied: %s", exc)
 
 
 def platform_plugin() -> str | None:
