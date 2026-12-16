@@ -20,6 +20,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_tt_plugin.kv_cache_layers import (
     full_attention_layer,
+    layer_block_size,
     layer_page_size_bytes,
     mamba_layer,
     sliding_window_layer,
@@ -165,3 +166,18 @@ class TestMambaLayer:
             block_size=1024, mamba_cache_mode="align", **GDN_STATE, **requests
         )
         assert layer_page_size_bytes(layer) == 1048576
+
+
+class TestLayerBlockSize:
+    """Checks that a model reads back the block size it declared."""
+
+    def test_each_layer_kind_reports_its_block_size(self) -> None:
+        """Attention and recurrent declarations report their own block sizes."""
+        attention = ATTENTION_CASES["dense"].arguments
+        layers = [
+            full_attention_layer(**attention),
+            sliding_window_layer(**attention, sliding_window=513),
+            mamba_layer(block_size=1024, prefix_caching=False, **GDN_STATE),
+        ]
+
+        assert [layer_block_size(layer) for layer in layers] == [32, 32, 1024]

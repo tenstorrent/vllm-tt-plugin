@@ -7,8 +7,8 @@ A TT model class that needs more than one homogeneous KV cache group defines
 the class-callable ``get_kv_cache_spec(vllm_config)`` and returns one
 declaration per layer name. :func:`full_attention_layer`,
 :func:`sliding_window_layer`, and :func:`mamba_layer` build those
-declarations, and :func:`layer_page_size_bytes` reads the page size back from
-one.
+declarations. :func:`layer_block_size` and :func:`layer_page_size_bytes` read
+the block size and the page size back from one.
 
 A model treats a declaration as opaque. Its type is the vLLM class that the
 pinned vLLM release plans KV cache groups from, and that class differs between
@@ -23,6 +23,7 @@ A hybrid model with one sliding-window layer and one full-attention layer of
 >>> import torch
 >>> from vllm_tt_plugin.kv_cache_layers import (
 ...     full_attention_layer,
+...     layer_block_size,
 ...     layer_page_size_bytes,
 ...     sliding_window_layer,
 ... )
@@ -33,6 +34,8 @@ A hybrid model with one sliding-window layer and one full-attention layer of
 ...     ),
 ...     "model.layers.1.self_attn": full_attention_layer(**geometry),
 ... }
+>>> [layer_block_size(layer) for layer in layers.values()]
+[32, 32]
 >>> [layer_page_size_bytes(layer) for layer in layers.values()]
 [65536, 65536]
 """
@@ -210,6 +213,22 @@ def mamba_layer(
         num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
         prefill_checkpoint_alignment=prefill_checkpoint_alignment,
     )
+
+
+def layer_block_size(layer: KVCacheLayer) -> int:
+    """Returns the tokens that one block of a declared layer covers.
+
+    Parameters
+    ----------
+    layer : KVCacheLayer
+        A declaration from one of the builders in this module.
+
+    Returns
+    -------
+    int
+        The ``block_size`` the declaration was built with.
+    """
+    return layer.block_size
 
 
 def layer_page_size_bytes(layer: KVCacheLayer) -> int:

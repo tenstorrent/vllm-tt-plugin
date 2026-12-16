@@ -116,6 +116,7 @@ releases. An adapter that uses the functions imports no vLLM KV cache class.
 | `sliding_window_layer` | A layer whose requests keep only the newest `sliding_window` tokens | `SlidingWindowSpec` |
 | `mamba_layer` | A recurrent layer; see [Recurrent state](#recurrent-state-mambaspec) | `MambaSpec` |
 
+`layer_block_size` returns the tokens per block of a declared layer.
 `layer_page_size_bytes` returns the bytes vLLM accounts per block for a
 declared layer, for an adapter that pads the pages of its other layers to that
 size. A specification kind without a function, such as `MLAAttentionSpec`, is
