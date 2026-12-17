@@ -2356,7 +2356,7 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
 
         # Step 1: only R0 and R1 may start async KV loads (2 of 4 usable blocks).
         step1 = scheduler.schedule()
-        assert set(scheduler.connector.pending_loads) == {"R0", "R1"}
+        assert set(step1.kv_connector_metadata.loads) == {"R0", "R1"}
         assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 2
 
         # Complete R0 and R1 remote loads via connector output.
@@ -2366,7 +2366,7 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
 
         # Step 2: R0 and R1 admit into RUNNING (1-token tail); R2..R4 stay parked.
         step2 = scheduler.schedule()
-        assert set(scheduler.connector.pending_loads) == {"R0", "R1"}
+        assert step2.kv_connector_metadata.loads == {}
         assert {r.request_id for r in scheduler.running} == {"R0", "R1"}
         assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 2
         scheduler.update_from_output(step2, _block_runner_output(step2, [10, 11]))
@@ -2377,15 +2377,14 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
         assert {r.request_id for r in scheduler.running} == {"R0", "R1"}
         assert all(r.num_preemptions == 0 for r in scheduler.running)
         assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
-        assert set(scheduler.connector.pending_loads) == {"R0", "R1"}
+        assert step3.kv_connector_metadata.loads == {}
         scheduler.update_from_output(step3, _block_runner_output(step3, [12, 13]))
 
         # Finish R0 -> frees its 2 blocks and lets R2 start its async KV load.
         scheduler.finish_requests({"R0"}, RequestStatus.FINISHED_ABORTED)
         step4 = scheduler.schedule()
-        assert "R2" in scheduler.connector.pending_loads
-        assert "R3" not in scheduler.connector.pending_loads
-        assert step4 is not None
+        assert set(step4.kv_connector_metadata.loads) == {"R2"}
+        assert "R3" not in step4.kv_connector_metadata.loads
 
     def test_validate_request_rejects_unrouted_multi_token_prompt_on_decode_only_d(
         self,
@@ -2393,14 +2392,14 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
         from vllm.exceptions import VLLMValidationError
         from vllm.sampling_params import SamplingParams
 
-        # Constructing the decode-only scheduler runs check_and_update_config and
-        # populates TTPlatform's live admission handle.
-        self._decode_only_scheduler(
+        # Keep a strong reference because TTPlatform._tt_vllm_config is a weakref.
+        scheduler = self._decode_only_scheduler(
             max_num_seqs=2,
             max_model_len=2 * BLOCK_SIZE,
             num_blocks=5,
             decode_only=True,
         )
+        assert scheduler._cap_kv_holding_to_max_seqs is True
 
         # Bare multi-token prompt without kv_transfer_params is rejected.
         with pytest.raises(VLLMValidationError, match="decode-only kv_consumer"):
