@@ -160,6 +160,28 @@ def test_a_full_prompt_hit_is_a_prefill_of_the_last_row():
     assert kwargs["tokens"][0, : len(prompt)].tolist() == prompt
 
 
+def test_a_one_token_hit_padded_to_spec_rows_keeps_the_real_prompt_length() -> None:
+    """A spec-padded one-token prefill ends at the prompt, not past it.
+
+    With speculative decoding, vLLM pads a one-token step to 1 + num_spec rows
+    whenever num_computed_tokens > 0, which includes a new request whose cache
+    hit leaves one prompt token. The padding rows are not prompt tokens, so
+    prompt_lens stays at the prompt length and the row is not an intermediate
+    chunk.
+    """
+    prompt = _prompt(2 * BLOCK_SIZE)
+    runner = _runner(supports_stage_inputs=False)
+    step = _step(
+        new=[_cached_new_request("a", prompt, len(prompt) - 1)],
+        scheduled={"a": 1 + 7},
+    )
+    runner._update_states(step)
+    model_input = runner._prepare_model_inputs(step, None)
+
+    assert model_input.prompt_lens.tolist() == [len(prompt)]
+    assert model_input.intermediate_prefill_mask.tolist() == [False]
+
+
 @pytest.mark.parametrize("hit", [BLOCK_SIZE, 2 * BLOCK_SIZE - 1])
 def test_a_hit_is_never_marked_as_an_intermediate_chunk(hit):
     # A resumed row ends at the end of its prompt: its last row is sampled.
@@ -181,7 +203,11 @@ def test_a_hit_is_never_marked_as_an_intermediate_chunk(hit):
 # region Lane-DP: the same inputs from TTLaneInputBatch
 
 
-def test_lane_dp_prefill_gets_the_same_cached_prefix_inputs():
+@pytest.mark.parametrize("full_rows", [1, 1 + 7], ids=["one_row", "spec_padded"])
+def test_lane_dp_prefill_gets_the_same_cached_prefix_inputs(full_rows):
+    """``full_rows`` 1 + 7: the full-prompt hit's one-token step padded to
+    1 + num_spec rows (as the front-packed spec-padded test above); prompt_lens
+    must still end at the prompt."""
     from vllm.v1.core.sched.output import SchedulerOutput
 
     from tests.test_lane_input_batch import (
@@ -217,7 +243,7 @@ def test_lane_dp_prefill_gets_the_same_cached_prefix_inputs():
     scheduler_output = SchedulerOutput.make_empty()
     scheduler_output.num_scheduled_tokens = {
         "hit": len(hit_prompt) - cached["hit"],
-        "full": 1,
+        "full": full_rows,
     }
     scheduler_output.total_num_scheduled_tokens = sum(
         scheduler_output.num_scheduled_tokens.values()
