@@ -111,10 +111,13 @@ the same bank offset). By default (`enforce_handshake_compat=True`), upstream
 `compat_hash` (which includes a digest of `region_names`, `block_lens`, and
 bank striping logged at registration); `add_remote_agent` enforces the same
 checks as the second guard when `enforce_handshake_compat` is false. The
-registration supports attention and MLA (`MLAAttentionSpec`), and refuses Mamba
-state, pipeline parallelism, and kernel blocks smaller than vLLM's block. Data
-parallelism is refused at launch. The DRAM layout refuses the cases listed
-under "KV in DRAM banks" below.
+registration supports attention, MLA (`MLAAttentionSpec`), and recurrent state
+(`MambaSpec`, transferred as whole paged DRAM blocks; the NIXL scheduler backs
+off P by 1 token so D executes a 1-token prompt tail at `start_pos = N - 1`,
+which models declaring `supports_prefill_resume_inside_kv_block = False` must
+handle in `prefill_forward`), and refuses pipeline parallelism and kernel blocks
+smaller than vLLM's block. Data parallelism is refused at launch. The DRAM
+layout refuses the cases listed under "KV in DRAM banks" below.
 
 ### Packed multi-layer logical KV spec
 

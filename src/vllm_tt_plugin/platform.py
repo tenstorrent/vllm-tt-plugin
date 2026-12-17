@@ -982,8 +982,12 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         When vLLM's NIXL ``base_worker`` no longer has a name the patched
         methods use.
     """
+    import types
+
     import msgspec
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+    from vllm.model_executor.layers.mamba import mamba_utils
+    from vllm.v1.kv_cache_interface import MambaSpec
 
     from vllm_tt_plugin.kv.dram import KVDramLayout, card_by_device
 
@@ -997,18 +1001,59 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         "NixlAgentMetadata",
         "NixlHandshakePayload",
         "_region_sort_key",
+        "derive_mamba_conv_split",
     ):
         if not hasattr(base_worker, name):
             raise RuntimeError(
                 f"vLLM's NIXL base_worker no longer has {name}; update "
                 "_install_tt_nixl_dram_registration_patch for this vLLM version."
             )
-    for name in ("add_remote_agent", "shutdown"):
+    if not hasattr(mamba_utils, "is_conv_state_dim_first"):
+        raise RuntimeError(
+            "vLLM's mamba_utils no longer has is_conv_state_dim_first; update "
+            "_install_tt_nixl_dram_registration_patch for this vLLM version."
+        )
+    for name in ("__init__", "add_remote_agent", "shutdown"):
         if not hasattr(worker_cls, name):
             raise RuntimeError(
                 f"vLLM's NIXL connector worker no longer has {name}; update "
                 "_install_tt_nixl_dram_registration_patch for this vLLM version."
             )
+
+    upstream_init = worker_cls.__init__
+
+    def _tt_init(self, vllm_config, *args, **kwargs) -> None:
+        """Initialize a TT DRAM NIXL worker without GPU Mamba conv decomposition.
+
+        TT MambaSpec models (for example Qwen3.8 GDN) store recurrent and
+        convolution state in whole paged DRAM blocks rather than GPU's 3-read
+        DS conv sub-projections. Keep ``_has_mamba=True`` on the scheduler
+        (so it applies the 1-token prefill backoff and clips SSM transfers to
+        the running state block), while treating each MambaSpec group's regions
+        as whole-block transfers on the worker.
+        """
+        kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+        if kv_cfg is None or kv_cfg.kv_buffer_device != "tt":
+            upstream_init(self, vllm_config, *args, **kwargs)
+            return
+        orig_dim_first = mamba_utils.is_conv_state_dim_first
+        orig_derive = base_worker.derive_mamba_conv_split
+        mamba_utils.is_conv_state_dim_first = lambda: True
+        base_worker.derive_mamba_conv_split = lambda *a, **kw: types.SimpleNamespace(
+            ssm_sizes=(0, 0)
+        )
+        try:
+            upstream_init(self, vllm_config, *args, **kwargs)
+        finally:
+            mamba_utils.is_conv_state_dim_first = orig_dim_first
+            base_worker.derive_mamba_conv_split = orig_derive
+        if self._has_mamba:
+            self._has_mamba = False
+            self._conv_decomp = None
+            self._mamba_ssm_size = (0, 0)
+
+    _tt_init.upstream = upstream_init
+    worker_cls.__init__ = _tt_init
 
     def register_kv_caches(self, kv_caches) -> None:
         """Register a ``KVDramLayout``; hand anything else to upstream.
@@ -1016,23 +1061,25 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         Raises
         ------
         NotImplementedError
-            For a worker with a CPU buffer, Mamba state, pipeline
-            parallelism, or kernel blocks smaller than vLLM's.
+            For a worker with a CPU buffer, pipeline parallelism, or kernel
+            blocks smaller than vLLM's.
         """
         if not isinstance(kv_caches, KVDramLayout):
             return upstream(self, kv_caches)
         layout = kv_caches
         if (
             self.use_host_buffer
-            or self._has_mamba
             or self.pp_size != 1
             or self._physical_blocks_per_logical_kv_block != 1
         ):
             raise NotImplementedError(
                 "KV in TT card DRAM is transferred directly only with "
-                '"kv_buffer_device": "tt", for attention layers, without '
-                "pipeline parallelism."
+                '"kv_buffer_device": "tt", without pipeline parallelism.'
             )
+        # Whole-block DRAM transfer covers both attention and MambaSpec groups.
+        self._has_mamba = False
+        self._conv_decomp = None
+        self._mamba_ssm_size = (0, 0)
         dram_bank_dmabuf = _dram_bank_dmabuf_class()
 
         # By (card, bank ID): the bank's exported dma-buf.
@@ -1090,7 +1137,16 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                     "or does not match its regions."
                 )
             group_id = group_by_layer[name]
-            group_block_size = int(transfer_groups[group_id].kv_cache_spec.block_size)
+            group_spec = transfer_groups[group_id].kv_cache_spec
+            # In mamba_cache_mode="none", MambaSpec.block_size is max_model_len
+            # rather than a token-page width; normalize it so P and D with
+            # different max_model_len still agree on the DRAM layout digest.
+            group_block_size = (
+                0
+                if isinstance(group_spec, MambaSpec)
+                and getattr(group_spec, "mamba_cache_mode", None) == "none"
+                else int(group_spec.block_size)
+            )
             for region, stripe in zip(layer_regions, layer_stripes):
                 bank = self.tt_dram_banks[region.card, region.addr >> 32]
                 base_addresses.append(bank.address + (region.addr & 0xFFFFFFFF))

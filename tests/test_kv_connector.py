@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    MambaSpec,
     MLAAttentionSpec,
     SlidingWindowSpec,
 )
@@ -1133,6 +1134,194 @@ class TestNixlConnectorOnTT:
         finally:
             prefill.shutdown()
             decode.shutdown()
+
+    @pytest.mark.parametrize("connector_name", ["NixlConnector", "NixlPushConnector"])
+    def test_mamba_spec_overlaid_kv_registers_handshakes_and_computes_descriptors(
+        self, fake_nixl, cluster, monkeypatch, connector_name
+    ):
+        """A hybrid FullAttentionSpec + MambaSpec model (Qwen3.8 GDN) initializes
+        without VLLM_SSM_CONV_STATE_LAYOUT=DS, keeps _has_mamba=True on the
+        scheduler and False on the worker, registers overlaid [K, V] DRAM banks
+        once, handshakes matching peers, refuses mismatched Mamba block_lens,
+        and builds exact descriptors for FA suffix blocks plus 1 Mamba block."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
+
+        monkeypatch.delenv("VLLM_SSM_CONV_STATE_LAYOUT", raising=False)
+        attn_name = "model.layers.3.self_attn"
+        mamba_name = "model.layers.0.linear_attn"
+
+        def build(
+            kv_role: str,
+            role: KVConnectorRole = KVConnectorRole.WORKER,
+            mamba_mode: str = "align",
+        ):
+            vllm_config = _real_scheduler(output_width=1).vllm_config
+            vllm_config.kv_transfer_config = KVTransferConfig(
+                kv_connector=connector_name,
+                kv_role=kv_role,
+                kv_buffer_device="tt",
+            )
+            vllm_config.cache_config.block_size = BLOCK_SIZE
+            vllm_config.cache_config.mamba_cache_mode = mamba_mode
+            model_config = vllm_config.model_config
+            attn_spec = FullAttentionSpec(
+                block_size=BLOCK_SIZE,
+                num_kv_heads=model_config.get_total_num_kv_heads(),
+                head_size=model_config.get_head_size(),
+                dtype=model_config.dtype,
+            )
+            mamba_spec = MambaSpec(
+                shapes=((4, 32), (8, 8, 8)),
+                dtypes=(torch.bfloat16, torch.float32),
+                block_size=(
+                    BLOCK_SIZE if mamba_mode == "align" else model_config.max_model_len
+                ),
+                mamba_type="gdn_attention",
+                mamba_cache_mode=mamba_mode,
+            )
+            kv_cache_config = KVCacheConfig(
+                num_blocks=NUM_BLOCKS,
+                kv_cache_tensors=[],
+                kv_cache_groups=[
+                    KVCacheGroupSpec([attn_name], attn_spec),
+                    KVCacheGroupSpec([mamba_name], mamba_spec),
+                ],
+            )
+            _install_tt_nixl_single_rank_patch()
+            _install_tt_nixl_dmabuf_backend_patch()
+            _install_tt_nixl_dram_registration_patch()
+            connector_cls = getattr(connector, connector_name)
+            return connector_cls(vllm_config, role, kv_cache_config)
+
+        def make_layout(device_id: int, mamba_heads: int = 1) -> KVDramLayout:
+            (shared_k, shared_v) = _kv_caches(
+                num_layers=1, heads=1, chips=1, block_size=BLOCK_SIZE
+            )[0]
+            (m_k, m_v) = (
+                (shared_k, shared_v)
+                if mamba_heads == 1
+                else _kv_caches(
+                    num_layers=1, heads=mamba_heads, chips=1, block_size=BLOCK_SIZE
+                )[0]
+            )
+            for cache in (shared_k, shared_v, m_k, m_v):
+                cache.device_ids = [device_id]
+            return kv_dram_layout(
+                KVLayout(
+                    {
+                        attn_name: (
+                            KVPart(shared_k, shared_k.block_bytes, ((0,),)),
+                            KVPart(shared_v, shared_v.block_bytes, ((0,),)),
+                        ),
+                        mamba_name: (
+                            KVPart(m_k, m_k.block_bytes, ((0,),)),
+                            KVPart(m_v, m_v.block_bytes, ((0,),)),
+                        ),
+                    }
+                ),
+                NUM_BLOCKS,
+            )
+
+        sched = build("kv_producer", KVConnectorRole.SCHEDULER)
+        assert sched.connector_scheduler._has_mamba is True
+        assert sched.connector_scheduler._prefill_backoff() == 1
+
+        prefill = build("kv_producer")
+        decode = build("kv_consumer")
+        bad_peer = build("kv_producer")
+        try:
+            prefill.register_kv_caches(make_layout(0))
+            decode.register_kv_caches(make_layout(1))
+            bad_peer.register_kv_caches(make_layout(2, mamba_heads=2))
+
+            d_worker = decode.connector_worker
+            assert d_worker._has_mamba is False
+            assert d_worker._conv_decomp is None
+            assert len(d_worker.tt_dram_banks) == BANKS
+            assert set(d_worker.region_group_ids) == {0, 1}
+
+            agent_name = d_worker.add_remote_agent(_handshake_metadata(prefill))
+            assert len(d_worker.nixl_wrapper.prepared[agent_name][0]) == 4 * BANKS
+
+            # Prefix-cache trimming on FA suffix + 1-block Mamba running state.
+            local_ids, remote_ids = d_worker._apply_prefix_caching(
+                decode_block_ids=[[4, 5], [7]],
+                prefill_block_ids=[[1, 2, 3], [6]],
+            )
+            assert local_ids == [[4, 5], [7]]
+            assert remote_ids == [[2, 3], [6]]
+
+            # Mismatched Mamba block_lens is refused before preparing descriptors.
+            with pytest.raises(ValueError, match="block_lens"):
+                d_worker.add_remote_agent(_handshake_metadata(bad_peer))
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+            bad_peer.shutdown()
+
+    @pytest.mark.parametrize(
+        ("mode", "prompt_len", "spec_k", "expect_same_block"),
+        [
+            ("align", 150, 0, True),
+            ("align", BLOCK_SIZE + 1, 0, False),
+            ("align", 2 * BLOCK_SIZE, 0, True),
+            ("align", BLOCK_SIZE + 1, 3, False),
+            ("none", 150, 0, True),
+        ],
+    )
+    def test_mamba_state_step_state_for_pd_decode_one_token_tail(
+        self, mode, prompt_len, spec_k, expect_same_block
+    ):
+        """MambaCacheGroups.step_state handles D's 1-token tail at start=N-1
+        without a prefill checkpoint for both mid-block and boundary crossings."""
+        from vllm_tt_plugin.mamba_state import MambaCacheGroups
+
+        mamba_name = "model.layers.0.linear_attn"
+        attn_name = "model.layers.3.self_attn"
+        attn_spec = FullAttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=4,
+            head_size=64,
+            dtype=torch.bfloat16,
+        )
+        mamba_spec = MambaSpec(
+            shapes=((4, 32), (8, 8, 8)),
+            dtypes=(torch.bfloat16, torch.float32),
+            block_size=BLOCK_SIZE if mode == "align" else 4096,
+            mamba_type="gdn_attention",
+            mamba_cache_mode=mode,
+            num_speculative_blocks=spec_k,
+        )
+        kv_cfg = KVCacheConfig(
+            num_blocks=32,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec([attn_name], attn_spec),
+                KVCacheGroupSpec([mamba_name], mamba_spec),
+            ],
+        )
+        groups = MambaCacheGroups.from_kv_cache_config(kv_cfg)
+        assert groups is not None
+
+        start = prompt_len - 1
+        # Build a block table row with non-zero block IDs at every column up to
+        # window_column + spec_k.
+        num_cols = max(4, (prompt_len // BLOCK_SIZE) + spec_k + 2)
+        mamba_table = torch.arange(10, 10 + num_cols, dtype=torch.int32).unsqueeze(0)
+        attn_table = torch.arange(1, 1 + num_cols, dtype=torch.int32).unsqueeze(0)
+        step = groups.step_state(
+            req_ids=["req-pd-d"],
+            start_positions=[start],
+            scheduled_tokens=[1],
+            block_tables_per_group=[attn_table, mamba_table],
+            is_prefill=True,
+        )
+        (grp,) = step.groups
+        assert grp.checkpoint_blocks is None
+        start_blk = int(grp.start_blocks[0])
+        dest_blk = int(grp.windows[0, 0])
+        assert start_blk > 0 and dest_blk > 0
+        assert (start_blk == dest_blk) is expect_same_block
 
     def test_registering_card_dram_records_what_upstream_records_for_tensors(
         self, fake_nixl, cluster
