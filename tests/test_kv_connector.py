@@ -2347,13 +2347,12 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
             req_ids = list(step.num_scheduled_tokens)
             return ModelRunnerOutput(
                 req_ids=req_ids,
-                req_id_to_index={rid: idx for idx, rid in enumerate(req_ids)},
-                sampled_token_ids=[[tokens_by_req[rid]] for rid in req_ids]
-                if tokens_by_req
-                else [],
+                sampled_token_ids=(
+                    [[tokens_by_req[rid]] for rid in req_ids] if tokens_by_req else []
+                ),
                 logprobs=None,
                 prompt_logprobs_dict={},
-                pooler_output=[None] * len(req_ids),
+                pooler_output=[],
                 kv_connector_output=(
                     KVConnectorOutput(finished_recving=finished_recving)
                     if finished_recving is not None
