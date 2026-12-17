@@ -1,28 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
-"""VLLM_DETOK_PRIME_TAIL and VLLM_HARM_CACHE stay off by default; the detokenizer
-patch trims only the priming ids, inside vllm.v1.engine.detokenizer only."""
+"""VLLM_DETOK_PRIME_TAIL and VLLM_HARM_CACHE installed into vLLM modules.
+
+These tests replace or patch process-global vLLM modules, so they live in the
+integration suite. The Harmony test renders real messages with vLLM's stock
+``render_for_completion`` and with the cache, cold and warm.
+"""
 
 import sys
 import types
+from typing import Any
 
 import pytest
 
 from vllm_tt_plugin import detok_tail, harm_cache
 
 
-def test_off_by_default(monkeypatch):
-    monkeypatch.delenv("VLLM_DETOK_PRIME_TAIL", raising=False)
-    monkeypatch.delenv("VLLM_HARM_CACHE", raising=False)
-    assert detok_tail.apply() is False
-    assert harm_cache.apply() is False
-    monkeypatch.setenv("VLLM_DETOK_PRIME_TAIL", "0")
-    monkeypatch.setenv("VLLM_HARM_CACHE", "0")
-    assert detok_tail.apply() is False
-    assert harm_cache.apply() is False
-
-
-def _fake_detokenizer_module(monkeypatch, decode_stream):
+def _fake_detokenizer_module(
+    monkeypatch: pytest.MonkeyPatch, decode_stream: Any
+) -> tuple[Any, types.ModuleType]:
     """A stand-in vllm.v1.engine.detokenizer: its tokenizers name, and a
     FastIncrementalDetokenizer that primes a stream the way vLLM's does."""
     real = types.SimpleNamespace(
@@ -33,13 +29,18 @@ def _fake_detokenizer_module(monkeypatch, decode_stream):
     det.tokenizers = real
 
     class FastIncrementalDetokenizer:
-        def __init__(self, tokenizer, prompt_ids, skip_special_tokens=False):
+        def __init__(
+            self,
+            tokenizer: Any,
+            prompt_ids: list[int],
+            skip_special_tokens: bool = False,
+        ) -> None:
             self.tokenizer = tokenizer._tokenizer
             self.stream = det.tokenizers.decoders.DecodeStream(
                 ids=prompt_ids, skip_special_tokens=skip_special_tokens
             )
 
-        def decode_next(self, tid):
+        def decode_next(self, tid: int) -> str:
             return self.stream.step(self.tokenizer, tid) or ""
 
     det.FastIncrementalDetokenizer = FastIncrementalDetokenizer
@@ -52,24 +53,26 @@ def _fake_detokenizer_module(monkeypatch, decode_stream):
     return real, det
 
 
-def _byte_level_decoder():
+def _byte_level_decoder() -> Any:
+    """A real ByteLevel decoder (skips without ``tokenizers``)."""
     return pytest.importorskip("tokenizers").decoders.ByteLevel()
 
 
 class _CleanTok:
     """Every id decodes to one clean character (a ByteLevel decoder)."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.decoder = _byte_level_decoder()
 
-    def decode(self, ids, skip_special_tokens=False):
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
         return "x" * len(ids)
 
 
-def test_detok_tail_trims_priming_ids(monkeypatch):
+def test_detok_tail_trims_priming_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The patch trims priming ids inside vLLM's detokenizer module only."""
     seen = []
 
-    def decode_stream(*args, **kwargs):
+    def decode_stream(*args: Any, **kwargs: Any) -> str:
         seen.append(kwargs.get("ids"))
         return "stream"
 
@@ -89,7 +92,8 @@ def test_detok_tail_trims_priming_ids(monkeypatch):
     assert detok_tail.apply() is True  # idempotent
 
 
-def _byte_level_tokenizer():
+def _byte_level_tokenizer() -> Any:
+    """A bytes-only ByteLevel BPE tokenizer with two special tokens."""
     tokenizers = pytest.importorskip("tokenizers")
     tok = tokenizers.Tokenizer(tokenizers.models.BPE())
     tok.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -104,7 +108,10 @@ def _byte_level_tokenizer():
     return tok
 
 
-def _stream_text(det, tok, prompt, output, skip):
+def _stream_text(
+    det: types.ModuleType, tok: Any, prompt: list[int], output: list[int], skip: bool
+) -> str:
+    """Text the patched detokenizer streams for ``output`` after ``prompt``."""
     d = det.FastIncrementalDetokenizer(
         types.SimpleNamespace(_tokenizer=tok), prompt, skip_special_tokens=skip
     )
@@ -112,7 +119,10 @@ def _stream_text(det, tok, prompt, output, skip):
 
 
 @pytest.mark.parametrize("skip", [False, True])
-def test_detok_tail_output_matches_full_priming(monkeypatch, skip):
+def test_detok_tail_output_matches_full_priming(
+    monkeypatch: pytest.MonkeyPatch, skip: bool
+) -> None:
+    """Streamed text equals full priming at every prompt split point."""
     tokenizers = pytest.importorskip("tokenizers")
     tok = _byte_level_tokenizer()
     real_stream = tokenizers.decoders.DecodeStream
@@ -121,7 +131,8 @@ def test_detok_tail_output_matches_full_priming(monkeypatch, skip):
     assert detok_tail.apply() is True
     special = [tok.token_to_id("<|start|>"), tok.token_to_id("<|end|>")]
 
-    def full(prompt, output):
+    def full(prompt: list[int], output: list[int]) -> str:
+        """Text a fully primed stream emits."""
         stream = real_stream(ids=prompt, skip_special_tokens=skip)
         return "".join(stream.step(tok, t) or "" for t in output)
 
@@ -139,7 +150,9 @@ def test_detok_tail_output_matches_full_priming(monkeypatch, skip):
         )
 
 
-def test_detok_tail_full_priming_for_a_composed_decoder(monkeypatch):
+def test_detok_tail_full_priming_for_a_composed_decoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A decoder that rewrites across ids (here Fuse + Replace "xab" -> "xaY")
     is not tail-safe: the stream keeps every prompt id, so "b" after "x a"
     emits "Y" as with full priming (a tail "a" would emit "b")."""
@@ -160,42 +173,33 @@ def test_detok_tail_full_priming_for_a_composed_decoder(monkeypatch):
     assert _stream_text(det, tok, [x, a], [b], False) == full == "Y"
 
 
-def test_prime_ids_grows_to_a_clean_start():
-    tok = types.SimpleNamespace(
-        decoder=_byte_level_decoder(),
-        decode=lambda ids, skip_special_tokens=False: "".join(
-            "\ufffd" if i < 0 else "" if i == 0 else "a" for i in ids
-        ),
-    )
-    # a partial character (-1) at the tail start, then an all-special (0) tail
-    assert detok_tail.prime_ids(tok, [5, -1, 5], 2) == [5, -1, 5]
-    assert detok_tail.prime_ids(tok, [5, 5, 0, 0], 2) == [5, 0, 0]
-    assert detok_tail.prime_ids(tok, [-1] * 100, 2) == [-1] * 100  # falls back to full
-    assert detok_tail.prime_ids(None, [1, 2, 3], 1) == [1, 2, 3]
-
-
-def test_harm_cache_stock_render_for_a_later_system_message(monkeypatch):
+def test_harm_cache_stock_render_for_a_later_system_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later system message falls back to stock; the LRU counts token bytes."""
     calls = []
     Role = types.SimpleNamespace(
         SYSTEM="system", DEVELOPER="developer", USER="user", ASSISTANT="assistant"
     )
 
-    def msg(role, text):
+    def msg(role: str, text: str) -> Any:
         return types.SimpleNamespace(
             author=types.SimpleNamespace(role=role), to_json=lambda: role + text
         )
 
     class Encoding:
-        def render_conversation(self, conv, config=None):
+        def render_conversation(self, conv: Any, config: Any = None) -> list[int]:
             return [1]
 
-        def render(self, m):
+        def render(self, m: Any) -> list[int]:
             return [2] * (1000 if m.to_json().startswith("userbig") else 1)
 
-        def render_conversation_for_completion(self, conv, role, config=None):
+        def render_conversation_for_completion(
+            self, conv: Any, role: Any, config: Any = None
+        ) -> list[int]:
             return [3]
 
-    def stock(messages):
+    def stock(messages: list[Any]) -> list[int]:
         calls.append(len(messages))
         return [9]
 
@@ -227,3 +231,100 @@ def test_harm_cache_stock_render_for_a_later_system_message(monkeypatch):
         ids = hu.render_for_completion([msg("user", f"big{i}")])
         assert ids == [2] * 1000 + [3]
         assert hu.render_for_completion.cache_bytes() <= 10000
+
+
+def _harmony_turns() -> list[list[Any]]:
+    """Three growing turns of one real Harmony conversation: function tools, a
+    tool call and its result, and analysis messages that vLLM drops once a
+    later final answer exists."""
+    oh = pytest.importorskip("openai_harmony")
+    Message, Role = oh.Message, oh.Role
+
+    def assistant(text: str, channel: str) -> Any:
+        """An assistant message on ``channel``."""
+        return Message.from_role_and_content(Role.ASSISTANT, text).with_channel(channel)
+
+    tool = oh.ToolDescription.new(
+        "get_weather",
+        "Current weather for a city.",
+        parameters={
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    )
+    turn1 = [
+        Message.from_role_and_content(
+            Role.SYSTEM,
+            oh.SystemContent.new().with_reasoning_effort(oh.ReasoningEffort.LOW),
+        ),
+        Message.from_role_and_content(
+            Role.DEVELOPER,
+            oh.DeveloperContent.new()
+            .with_instructions("Answer briefly.")
+            .with_function_tools([tool]),
+        ),
+        Message.from_role_and_content(Role.USER, "Weather in Paris?"),
+        assistant("I should call the weather tool.", "analysis"),
+        assistant('{"city": "Paris"}', "commentary")
+        .with_recipient("functions.get_weather")
+        .with_content_type("<|constrain|>json"),
+        Message.from_author_and_content(
+            oh.Author.new(Role.TOOL, "functions.get_weather"), '{"temp_c": 20}'
+        )
+        .with_channel("commentary")
+        .with_recipient("assistant"),
+    ]
+    turn2 = turn1 + [
+        assistant("The tool says 20 C.", "analysis"),
+        assistant("It is 20 °C in Paris.", "final"),
+        Message.from_role_and_content(Role.USER, "And in Tokyo? 東京"),
+    ]
+    turn3 = turn2 + [
+        assistant("Call the tool again.", "analysis"),
+        assistant("Tokyo is 25 °C.", "final"),
+        Message.from_role_and_content(Role.USER, "Thanks!"),
+    ]
+    return [turn1, turn2, turn3]
+
+
+def test_harm_cache_matches_stock_render_with_real_harmony(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cached prompt tokens equal vLLM's stock render, cold and warm."""
+    import importlib
+
+    hu = pytest.importorskip(harm_cache._HU)
+    try:
+        hu.get_encoding()
+    except Exception as exc:  # the Harmony vocabulary needs a download
+        pytest.skip(f"Harmony encoding unavailable: {exc}")
+    # restore every module the patch rewrites when the test ends
+    for name in (harm_cache._HU, *harm_cache._BY_NAME):
+        try:
+            mod = importlib.import_module(name)
+        except Exception:
+            continue
+        if hasattr(mod, "render_for_completion"):
+            monkeypatch.setattr(mod, "render_for_completion", mod.render_for_completion)
+    stock = hu.render_for_completion
+    turns = _harmony_turns()
+    expected = [stock(list(t)) for t in turns]
+    # the turns exercise analysis dropping and the legacy tool-call header
+    assert len(hu.auto_drop_analysis_messages(turns[2])) < len(turns[2])
+
+    monkeypatch.setenv("VLLM_HARM_CACHE", "1")
+    assert harm_cache.apply() is True
+    cached = hu.render_for_completion
+    assert cached is not stock
+    for _ in range(2):  # cold, then warm
+        assert [cached(list(t)) for t in turns] == expected
+    assert cached.stats["hit"] > 0 and cached.stats["stock"] == 0
+
+    # a system message after the first user message uses the stock render
+    oh = pytest.importorskip("openai_harmony")
+    late = turns[1] + [
+        oh.Message.from_role_and_content(oh.Role.SYSTEM, oh.SystemContent.new())
+    ]
+    assert cached(list(late)) == stock(list(late))
+    assert cached.stats["stock"] == 1

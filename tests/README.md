@@ -9,6 +9,7 @@ area is reorganized.
 |---|---|
 | [unit/test_logprobs.py](unit/test_logprobs.py) | Public packing helpers, deterministic tensor inputs, shapes, ranks, and ownership |
 | [unit/test_logger.py](unit/test_logger.py) | Logger setup, warning deduplication, record context, and stdlib-only startup |
+| [unit/test_detok_tail.py](unit/test_detok_tail.py) and [unit/test_harm_cache.py](unit/test_harm_cache.py) | `VLLM_DETOK_PRIME_TAIL` and `VLLM_HARM_CACHE` stay off by default; priming-tail selection and mode parsing |
 | [unit/parsers/test_kolibri1.py](unit/parsers/test_kolibri1.py) | Kolibri thinking switches, reasoning/content extraction, streaming, and input ownership |
 | [unit/test_model_registry.py](unit/test_model_registry.py) | `TT_MODEL_CLASS_OVERRIDES` parsing and malformed-entry errors |
 | [integration/test_parser_registration.py](integration/test_parser_registration.py) | General entry point and vLLM registries: lazy resolution, aliases, repeated setup, and existing-name precedence |
@@ -16,6 +17,7 @@ area is reorganized.
 | [integration/test_custom_logits_processors.py](integration/test_custom_logits_processors.py) | V2-interface custom logits processors through the input batches, `Sampler`, the runner's request lifecycle and sampling paths, and the platform config hook: slot lifetimes, token history, and which rows the processors see |
 | [integration/test_decode_logprobs.py](integration/test_decode_logprobs.py) | Decode controller and runner cooperating on host logprob payloads |
 | [integration/test_logprob_token_ids.py](integration/test_logprob_token_ids.py) | `SamplingParams.logprob_token_ids` through the input batches, host-sampling routing, and `TTHostSampler`, including batches that mix named-id rows with top-N rows |
+| [integration/test_frontend_levers.py](integration/test_frontend_levers.py) | The two API-server TTFT settings installed into vLLM modules: detokenizer output equal to full priming, and Harmony prompt tokens equal to the stock render (real encoding, cold and warm cache) |
 | [support/logprobs.py](support/logprobs.py) | Ranked-payload test data shared by those two modules |
 | [unit/kv/test_layout.py](unit/kv/test_layout.py) | Default and model-declared KV transfer layouts, and the caches the default refuses |
 | [unit/kv/test_dram.py](unit/kv/test_dram.py) | KV in DRAM banks: each region read back from simulated banks, a 1-chip server in parts against a 2-chip server, and the KV that NIXL cannot address |
