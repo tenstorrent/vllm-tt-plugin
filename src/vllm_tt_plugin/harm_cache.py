@@ -26,7 +26,10 @@ modules that import it by name (``vllm.renderers.online_renderer`` and
 
 import array
 import collections
+import logging
 import os
+from collections.abc import Callable, Sequence
+from typing import Any
 
 _ENV = "VLLM_HARM_CACHE"
 _HU = "vllm.entrypoints.openai.parser.harmony_utils"
@@ -38,7 +41,7 @@ _MAX_BYTES = 256 << 20  # key + token bytes kept (LRU)
 _MAX_ENTRIES = 4096
 
 
-def _cost(key, tokens) -> int:
+def _cost(key: str, tokens: array.array) -> int:
     """Bytes an entry keeps: its key's characters plus its token array."""
     return len(key) + tokens.itemsize * len(tokens)
 
@@ -56,7 +59,7 @@ def _mode(raw: str) -> int:
         return 0
 
 
-def apply(logger=None) -> bool:
+def apply(logger: logging.Logger | None = None) -> bool:
     raw = os.environ.get(_ENV, "0") or "0"
     if not raw.startswith("file:") and _mode(raw) <= 0:
         return False
@@ -66,12 +69,12 @@ def apply(logger=None) -> bool:
     if getattr(hu.render_for_completion, "_tt_harm_cache", False):
         return True
     stock = hu.render_for_completion
-    cache = collections.OrderedDict()
+    cache: collections.OrderedDict[str, array.array] = collections.OrderedDict()
     chars = [0]
     stats = {"hit": 0, "miss": 0, "stock": 0, "verify_ok": 0, "verify_bad": 0}
     preamble = (hu.Role.SYSTEM, hu.Role.DEVELOPER)
 
-    def cacheable(messages):
+    def cacheable(messages: Sequence[Any]) -> bool:
         """Only leading system / developer messages: a later one renders with
         conversation-wide context (module doc)."""
         n = 0
@@ -79,7 +82,7 @@ def apply(logger=None) -> bool:
             n += 1
         return all(m.author.role not in preamble for m in messages[n:])
 
-    def get(key, make):
+    def get(key: str, make: Callable[[], Sequence[int]]) -> array.array:
         v = cache.get(key)
         if v is not None:
             cache.move_to_end(key)
@@ -94,7 +97,7 @@ def apply(logger=None) -> bool:
             chars[0] -= _cost(k, old)
         return v
 
-    def render_cached(messages):
+    def render_cached(messages: Sequence[Any]) -> list[int]:
         encoding = hu.get_encoding()
         cfg = hu.RenderConversationConfig(auto_drop_analysis=False)
         legacy = hu._use_legacy_tool_call_headers
@@ -104,7 +107,7 @@ def apply(logger=None) -> bool:
             hu.Role.DEVELOPER,
         ):
             n += 1
-        out = []
+        out: list[int] = []
         if n:
             head = messages[:n]
             key = "H\x00" + "\x00".join(m.to_json() for m in head)
@@ -128,7 +131,7 @@ def apply(logger=None) -> bool:
         )
         return out
 
-    def render_for_completion(messages):
+    def render_for_completion(messages: Sequence[Any]) -> list[int]:
         mode = _mode(raw)
         if not mode:
             return stock(messages)

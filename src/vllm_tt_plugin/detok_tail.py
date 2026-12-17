@@ -32,16 +32,19 @@ argument, and wraps ``FastIncrementalDetokenizer.__init__`` there so the proxy
 sees the request's tokenizer; every other use of ``tokenizers`` is untouched.
 """
 
+import logging
 import os
 import threading
 import types
+from collections.abc import Sequence
+from typing import Any
 
 _ENV = "VLLM_DETOK_PRIME_TAIL"
 _GROW = 64  # ids a tail may grow past N before falling back to full priming
 _local = threading.local()
 
 
-def tail_safe(tokenizer) -> bool:
+def tail_safe(tokenizer: Any) -> bool:
     """Whether a clean-text prompt tail primes a stream exactly as the whole
     prompt does: the tokenizer's decoder is a plain ByteLevel decoder (each id
     maps to fixed bytes, so the text of later ids does not depend on earlier
@@ -58,7 +61,9 @@ def tail_safe(tokenizer) -> bool:
         return type(dec).__name__ == "ByteLevel"
 
 
-def prime_ids(tokenizer, ids, n, skip_special_tokens=False):
+def prime_ids(
+    tokenizer: Any, ids: Sequence[int], n: int, skip_special_tokens: bool = False
+) -> list[int]:
     """The priming ids for a stream: a tail of at least n ids that decodes to
     clean text, else every id (also for a decoder that is not tail_safe)."""
     ids = list(ids)
@@ -87,7 +92,7 @@ def _tail(raw: str) -> int:
         return 0
 
 
-def apply(logger=None) -> bool:
+def apply(logger: logging.Logger | None = None) -> bool:
     raw = os.environ.get(_ENV, "0") or "0"
     if not raw.startswith("file:") and _tail(raw) <= 0:
         return False
@@ -95,14 +100,16 @@ def apply(logger=None) -> bool:
         import vllm.v1.engine.detokenizer as det
     except Exception as exc:  # pragma: no cover - vLLM without the v1 detokenizer
         if logger:
-            logger.debug("%s: vllm.v1.engine.detokenizer not importable: %s", _ENV, exc)
+            logger.warning(
+                "%s: vllm.v1.engine.detokenizer not importable: %s", _ENV, exc
+            )
         return False
     real = getattr(det, "tokenizers", None)
     if real is None or getattr(real, "_tt_detok_tail", False):
         return bool(real is not None)
     real_stream = real.decoders.DecodeStream
 
-    def DecodeStream(*args, **kwargs):
+    def DecodeStream(*args: Any, **kwargs: Any) -> Any:
         ids = kwargs.get("ids")
         n = _tail(raw)
         if n > 0 and ids is not None and len(ids) > n:
@@ -118,7 +125,7 @@ def apply(logger=None) -> bool:
     if fast is not None and not getattr(fast.__init__, "_tt_detok_tail", False):
         real_init = fast.__init__
 
-        def __init__(self, tokenizer, *args, **kwargs):
+        def __init__(self: Any, tokenizer: Any, *args: Any, **kwargs: Any) -> None:
             _local.tokenizer = getattr(tokenizer, "_tokenizer", None)
             try:
                 real_init(self, tokenizer, *args, **kwargs)
