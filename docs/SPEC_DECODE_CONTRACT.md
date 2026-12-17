@@ -942,7 +942,7 @@ resolve_speculative_method(speculative_config))`, where
 vLLM for registered custom speculative methods, with
 `speculative_config.method` set to `None`) and falls back to
 `speculative_config.method`. `spec_lookahead_tokens` returns
-`num_spec_tokens + 1` when a `SpecPlan` was admitted, `num_spec_tokens` is
+`max(num_spec_tokens + 1, drafter_write_extent_tokens)` when a `SpecPlan` was admitted, `num_spec_tokens` is
 positive, and the resolved speculative method is `custom_class`. An
 `ngram` launch also carries an admitted plan, but its drafts come from the
 plugin and its target verifies them inside the step's own allocation, so
@@ -979,14 +979,16 @@ collects the current one, such as gpt-oss batched DFlash with
 so the model declares `2K + 2`. Without it, after a round that accepts every
 draft up to a block end, the queued round's anchor block is not allocated and
 the model drops the queued round. Asynchronous scheduling also allocates that
-extent, but it drains each verify before the next step is built, so the round
-can no longer be queued ahead (section 4c).
+extent. Unchained, it drains each verify before the next step is built, so the
+round can no longer be queued ahead; only a model declaring
+`supports_chained_spec_verify` keeps a verify unread across steps (section 4c).
 
 **A `fused_sample` call that commits past its drafts.** On a `custom_class`
-launch the reservation is `effective_k + 1` positions past the step's own
-`1 + d` tokens, where `d` is the drafts the scheduler scheduled for the row
-(its `num_valid_drafts`). With column 0 at position `p`, the allocation ends at
-position `p + d + effective_k + 1`. A call that chains device steps writes K/V
+launch the reservation is `max(effective_k + 1, drafter_write_extent_tokens)`
+positions past the step's own `1 + d` tokens, where `d` is the drafts the
+scheduler scheduled for the row (its `num_valid_drafts`). With column 0 at
+position `p`, the allocation ends at position
+`p + d + max(effective_k + 1, drafter_write_extent_tokens)`. A call that chains device steps writes K/V
 for every chained verify block and for the drafts its last step proposes, and
 every one of those writes must land at or below that position; nothing checks
 it at run time. Committing at most the block's `1 + effective_k` tokens and

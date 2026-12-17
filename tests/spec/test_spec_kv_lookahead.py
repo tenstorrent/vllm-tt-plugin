@@ -415,6 +415,17 @@ def test_a_negative_write_extent_is_refused() -> None:
         _plan((ACCEPT_MODE_ARGMAX_IDS,), write_extent=-1)
 
 
+@pytest.mark.parametrize(
+    "write_extent", [True, 16.0, "16"], ids=["bool", "float", "str"]
+)
+def test_a_non_integer_write_extent_is_refused(write_extent) -> None:
+    """A ``bool``, ``float`` or string ``drafter_write_extent_tokens`` raises
+    ``ValueError`` when the plan is built, rather than reaching
+    ``KVCacheManager.allocate_slots``."""
+    with pytest.raises(ValueError, match="drafter_write_extent_tokens"):
+        _plan((ACCEPT_MODE_ARGMAX_IDS,), write_extent=write_extent)
+
+
 # --- a fused_sample commit past the drafts the step scheduled ---------------
 
 
