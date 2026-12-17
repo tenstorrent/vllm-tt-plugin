@@ -95,6 +95,8 @@ from vllm_tt_plugin.spec_decode import (
     accept_greedy_drafts,
 )
 from vllm_tt_plugin.stage_outputs import TTStageFrame, set_tt_stage_outputs
+from vllm_tt_plugin.specso import CAPABILITY as SPECSO_CAPABILITY
+from vllm_tt_plugin.specso import GrammarMirror, SpecSOMasks, specso_enabled
 from vllm_tt_plugin.structured_output import (
     capture_structured_decode_request_ids,
     has_structured_outputs,
@@ -1623,7 +1625,7 @@ class TTModelRunner:
             self._proposed_draft_token_ids.pop(req_id, None)
 
     def _structured_mode(self) -> str:
-        """``m0`` | ``m1`` | ``m2``: how structured requests are served on this launch.
+        """``m0`` | ``m1`` | ``m2`` | ``m3``: how structured requests are served.
 
         ``m0`` the ordinary decode with host logits (no drafts while one is live);
         ``m1`` the masked verify, structured rows with k = 0; ``m2`` the masked
@@ -1634,6 +1636,14 @@ class TTModelRunner:
         one server). m1 / m2 need the model: capability
         ``supports_verify_grammar_bitmask`` and a live ``verify_grammar_enabled``
         (m2 also ``verify_grammar_positions``), else ``m0``.
+
+        ``m3`` (``DSV41_SPECSO=1``, default off; ``vllm_tt_plugin.specso``):
+        structured rows speculate, and the masks of their drafted columns are
+        built by the runner's copy of each grammar from the drafts the model
+        really verifies (m2 builds them from the scheduled drafts, which are
+        placeholders under a lazy drafter). Needs the model capability
+        ``supports_verify_grammar_draft_masks`` and a live
+        ``verify_grammar_draft_masks``, else ``m1``.
         """
         mode = None
         path = os.environ.get("VLLM_TT_STRUCTURED_MODE_FILE")
@@ -1648,7 +1658,7 @@ class TTModelRunner:
             try:
                 with open(path) as f:
                     word = f.read().strip().lower()
-                if word in ("m0", "m1", "m2"):
+                if word in ("m0", "m1", "m2", "m3"):
                     mode = word
             except OSError:
                 pass
@@ -1656,7 +1666,11 @@ class TTModelRunner:
         if mode is None:
             if os.environ.get("VLLM_TT_STRUCTURED_SPEC", "0") != "1":
                 return "m0"
-            mode = "m1" if os.environ.get("VLLM_TT_STRUCTURED_M2", "1") == "0" else "m2"
+            if specso_enabled():
+                mode = "m3"
+            else:
+                m2 = os.environ.get("VLLM_TT_STRUCTURED_M2", "1") != "0"
+                mode = "m2" if m2 else "m1"
         if mode == "m0":
             return "m0"
         model = getattr(self, "model", None)
@@ -1668,6 +1682,11 @@ class TTModelRunner:
             return "m0"
         if mode == "m2" and not getattr(model, "verify_grammar_positions", False):
             return "m1"
+        if mode == "m3" and not (
+            caps.get(SPECSO_CAPABILITY, False)
+            and getattr(model, "verify_grammar_draft_masks", False)
+        ):
+            return "m1"
         return mode
 
     def _structured_spec_active(self) -> bool:
@@ -1677,8 +1696,8 @@ class TTModelRunner:
         return TTModelRunner._structured_mode(self) != "m0"
 
     def _structured_m2_active(self) -> bool:
-        """Whether structured rows also speculate (M2): per-position masks."""
-        return TTModelRunner._structured_mode(self) == "m2"
+        """Whether structured rows also speculate (M2 / M3): per-position masks."""
+        return TTModelRunner._structured_mode(self) in ("m2", "m3")
 
     def _request_is_structured_verify_row(self, req_id: str) -> bool:
         """True for a structured request served by the masked verify (M1 or M2)."""
@@ -3389,6 +3408,12 @@ class TTModelRunner:
         num_valid = model_input.num_valid_drafts
         if lazy is not None:
             num_valid = num_valid.clamp(max=verified_drafts)
+        # Mode m3 (``vllm_tt_plugin.specso``): rows the model capped on the
+        # device (served without a usable mask, or before a reasoning end);
+        # the walk has to stop where the device's accept stopped.
+        caps = getattr(argmax_ids, "accept_caps", None)
+        if caps is not None:
+            num_valid = torch.minimum(num_valid, caps.to(num_valid.dtype))
         return SpecWalk(*accept_greedy_drafts(argmax_ids, drafts, num_valid))
 
     def _walk_sampled_acceptance(
@@ -3721,9 +3746,12 @@ class TTModelRunner:
         reaches the model as the ``grammar_bitmask`` keyword of the verify.
         """
         t0 = time.perf_counter()
-        model_input = self._apply_grammar_to_input(
-            model_input, grammar_output, lane_total=None
-        )
+        if TTModelRunner._structured_mode(self) == "m3":
+            model_input = TTModelRunner._specso_input(self, model_input, grammar_output)
+        else:
+            model_input = self._apply_grammar_to_input(
+                model_input, grammar_output, lane_total=None
+            )
         t1 = time.perf_counter()
         fwd = self._forward_with_model_input(model_input)
         t2 = time.perf_counter()
@@ -3740,6 +3768,33 @@ class TTModelRunner:
             t3 - t2,
         )
         return out
+
+    def _specso_input(
+        self, model_input: TTModelInput, grammar_output: GrammarOutput | None
+    ) -> TTModelInput:
+        """Mode m3: the verify gets a mask provider (``SpecSOMasks``) in place
+        of the packed block. The scheduler's block still comes along: its column
+        0 marks which rows the grammar restricts now and checks the runner's
+        copy of each grammar."""
+        engine_block = self._reorder_grammar_bitmask(
+            grammar_output, model_input, lane_total=None
+        )
+        if engine_block is None:
+            return model_input
+        if "_specso_mirror" not in self.__dict__:
+            try:
+                self._specso_mirror = GrammarMirror(
+                    self.vllm_config, max_drafts=self._num_speculative_tokens
+                )
+            except Exception as ex:  # noqa: BLE001
+                # Without a copy every structured row is served as m1.
+                logger.warning("specso: no grammar copy on this launch (%r)", ex)
+                self._specso_mirror = None
+        mirror = self._specso_mirror
+        provider = SpecSOMasks(
+            mirror, engine_block, model_input.row_req_ids, self.requests
+        )
+        return replace(model_input, grammar_bitmask=[provider])
 
     def _note_masked_verify_timing(
         self, wait_s: float | None, reorder_s: float, verify_s: float, tail_s: float
