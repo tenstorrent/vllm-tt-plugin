@@ -24,6 +24,8 @@ implementations. Current families:
 
 Model availability, supported device shapes, max sequence limits, and required
 environment variables are documented in the corresponding tt-metal model demos.
+Models verified with direct card-DRAM prefill/decode disaggregation are tracked
+in [Prefill/decode disaggregation: Tested models](PD_DISAGGREGATION.md#tested-models).
 
 ## Registering models dynamically (`EXTRA_MODELS_DIR`)
 
