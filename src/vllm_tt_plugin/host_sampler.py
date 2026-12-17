@@ -6,8 +6,9 @@
 ``TTTopKTopPSampler`` keeps vLLM's top-k/top-p results with less host work:
 unseeded rows with a small ``top_k`` sample from each row's ``top_k + 64``
 largest logits, unseeded rows without an active ``top_k`` and with ``top_p < 1``
-sample from the 1,024 largest logits whenever they provably cover ``top_p``,
-and seeded rows use bounded, speculative noise prepared on worker threads.
+sample from the 1,024 largest logits whenever they cover ``top_p`` outside the
+boundary tolerance, and seeded rows use bounded, speculative noise prepared on
+worker threads.
 """
 
 import os
@@ -39,8 +40,9 @@ _TOP_K_CANDIDATE_MAX_K = 1024
 _TOP_P_CANDIDATES = 1024
 # Minimum vocabulary size for attempting top-p candidate selection.
 _TOP_P_MIN_VOCAB = 4096
-# Safety margin around 1 - p so float32 differences between logsumexp-based
-# candidate sums and full-vocabulary softmax+cumsum never flip a boundary cut.
+# Base margin around 1 - p for float32 rounding differences between candidate
+# cumulative sums and full-vocabulary softmax+cumsum. _top_p_candidates adds a
+# tail-scaled term for sequential float32 cumsum drift over outside tokens.
 _TOP_P_BOUNDARY_TOL = 1e-4
 
 
@@ -260,26 +262,33 @@ class TTTopKTopPSampler(TopKTopPSampler):
             ``[B, C]`` with ``C = min(V, _TOP_P_CANDIDATES)`` in ascending
             logit order after vLLM's ``top_p`` mask (removed tokens hold
             ``-inf``), and ``exact`` is a bool mask ``[B]`` marking rows whose
-            top-p set lies provably inside the candidates with no float32
-            ambiguity at ``1 - p``. ``None`` when the batch cannot use top-p
-            candidates.
+            top-p set lies inside the candidates outside the float32 boundary
+            tolerance around ``1 - p``. ``None`` when the batch cannot use
+            top-p candidates.
 
         Notes
         -----
-        Full-vocabulary ``logsumexp`` gives the exact full-vocabulary
-        probability of each candidate without sorting the vocabulary. Reversing
-        the ``C`` largest candidates into ascending order and starting their
-        cumulative sum from the outside tail mass reproduces vLLM's ascending
-        ``probs_sum <= 1 - p`` test. A row is marked ``exact`` only when
-        ``0 <= p < 1``, the outside tail plus the smallest candidate stay below
-        ``1 - p - _TOP_P_BOUNDARY_TOL`` (or all outside logits are ``-inf``),
-        and no finite non-maximum candidate lies within ``_TOP_P_BOUNDARY_TOL``
-        of ``1 - p``. When the top-p cut falls inside a group of equal logits,
-        both paths keep the same number of tied tokens with the same logits and
-        probabilities, though which tied ids stay depends on sort tie order.
+        Full-vocabulary ``softmax`` gathered at the ``C`` largest candidate ids
+        avoids sorting the vocabulary and avoids ``logsumexp`` precision loss
+        when logits have large magnitudes. Reversing the ``C`` largest
+        candidates into ascending order and starting their cumulative sum from
+        ``tail_prob = clamp_min(1 - sum(probs_desc), 0)`` reproduces vLLM's
+        ascending ``probs_sum <= 1 - p`` test. To cover sequential float32
+        ``cumsum`` drift over the ``V - C`` outside probabilities in vLLM's
+        ``apply_top_k_top_p_pytorch``, each row uses
+        ``boundary_tol = _TOP_P_BOUNDARY_TOL + 0.5 * (V - C) * eps * tail_prob``.
+        A row is marked ``exact`` only when all candidate probabilities are
+        finite, ``0 <= p < 1``, the outside tail plus the smallest candidate
+        stay below ``1 - p - boundary_tol`` (or all outside logits are
+        ``-inf``), and no finite non-maximum candidate lies within
+        ``boundary_tol`` of ``1 - p``. When the top-p cut falls inside a group
+        of equal logits, both paths keep the same number of tied tokens with
+        the same logits and probabilities, though which tied ids stay depends
+        on sort tie order.
         """
         if (
             logits.device.type != "cpu"
+            or logits.dtype != torch.float32
             or logits.shape[0] == 0
             or logits.shape[1] < _TOP_P_MIN_VOCAB
             or self.logprobs_mode in PROCESSED_LOGPROBS_MODES
@@ -296,25 +305,29 @@ class TTTopKTopPSampler(TopKTopPSampler):
             return None
 
         values_desc, ids_desc = logits.topk(count, dim=-1)
-        values_desc_f32 = values_desc.float()
-        full_lse = logits.float().logsumexp(dim=-1)
-        probs_desc = (values_desc_f32 - full_lse.unsqueeze(1)).exp()
+        probs_desc = logits.softmax(dim=-1).gather(1, ids_desc)
         tail_prob = (1.0 - probs_desc.sum(dim=-1)).clamp_min(0.0)
 
-        values_asc = values_desc_f32.flip(dims=(-1,))
+        values_asc = values_desc.flip(dims=(-1,))
         ids_asc = ids_desc.flip(dims=(-1,))
         probs_asc = probs_desc.flip(dims=(-1,))
         probs_sum = tail_prob.unsqueeze(1) + probs_asc.cumsum(dim=-1)
 
         threshold = (1.0 - p_f32).unsqueeze(1)
-        finite = torch.isfinite(full_lse)
-        outside_neg_inf = values_desc_f32[:, -1] == float("-inf")
+        # Bound sequential float32 cumsum rounding over the vocab - count
+        # outside probabilities in vLLM's apply_top_k_top_p_pytorch.
+        boundary_tol = (
+            _TOP_P_BOUNDARY_TOL
+            + 0.5 * (vocab - count) * torch.finfo(torch.float32).eps * tail_prob
+        ).unsqueeze(1)
+        finite = torch.isfinite(probs_desc).all(dim=-1)
+        outside_neg_inf = values_desc[:, -1] == float("-inf")
         tail_dropped = outside_neg_inf | (
-            probs_sum[:, 0] <= threshold[:, 0] - _TOP_P_BOUNDARY_TOL
+            probs_sum[:, 0] <= threshold[:, 0] - boundary_tol[:, 0]
         )
         ambiguous = (
             torch.isfinite(values_asc[:, :-1])
-            & ((probs_sum[:, :-1] - threshold).abs() <= _TOP_P_BOUNDARY_TOL)
+            & ((probs_sum[:, :-1] - threshold).abs() <= boundary_tol)
         ).any(dim=-1)
         exact = finite & p_valid & tail_dropped & ~ambiguous
 
