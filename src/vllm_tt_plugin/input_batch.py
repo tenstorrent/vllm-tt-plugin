@@ -1759,7 +1759,7 @@ class TTLaneInputBatch(InputBatch):
         # Clip at the request's real token count: a one-token step padded to
         # 1 + num_spec rows (pad_spec_decode, e.g. a prefix-cache hit leaving
         # one prompt token) must not prefill the speculative placeholder rows
-        # as prompt text (as TTModelRunner._prepare_prefill_inputs).
+        # as prompt text (as TTModelRunner._prepare_model_inputs).
         prompt_lens = np.minimum(
             input_positions_np + chunk_lens, lane_batch.num_tokens[rows_np]
         )
