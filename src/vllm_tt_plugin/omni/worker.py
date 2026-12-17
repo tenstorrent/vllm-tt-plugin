@@ -10,14 +10,27 @@ from vllm_tt_plugin.omni.scheduler import TTOmniARScheduler
 from vllm_tt_plugin.worker import TTWorker
 
 
-class TTOmniARWorker(OmniWorkerMixin, TTWorker):
+class TTOmniWorkerMixin(OmniWorkerMixin):
+    """The worker calls vLLM-Omni makes of every stage, answered for TT."""
+
+    def get_stage_post_warmup_memory_stats(self) -> None:
+        """Return no post-warmup torch memory snapshot.
+
+        vLLM-Omni's orchestrator asks every stage worker for one after warmup;
+        its GPU worker base reports CUDA allocator figures. ttnn, not torch,
+        owns TT device memory, so there is nothing to report, as on NPU.
+        """
+        return None
+
+
+class TTOmniARWorker(TTOmniWorkerMixin, TTWorker):
     model_runner_cls = TTOmniARModelRunner
     # Omni's AR schedulers are its bases, so the pairing rule replaces either of them
     # with this one.
     tt_scheduler_cls = TTOmniARScheduler
 
 
-class TTOmniGenerationWorker(OmniWorkerMixin, TTWorker):
+class TTOmniGenerationWorker(TTOmniWorkerMixin, TTWorker):
     model_runner_cls = TTOmniGenerationModelRunner
     # Each step runs every scheduled chunk whole, with no prefill or decode split,
     # so Omni's own generation scheduler runs the stage unchanged.

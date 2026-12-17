@@ -38,7 +38,10 @@ from vllm_tt_plugin.omni.model_runner import (  # noqa: E402
     to_omni_output,
 )
 from vllm_tt_plugin.omni.scheduler import TTOmniARScheduler  # noqa: E402
-from vllm_tt_plugin.omni.worker import TTOmniARWorker  # noqa: E402
+from vllm_tt_plugin.omni.worker import (  # noqa: E402
+    TTOmniARWorker,
+    TTOmniGenerationWorker,
+)
 from vllm_tt_plugin.stage_outputs import (  # noqa: E402
     TTStageFrame,
     set_tt_stage_outputs,
@@ -59,6 +62,15 @@ def _output(req_ids, frames=None):
 
 def test_omni_accepts_the_worker_for_a_stage_with_a_next_stage():
     validate_worker_omni_connector(TTOmniARWorker, True)
+
+
+@pytest.mark.parametrize("worker_cls", [TTOmniARWorker, TTOmniGenerationWorker])
+def test_the_worker_reports_no_post_warmup_torch_memory(worker_cls):
+    """vLLM-Omni's orchestrator asks every stage worker for a post-warmup memory
+    snapshot; ttnn, not torch, owns TT device memory, so there is none."""
+    worker = worker_cls.__new__(worker_cls)  # the call reads no worker state
+
+    assert worker.get_stage_post_warmup_memory_stats() is None
 
 
 @pytest.mark.parametrize("requested", [OmniARAsyncScheduler, OmniARScheduler])

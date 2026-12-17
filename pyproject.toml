@@ -20,6 +20,9 @@ dev = ["pre-commit", "ruff==0.14.0", "pytest>=8,<9"]
 
 [project.entry-points."vllm.general_plugins"]
 tt_model_registry = "vllm_tt_plugin.entrypoints:register"
+# Registers the vLLM-Omni pipelines when vLLM-Omni is installed; see
+# vllm_tt_plugin.omni.entrypoints.vllm_general_plugin.
+tt_omni = "vllm_tt_plugin.omni.entrypoints:vllm_general_plugin"
 
 [project.entry-points."vllm.platform_plugins"]
 tt = "vllm_tt_plugin.entrypoints:platform_plugin"

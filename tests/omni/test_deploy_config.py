@@ -10,24 +10,22 @@ import pytest
 pytest.importorskip("vllm_omni")
 
 import vllm.config  # noqa: E402,F401  # finish vLLM init before the plugin package
-from transformers import PretrainedConfig  # noqa: E402
 from vllm_omni.config.stage_config import (  # noqa: E402
     load_deploy_config,
     merge_pipeline_deploy,
 )
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler  # noqa: E402
 
-from vllm_tt_plugin.omni.pipelines import TT_LLM_PIPELINE, tt_llm_pipeline  # noqa: E402
+from vllm_tt_plugin.omni.pipelines import TT_LLM, TT_LLM_PIPELINE  # noqa: E402
 
 DEPLOY = Path(__file__).parents[2] / "examples" / "omni" / "tt_llm.yaml"
 
 
 @pytest.fixture
 def stage():
-    """The example's only stage, merged with the pipeline for a Llama checkpoint."""
+    """The example's only stage, merged with the registered pipeline."""
     deploy = load_deploy_config(DEPLOY)
-    pipeline = tt_llm_pipeline(PretrainedConfig(architectures=["LlamaForCausalLM"]))
-    (merged,) = merge_pipeline_deploy(pipeline, deploy)
+    (merged,) = merge_pipeline_deploy(TT_LLM, deploy)
     return deploy, merged
 
 
@@ -57,7 +55,10 @@ def test_the_stage_runs_model_runner_v2_on_omnis_scheduler_side_transport(stage)
     assert merged.yaml_engine_args["supports_native_mrv2_data_plane"] is False
 
 
-def test_the_stage_runs_the_tt_architecture(stage):
-    """The stage's architecture is the one the core plugin registers."""
+def test_the_stage_keeps_the_checkpoints_architecture(stage):
+    """The stage names no architecture, so vLLM validates the checkpoint's own,
+    which it can inspect, and ``TTPlatform`` then renames it to the TT one, as
+    under plain ``vllm serve``. A TT name here fails vLLM's ``--runner
+    generate`` check: TT model classes are not vLLM text-generation models."""
     _, merged = stage
-    assert merged.yaml_engine_args["model_arch"] == "TTLlamaForCausalLM"
+    assert merged.yaml_engine_args["model_arch"] is None

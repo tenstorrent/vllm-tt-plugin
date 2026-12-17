@@ -12,7 +12,7 @@ pytest.importorskip("vllm_omni")
 import vllm.config  # noqa: E402,F401  # finish vLLM init before the plugin package
 
 from vllm_tt_plugin.omni import entrypoints  # noqa: E402
-from vllm_tt_plugin.omni.pipelines import tt_llm_pipeline  # noqa: E402
+from vllm_tt_plugin.omni.pipelines import TT_LLM  # noqa: E402
 from vllm_tt_plugin.omni.platform import (  # noqa: E402
     TT_OMNI_AR_WORKER_CLS,
     TT_OMNI_GENERATION_WORKER_CLS,
@@ -128,7 +128,69 @@ def test_the_omni_plugin_registers_the_tt_llm_pipeline(
 
     entrypoints.register()
 
-    assert {"tt_llm": tt_llm_pipeline} == pipeline_registry.OMNI_PIPELINES
+    assert {"tt_llm": TT_LLM} == pipeline_registry.OMNI_PIPELINES
+
+
+def test_vllms_plugin_loading_registers_the_tt_llm_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """``vllm serve --omni`` resolves a deploy config's ``pipeline:`` before
+    vLLM-Omni loads its own general plugins, but after vLLM loads its own, so
+    the vLLM entry point is what makes ``pipeline: tt_llm`` resolvable."""
+    from importlib.metadata import entry_points
+
+    from vllm_omni.config import pipeline_registry
+
+    monkeypatch.setattr(pipeline_registry, "OMNI_PIPELINES", {})
+    (plugin,) = [
+        ep
+        for ep in entry_points(group="vllm.general_plugins")
+        if ep.value == "vllm_tt_plugin.omni.entrypoints:vllm_general_plugin"
+    ]
+
+    plugin.load()()
+
+    assert pipeline_registry.OMNI_PIPELINES == {"tt_llm": TT_LLM}
+
+
+def test_vllms_plugin_loading_skips_omni_when_it_is_absent(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Plain ``vllm serve`` without vLLM-Omni installed loads the same entry
+    point; it must not import or register anything Omni."""
+    calls: list[None] = []
+    monkeypatch.setattr(entrypoints, "register", lambda: calls.append(None))
+    monkeypatch.setitem(sys.modules, "vllm_omni", None)  # makes the import raise
+
+    entrypoints.vllm_general_plugin()
+
+    assert calls == []
+
+
+def test_registering_the_pipelines_again_leaves_them_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Both plugin groups run ``register`` in one process; the second call must
+    not re-register, which vLLM-Omni reports as a clobbering warning."""
+    from vllm_omni.config import pipeline_registry
+
+    from vllm_tt_plugin.omni import pipelines
+
+    monkeypatch.setattr(pipeline_registry, "OMNI_PIPELINES", {})
+    registered: list[object] = []
+    real = pipelines.register_pipeline
+
+    def counting(pipeline, model_type=None):
+        """Record and forward one registration."""
+        registered.append(pipeline)
+        real(pipeline, model_type=model_type)
+
+    monkeypatch.setattr(pipelines, "register_pipeline", counting)
+
+    entrypoints.register()
+    entrypoints.register()
+
+    assert registered == [TT_LLM]
 
 
 def test_the_omni_plugin_registers_nothing_without_ttnn(

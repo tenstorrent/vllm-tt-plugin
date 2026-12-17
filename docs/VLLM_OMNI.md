@@ -8,7 +8,10 @@ generic single-stage pipeline for TT LLMs. Nothing in vLLM or vLLM-Omni is
 patched.
 
 The plugin does not depend on vLLM-Omni; the `vllm_tt_plugin.omni` package is
-loaded only through vLLM-Omni's own entry points.
+loaded through vLLM-Omni's own entry points, and through one vLLM general plugin
+(`tt_omni`) that does nothing unless vLLM-Omni is installed. That one exists
+because `vllm serve --omni` reads a deploy config's `pipeline:` before it loads
+vLLM-Omni's plugins, but after vLLM's.
 
 ## Installation
 

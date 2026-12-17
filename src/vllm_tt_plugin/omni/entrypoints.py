@@ -3,7 +3,9 @@
 """vLLM-Omni plugin entry points: the TT Omni platform and the TT pipelines.
 
 ``pyproject.toml`` declares both under vLLM-Omni's entry-point groups, which only
-vLLM-Omni loads. Like the core plugin's entry points, both gate on ``import ttnn``.
+vLLM-Omni loads, and declares ``vllm_general_plugin`` under vLLM's general
+plugins so the pipelines exist before ``vllm serve --omni`` reads a deploy
+config. Like the core plugin's entry points, all gate on ``import ttnn``.
 """
 
 from vllm_tt_plugin.logger import init_tt_logger
@@ -28,12 +30,28 @@ def omni_platform_plugin() -> str | None:
     return "vllm_tt_plugin.omni.platform.TTOmniPlatform"
 
 
+def vllm_general_plugin() -> None:
+    """Run ``register`` from vLLM's general plugins when vLLM-Omni is installed.
+
+    ``vllm serve --omni`` resolves a deploy config's ``pipeline:`` in the API
+    server before vLLM-Omni loads its general plugins there, but after vLLM
+    loads its own while building the CLI parser. Registering from vLLM's group
+    makes ``pipeline: tt_llm`` resolvable at that point. Without vLLM-Omni it
+    does nothing, so plain ``vllm serve`` is unaffected.
+    """
+    try:
+        import vllm_omni  # noqa: F401
+    except ImportError:
+        return
+    register()
+
+
 def register() -> None:
     """Register the TT models and pipelines with vLLM-Omni.
 
     vLLM-Omni loads this general plugin in every process, after vLLM's general
-    plugins and before it resolves a model's pipeline. Without ``ttnn`` it does
-    nothing.
+    plugins; ``vllm_general_plugin`` also calls it from those. Repeat calls
+    change nothing. Without ``ttnn`` it does nothing.
 
     Notes
     -----
