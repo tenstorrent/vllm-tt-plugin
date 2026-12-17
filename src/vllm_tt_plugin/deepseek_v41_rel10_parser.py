@@ -25,6 +25,11 @@ EvolvingInfra DSML detector:
 * The blank line the encoder writes between the content and the calls block
   is not content. A client that sends the message back gets the same prompt
   bytes the model generated, so the turn stays a prefix-cache hit.
+* A request without tools has nothing to call, so DSML there is text. The
+  serving layer gives such a request tool_choice="none" and strips every call
+  the parser returns; read as markup, a turn that opens with a calls block
+  (and the text the engine drops after the block) reached the client as an
+  empty message.
 """
 
 from __future__ import annotations
@@ -162,6 +167,11 @@ class DeepSeekV41Rel10Parser(DeepSeekV41Parser):
     def _reset(self, initial_state: ParserState | None = None) -> None:
         super()._reset(initial_state=initial_state)
         self._init_strict_state()
+
+    def _check_skip_tool_parsing(self, request) -> None:
+        super()._check_skip_tool_parsing(request)
+        if not getattr(request, "tools", None):
+            self.skip_tool_parsing = True
 
     def finish_streaming(self) -> DeltaMessage | None:
         events = self._engine.finish()

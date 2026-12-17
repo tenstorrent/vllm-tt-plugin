@@ -83,15 +83,15 @@ def parser_cls():
     )
 
 
-def _request(thinking, tool_choice="auto"):
+def _request(thinking, tool_choice="auto", tools=TOOLS):
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 
+    kwargs = {"tools": tools, "tool_choice": tool_choice} if tools else {}
     return ChatCompletionRequest(
         model="m",
         messages=[{"role": "user", "content": "hi"}],
-        tools=TOOLS,
-        tool_choice=tool_choice,
         chat_template_kwargs={"thinking": thinking},
+        **kwargs,
     )
 
 
@@ -108,8 +108,8 @@ def _prompt_ids(thinking):
     return [7, _THINK if thinking else _END_THINK]
 
 
-def _stream(parser_cls, text, chunk, thinking, tool_choice="auto"):
-    request = _request(thinking, tool_choice)
+def _stream(parser_cls, text, chunk, thinking, tool_choice="auto", tools=TOOLS):
+    request = _request(thinking, tool_choice, tools)
     parser = _new(parser_cls, request)
     pieces = [text[i : i + chunk] for i in range(0, len(text), chunk)] or [""]
     content, reasoning, calls = [], [], {}
@@ -135,8 +135,8 @@ def _stream(parser_cls, text, chunk, thinking, tool_choice="auto"):
     return "".join(content) or None, "".join(reasoning) or None, out_calls
 
 
-def _parse(parser_cls, text, thinking, tool_choice="auto"):
-    request = _request(thinking, tool_choice)
+def _parse(parser_cls, text, thinking, tool_choice="auto", tools=TOOLS):
+    request = _request(thinking, tool_choice, tools)
     reasoning, content, calls = _new(parser_cls, request).parse(
         text, request, enable_auto_tools=True
     )
@@ -150,11 +150,15 @@ def _plain(calls):
     return [(c["name"], json.loads(c["arguments"])) for c in calls]
 
 
-def _check(parser_cls, text, thinking, content, reasoning, calls, tool_choice="auto"):
+def _check(
+    parser_cls, text, thinking, content, reasoning, calls, tool_choice="auto", tools=TOOLS
+):
     """Non-streaming and every streaming chunking give the same result."""
-    results = [("full", _parse(parser_cls, text, thinking, tool_choice))]
+    results = [("full", _parse(parser_cls, text, thinking, tool_choice, tools))]
     for chunk in (1, 2, 3, 7, 16, 64, max(len(text), 1)):
-        results.append((chunk, _stream(parser_cls, text, chunk, thinking, tool_choice)))
+        results.append(
+            (chunk, _stream(parser_cls, text, chunk, thinking, tool_choice, tools))
+        )
     for how, (got_content, got_reasoning, got_calls) in results:
         assert got_content == content, how
         assert got_reasoning == reasoning, how
@@ -381,6 +385,38 @@ def test_json_and_string_parameters(parser_cls):
 def test_tool_choice_none_returns_no_calls(parser_cls):
     text = "Sure.\n\n" + _calls(PARIS)
     _check(parser_cls, text, False, "Sure.", None, [], tool_choice="none")
+
+
+# A request without tools (AgentX sends none) gets tool_choice="none"; the calls
+# the parser returns are stripped. Read as markup, a turn that opens with a calls
+# block left the client a stream without any content (aiperf: "No responses with
+# actual content"); with no tool to call, the block is the model's text.
+_NO_TOOLS_CALL = _calls(_invoke("Bash", {"command": ("ls -la", "true")}))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _NO_TOOLS_CALL,
+        "\n\n" + _NO_TOOLS_CALL,
+        _NO_TOOLS_CALL + "\nand some text after the block",
+        _NO_TOOLS_CALL[:60],  # cut by max_tokens inside the invoke
+        "Done.\n\n" + _NO_TOOLS_CALL,
+    ],
+    ids=["block", "separator_block", "text_after", "truncated", "content_block"],
+)
+@pytest.mark.parametrize("thinking", [False, True])
+def test_request_without_tools_keeps_dsml_as_text(parser_cls, text, thinking):
+    prefix = "plan</think>" if thinking else ""
+    _check(
+        parser_cls,
+        prefix + text,
+        thinking,
+        text,
+        "plan" if thinking else None,
+        [],
+        tools=None,
+    )
 
 
 # ── Reference encoder output (HF deepseek-ai/DeepSeek-V4.1-Flash-1214) ────
