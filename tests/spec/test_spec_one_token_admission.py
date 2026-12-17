@@ -270,6 +270,8 @@ def _scheduler(kv_cache_config: KVCacheConfig) -> TTScheduler:
 
 
 class _CacheConfig(SimpleNamespace):
+    enable_extensible_kv_cache: bool = False
+
     def get_resolved_kv_cache_layout(self):
         return KVCacheLayout[self.kv_cache_layout]
 
@@ -316,7 +318,8 @@ def _runner_config() -> SimpleNamespace:
         attention_config=SimpleNamespace(hisparse_config=None),
         additional_config={},
         speculative_config=SimpleNamespace(
-            method=MODEL_OWNED_DRAFT_METHOD,
+            method=None,
+            custom_method=MODEL_OWNED_DRAFT_METHOD,
             num_speculative_tokens=K,
             use_eagle=lambda: False,
         ),
@@ -381,19 +384,13 @@ class _Harness:
         self.scheduler.add_request(request)
 
     def _record_admissions(self, out) -> None:
-        cached = out.scheduled_cached_reqs
-        admitted = [
-            ("new", new.req_id, new.num_computed_tokens)
-            for new in out.scheduled_new_reqs
-        ]
-        admitted += [
-            ("resumed", req_id, computed)
-            for req_id, computed in zip(cached.req_ids, cached.num_computed_tokens)
-            if req_id in cached.resumed_req_ids
-        ]
-        for kind, req_id, computed in admitted:
-            if computed and computed + 1 == self.requests[req_id].num_tokens:
-                self.one_token_admissions.append((req_id, kind))
+        # Under vLLM's V2 model runner a resumed request also arrives in
+        # scheduled_new_reqs.
+        for new in out.scheduled_new_reqs:
+            kind = "resumed" if new.req_id in self.preempted else "new"
+            computed = new.num_computed_tokens
+            if computed and computed + 1 == self.requests[new.req_id].num_tokens:
+                self.one_token_admissions.append((new.req_id, kind))
 
     def run(self, max_steps: int = 2000) -> None:
         for _ in range(max_steps):

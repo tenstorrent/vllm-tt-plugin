@@ -6,11 +6,15 @@
 modes. A launch whose model serves ``logits`` applies logprobs, structured
 output, ``allowed_token_ids``, ``bad_words`` and ``min_tokens`` in its accept
 walk and admits them. A launch whose model serves only ``argmax_ids`` cannot,
-and refuses each with HTTP 400 rather than answering without it. ``logit_bias``
-is refused on every speculating launch, by vLLM itself before the plugin.
+and refuses each with HTTP 400 rather than answering without it, except
+structured output on a launch with narrow decode (``TT_SPEC_DRAFT_POLICY=solo``),
+which decodes such a request without speculation. ``logit_bias`` is refused on
+every speculating launch, by vLLM itself before the plugin.
 """
 
 from __future__ import annotations
+
+import re
 
 import pytest
 
@@ -25,15 +29,21 @@ CONTROLS = {
 
 
 @pytest.mark.parametrize("name", list(CONTROLS))
-def test_a_control_is_admitted_exactly_when_the_model_serves_logits(
+def test_a_control_is_admitted_exactly_when_the_launch_can_apply_it(
     spec_server, spec_config, ascending_prompt, record, name
 ):
     result = spec_server.complete(
         ascending_prompt(16, start=3000), max_tokens=4, **CONTROLS[name]
     )
     record(status=result.status, body=result.body)
-    if "logits" in spec_config.accept_modes:
+    narrow_grammar = name == "structured_outputs" and spec_config.draft_policy == "solo"
+    if "logits" in spec_config.accept_modes or narrow_grammar:
         assert result.status == 200, result.body
+        if name == "structured_outputs":
+            # Four tokens can stop inside a "pression"; the rest must still be
+            # a prefix of one.
+            rest = re.sub(r"^(2|pression)*", "", result.text)
+            assert "pression".startswith(rest), result.text
         return
     assert result.status == 400, result.body
     assert "cannot serve" in str(result.body), result.body
