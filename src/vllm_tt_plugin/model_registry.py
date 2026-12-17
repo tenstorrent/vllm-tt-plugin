@@ -396,22 +396,35 @@ def _register_bundles(registry: "_ModelRegistry") -> int:
 
 
 def _register_bundle_config(folder: str, spec: object) -> None:
-    """Registers a model type or imported ``module:ConfigClass`` with Transformers.
+    """Registers a bundle's configuration with Transformers ``AutoConfig``.
 
-    A bad optional config warns once and leaves adapter registration intact.
+    Parameters
+    ----------
+    folder
+        Bundle directory already on ``sys.path``, used to identify warnings.
+    spec
+        Raw ``hf_config`` value from ``vllm_metadata.json``. A model type
+        creates a plain ``PretrainedConfig`` subclass. A ``module:ConfigClass``
+        reference imports a subclass and uses its nonempty ``model_type``.
+
+    Notes
+    -----
+    Registration replaces any existing config for the same model type.
+    Validation, import and registration failures produce one warning per
+    distinct error and allow adapter registration to continue.
     """
     from transformers import AutoConfig, PretrainedConfig
 
     try:
         if not isinstance(spec, str) or not spec.strip():
-            raise ValueError("expected a model type or module:ConfigClass")
+            raise VTTModelRegistryError("expected a model type or module:ConfigClass")
         name, separator, class_name = spec.strip().partition(":")
         if separator:
             config = getattr(importlib.import_module(name), class_name)
             if not isinstance(config, type) or not issubclass(config, PretrainedConfig):
-                raise ValueError("expected a PretrainedConfig subclass")
+                raise VTTModelRegistryError("expected a PretrainedConfig subclass")
             if not isinstance(config.model_type, str) or not config.model_type.strip():
-                raise ValueError("config class needs a non-empty model_type")
+                raise VTTModelRegistryError("config class needs a non-empty model_type")
         else:
             config = type(f"{name}Config", (PretrainedConfig,), {"model_type": name})
 
