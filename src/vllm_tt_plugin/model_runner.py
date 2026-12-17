@@ -2788,19 +2788,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 [num_scheduled[input_batch.req_ids[i]] for i in req_indices],
                 dtype=np.int64,
             )
-            # Clip each chunk at the request's real token count. vLLM pads a
-            # one-token step to 1 + num_spec rows (pad_spec_decode) whenever
-            # num_computed_tokens > 0, which includes a NEW request whose
-            # prefix-cache hit leaves exactly one prompt token: the step then
-            # schedules 1 + num_spec "tokens" for a prompt of cached + 1. The
-            # placeholder rows are speculative positions, not prompt tokens; a
-            # prefill over them reads stale ids past the prompt, samples its
-            # first token there, and the scheduler's rejection rollback then
-            # moves the sequence back to cached + 1 under KV the model wrote
-            # for the wrong text.
-            prompt_lens = np.minimum(
-                input_positions + chunk_lens, input_batch.num_tokens[req_indices]
-            )
+            prompt_lens = input_positions + chunk_lens
             intermediate_prefill_mask = torch.from_numpy(
                 prompt_lens < input_batch.num_tokens[req_indices]
             )
