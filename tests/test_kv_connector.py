@@ -1247,6 +1247,8 @@ class TestNixlConnectorOnTT:
             local_ids, remote_ids = d_worker._apply_prefix_caching(
                 decode_block_ids=[[4, 5], [7]],
                 prefill_block_ids=[[1, 2, 3], [6]],
+                decode_physical_per_logical=1,
+                prefill_physical_per_logical=1,
             )
             assert local_ids == [[4, 5], [7]]
             assert remote_ids == [[2, 3], [6]]
@@ -1274,7 +1276,13 @@ class TestNixlConnectorOnTT:
     ):
         """MambaCacheGroups.step_state handles D's 1-token tail at start=N-1
         without a prefill checkpoint for both mid-block and boundary crossings."""
-        from vllm_tt_plugin.mamba_state import MambaCacheGroups
+        from vllm_tt_plugin.mamba_state import mamba_cache_groups
+
+        vllm_config = _real_scheduler(output_width=1).vllm_config
+        vllm_config.cache_config.block_size = BLOCK_SIZE
+        vllm_config.cache_config.mamba_cache_mode = mode
+        vllm_config.cache_config.prefix_cache_retention_interval = 0
+        vllm_config.scheduler_config.enable_chunked_prefill = True
 
         mamba_name = "model.layers.0.linear_attn"
         attn_name = "model.layers.3.self_attn"
@@ -1300,7 +1308,7 @@ class TestNixlConnectorOnTT:
                 KVCacheGroupSpec([mamba_name], mamba_spec),
             ],
         )
-        groups = MambaCacheGroups.from_kv_cache_config(kv_cfg)
+        groups = mamba_cache_groups(kv_cfg, vllm_config)
         assert groups is not None
 
         start = prompt_len - 1
@@ -1310,11 +1318,11 @@ class TestNixlConnectorOnTT:
         mamba_table = torch.arange(10, 10 + num_cols, dtype=torch.int32).unsqueeze(0)
         attn_table = torch.arange(1, 1 + num_cols, dtype=torch.int32).unsqueeze(0)
         step = groups.step_state(
-            req_ids=["req-pd-d"],
-            start_positions=[start],
-            scheduled_tokens=[1],
             block_tables_per_group=[attn_table, mamba_table],
-            is_prefill=True,
+            row_req_ids=["req-pd-d"],
+            num_computed_tokens=[start],
+            num_scheduled_tokens=[1],
+            num_rows=1,
         )
         (grp,) = step.groups
         assert grp.checkpoint_blocks is None
