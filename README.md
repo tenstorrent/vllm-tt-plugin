@@ -39,6 +39,7 @@ and links to the capability, speculative-decode, and input-reload contracts.
 |   +-- spec_accept.py       # Host sampled acceptance for the logits accept mode
 |   +-- sample/              # Host sampler, its ops, and host logits processors
 |   +-- parsers/             # Model-output adapters and lazy parser registration
+|   +-- omni/                # vLLM-Omni platform, stage workers, runners, pipelines
 |   +-- utils/               # Common helpers such as device discovery tools for DP
 +-- docs/                    # Operator guides and model contracts; see docs/README.md
 +-- examples/                # Offline and OpenAI-server examples
@@ -133,6 +134,15 @@ Speculative decoding runs with vLLM's `ngram` drafter or a model-owned
 `custom_class` drafter, on a tt-metal adapter that declares support.
 [Speculative decoding](docs/SPECULATIVE_DECODING.md) covers accept modes,
 model selection, launch settings, and request limits.
+
+## vLLM-Omni
+
+With [vLLM-Omni](https://github.com/vllm-project/vllm-omni) installed
+(`source docs/install-vllm-omni.sh`), `vllm serve <model> --omni` runs its stages
+on TT hardware: any TT LLM serves as a one-stage `tt_llm` pipeline, and a TT
+diffusion pipeline class serves through vLLM-Omni's diffusion engine.
+[vLLM-Omni](docs/VLLM_OMNI.md) covers installation, deploy configs, stage
+requirements, and limits.
 
 ## Architecture
 

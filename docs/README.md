@@ -15,6 +15,7 @@ Model contracts specify what a TT model adapter must implement.
 | [DiffusionGemma block serving](diffusion-gemma.md) | Launch command, request validation, and block metrics |
 | [Runtime architecture](ARCHITECTURE.md) | Runtime classes the plugin selects and the TT execution model |
 | [Scheduling](SCHEDULING.md) | Scheduling, queueing, and the execution flow of each data-parallel mode |
+| [vLLM-Omni](VLLM_OMNI.md) | TT stages under `vllm serve --omni`: installation, the `tt_llm` pipeline, stage requirements and payloads |
 
 ## Model contracts
 
@@ -35,3 +36,4 @@ Model contracts specify what a TT model adapter must implement.
 |---|---|
 | [install-vllm-tt.sh](install-vllm-tt.sh) | Installs vLLM and the plugin into a prepared environment; source it, do not execute it |
 | [vllm-overrides.txt](vllm-overrides.txt) | Dependency overrides applied by the install script |
+| [install-vllm-omni.sh](install-vllm-omni.sh) | Installs vLLM-Omni after `install-vllm-tt.sh`; source it, do not execute it |

@@ -246,6 +246,11 @@ A model that declares `supports_stage_outputs` implements
   length: the step that consumes output token `k` completes stage frame `k`.
 - The stage frames are published on the step's `ModelRunnerOutput`. Read
   them with `stage_outputs.get_tt_stage_outputs`.
+- Under vLLM-Omni, `data` is the stage's nested Omni payload: a mapping of
+  payload keys to host tensors, such as
+  `{"codes": {"audio": codes}, "meta": {"codec_frame_valid": flag}}`. The
+  keys are the ones the next stage, or Omni's client output, reads; see
+  [vLLM-Omni](VLLM_OMNI.md#stage-outputs).
 - Scheduling is synchronous for these models: they cannot declare
   `supports_async_decode`, without which the platform turns async
   scheduling off.
