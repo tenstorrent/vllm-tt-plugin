@@ -14,8 +14,11 @@ selects the adapter through vLLM's model registry. Registration uses a lazy
 prefix to checkpoint architecture names before resolving the TT adapter.
 The adapter module must be importable in each vLLM process that resolves it.
 
-Registration precedence is `TT_MODEL_CLASS_OVERRIDES`, then `EXTRA_MODELS_DIR`,
-then built-in registrations. Use the examples for
+Adapter precedence is `TT_MODEL_CLASS_OVERRIDES`, then `EXTRA_MODELS_DIR`,
+then built-in registrations. Bundles can also register a Transformers
+configuration before checkpoint loading. A bundle config supersedes the
+built-in Kolibri-1 default even when an override selects the adapter.
+Use the examples for
 [bundle registration](MODELS.md#registering-models-dynamically-extra_models_dir)
 and [class selection](MODELS.md#selecting-a-serving-class-tt_model_class_overrides).
 `TT_VLLM_BUILTIN_MODELS=0` disables ordinary built-in registrations;
