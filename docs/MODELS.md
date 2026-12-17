@@ -44,7 +44,35 @@ At import time the plugin scans `EXTRA_MODELS_DIR`, appends each folder to `sys.
 under the plugin's `TT`-prefixed convention (`TT<HFArch>`) pointing at `main_class`.
 This lets a distribution tool (e.g. `tt-kernel`) deliver a ready-to-serve model with no
 source edit to the plugin. The built-in map above stays enabled by default; set
-`TT_VLLM_BUILTIN_MODELS=0` to rely solely on `EXTRA_MODELS_DIR`.
+`TT_VLLM_BUILTIN_MODELS=0` to disable ordinary built-ins.
+
+For example, with tt-metal on `PYTHONPATH`, put this in
+`$EXTRA_MODELS_DIR/kolibri/vllm_metadata.json` to supply both the checkpoint
+configuration and the TT adapter for Kolibri-1.
+
+```json
+{
+  "arch": "Kolibri1ForCausalLM",
+  "main_class": "models.autoports.aleph_alpha_kolibri_1_bf16.tt.generator_vllm:KolibriForCausalLM",
+  "hf_config": "kolibri1",
+  "register_bare_arch": true
+}
+```
+
+Both extra fields are optional.
+
+- `hf_config` accepts a model type such as `"kolibri1"` when a plain
+  Transformers `PretrainedConfig` can read the checkpoint fields. For custom
+  logic, use `"configuration_kolibri1:Kolibri1Config"` to import a
+  `PretrainedConfig` subclass and register its nonempty `model_type`.
+  The plugin imports the config module during registration, so use trusted
+  bundles. Invalid values (including `null`), import errors and registration
+  errors produce a warning. Adapter registration continues, but loading the
+  checkpoint still requires a valid config.
+- `register_bare_arch: true` also registers the unprefixed `arch` when vLLM
+  needs it before the platform adds `TT`. This replaces an upstream vLLM
+  entry while preserving operator overrides and earlier bundle aliases.
+  Supply the unprefixed architecture to register both names.
 
 ## Selecting a serving class (`TT_MODEL_CLASS_OVERRIDES`)
 

@@ -9,6 +9,7 @@ Entries are lazy ``module:Class`` strings. The platform, the worker, and
 """
 
 import functools
+import importlib
 import json
 import os
 import sys
@@ -161,8 +162,8 @@ def register_tt_models(register_test_models: bool = False) -> None:
     Order: ``TT_MODEL_CLASS_OVERRIDES``, ``EXTRA_MODELS_DIR`` bundles,
     DiffusionGemma aliases, the built-in map (unless
     ``TT_VLLM_BUILTIN_MODELS`` disables it), then test models. Overrides
-    replace existing entries; the rest register only if missing, so earlier
-    steps win and repeat calls are no-ops. The built-in map is
+    replace existing entries. Bundles can replace upstream bare names
+    and supply a Transformers config over the built-in default. The built-in map is
     ``_TEXT_VERSION_SELECTORS``, ``_BUILTIN_MODELS``, and
     ``_UPSTREAM_REPLACED_MODELS``.
 
@@ -203,14 +204,16 @@ def register_tt_models(register_test_models: bool = False) -> None:
         if changed:
             logger.info("Applied TT_MODEL_CLASS_OVERRIDES: %s -> %s", tt_arch, target)
 
+    builtins_enabled = _builtin_models_enabled()
+    if builtins_enabled:
+        _register_kolibri1_hf_config()
+
     _register_bundles(ModelRegistry)
     _register_missing(ModelRegistry, _DIFFUSION_GEMMA_MODELS)
 
-    if _builtin_models_enabled():
+    if builtins_enabled:
         for env_var in _TEXT_VERSION_SELECTORS:
             _register_text_version(ModelRegistry, env_var)
-
-        _register_kolibri1_hf_config()
 
         _register_missing(ModelRegistry, _BUILTIN_MODELS)
 
@@ -302,7 +305,7 @@ def _parse_overrides() -> dict[str, str]:
     return overrides
 
 
-def _iter_bundles() -> Iterator[tuple[str, str, str]]:
+def _iter_bundles() -> Iterator[tuple[str, str, str, dict[str, object]]]:
     """Finds the model bundles under ``EXTRA_MODELS_DIR``.
 
     A bundle is a subdirectory whose ``vllm_metadata.json`` has ``arch`` and
@@ -310,8 +313,8 @@ def _iter_bundles() -> Iterator[tuple[str, str, str]]:
 
     Yields
     ------
-    tuple[str, str, str]
-        ``(folder, arch, main_class)``, in folder-name order.
+    tuple[str, str, str, dict[str, object]]
+        Folder, architecture, adapter and metadata in folder-name order.
     """
     base = os.getenv("EXTRA_MODELS_DIR")
     if not base:
@@ -338,20 +341,29 @@ def _iter_bundles() -> Iterator[tuple[str, str, str]]:
             )
             continue
 
+        if not isinstance(data, dict):
+            logger.warning_once("Skipping %s: expected a JSON object.", meta_path)
+            continue
+
         arch = data.get("arch")
         main_class = data.get("main_class")
-        if not arch or not main_class:
+        if (
+            not isinstance(arch, str)
+            or not arch
+            or not isinstance(main_class, str)
+            or not main_class
+        ):
             logger.warning_once(
                 "Skipping %s: vllm_metadata.json needs 'arch' and 'main_class'.",
                 folder,
             )
             continue
 
-        yield folder, arch, main_class
+        yield folder, arch, main_class, data
 
 
 def _register_bundles(registry: "_ModelRegistry") -> int:
-    """Registers each ``EXTRA_MODELS_DIR`` bundle under its ``TT``-prefixed name.
+    """Registers TT adapters and optional bare names and Transformers configs.
 
     Appends each bundle folder to ``sys.path`` so vLLM can import the adapter;
     installed packages of the same name still win. Returns the bundle count,
@@ -359,11 +371,17 @@ def _register_bundles(registry: "_ModelRegistry") -> int:
     """
     count = 0
 
-    for folder, arch, main_class in _iter_bundles():
+    for folder, arch, main_class, metadata in _iter_bundles():
         if folder not in sys.path:
             sys.path.append(folder)
 
+        if "hf_config" in metadata:
+            _register_bundle_config(folder, metadata["hf_config"])
+
         tt_arch = arch if arch.startswith("TT") else "TT" + arch
+        if metadata.get("register_bare_arch") is True and arch != tt_arch:
+            _register_over_upstream(registry, arch, main_class)
+
         if _register_if_missing(registry, tt_arch, main_class):
             logger.info(
                 "Registered TT model %s -> %s (from EXTRA_MODELS_DIR/%s)",
@@ -375,6 +393,31 @@ def _register_bundles(registry: "_ModelRegistry") -> int:
         count += 1
 
     return count
+
+
+def _register_bundle_config(folder: str, spec: object) -> None:
+    """Registers a model type or imported ``module:ConfigClass`` with Transformers.
+
+    A bad optional config warns once and leaves adapter registration intact.
+    """
+    from transformers import AutoConfig, PretrainedConfig
+
+    try:
+        if not isinstance(spec, str) or not spec.strip():
+            raise ValueError("expected a model type or module:ConfigClass")
+        name, separator, class_name = spec.strip().partition(":")
+        if separator:
+            config = getattr(importlib.import_module(name), class_name)
+            if not isinstance(config, type) or not issubclass(config, PretrainedConfig):
+                raise ValueError("expected a PretrainedConfig subclass")
+            if not isinstance(config.model_type, str) or not config.model_type.strip():
+                raise ValueError("config class needs a non-empty model_type")
+        else:
+            config = type(f"{name}Config", (PretrainedConfig,), {"model_type": name})
+
+        AutoConfig.register(config.model_type, config, exist_ok=True)
+    except Exception as exc:
+        logger.warning_once("Skipping hf_config %r in %s (%s)", spec, folder, exc)
 
 
 def _builtin_models_enabled() -> bool:
