@@ -203,7 +203,11 @@ def test_a_hit_is_never_marked_as_an_intermediate_chunk(hit):
 # region Lane-DP: the same inputs from TTLaneInputBatch
 
 
-def test_lane_dp_prefill_gets_the_same_cached_prefix_inputs():
+@pytest.mark.parametrize("full_rows", [1, 1 + 7], ids=["one_row", "spec_padded"])
+def test_lane_dp_prefill_gets_the_same_cached_prefix_inputs(full_rows):
+    """``full_rows`` 1 + 7: the full-prompt hit's one-token step padded to
+    1 + num_spec rows (as the front-packed spec-padded test above); prompt_lens
+    must still end at the prompt."""
     from vllm.v1.core.sched.output import SchedulerOutput
 
     from tests.test_lane_input_batch import (
@@ -239,7 +243,7 @@ def test_lane_dp_prefill_gets_the_same_cached_prefix_inputs():
     scheduler_output = SchedulerOutput.make_empty()
     scheduler_output.num_scheduled_tokens = {
         "hit": len(hit_prompt) - cached["hit"],
-        "full": 1,
+        "full": full_rows,
     }
     scheduler_output.total_num_scheduled_tokens = sum(
         scheduler_output.num_scheduled_tokens.values()

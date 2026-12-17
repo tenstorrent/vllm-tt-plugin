@@ -52,8 +52,15 @@ def _fake_detokenizer_module(monkeypatch, decode_stream):
     return real, det
 
 
+def _byte_level_decoder():
+    return pytest.importorskip("tokenizers").decoders.ByteLevel()
+
+
 class _CleanTok:
-    """Every id decodes to one clean character."""
+    """Every id decodes to one clean character (a ByteLevel decoder)."""
+
+    def __init__(self):
+        self.decoder = _byte_level_decoder()
 
     def decode(self, ids, skip_special_tokens=False):
         return "x" * len(ids)
@@ -132,11 +139,33 @@ def test_detok_tail_output_matches_full_priming(monkeypatch, skip):
         )
 
 
+def test_detok_tail_full_priming_for_a_composed_decoder(monkeypatch):
+    """A decoder that rewrites across ids (here Fuse + Replace "xab" -> "xaY")
+    is not tail-safe: the stream keeps every prompt id, so "b" after "x a"
+    emits "Y" as with full priming (a tail "a" would emit "b")."""
+    tokenizers = pytest.importorskip("tokenizers")
+    tok = _byte_level_tokenizer()
+    tok.decoder = tokenizers.decoders.Sequence(
+        [tokenizers.decoders.Fuse(), tokenizers.decoders.Replace("xab", "xaY")]
+    )
+    tok.add_tokens(["x", "a", "b"])
+    real_stream = tokenizers.decoders.DecodeStream
+    _, det = _fake_detokenizer_module(monkeypatch, real_stream)
+    monkeypatch.setenv("VLLM_DETOK_PRIME_TAIL", "1")
+    assert detok_tail.apply() is True
+    x, a, b = (tok.token_to_id(c) for c in "xab")
+    assert not detok_tail.tail_safe(tok)
+    assert detok_tail.prime_ids(tok, [x, a], 1) == [x, a]
+    full = real_stream(ids=[x, a], skip_special_tokens=False).step(tok, b)
+    assert _stream_text(det, tok, [x, a], [b], False) == full == "Y"
+
+
 def test_prime_ids_grows_to_a_clean_start():
     tok = types.SimpleNamespace(
+        decoder=_byte_level_decoder(),
         decode=lambda ids, skip_special_tokens=False: "".join(
             "\ufffd" if i < 0 else "" if i == 0 else "a" for i in ids
-        )
+        ),
     )
     # a partial character (-1) at the tail start, then an all-special (0) tail
     assert detok_tail.prime_ids(tok, [5, -1, 5], 2) == [5, -1, 5]
@@ -158,17 +187,17 @@ def test_harm_cache_stock_render_for_a_later_system_message(monkeypatch):
 
     class Encoding:
         def render_conversation(self, conv, config=None):
-            return ["H"]
+            return [1]
 
         def render(self, m):
-            return ["M"]
+            return [2] * (1000 if m.to_json().startswith("userbig") else 1)
 
         def render_conversation_for_completion(self, conv, role, config=None):
-            return ["T"]
+            return [3]
 
     def stock(messages):
         calls.append(len(messages))
-        return ["stock"]
+        return [9]
 
     hu = types.ModuleType("vllm.entrypoints.openai.parser.harmony_utils")
     hu.render_for_completion = stock
@@ -185,9 +214,16 @@ def test_harm_cache_stock_render_for_a_later_system_message(monkeypatch):
     assert harm_cache.apply() is True
 
     leading = [msg("system", "s"), msg("developer", "d"), msg("user", "u")]
-    assert hu.render_for_completion(leading) == ["H", "M", "T"]
+    assert hu.render_for_completion(leading) == [1, 2, 3]
     assert calls == []
     later = leading + [msg("system", "late")]
-    assert hu.render_for_completion(later) == ["stock"]
+    assert hu.render_for_completion(later) == [9]
     assert calls == [4]
     assert hu.render_for_completion.stats["stock"] == 1
+
+    # the LRU budget counts the token arrays (4 bytes a token), not only the keys
+    monkeypatch.setattr(harm_cache, "_MAX_BYTES", 10000)
+    for i in range(20):
+        ids = hu.render_for_completion([msg("user", f"big{i}")])
+        assert ids == [2] * 1000 + [3]
+        assert hu.render_for_completion.cache_bytes() <= 10000

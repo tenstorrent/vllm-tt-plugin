@@ -10,7 +10,8 @@ request at long histories, in TTFT). With ``VLLM_HARM_CACHE=1`` the
 conversation renders as its leading system / developer messages together, then
 each later message on its own, then the completion header; each piece (with
 vLLM's legacy tool-call header rewrite, which never crosses a message) is cached
-by the message JSON, so a request re-renders only its new messages. A system
+by the message JSON (LRU, at most 256 MiB of keys and token arrays), so a
+request re-renders only its new messages. A system
 or developer message after the leading ones renders with conversation-wide
 context (for example whether the conversation has function tools), so a request
 with one falls back to the stock render. The result is token-identical to the
@@ -23,6 +24,7 @@ modules that import it by name (``vllm.renderers.online_renderer`` and
 ``vllm.entrypoints.openai.responses.context``).
 """
 
+import array
 import collections
 import os
 
@@ -32,8 +34,13 @@ _BY_NAME = (
     "vllm.renderers.online_renderer",
     "vllm.entrypoints.openai.responses.context",
 )
-_MAX_CHARS = 256 << 20  # key bytes kept (LRU)
+_MAX_BYTES = 256 << 20  # key + token bytes kept (LRU)
 _MAX_ENTRIES = 4096
+
+
+def _cost(key, tokens) -> int:
+    """Bytes an entry keeps: its key's characters plus its token array."""
+    return len(key) + tokens.itemsize * len(tokens)
 
 
 def _mode(raw: str) -> int:
@@ -79,12 +86,12 @@ def apply(logger=None) -> bool:
             stats["hit"] += 1
             return v
         stats["miss"] += 1
-        v = make()
+        v = array.array("I", make())  # (4 bytes a token, counted in the budget)
         cache[key] = v
-        chars[0] += len(key)
-        while cache and (chars[0] > _MAX_CHARS or len(cache) > _MAX_ENTRIES):
-            k, _ = cache.popitem(last=False)
-            chars[0] -= len(k)
+        chars[0] += _cost(key, v)
+        while cache and (chars[0] > _MAX_BYTES or len(cache) > _MAX_ENTRIES):
+            k, old = cache.popitem(last=False)
+            chars[0] -= _cost(k, old)
         return v
 
     def render_cached(messages):
@@ -149,6 +156,7 @@ def apply(logger=None) -> bool:
 
     render_for_completion._tt_harm_cache = True
     render_for_completion.stats = stats
+    render_for_completion.cache_bytes = lambda: chars[0]
     hu.render_for_completion = render_for_completion
     patched = [_HU]
     for name in _BY_NAME:

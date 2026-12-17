@@ -12,6 +12,12 @@ text, so with ``VLLM_DETOK_PRIME_TAIL=N`` (N > 0) the stream is primed with a
 prompt tail of at least N ids. Unset or 0 keeps vLLM's behaviour. ``file:PATH``
 reads N from a file at each new request (for in-process A/B tests).
 
+Only a plain ByteLevel decoder (gpt-oss, Llama 3, Qwen and most BPE
+tokenizers) gets a tail: there each id decodes to fixed bytes, so once the
+tail starts on a character boundary the next ids' text matches full priming.
+A composed or rewriting decoder (Sequence, Replace, Metaspace, ...) can join
+text across ids, so it keeps vLLM's full priming.
+
 The tail must decode to clean text, or the first output step can emit text the
 full priming would not (for example a leading U+FFFD when the tail starts in the
 middle of a multi-byte character, or lost context when the tail holds only
@@ -35,11 +41,28 @@ _GROW = 64  # ids a tail may grow past N before falling back to full priming
 _local = threading.local()
 
 
+def tail_safe(tokenizer) -> bool:
+    """Whether a clean-text prompt tail primes a stream exactly as the whole
+    prompt does: the tokenizer's decoder is a plain ByteLevel decoder (each id
+    maps to fixed bytes, so the text of later ids does not depend on earlier
+    ones once the tail starts on a character). Composed or other decoders
+    (Sequence, Replace, Metaspace, ...) can rewrite across ids: full priming."""
+    dec = getattr(tokenizer, "decoder", None)
+    if dec is None:
+        return False
+    try:
+        import tokenizers
+
+        return isinstance(dec, tokenizers.decoders.ByteLevel)
+    except Exception:  # pragma: no cover - tokenizers without ByteLevel
+        return type(dec).__name__ == "ByteLevel"
+
+
 def prime_ids(tokenizer, ids, n, skip_special_tokens=False):
     """The priming ids for a stream: a tail of at least n ids that decodes to
-    clean text, else every id."""
+    clean text, else every id (also for a decoder that is not tail_safe)."""
     ids = list(ids)
-    if n <= 0 or len(ids) <= n or tokenizer is None:
+    if n <= 0 or len(ids) <= n or tokenizer is None or not tail_safe(tokenizer):
         return ids
     for i in range(n, min(len(ids), n + _GROW) + 1):
         tail = ids[-i:]
