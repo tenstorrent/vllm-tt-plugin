@@ -20,6 +20,7 @@ from vllm_tt_plugin.exceptions import VTTValueError
 from vllm_tt_plugin.logger import init_tt_logger
 
 if TYPE_CHECKING:
+    from transformers import PretrainedConfig
     from vllm.model_executor.models.registry import _ModelRegistry
 
 __all__ = [
@@ -193,16 +194,15 @@ def register_tt_models(register_test_models: bool = False) -> None:
 
     for arch, target in _parse_overrides().items():
         tt_arch = arch if arch.startswith("TT") else "TT" + arch
-        # Unconditional: the registry holds every upstream architecture.
-        changed = [
-            name
-            for name in dict.fromkeys((tt_arch, arch))
-            if _target_of(ModelRegistry, name) != target
-        ]
-        for name in changed:
+        for name in dict.fromkeys((tt_arch, arch)):
+            if _target_of(ModelRegistry, name) == target:
+                continue
             ModelRegistry.register_model(name, target)
-        if changed:
-            logger.info("Applied TT_MODEL_CLASS_OVERRIDES: %s -> %s", tt_arch, target)
+            logger.info(
+                "Registered TT model %s -> %s (from TT_MODEL_CLASS_OVERRIDES)",
+                name,
+                target,
+            )
 
     builtins_enabled = _builtin_models_enabled()
     if builtins_enabled:
@@ -296,8 +296,8 @@ def _parse_overrides() -> dict[str, str]:
 
         if not sep or not arch or ":" not in target:
             raise VTTModelRegistryError(
-                f"TT_MODEL_CLASS_OVERRIDES entry {entry!r} is not of the form "
-                "'Architecture=module.path:ClassName'"
+                f"Invalid TT_MODEL_CLASS_OVERRIDES entry {entry!r}. "
+                "Expected 'Architecture=module.path:ClassName'."
             )
 
         overrides[arch] = target
@@ -321,7 +321,7 @@ def _iter_bundles() -> Iterator[tuple[str, str, str, dict[str, object]]]:
         return
 
     if not os.path.isdir(base):
-        logger.warning_once("EXTRA_MODELS_DIR=%s is not a directory; ignoring.", base)
+        logger.warning_once("Skipping EXTRA_MODELS_DIR=%r. Expected a directory.", base)
         return
 
     for name in sorted(os.listdir(base)):
@@ -337,29 +337,54 @@ def _iter_bundles() -> Iterator[tuple[str, str, str, dict[str, object]]]:
                 data = json.load(fh)
         except (OSError, ValueError) as exc:
             logger.warning_once(
-                "Skipping %s: cannot read vllm_metadata.json (%s)", folder, exc
+                "Skipping bundle %s. Cannot read vllm_metadata.json (%s).", folder, exc
             )
             continue
 
         if not isinstance(data, dict):
-            logger.warning_once("Skipping %s: expected a JSON object.", meta_path)
-            continue
-
-        arch = data.get("arch")
-        main_class = data.get("main_class")
-        if (
-            not isinstance(arch, str)
-            or not arch
-            or not isinstance(main_class, str)
-            or not main_class
-        ):
             logger.warning_once(
-                "Skipping %s: vllm_metadata.json needs 'arch' and 'main_class'.",
+                "Skipping bundle %s. Expected a JSON object in vllm_metadata.json.",
                 folder,
             )
             continue
 
+        arch = data.get("arch")
+        main_class = data.get("main_class")
+        if not isinstance(arch, str) or not arch.strip():
+            logger.warning_once(
+                "Skipping bundle %s. Invalid arch=%r. Expected a nonempty string.",
+                folder,
+                arch,
+            )
+            continue
+        try:
+            _split_bundle_target("main_class", main_class)
+        except VTTModelRegistryError as exc:
+            logger.warning_once("Skipping bundle %s. %s", folder, exc)
+            continue
+
         yield folder, arch, main_class, data
+
+
+def _split_bundle_target(field: str, target: object) -> tuple[str, str]:
+    """Splits a bundle class reference without importing its module.
+
+    Raises
+    ------
+    VTTModelRegistryError
+        The field is not a dotted module path and class separated by one colon.
+    """
+    if isinstance(target, str):
+        module, _, name = target.partition(":")
+        if (
+            name.isidentifier()
+            and all(module.split("."))
+            and not any(char.isspace() for char in module)
+        ):
+            return module, name
+    raise VTTModelRegistryError(
+        f"Invalid {field}={target!r}. Expected 'module.path:ClassName'."
+    )
 
 
 def _register_bundles(registry: "_ModelRegistry") -> int:
@@ -379,13 +404,21 @@ def _register_bundles(registry: "_ModelRegistry") -> int:
             _register_bundle_config(folder, metadata["hf_config"])
 
         tt_arch = arch if arch.startswith("TT") else "TT" + arch
-        if metadata.get("register_bare_arch") is True and arch != tt_arch:
-            _register_over_upstream(registry, arch, main_class)
+        changed: list[str] = []
+        if (
+            metadata.get("register_bare_arch") is True
+            and arch != tt_arch
+            and _register_over_upstream(registry, arch, main_class)
+        ):
+            changed.append(arch)
 
         if _register_if_missing(registry, tt_arch, main_class):
+            changed.append(tt_arch)
+
+        for name in changed:
             logger.info(
                 "Registered TT model %s -> %s (from EXTRA_MODELS_DIR/%s)",
-                tt_arch,
+                name,
                 main_class,
                 os.path.basename(folder),
             )
@@ -413,24 +446,49 @@ def _register_bundle_config(folder: str, spec: object) -> None:
     Validation, import and registration failures produce one warning per
     distinct error and allow adapter registration to continue.
     """
-    from transformers import AutoConfig, PretrainedConfig
+    from transformers import AutoConfig
 
     try:
-        if not isinstance(spec, str) or not spec.strip():
-            raise VTTModelRegistryError("expected a model type or module:ConfigClass")
-        name, separator, class_name = spec.strip().partition(":")
-        if separator:
-            config = getattr(importlib.import_module(name), class_name)
-            if not isinstance(config, type) or not issubclass(config, PretrainedConfig):
-                raise VTTModelRegistryError("expected a PretrainedConfig subclass")
-            if not isinstance(config.model_type, str) or not config.model_type.strip():
-                raise VTTModelRegistryError("config class needs a non-empty model_type")
-        else:
-            config = type(f"{name}Config", (PretrainedConfig,), {"model_type": name})
-
+        config = _resolve_bundle_config(spec)
         AutoConfig.register(config.model_type, config, exist_ok=True)
+    except VTTModelRegistryError as exc:
+        logger.warning_once("Skipping hf_config in bundle %s. %s", folder, exc)
     except Exception as exc:
-        logger.warning_once("Skipping hf_config %r in %s (%s)", spec, folder, exc)
+        logger.warning_once(
+            "Skipping hf_config=%r in bundle %s (%s).", spec, folder, exc
+        )
+
+
+def _resolve_bundle_config(spec: object) -> type["PretrainedConfig"]:
+    """Builds a plain config class or imports the bundle's config subclass.
+
+    Raises
+    ------
+    VTTModelRegistryError
+        The spec is invalid or the class lacks a usable model type.
+    """
+    from transformers import PretrainedConfig
+
+    if not isinstance(spec, str) or not spec.strip():
+        raise VTTModelRegistryError(
+            f"Invalid hf_config={spec!r}. "
+            "Expected a model type or 'module:ConfigClass'."
+        )
+    spec = spec.strip()
+    if ":" not in spec:
+        return type(f"{spec}Config", (PretrainedConfig,), {"model_type": spec})
+
+    module, name = _split_bundle_target("hf_config", spec)
+    config = getattr(importlib.import_module(module), name)
+    if not isinstance(config, type) or not issubclass(config, PretrainedConfig):
+        raise VTTModelRegistryError(
+            f"Invalid hf_config={spec!r}. Expected a PretrainedConfig subclass."
+        )
+    if not isinstance(config.model_type, str) or not config.model_type.strip():
+        raise VTTModelRegistryError(
+            f"Invalid hf_config={spec!r}. Expected a nonempty model_type."
+        )
+    return config
 
 
 def _builtin_models_enabled() -> bool:
@@ -495,8 +553,8 @@ def _register_text_version(registry: "_ModelRegistry", env_var: str) -> None:
 
     else:
         raise VTTModelRegistryError(
-            f"Unsupported {env_var}={version!r}; pick one of {sorted(targets)}, "
-            "or unset it and select a class with TT_MODEL_CLASS_OVERRIDES"
+            f"Invalid {env_var}={version!r}. Expected one of {sorted(targets)}. "
+            "Alternatively, unset it and select a class with TT_MODEL_CLASS_OVERRIDES."
         )
 
     _register_missing(registry, {arch: target})

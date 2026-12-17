@@ -325,8 +325,11 @@ class TestModelClassOverrides:
             )
 
     def test_registers_the_tt_prefixed_name(
-        self, monkeypatch: pytest.MonkeyPatch, registry: "_ModelRegistry"
-    ):
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        registry: "_ModelRegistry",
+        logs: pytest.LogCaptureFixture,
+    ) -> None:
         """A bare-name override registers both names, replacing upstream's.
 
         ``check_and_update_config`` prefixes checkpoint architectures with
@@ -336,7 +339,10 @@ class TestModelClassOverrides:
         monkeypatch.setenv("TT_MODEL_CLASS_OVERRIDES", f"Gemma4ForCausalLM={target}")
 
         model_registry.register_tt_models()
+        model_registry.register_tt_models()
 
+        for name in ("Gemma4ForCausalLM", "TTGemma4ForCausalLM"):
+            assert logs.text.count(f" {name} -> {target}") == 1
         assert model_registry._target_of(registry, "TTGemma4ForCausalLM") == target, (
             "the TT-prefixed name, which vLLM resolves, was not overridden"
         )
@@ -405,7 +411,11 @@ class TestBundles:
         assert "hf_config" not in logs.text
 
     def test_bundle_only_kolibri(
-        self, registry: "_ModelRegistry", bundles: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        registry: "_ModelRegistry",
+        bundles: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        logs: pytest.LogCaptureFixture,
     ) -> None:
         """A bundle alone loads the checkpoint config and replaces upstream aliases."""
         from transformers import AutoConfig
@@ -424,10 +434,12 @@ class TestBundles:
         )
 
         model_registry.register_tt_models()
+        model_registry.register_tt_models()
 
         assert AutoConfig.from_pretrained(folder).sliding_window == 513
         for name in (arch, "TT" + arch):
             assert model_registry._target_of(registry, name) == "adapter:Kolibri"
+            assert logs.text.count(f" {name} -> adapter:Kolibri") == 1
 
     def test_custom_config_survives_builtins_and_model_override(
         self, registry: "_ModelRegistry", bundles: Path, monkeypatch: pytest.MonkeyPatch
@@ -546,6 +558,42 @@ class TestBundles:
         assert model_registry._target_of(registry, "TTFooForCausalLM") is None
         warnings = [r for r in logs.records if str(folder) in r.getMessage()]
         assert [r.levelno for r in warnings] == [logging.WARNING]
+
+    @pytest.mark.parametrize("target", ["bad", ":Class", "pkg:", "pkg:C:D", "pkg: C"])
+    def test_invalid_target_skips_bundle_before_registration(
+        self,
+        registry: "_ModelRegistry",
+        bundles: Path,
+        logs: pytest.LogCaptureFixture,
+        target: str,
+    ) -> None:
+        """A malformed adapter leaves no config or aliases and later bundles load."""
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+        folder = self._write(
+            bundles,
+            "bad",
+            json.dumps(
+                {
+                    "arch": "Bad",
+                    "main_class": target,
+                    "hf_config": "bad_bundle",
+                    "register_bare_arch": True,
+                }
+            ),
+        )
+        self._write(bundles, "good", '{"arch": "Good", "main_class": "pkg:Good"}')
+
+        model_registry.register_tt_models()
+        model_registry.register_tt_models()
+
+        assert str(folder) not in sys.path
+        assert "bad_bundle" not in CONFIG_MAPPING
+        assert {"Bad", "TTBad"}.isdisjoint(registry.models)
+        assert model_registry._target_of(registry, "TTGood") == "pkg:Good"
+        warnings = [r for r in logs.records if str(folder) in r.getMessage()]
+        assert [r.levelno for r in warnings] == [logging.WARNING]
+        assert f"main_class={target!r}" in warnings[0].getMessage()
 
     @pytest.mark.usefixtures("registry")
     def test_warns_once_for_a_missing_directory(

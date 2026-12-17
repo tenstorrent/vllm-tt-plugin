@@ -39,7 +39,12 @@ $EXTRA_MODELS_DIR/
     <adapter class + deps>
 ```
 
-At import time the plugin scans `EXTRA_MODELS_DIR`, appends each folder to `sys.path`
+The plugin checks `arch` and the `module.path:ClassName` format of `main_class`
+before adding a bundle to `sys.path` or registering its configuration. Invalid
+metadata for either field triggers one warning and skips that bundle.
+The adapter itself loads lazily.
+
+At import time the plugin scans `EXTRA_MODELS_DIR`, appends each valid folder to `sys.path`
 (so an installed package of the same name is never shadowed), and registers `arch`
 under the plugin's `TT`-prefixed convention (`TT<HFArch>`) pointing at `main_class`.
 This lets a distribution tool (e.g. `tt-kernel`) deliver a ready-to-serve model with no
@@ -100,10 +105,9 @@ Four things an operator needs to know:
    checkpoint's `config.json`.
 3. **Precedence.** Overrides register first and unconditionally, so they outrank
    both `EXTRA_MODELS_DIR` bundles and the built-in map for the whole process.
-   Every applied override is logged at INFO as
-   `Applied TT_MODEL_CLASS_OVERRIDES: <arch> -> <target>`; if that line is
-   missing from the server log, the variable was not set in the environment the
-   engine actually started in.
+   Each changed alias produces an INFO message of the form
+   `Registered TT model <arch> -> <target> (from TT_MODEL_CLASS_OVERRIDES)`.
+   Repeated registration of the same target stays silent.
 4. **The target must be importable in the worker process**, i.e. on `PYTHONPATH`
    alongside tt-metal's `models/` tree.
 
