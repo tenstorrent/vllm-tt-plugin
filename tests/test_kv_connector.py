@@ -1283,6 +1283,10 @@ class TestNixlConnectorOnTT:
         vllm_config.cache_config.mamba_cache_mode = mode
         vllm_config.cache_config.prefix_cache_retention_interval = 0
         vllm_config.scheduler_config.enable_chunked_prefill = True
+        if spec_k:
+            vllm_config.speculative_config = SimpleNamespace(
+                num_speculative_tokens=spec_k
+            )
 
         mamba_name = "model.layers.0.linear_attn"
         attn_name = "model.layers.3.self_attn"
