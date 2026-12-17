@@ -2222,6 +2222,7 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
             KVCacheGroupSpec,
         )
         from vllm.v1.kv_cache_layout import KVCacheLayout
+        from vllm.v1.structured_output import StructuredOutputManager
 
         from tests.test_block_scheduler import (
             LOCAL_MODEL_CONFIG,
@@ -2303,11 +2304,7 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
         return TTScheduler(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
-            structured_output_manager=SimpleNamespace(
-                grammar_init=lambda _r: None,
-                should_advance=lambda _r: False,
-                grammar_bitmask=lambda _r, _o: None,
-            ),
+            structured_output_manager=StructuredOutputManager(vllm_config),
             block_size=BLOCK_SIZE,
             log_stats=False,
         )
