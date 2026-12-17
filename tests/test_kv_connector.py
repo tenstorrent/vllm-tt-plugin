@@ -2199,3 +2199,222 @@ def test_ids_the_dropped_release_pass_drained_reach_the_connector():
     assert step.total_num_scheduled_tokens == 0
     assert step.finished_req_ids == {"A"}
     assert scheduler.connector.finished_requests == {"A"}
+
+
+class TestDecodeOnlyKvConsumerPreemptionGuard:
+    """Temporary Option A preemption/admission guards for decode-only kv_consumer."""
+
+    @staticmethod
+    def _decode_only_scheduler(
+        *, max_num_seqs: int, max_model_len: int, num_blocks: int, decode_only: bool
+    ):
+        from vllm.config import (
+            CacheConfig,
+            DeviceConfig,
+            ModelConfig,
+            ParallelConfig,
+            SchedulerConfig,
+            VllmConfig,
+        )
+        from vllm.v1.kv_cache_interface import (
+            FullAttentionSpec,
+            KVCacheConfig,
+            KVCacheGroupSpec,
+        )
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+
+        from tests.test_block_scheduler import (
+            LOCAL_MODEL_CONFIG,
+            ResumingStubModel,
+            _stub_model_resolution,
+        )
+        from vllm_tt_plugin.config import store_tt_output_tokens_per_step
+        from vllm_tt_plugin.scheduler import TTScheduler
+
+        class RoleAwareResumingStubModel(ResumingStubModel):
+            @classmethod
+            def initialize_vllm_model(
+                cls,
+                hf_config,
+                mesh_device,
+                max_batch_size,
+                max_seq_len=None,
+                tt_data_parallel=1,
+                optimizations=None,
+                *,
+                kv_role=None,
+            ):
+                return None
+
+        model_config = ModelConfig(
+            model=str(LOCAL_MODEL_CONFIG),
+            dtype="float16",
+            seed=42,
+            skip_tokenizer_init=True,
+        )
+        model_config.max_model_len = max_model_len
+        scheduler_config = SchedulerConfig(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_model_len,
+            max_model_len=max_model_len,
+            enable_chunked_prefill=False,
+            async_scheduling=False,
+            is_encoder_decoder=model_config.is_encoder_decoder,
+        )
+        cache_config = CacheConfig(
+            block_size=BLOCK_SIZE,
+            gpu_memory_utilization=0.9,
+            cache_dtype="auto",
+            enable_prefix_caching=False,
+        )
+        kv_cfg = KVTransferConfig(
+            kv_connector="FakeKVConnector",
+            kv_connector_module_path=__name__,
+            kv_role="kv_consumer",
+        )
+        stub = RoleAwareResumingStubModel if decode_only else ResumingStubModel
+        with _stub_model_resolution(stub):
+            vllm_config = VllmConfig(
+                scheduler_config=scheduler_config,
+                model_config=model_config,
+                cache_config=cache_config,
+                parallel_config=ParallelConfig(),
+                device_config=DeviceConfig(device="cpu"),
+                kv_transfer_config=kv_cfg,
+            )
+        vllm_config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC.name
+        store_tt_output_tokens_per_step(vllm_config, 1)
+        cache_config.num_gpu_blocks = num_blocks
+        kv_cache_config = KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    ["layer"],
+                    FullAttentionSpec(
+                        block_size=BLOCK_SIZE,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                )
+            ],
+        )
+        return TTScheduler(
+            vllm_config=vllm_config,
+            kv_cache_config=kv_cache_config,
+            structured_output_manager=SimpleNamespace(
+                grammar_init=lambda _r: None,
+                should_advance=lambda _r: False,
+                grammar_bitmask=lambda _r, _o: None,
+            ),
+            block_size=BLOCK_SIZE,
+            log_stats=False,
+        )
+
+    def test_refuses_undersized_kv_pool_only_for_role_aware_kv_consumer(self):
+        # max_num_seqs=2, max_model_len=2*BLOCK_SIZE -> needs 4 usable blocks (5 total).
+        with pytest.raises(ValueError, match="decode-only kv_consumer"):
+            self._decode_only_scheduler(
+                max_num_seqs=2,
+                max_model_len=2 * BLOCK_SIZE,
+                num_blocks=4,
+                decode_only=True,
+            )
+        # Legacy model without kv_role on initialize_vllm_model is unaffected.
+        legacy = self._decode_only_scheduler(
+            max_num_seqs=2,
+            max_model_len=2 * BLOCK_SIZE,
+            num_blocks=4,
+            decode_only=False,
+        )
+        assert legacy._cap_kv_holding_to_max_seqs is False
+
+    def test_caps_kv_holders_to_max_num_seqs_and_prevents_preemption_under_pressure(
+        self,
+    ):
+        """With 5 concurrent async-KV requests and room for 2 full sequences
+        (4 usable blocks = 2 seqs x 2 blocks), only 2 requests allocate blocks
+        at once, both grow across the block boundary with 0 preemptions, and
+        request 3 starts loading as soon as request 0 finishes."""
+        from vllm.v1.outputs import KVConnectorOutput
+
+        scheduler = self._decode_only_scheduler(
+            max_num_seqs=2,
+            max_model_len=2 * BLOCK_SIZE,
+            num_blocks=5,
+            decode_only=True,
+        )
+        assert scheduler._cap_kv_holding_to_max_seqs is True
+
+        req_ids = [f"R{i}" for i in range(5)]
+        for rid in req_ids:
+            scheduler.connector.external_tokens[rid] = BLOCK_SIZE
+            req = _request(max_tokens=4, request_id=rid, prompt_length=BLOCK_SIZE)
+            req.kv_transfer_params = {"do_remote_prefill": True}
+            scheduler.add_request(req)
+
+        # Step 1: only R0 and R1 may start async KV loads (2 of 4 usable blocks).
+        step1 = scheduler.schedule()
+        assert set(scheduler.connector.pending_loads) == {"R0", "R1"}
+        assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 2
+
+        # Complete R0 and R1 remote loads via connector output.
+        out1 = _block_runner_output(step1, [])
+        out1.kv_connector_output = KVConnectorOutput(finished_recving={"R0", "R1"})
+        scheduler.update_from_output(step1, out1)
+
+        # Step 2: R0 and R1 admit into RUNNING (1-token tail); R2..R4 stay parked.
+        step2 = scheduler.schedule()
+        assert set(scheduler.connector.pending_loads) == {"R0", "R1"}
+        assert {r.request_id for r in scheduler.running} == {"R0", "R1"}
+        assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 2
+        scheduler.update_from_output(step2, _block_runner_output(step2, [10, 11]))
+
+        # Step 3: decode crosses BLOCK_SIZE -> both R0 and R1 allocate block #2
+        # (using all 4/4 usable blocks) with ZERO preemptions.
+        step3 = scheduler.schedule()
+        assert {r.request_id for r in scheduler.running} == {"R0", "R1"}
+        assert all(r.num_preemptions == 0 for r in scheduler.running)
+        assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+        assert set(scheduler.connector.pending_loads) == {"R0", "R1"}
+        scheduler.update_from_output(step3, _block_runner_output(step3, [12, 13]))
+
+        # Finish R0 -> frees its 2 blocks and lets R2 start its async KV load.
+        scheduler.finish_requests({"R0"}, RequestStatus.FINISHED_ABORTED)
+        step4 = scheduler.schedule()
+        assert "R2" in scheduler.connector.pending_loads
+        assert "R3" not in scheduler.connector.pending_loads
+        assert step4 is not None
+
+    def test_validate_request_rejects_unrouted_multi_token_prompt_on_decode_only_d(
+        self,
+    ):
+        from vllm.exceptions import VLLMValidationError
+        from vllm.sampling_params import SamplingParams
+
+        # Constructing the decode-only scheduler runs check_and_update_config and
+        # populates TTPlatform's live admission handle.
+        self._decode_only_scheduler(
+            max_num_seqs=2,
+            max_model_len=2 * BLOCK_SIZE,
+            num_blocks=5,
+            decode_only=True,
+        )
+
+        # Bare multi-token prompt without kv_transfer_params is rejected.
+        with pytest.raises(VLLMValidationError, match="decode-only kv_consumer"):
+            TTPlatform.validate_request(
+                {"prompt_token_ids": [1, 2, 3]}, SamplingParams()
+            )
+
+        # Routed multi-token prompt with kv_transfer_params is accepted.
+        TTPlatform.validate_request(
+            {"prompt_token_ids": [1, 2, 3]},
+            SamplingParams(
+                extra_args={"kv_transfer_params": {"do_remote_prefill": True}}
+            ),
+        )
+
+        # Single-token prompt is accepted (1-token tail runs on DecodeModel).
+        TTPlatform.validate_request({"prompt_token_ids": [1]}, SamplingParams())

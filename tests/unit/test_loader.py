@@ -7,7 +7,11 @@ from typing import Any
 
 import pytest
 
-from vllm_tt_plugin.loader import TTModelLoader
+from vllm_tt_plugin.config import (
+    is_tt_kv_consumer_decode_only,
+    store_tt_kv_consumer_decode_only,
+)
+from vllm_tt_plugin.loader import TTModelLoader, model_accepts_kv_role
 
 
 def _fake_configs(kv_role: str | None = None) -> tuple[Any, Any]:
@@ -130,3 +134,24 @@ class TestTTModelLoaderKvRoleForwarding:
 
         assert result == "loaded_varkwargs"
         assert "kv_role" not in captured_kwargs
+
+    def test_model_accepts_kv_role_and_decode_only_config_flag(self) -> None:
+        class RoleAware:
+            @classmethod
+            def initialize_vllm_model(cls, hf_config, mesh_device, *, kv_role=None):
+                return None
+
+        class Legacy:
+            @classmethod
+            def initialize_vllm_model(cls, hf_config, mesh_device, **kwargs):
+                return None
+
+        assert model_accepts_kv_role(RoleAware) is True
+        assert model_accepts_kv_role(Legacy) is False
+
+        cfg = SimpleNamespace(additional_config={})
+        assert is_tt_kv_consumer_decode_only(cfg) is False
+        store_tt_kv_consumer_decode_only(cfg, True)
+        assert is_tt_kv_consumer_decode_only(cfg) is True
+        store_tt_kv_consumer_decode_only(cfg, False)
+        assert is_tt_kv_consumer_decode_only(cfg) is False

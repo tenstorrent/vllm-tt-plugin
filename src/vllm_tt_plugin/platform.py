@@ -33,12 +33,14 @@ from vllm_tt_plugin.config import (
     get_tt_supports_multimodal_prefill_resume,
     is_tt_adaptive_block_output_model,
     is_tt_block_output_model,
+    is_tt_kv_consumer_decode_only,
     require_tt_output_tokens_per_step,
     resolve_tt_scheduler_cls,
     resolve_tt_supports_stage_outputs,
     store_tt_adaptive_block_max_prompt_tokens,
     store_tt_adaptive_block_output,
     store_tt_block_kv_extent_tokens,
+    store_tt_kv_consumer_decode_only,
     store_tt_lane_count,
     store_tt_model_prefill_chunk_alignment,
     store_tt_output_tokens_per_step,
@@ -2158,6 +2160,23 @@ class TTPlatform(Platform):
             vllm_config, model_capabilities, model_class
         )
         _apply_model_prefill_chunk_alignment(vllm_config, model_class)
+        # TEMPORARY (Option A preemption guard until host-RAM KV frame swap is
+        # integrated): a kv_consumer whose initialize_vllm_model declares
+        # kv_role builds a decode-only engine without a prefill stack, so
+        # TTScheduler requires full-capacity KV blocks and caps total
+        # KV-holding requests to max_num_seqs, and validate_request refuses
+        # unrouted multi-token requests that bypassed the prefill server.
+        from vllm_tt_plugin.loader import model_accepts_kv_role
+
+        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        store_tt_kv_consumer_decode_only(
+            vllm_config,
+            bool(
+                kv_transfer_config is not None
+                and getattr(kv_transfer_config, "is_kv_consumer", False)
+                and model_accepts_kv_role(model_class)
+            ),
+        )
         output_tokens_per_step = cls._resolve_output_tokens_per_step(model_class)
         if output_tokens_per_step > 1 and seeded_sampling_policy == "host":
             raise ValueError(
@@ -3068,6 +3087,39 @@ class TTPlatform(Platform):
             )
 
     @classmethod
+    def _reject_unrouted_decode_only_request(
+        cls,
+        processed_inputs: "EngineInput",
+        params: "SamplingParams",
+    ) -> None:
+        """Reject unrouted multi-token requests on a decode-only ``kv_consumer``.
+
+        TEMPORARY (Option A admission guard until host-RAM KV frame swap /
+        decode-only fallback is integrated): a decode-only ``kv_consumer`` has
+        no prefill stack, so a multi-token prompt arriving without
+        ``kv_transfer_params`` would otherwise fail inside ``EngineCore`` and
+        tear down active decodes.
+        """
+        from vllm.exceptions import VLLMValidationError
+
+        vllm_config = cls._resolve_tt_admission_handle()
+        if vllm_config is None or not is_tt_kv_consumer_decode_only(vllm_config):
+            return
+        extra_args = getattr(params, "extra_args", None) or {}
+        if extra_args.get("kv_transfer_params"):
+            return
+        prompt_len = length_from_prompt_token_ids_or_embeds(
+            processed_inputs.get("prompt_token_ids"),
+            processed_inputs.get("prompt_embeds"),
+        )
+        if prompt_len > 1:
+            raise VLLMValidationError(
+                "This decode-only kv_consumer server has no prefill stack and "
+                "requires kv_transfer_params from a prefill server for "
+                f"multi-token prompts (got {prompt_len} prompt tokens)."
+            )
+
+    @classmethod
     def validate_request(
         cls,
         processed_inputs: "EngineInput",
@@ -3094,6 +3146,7 @@ class TTPlatform(Platform):
 
         if isinstance(params, SamplingParams):
             cls._reject_unsupported_speculative_request(params)
+            cls._reject_unrouted_decode_only_request(processed_inputs, params)
 
         cls._reject_multimodal_prompt_longer_than_a_step(processed_inputs)
 

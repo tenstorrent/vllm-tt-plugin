@@ -32,6 +32,12 @@ def _accepts_keyword_arg(fn: Callable[..., Any], name: str) -> bool:
     )
 
 
+def model_accepts_kv_role(model_class: Any) -> bool:
+    """Return whether ``model_class.initialize_vllm_model`` declares ``kv_role``."""
+    factory = getattr(model_class, "initialize_vllm_model", None)
+    return callable(factory) and _accepts_keyword_arg(factory, "kv_role")
+
+
 class TTModelLoader(BaseModelLoader):
     def load_model(
         self, vllm_config: VllmConfig, model_config: ModelConfig
@@ -53,7 +59,7 @@ class TTModelLoader(BaseModelLoader):
 
         factory = model_class.initialize_vllm_model
         extra_kwargs: dict[str, Any] = {}
-        if _accepts_keyword_arg(factory, "kv_role"):
+        if model_accepts_kv_role(model_class):
             kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
             extra_kwargs["kv_role"] = getattr(kv_transfer_config, "kv_role", None)
 

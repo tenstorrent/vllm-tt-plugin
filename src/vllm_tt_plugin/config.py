@@ -80,6 +80,11 @@ _PREFILL_OVER_PENDING_SPEC_KEY = "_tt_prefill_over_pending_spec"
 _SPEC_DEVICE_MASK_KEY = "_tt_spec_device_mask"
 _SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY = "_tt_supports_prefill_next_token_ids"
 _MODEL_PREFILL_CHUNK_ALIGNMENT_KEY = "_tt_model_prefill_chunk_alignment"
+# TEMPORARY (Option A preemption guard until host-RAM KV frame swap is
+# integrated): records when a kv_consumer runs a model whose
+# ``initialize_vllm_model`` declares ``kv_role`` (decode-only build without a
+# prefill stack).
+_KV_CONSUMER_DECODE_ONLY_KEY = "_tt_kv_consumer_decode_only"
 
 
 def get_tt_data_parallel_size(vllm_config: "VllmConfig") -> int:
@@ -1009,6 +1014,33 @@ def get_tt_model_prefill_chunk_alignment(vllm_config: "VllmConfig") -> int | Non
         return None
     value = additional.get(_MODEL_PREFILL_CHUNK_ALIGNMENT_KEY)
     return None if value is None else int(value)
+
+
+def store_tt_kv_consumer_decode_only(vllm_config: "VllmConfig", enabled: bool) -> None:
+    """Record whether this launch is a decode-only ``kv_consumer`` build.
+
+    TEMPORARY (Option A preemption guard until host-RAM KV frame swap is
+    integrated): stored outside the user ``tt`` namespace by
+    ``TTPlatform.check_and_update_config`` when ``kv_role == "kv_consumer"``
+    and the model's ``initialize_vllm_model`` declares ``kv_role``.
+    """
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_KV_CONSUMER_DECODE_ONLY_KEY] = bool(enabled)
+
+
+def is_tt_kv_consumer_decode_only(vllm_config: "VllmConfig") -> bool:
+    """Return whether this launch is a decode-only ``kv_consumer`` build.
+
+    TEMPORARY (Option A preemption guard until host-RAM KV frame swap is
+    integrated).
+    """
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        return False
+    return bool(additional.get(_KV_CONSUMER_DECODE_ONLY_KEY, False))
 
 
 def get_tt_prefill_chunk_alignment(

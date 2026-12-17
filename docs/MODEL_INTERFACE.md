@@ -79,6 +79,21 @@ When an adapter's `initialize_vllm_model` explicitly declares an optional
 `"kv_both"`, or `None` on a single-server launch) so the adapter can construct
 a prefill-only or decode-only build.
 
+**Temporary preemption guard on decode-only `kv_consumer` launches (until
+host-RAM KV frame swap is integrated):** when `kv_role == "kv_consumer"` and
+`initialize_vllm_model` declares `kv_role`, the plugin assumes the model has no
+prefill stack to recompute preempted requests and enables three temporary
+guards:
+1. `TTScheduler.__init__` refuses a KV pool whose usable blocks
+   (`num_blocks - 1`) cannot hold `max_num_seqs` requests at `max_model_len`.
+2. `TTScheduler._admits_inflight_kv_load` caps total KV-holding requests
+   (running + paused streaming + in-flight/completed-waiting/aborted async KV
+   loads) to `max_num_seqs` so queued async loads cannot exhaust the pool and
+   preempt running decodes.
+3. `TTPlatform.validate_request` rejects unrouted multi-token requests arriving
+   without `kv_transfer_params` at admission (`VLLMValidationError`) instead of
+   failing inside `EngineCore`.
+
 A server with fewer chips than the other sets `"tt_kv_parts"` in
 `kv_connector_extra_config` to the other server's shard count per KV part,
 which is its chip count when heads are split one shard per chip (the default
