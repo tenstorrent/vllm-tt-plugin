@@ -3102,7 +3102,9 @@ class TTPlatform(Platform):
         """
         from vllm.exceptions import VLLMValidationError
 
-        vllm_config = cls._resolve_tt_admission_handle()
+        vllm_config = _tt_request_vllm_config.get()
+        if vllm_config is None:
+            vllm_config = cls._resolve_tt_admission_handle()
         if vllm_config is None or not is_tt_kv_consumer_decode_only(vllm_config):
             return
         extra_args = getattr(params, "extra_args", None) or {}

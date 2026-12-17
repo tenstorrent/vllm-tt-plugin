@@ -2337,7 +2337,29 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
         (4 usable blocks = 2 seqs x 2 blocks), only 2 requests allocate blocks
         at once, both grow across the block boundary with 0 preemptions, and
         request 3 starts loading as soon as request 0 finishes."""
-        from vllm.v1.outputs import KVConnectorOutput
+        from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+
+        def _runner_out(
+            step,
+            tokens_by_req: dict[str, int] | None = None,
+            finished_recving: set[str] | None = None,
+        ) -> ModelRunnerOutput:
+            req_ids = list(step.num_scheduled_tokens)
+            return ModelRunnerOutput(
+                req_ids=req_ids,
+                req_id_to_index={rid: idx for idx, rid in enumerate(req_ids)},
+                sampled_token_ids=[[tokens_by_req[rid]] for rid in req_ids]
+                if tokens_by_req
+                else [],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[None] * len(req_ids),
+                kv_connector_output=(
+                    KVConnectorOutput(finished_recving=finished_recving)
+                    if finished_recving is not None
+                    else None
+                ),
+            )
 
         scheduler = self._decode_only_scheduler(
             max_num_seqs=2,
@@ -2360,16 +2382,16 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
         assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 2
 
         # Complete R0 and R1 remote loads via connector output.
-        out1 = _block_runner_output(step1, [])
-        out1.kv_connector_output = KVConnectorOutput(finished_recving={"R0", "R1"})
-        scheduler.update_from_output(step1, out1)
+        scheduler.update_from_output(
+            step1, _runner_out(step1, finished_recving={"R0", "R1"})
+        )
 
         # Step 2: R0 and R1 admit into RUNNING (1-token tail); R2..R4 stay parked.
         step2 = scheduler.schedule()
         assert step2.kv_connector_metadata.loads == {}
         assert {r.request_id for r in scheduler.running} == {"R0", "R1"}
         assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 2
-        scheduler.update_from_output(step2, _block_runner_output(step2, [10, 11]))
+        scheduler.update_from_output(step2, _runner_out(step2, {"R0": 10, "R1": 11}))
 
         # Step 3: decode crosses BLOCK_SIZE -> both R0 and R1 allocate block #2
         # (using all 4/4 usable blocks) with ZERO preemptions.
@@ -2378,7 +2400,7 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
         assert all(r.num_preemptions == 0 for r in scheduler.running)
         assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
         assert step3.kv_connector_metadata.loads == {}
-        scheduler.update_from_output(step3, _block_runner_output(step3, [12, 13]))
+        scheduler.update_from_output(step3, _runner_out(step3, {"R0": 12, "R1": 13}))
 
         # Finish R0 -> frees its 2 blocks and lets R2 start its async KV load.
         scheduler.finish_requests({"R0"}, RequestStatus.FINISHED_ABORTED)
@@ -2387,12 +2409,11 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
         assert "R3" not in step4.kv_connector_metadata.loads
 
     def test_validate_request_rejects_unrouted_multi_token_prompt_on_decode_only_d(
-        self,
+        self, monkeypatch: pytest.MonkeyPatch
     ):
         from vllm.exceptions import VLLMValidationError
         from vllm.sampling_params import SamplingParams
 
-        # Keep a strong reference because TTPlatform._tt_vllm_config is a weakref.
         scheduler = self._decode_only_scheduler(
             max_num_seqs=2,
             max_model_len=2 * BLOCK_SIZE,
@@ -2400,6 +2421,9 @@ class TestDecodeOnlyKvConsumerPreemptionGuard:
             decode_only=True,
         )
         assert scheduler._cap_kv_holding_to_max_seqs is True
+        # stub_model_resolution resets TTPlatform._tt_vllm_config on exit so
+        # configs do not leak between tests; install this engine's handle here.
+        monkeypatch.setattr(TTPlatform, "_tt_vllm_config", scheduler.vllm_config)
 
         # Bare multi-token prompt without kv_transfer_params is rejected.
         with pytest.raises(VLLMValidationError, match="decode-only kv_consumer"):
