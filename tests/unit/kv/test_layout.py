@@ -16,8 +16,8 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from tests.support.kv_cache import TILE_BYTES, FakeKVCache
-from vllm_tt_plugin import kv_layout
-from vllm_tt_plugin.kv_layout import (
+from vllm_tt_plugin.kv import layout as kv_layout
+from vllm_tt_plugin.kv.layout import (
     KVPart,
     default_kv_layout,
     kv_transfer_layout,
@@ -205,6 +205,19 @@ class TestDeclaredLayout:
                 return {}
 
         with pytest.raises(ValueError, match="does not describe layers"):
+            kv_transfer_layout(Model(), None, _config(["model.layers.0.attn"], 2))
+
+    def test_a_declared_layout_with_unknown_layers_is_refused(self) -> None:
+        """An extra layer name absent from ``kv_cache_config`` is refused."""
+
+        class Model:
+            def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+                return {
+                    "model.layers.0.attn": [(None, TILE_BYTES, [[0]])],
+                    "model.layers.99.attn": [(None, TILE_BYTES, [[0]])],
+                }
+
+        with pytest.raises(ValueError, match="unknown layers.*model.layers.99.attn"):
             kv_transfer_layout(Model(), None, _config(["model.layers.0.attn"], 2))
 
     @pytest.mark.parametrize(

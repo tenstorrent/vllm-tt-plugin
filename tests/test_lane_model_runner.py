@@ -377,10 +377,7 @@ def test_finish_lane_sync_suppresses_intermediate_prefill_output():
         raise AssertionError("intermediate prefill must not emit a sampled token")
 
     runner = SimpleNamespace(
-        _apply_grammar_to_input=lambda model_input,
-        grammar_output,
-        *,
-        lane_total: model_input,
+        _apply_grammar_to_input=lambda model_input, grammar_output: model_input,
         lane_batch=SimpleNamespace(
             extract_output=extract_output,
             req_ids={0: "request"},
@@ -404,7 +401,6 @@ def test_finish_lane_sync_suppresses_intermediate_prefill_output():
         model_input=model_input,
         scheduled_rows=[0],
         is_decode=False,
-        lane_total=1,
     )
 
     assert output.req_ids == ["request"]

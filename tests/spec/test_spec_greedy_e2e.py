@@ -237,7 +237,7 @@ def _step(
         ]
 
     scheduler_output = _scheduler_output_for(runner, *req_ids, drafts=drafts)
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
     submission = TTAsyncDecodeController(runner).submit_decode(
         model_input, read_from_device=True
     )
@@ -1436,7 +1436,7 @@ def test_the_forward_carries_the_hidden_handle_from_the_submission(monkeypatch):
     row = runner.input_batch.req_id_to_index["r"]
     runner.input_batch.num_computed_tokens_cpu[row] = runner.input_batch.num_tokens[row]
     model_input = TTModelRunner._prepare_model_inputs(
-        runner, _scheduler_output_for(runner, "r"), None
+        runner, _scheduler_output_for(runner, "r")
     )
 
     fwd = TTModelRunner._forward_with_model_input(runner, model_input)

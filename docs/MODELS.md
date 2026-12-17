@@ -19,6 +19,7 @@ implementations. Current families:
 - DiffusionGemma block-output models (`TTDiffusionGemmaForBlockDiffusion`,
   `TTDiffusionGemmaForCausalLM`)
 - DeepSeek V3 (`TTDeepseekV3ForCausalLM`)
+- Hy4-preview and text-only Hy4 on Blackhole Galaxy (`TTHYV4ForCausalLM`; registers the `HYV4ForCausalLM` text architecture used by Hy4-preview on tt-metal branch `hy4-preview/dev` and text-only Hy4 launches on `hy4/dev`; multimodal `HYV4VLForConditionalGeneration` is not yet registered; requires `--block-size 8192`, `HY4_VLLM_POOL_FRAMES`, and `HY4_VLLM_MODEL_ARGS`, with `"key_slots": "frame"` for direct-DRAM NIXL transfer)
 - GPT-OSS 20B / 120B (`TTGptOssForCausalLM`)
 
 Model availability, supported device shapes, max sequence limits, and required
@@ -38,12 +39,45 @@ $EXTRA_MODELS_DIR/
     <adapter class + deps>
 ```
 
-At import time the plugin scans `EXTRA_MODELS_DIR`, appends each folder to `sys.path`
+The plugin checks `arch` and the `module.path:ClassName` format of `main_class`
+before adding a bundle to `sys.path` or registering its configuration. Invalid
+metadata for either field triggers one warning and skips that bundle.
+The adapter itself loads lazily.
+
+At import time the plugin scans `EXTRA_MODELS_DIR`, appends each valid folder to `sys.path`
 (so an installed package of the same name is never shadowed), and registers `arch`
 under the plugin's `TT`-prefixed convention (`TT<HFArch>`) pointing at `main_class`.
 This lets a distribution tool (e.g. `tt-kernel`) deliver a ready-to-serve model with no
 source edit to the plugin. The built-in map above stays enabled by default; set
-`TT_VLLM_BUILTIN_MODELS=0` to rely solely on `EXTRA_MODELS_DIR`.
+`TT_VLLM_BUILTIN_MODELS=0` to disable ordinary built-ins.
+
+For example, with tt-metal on `PYTHONPATH`, put this in
+`$EXTRA_MODELS_DIR/kolibri/vllm_metadata.json` to supply both the checkpoint
+configuration and the TT adapter for Kolibri-1.
+
+```json
+{
+  "arch": "Kolibri1ForCausalLM",
+  "main_class": "models.autoports.aleph_alpha_kolibri_1_bf16.tt.generator_vllm:KolibriForCausalLM",
+  "hf_config": "kolibri1",
+  "register_bare_arch": true
+}
+```
+
+Both extra fields are optional.
+
+- `hf_config` accepts a model type such as `"kolibri1"` when a plain
+  Transformers `PretrainedConfig` can read the checkpoint fields. For custom
+  logic, use `"configuration_kolibri1:Kolibri1Config"` to import a
+  `PretrainedConfig` subclass and register its nonempty `model_type`.
+  The plugin imports the config module during registration, so use trusted
+  bundles. Invalid values (including `null`), import errors and registration
+  errors produce a warning. Adapter registration continues, but loading the
+  checkpoint still requires a valid config.
+- `register_bare_arch: true` also registers the unprefixed `arch` when vLLM
+  needs it before the platform adds `TT`. This replaces an upstream vLLM
+  entry while preserving operator overrides and earlier bundle aliases.
+  Supply the unprefixed architecture to register both names.
 
 ## Selecting a serving class (`TT_MODEL_CLASS_OVERRIDES`)
 
@@ -71,10 +105,9 @@ Four things an operator needs to know:
    checkpoint's `config.json`.
 3. **Precedence.** Overrides register first and unconditionally, so they outrank
    both `EXTRA_MODELS_DIR` bundles and the built-in map for the whole process.
-   Every applied override is logged at INFO as
-   `Applied TT_MODEL_CLASS_OVERRIDES: <arch> -> <target>`; if that line is
-   missing from the server log, the variable was not set in the environment the
-   engine actually started in.
+   Each changed alias produces an INFO message of the form
+   `Registered TT model <arch> -> <target> (from TT_MODEL_CLASS_OVERRIDES)`.
+   Repeated registration of the same target stays silent.
 4. **The target must be importable in the worker process**, i.e. on `PYTHONPATH`
    alongside tt-metal's `models/` tree.
 

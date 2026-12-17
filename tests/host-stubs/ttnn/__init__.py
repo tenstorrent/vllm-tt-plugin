@@ -20,6 +20,7 @@ Put this directory's parent on ``PYTHONPATH`` to use it:
 """
 
 from enum import Enum
+from types import SimpleNamespace
 
 
 def _no_device(name):
@@ -86,15 +87,93 @@ class ClusterType(Enum):
     SIMULATOR_BLACKHOLE = "simulator_blackhole"
 
 
+class BufferType(Enum):
+    DRAM = "dram"
+    L1 = "l1"
+    L1_SMALL = "l1_small"
+    TRACE = "trace"
+
+
+class TensorMemoryLayout(Enum):
+    INTERLEAVED = "interleaved"
+    HEIGHT_SHARDED = "height_sharded"
+    WIDTH_SHARDED = "width_sharded"
+    BLOCK_SHARDED = "block_sharded"
+    ND_SHARDED = "nd_sharded"
+
+
+class ShardDistributionStrategy(Enum):
+    ROUND_ROBIN_1D = "round_robin_1d"
+    GRID_2D = "grid_2d"
+    CONTIGUOUS_1D = "contiguous_1d"
+
+
+class ShardOrientation(Enum):
+    ROW_MAJOR = "row_major"
+    COL_MAJOR = "col_major"
+
+
+class CoreCoord:
+    def __init__(self, x: int, y: int) -> None:
+        self.x = x
+        self.y = y
+
+
+class CoreRange:
+    def __init__(self, start: CoreCoord, end: CoreCoord) -> None:
+        self.start = start
+        self.end = end
+
+
+class CoreRangeSet:
+    def __init__(self, core_ranges) -> None:
+        self._ranges = list(core_ranges)
+
+    def ranges(self):
+        return list(self._ranges)
+
+    def num_cores(self) -> int:
+        return sum(
+            (r.end.x - r.start.x + 1) * (r.end.y - r.start.y + 1) for r in self._ranges
+        )
+
+
+class NdShardSpec:
+    def __init__(
+        self,
+        shard_shape,
+        grid: CoreRangeSet,
+        orientation: ShardOrientation = ShardOrientation.ROW_MAJOR,
+        shard_distribution_strategy: ShardDistributionStrategy = (
+            ShardDistributionStrategy.ROUND_ROBIN_1D
+        ),
+    ) -> None:
+        self.shard_shape = tuple(shard_shape)
+        self.grid = grid
+        self.orientation = orientation
+        self.shard_distribution_strategy = shard_distribution_strategy
+
+
 class _Cluster:
     ClusterType = ClusterType
     get_cluster_type = staticmethod(_no_device("cluster.get_cluster_type"))
+    get_dram_bank_table = staticmethod(_no_device("cluster.get_dram_bank_table"))
     serialize_cluster_descriptor = staticmethod(
         _no_device("cluster.serialize_cluster_descriptor")
     )
 
 
 cluster = _Cluster()
+
+
+class _PrivateExperimental:
+    DramBankDmabuf = staticmethod(
+        _no_device("_ttnn.operations.experimental.DramBankDmabuf")
+    )
+
+
+# ttnn keeps DramBankDmabuf private, under its compiled module.
+_ttnn = SimpleNamespace(operations=SimpleNamespace(experimental=_PrivateExperimental()))
 
 get_arch_name = _no_device("get_arch_name")
 get_num_devices = _no_device("get_num_devices")
