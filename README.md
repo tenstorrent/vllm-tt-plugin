@@ -1,7 +1,5 @@
 # `vllm-tt-plugin` – Tenstorrent Backend Plugin for vLLM
 
-[Install](#installation) · [Start the server and send a request](#example-qwen3-06b-on-one-blackhole-p150) · [Browse supported models](docs/MODELS.md) · [Contribute](#contributing)
-
 `vllm-tt-plugin` enables offline inference and OpenAI-compatible serving of large language and
 multimodal models on Tenstorrent hardware using vLLM.
 
@@ -9,19 +7,21 @@ The plugin integrates through vLLM's standard plugin mechanism, without requirin
 vLLM core. Once installed, vLLM automatically discovers the Tenstorrent platform when
 [`ttnn`](https://docs.tenstorrent.com/tt-metal/latest/ttnn/index.html) is available.
 
+[Install](#installation) · [Serve](#example-qwen3-06b-on-one-blackhole-p150) · [Test](#testing) · [Contribute](#contributing) · [Models](docs/MODELS.md) · [Docs](docs/README.md)
+
 ## Installation
 
-Use Python 3.11–3.13 and a working [tt-metal installation](https://github.com/tenstorrent/tt-metal/blob/main/INSTALLING.md).
-Check the [tt-metal LLMs table](https://github.com/tenstorrent/tt-metal?tab=readme-ov-file#llms)
-for compatible revisions. Activate the tt-metal environment, then run this
-command from the plugin repository root.
+[Install tt-metal](https://github.com/tenstorrent/tt-metal/blob/main/INSTALLING.md) and activate its Python 3.11–3.13 environment first.
+From the plugin repository root, run
 
 ```bash
 source docs/install-vllm-tt.sh
 ```
 
 The script builds vLLM `0.34.0` from source with `VLLM_TARGET_DEVICE=empty`
-and installs the plugin while keeping tt-metal's `torch`. See the
+and installs `vllm-tt-plugin` while keeping tt-metal's `torch`. vLLM discovers
+the TT platform automatically when [`ttnn`](https://docs.tenstorrent.com/tt-metal/latest/ttnn/index.html)
+is importable. See the
 [installation guide](docs/INSTALLATION.md) for dependency ownership,
 partial reinstalls and [plugin discovery](docs/INSTALLATION.md#verify-plugin-discovery).
 
@@ -57,6 +57,9 @@ curl http://localhost:8000/v1/completions \
     "max_tokens": 12,
     "temperature": 0
   }'
+
+# Sample response from the P150 (selected fields)
+# {"choices":[{"text":" Paris. The capital of France is also the capital of the","finish_reason":"length"}]}
 ```
 
 ## Testing
@@ -95,7 +98,8 @@ and adapter-specific restrictions.
 | [Sampling](docs/CONFIGURATION.md#structured-output-sampling) | The runner selects device or host sampling based on adapter capabilities and request settings, including structured output constraints. |
 | [Speculative decoding](docs/SPECULATIVE_DECODING.md) | Supporting adapters verify draft tokens from the host `ngram` proposer or the model's `custom_class` drafter. |
 
-### Package Layout
+<details>
+<summary><strong>Package layout by responsibility</strong></summary>
 
 | Responsibility | Modules in [`src/vllm_tt_plugin/`](src/vllm_tt_plugin/) |
 |---|---|
@@ -113,6 +117,8 @@ and adapter-specific restrictions.
 | Logging and exceptions | [`logger.py`](src/vllm_tt_plugin/logger.py), [`exceptions.py`](src/vllm_tt_plugin/exceptions.py) |
 | Legacy tt-run / MPI launcher | [`launcher.py`](src/vllm_tt_plugin/launcher.py) (vLLM 0.34.0 does not invoke this launcher) |
 
+</details>
+
 ### Operational Constraints
 
 - The TT backend does not support LoRA or multi-host MPI data parallelism.
@@ -127,6 +133,10 @@ checks in [`TTPlatform.validate_request`](src/vllm_tt_plugin/platform.py).
 its audience.
 
 ## Contributing
+
+**Building a model adapter?** Start with the [model-plugin interface](docs/MODEL_INTERFACE.md)
+for registration, KV storage, execution and lifecycle. Its [reading guide](docs/MODEL_INTERFACE.md#reading-guide)
+links to the capability, speculative decoding and decode input reload contracts.
 
 Ask questions in [Discussions](https://github.com/tenstorrent/vllm-tt-plugin/discussions).
 For bugs and planned changes, [find or open an issue](https://github.com/tenstorrent/vllm-tt-plugin/issues)
