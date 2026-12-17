@@ -328,17 +328,23 @@ def multimodal_prefill_limit(vllm_config) -> tuple[int, str]:
     return limit, bound
 
 
-def _validate_prefill_chunk_alignment(align: int, scheduler_config) -> None:
+def _validate_prefill_chunk_alignment(
+    align: int, scheduler_config, max_model_len: int | None = None
+) -> None:
     """Reject caps that can never let a new request reach the alignment grid.
 
     ``_align_prefill_chunk_end`` defers a new request whose chunk falls short
-    of the grid; that only converges if a later step can offer a larger chunk.
-    The binding cap is the one vLLM schedules a request with
+    of the grid; that only converges if a later step can offer a larger chunk,
+    or if ``limit >= max_model_len`` so every admissible prompt finishes in a
+    single step without ever producing a partial continuation. The binding cap
+    is the one vLLM schedules a request with
     (``_effective_prefill_step_limit``): the smaller of
     ``max_num_scheduled_tokens``, when set, and ``max_num_batched_tokens``,
     further capped by a positive ``long_prefill_token_threshold``.
     """
     limit, name = _effective_prefill_step_limit(scheduler_config)
+    if max_model_len is not None and limit >= max_model_len:
+        return
     if limit < align:
         raise ValueError(
             f"additional_config['tt']['prefill_chunk_alignment']={align} cannot be "
@@ -603,7 +609,9 @@ class TTScheduler(AsyncScheduler):
         )
         if self._prefill_chunk_alignment > 1:
             _validate_prefill_chunk_alignment(
-                self._prefill_chunk_alignment, self.scheduler_config
+                self._prefill_chunk_alignment,
+                self.scheduler_config,
+                max_model_len=self.vllm_config.model_config.max_model_len,
             )
             logger.info(
                 "TT scheduler: partial prefill chunks end on %d-token boundaries",
@@ -1258,8 +1266,9 @@ class TTScheduler(AsyncScheduler):
         prompt of a model that declares False never reaches here; see
         ``_multimodal_prefill_grant``). A request whose aligned chunk would be
         empty waits for the next step: only this step's leftover budget can
-        stop it, because a full step reaches the grid from any start
-        (``__init__`` validates the per-step cap to be at least the alignment).
+        stop it, because either the per-step cap is at least the alignment or
+        it is at least ``max_model_len`` so every admissible prompt fits in one
+        step.
         """
         align = getattr(self, "_prefill_chunk_alignment", 0)
         if align <= 1 or num_new_tokens <= 0:
@@ -1279,13 +1288,14 @@ class TTScheduler(AsyncScheduler):
             cap = self._full_step_prefill_cap()
             if num_new_tokens >= cap:
                 # A chunk of at least the alignment always crosses a grid
-                # point, and the cap was validated to be at least the
-                # alignment, so a full step never lands here.
+                # point, and ``_validate_prefill_chunk_alignment`` allows a cap
+                # below the alignment only when ``cap >= max_model_len`` (so
+                # ``end >= request.num_tokens`` returned above).
                 raise RuntimeError(
                     f"a full {num_new_tokens}-token prefill step (per-step cap "
                     f"{cap}) from position {start} misses the {align}-token "
                     "alignment grid; _validate_prefill_chunk_alignment admits "
-                    "no cap below the alignment"
+                    "a cap below the alignment only when cap >= max_model_len"
                 )
             # This step's leftover budget is what stopped the request: it
             # waits for a step whose budget reaches the grid. A chunk that ends

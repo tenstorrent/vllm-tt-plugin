@@ -147,7 +147,7 @@ def _build(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
         ],
         num_output_tokens=[0 for _ in req_ids],
     )
-    return TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    return TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
 
 def _step(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):

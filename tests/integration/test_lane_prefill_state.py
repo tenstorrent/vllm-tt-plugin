@@ -159,7 +159,7 @@ def test_omitted_decoder_keeps_blocks_after_pending_completion() -> None:
     first = scheduler.schedule()
     first_plan = _plan({"continuing": 0, "omitted": 1}, is_decode=True, capacity=2)
     batch.apply_step_plan(first, first_plan, requests, {})
-    first_input = batch.build_model_input(runner, first, None, first_plan)
+    first_input = batch.build_model_input(runner, first, first_plan)
     steady = controller.can_use_steady_decode_fast_path(first_input)
     first_reload = controller.plan_decode_reload(first_input)
     assert first_reload.reload_inputs
@@ -195,7 +195,7 @@ def test_omitted_decoder_keeps_blocks_after_pending_completion() -> None:
     omitted_row = batch.req_id_to_index["omitted"]
     assert batch.num_computed_tokens_cpu[omitted_row] == 32
     assert batch.num_tokens[omitted_row] == 34
-    second_input = batch.build_model_input(runner, second, None, second_plan)
+    second_input = batch.build_model_input(runner, second, second_plan)
     assert second_input.input_positions[omitted_row] == 33
     assert second_input.input_tokens[omitted_row, 0] == 6
     for before, after in zip(
@@ -237,7 +237,7 @@ def test_prefill_completion_and_row_reuse_update_decode_inputs(
 
     batch.note_prefill_completed([1], torch.tensor([True]))
     controller.note_prefill_submitted()
-    model_input = batch.build_model_input(runner, decode, None, plan)
+    model_input = batch.build_model_input(runner, decode, plan)
     assert model_input.input_positions.tolist() == [3, -1]
     assert model_input.input_tokens.tolist() == [[4], [0]]
     for table in model_input.block_tables_per_group:
@@ -254,7 +254,7 @@ def test_prefill_completion_and_row_reuse_update_decode_inputs(
     )
     controller.note_prefill_submitted()
     assert batch.num_computed_tokens_cpu[1] == computed
-    model_input = batch.build_model_input(runner, decode, None, plan)
+    model_input = batch.build_model_input(runner, decode, plan)
     assert model_input.input_positions[1] == 8 + len(output)
     assert model_input.input_tokens[1, 0] == 12
     for table, block in zip(model_input.block_tables_per_group, [5, 15]):
@@ -269,7 +269,7 @@ def test_prefill_completion_and_row_reuse_update_decode_inputs(
         replacement.block_ids = ([7], [17])
         requests["replacement"] = replacement
         batch.add_request_to_row(replacement, 1)
-        model_input = batch.build_model_input(runner, decode, None, plan)
+        model_input = batch.build_model_input(runner, decode, plan)
         assert model_input.input_positions[1] == expected_position
         for table, block in zip(model_input.block_tables_per_group, [7, 17]):
             if expected_position == -1:
@@ -319,7 +319,7 @@ def test_lane_runner_finishes_prefill_before_omitted_decode() -> None:
     decode.total_num_scheduled_tokens = 1
     decode_plan = _plan({"decoding": 0}, is_decode=True, capacity=2)
     for computed, expected_position in [(0, -1), (4, 7)]:
-        resident = batch.build_model_input(runner, decode, None, decode_plan)
+        resident = batch.build_model_input(runner, decode, decode_plan)
         runner.async_decode.commit_decode_submission(
             resident, runner.async_decode.plan_decode_reload(resident)
         )
@@ -338,7 +338,7 @@ def test_lane_runner_finishes_prefill_before_omitted_decode() -> None:
         TTModelRunner._execute_lane_step(runner, prefill)
 
         assert prefill_starts[-1] == computed
-        omitted = batch.build_model_input(runner, decode, None, decode_plan)
+        omitted = batch.build_model_input(runner, decode, decode_plan)
         assert omitted.input_positions[1] == expected_position
         assert runner.async_decode.plan_decode_reload(omitted).reload_inputs
         assert bool(omitted.block_tables_per_group[0][1].any()) == (computed == 4)

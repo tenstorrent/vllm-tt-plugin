@@ -99,6 +99,59 @@ class TensorMemoryLayout(Enum):
     HEIGHT_SHARDED = "height_sharded"
     WIDTH_SHARDED = "width_sharded"
     BLOCK_SHARDED = "block_sharded"
+    ND_SHARDED = "nd_sharded"
+
+
+class ShardDistributionStrategy(Enum):
+    ROUND_ROBIN_1D = "round_robin_1d"
+    GRID_2D = "grid_2d"
+    CONTIGUOUS_1D = "contiguous_1d"
+
+
+class ShardOrientation(Enum):
+    ROW_MAJOR = "row_major"
+    COL_MAJOR = "col_major"
+
+
+class CoreCoord:
+    def __init__(self, x: int, y: int) -> None:
+        self.x = x
+        self.y = y
+
+
+class CoreRange:
+    def __init__(self, start: CoreCoord, end: CoreCoord) -> None:
+        self.start = start
+        self.end = end
+
+
+class CoreRangeSet:
+    def __init__(self, core_ranges) -> None:
+        self._ranges = list(core_ranges)
+
+    def ranges(self):
+        return list(self._ranges)
+
+    def num_cores(self) -> int:
+        return sum(
+            (r.end.x - r.start.x + 1) * (r.end.y - r.start.y + 1) for r in self._ranges
+        )
+
+
+class NdShardSpec:
+    def __init__(
+        self,
+        shard_shape,
+        grid: CoreRangeSet,
+        orientation: ShardOrientation = ShardOrientation.ROW_MAJOR,
+        shard_distribution_strategy: ShardDistributionStrategy = (
+            ShardDistributionStrategy.ROUND_ROBIN_1D
+        ),
+    ) -> None:
+        self.shard_shape = tuple(shard_shape)
+        self.grid = grid
+        self.orientation = orientation
+        self.shard_distribution_strategy = shard_distribution_strategy
 
 
 class _Cluster:

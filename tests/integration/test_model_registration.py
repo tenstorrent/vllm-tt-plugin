@@ -8,6 +8,7 @@ Kolibri-1 config type, and the ``tt.register_test_models`` option. Each test
 registers into copies of both registries.
 """
 
+import json
 import logging
 import sys
 from collections.abc import Iterator
@@ -49,6 +50,7 @@ def registry(monkeypatch: pytest.MonkeyPatch) -> "_ModelRegistry":
     monkeypatch.setattr(
         CONFIG_MAPPING, "_extra_content", dict(CONFIG_MAPPING._extra_content)
     )
+    CONFIG_MAPPING._extra_content.pop("kolibri1", None)
     for env_var in (
         "TT_MODEL_CLASS_OVERRIDES",
         "TT_VLLM_BUILTIN_MODELS",
@@ -323,8 +325,11 @@ class TestModelClassOverrides:
             )
 
     def test_registers_the_tt_prefixed_name(
-        self, monkeypatch: pytest.MonkeyPatch, registry: "_ModelRegistry"
-    ):
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        registry: "_ModelRegistry",
+        logs: pytest.LogCaptureFixture,
+    ) -> None:
         """A bare-name override registers both names, replacing upstream's.
 
         ``check_and_update_config`` prefixes checkpoint architectures with
@@ -334,7 +339,10 @@ class TestModelClassOverrides:
         monkeypatch.setenv("TT_MODEL_CLASS_OVERRIDES", f"Gemma4ForCausalLM={target}")
 
         model_registry.register_tt_models()
+        model_registry.register_tt_models()
 
+        for name in ("Gemma4ForCausalLM", "TTGemma4ForCausalLM"):
+            assert logs.text.count(f" {name} -> {target}") == 1
         assert model_registry._target_of(registry, "TTGemma4ForCausalLM") == target, (
             "the TT-prefixed name, which vLLM resolves, was not overridden"
         )
@@ -400,6 +408,124 @@ class TestBundles:
         assert sys.path.count(str(folder)) == 1
         infos = [r for r in logs.records if "EXTRA_MODELS_DIR/foo" in r.getMessage()]
         assert len(infos) == 1, infos
+        assert "hf_config" not in logs.text
+
+    def test_bundle_only_kolibri(
+        self,
+        registry: "_ModelRegistry",
+        bundles: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        logs: pytest.LogCaptureFixture,
+    ) -> None:
+        """A bundle alone loads the checkpoint config and replaces upstream aliases."""
+        from transformers import AutoConfig
+
+        monkeypatch.setenv("TT_VLLM_BUILTIN_MODELS", "0")
+        arch = "Kolibri1ForCausalLM"
+        registry.register_model(arch, "vllm.example:Upstream")
+        folder = self._write(
+            bundles,
+            "kolibri",
+            '{"arch": "Kolibri1ForCausalLM", "main_class": "adapter:Kolibri", '
+            '"hf_config": "kolibri1", "register_bare_arch": true}',
+        )
+        (folder / "config.json").write_text(
+            '{"model_type": "kolibri1", "sliding_window": 513}'
+        )
+
+        model_registry.register_tt_models()
+        model_registry.register_tt_models()
+
+        assert AutoConfig.from_pretrained(folder).sliding_window == 513
+        for name in (arch, "TT" + arch):
+            assert model_registry._target_of(registry, name) == "adapter:Kolibri"
+            assert logs.text.count(f" {name} -> adapter:Kolibri") == 1
+
+    def test_custom_config_survives_builtins_and_model_override(
+        self, registry: "_ModelRegistry", bundles: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The bundle supplies the config even when the operator selects the adapter."""
+        from transformers import AutoConfig
+
+        monkeypatch.setenv(
+            "TT_MODEL_CLASS_OVERRIDES", "Kolibri1ForCausalLM=other:Model"
+        )
+        folder = self._write(
+            bundles,
+            "custom",
+            '{"arch": "Kolibri1ForCausalLM", "main_class": "adapter:Kolibri", '
+            '"hf_config": "bundle_config:CustomConfig", "register_bare_arch": true}',
+        )
+        (folder / "bundle_config.py").write_text(
+            "from transformers import PretrainedConfig\n"
+            "class CustomConfig(PretrainedConfig):\n"
+            "    model_type = 'kolibri1'\n"
+        )
+        monkeypatch.setitem(sys.modules, "bundle_config", None)
+        del sys.modules["bundle_config"]
+
+        model_registry.register_tt_models()
+        model_registry.register_tt_models()
+
+        assert (
+            type(AutoConfig.for_model("kolibri1"))
+            is sys.modules["bundle_config"].CustomConfig
+        )
+        for name in ("Kolibri1ForCausalLM", "TTKolibri1ForCausalLM"):
+            assert model_registry._target_of(registry, name) == "other:Model"
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            None,
+            {},
+            " ",
+            "missing_module:Config",
+            "builtins:str",
+            "transformers:PretrainedConfig",
+        ],
+    )
+    def test_invalid_config_keeps_model(
+        self,
+        registry: "_ModelRegistry",
+        bundles: Path,
+        logs: pytest.LogCaptureFixture,
+        spec: object,
+    ) -> None:
+        """Invalid config metadata warns once without dropping the adapter."""
+        self._write(
+            bundles,
+            "foo",
+            json.dumps({"arch": "Foo", "main_class": "foo:Foo", "hf_config": spec}),
+        )
+        model_registry.register_tt_models()
+        model_registry.register_tt_models()
+        assert model_registry._target_of(registry, "TTFoo") == "foo:Foo"
+        warnings = [r for r in logs.records if "hf_config" in r.getMessage()]
+        assert [r.levelno for r in warnings] == [logging.WARNING]
+
+    def test_config_registration_error_keeps_model(
+        self,
+        registry: "_ModelRegistry",
+        bundles: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        logs: pytest.LogCaptureFixture,
+    ) -> None:
+        """Transformers rejecting a config leaves the model available."""
+        from transformers import AutoConfig
+
+        def reject(*args: object, **kwargs: object) -> None:
+            """Simulate Transformers validation failure."""
+            raise ValueError("invalid config class")
+
+        monkeypatch.setenv("TT_VLLM_BUILTIN_MODELS", "0")
+        monkeypatch.setattr(AutoConfig, "register", reject)
+        self._write(
+            bundles, "foo", '{"arch":"Foo","main_class":"foo:Foo","hf_config":"foo"}'
+        )
+        model_registry.register_tt_models()
+        assert model_registry._target_of(registry, "TTFoo") == "foo:Foo"
+        assert "invalid config class" in logs.text
 
     def test_wins_over_a_builtin(self, registry: "_ModelRegistry", bundles: Path):
         """A bundle registers before the built-ins, which register only if missing."""
@@ -413,8 +539,8 @@ class TestBundles:
 
     @pytest.mark.parametrize(
         "metadata",
-        ["{not json", '{"arch": "FooForCausalLM"}'],
-        ids=["unreadable", "no-main-class"],
+        ["{not json", "[]", '{"arch": "FooForCausalLM"}'],
+        ids=["unreadable", "non-object", "no-main-class"],
     )
     def test_skips_an_invalid_bundle_with_one_warning(
         self,
@@ -432,6 +558,42 @@ class TestBundles:
         assert model_registry._target_of(registry, "TTFooForCausalLM") is None
         warnings = [r for r in logs.records if str(folder) in r.getMessage()]
         assert [r.levelno for r in warnings] == [logging.WARNING]
+
+    @pytest.mark.parametrize("target", ["bad", ":Class", "pkg:", "pkg:C:D", "pkg: C"])
+    def test_invalid_target_skips_bundle_before_registration(
+        self,
+        registry: "_ModelRegistry",
+        bundles: Path,
+        logs: pytest.LogCaptureFixture,
+        target: str,
+    ) -> None:
+        """A malformed adapter leaves no config or aliases and later bundles load."""
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+        folder = self._write(
+            bundles,
+            "bad",
+            json.dumps(
+                {
+                    "arch": "Bad",
+                    "main_class": target,
+                    "hf_config": "bad_bundle",
+                    "register_bare_arch": True,
+                }
+            ),
+        )
+        self._write(bundles, "good", '{"arch": "Good", "main_class": "pkg:Good"}')
+
+        model_registry.register_tt_models()
+        model_registry.register_tt_models()
+
+        assert str(folder) not in sys.path
+        assert "bad_bundle" not in CONFIG_MAPPING
+        assert {"Bad", "TTBad"}.isdisjoint(registry.models)
+        assert model_registry._target_of(registry, "TTGood") == "pkg:Good"
+        warnings = [r for r in logs.records if str(folder) in r.getMessage()]
+        assert [r.levelno for r in warnings] == [logging.WARNING]
+        assert f"main_class={target!r}" in warnings[0].getMessage()
 
     @pytest.mark.usefixtures("registry")
     def test_warns_once_for_a_missing_directory(

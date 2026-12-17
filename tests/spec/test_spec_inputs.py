@@ -200,7 +200,7 @@ def _prepare(
         num_computed_tokens=[c for _, _, c in rows],
         num_output_tokens=[OUTPUT_LEN for _ in rows],
     )
-    return TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    return TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
 
 def _decode(

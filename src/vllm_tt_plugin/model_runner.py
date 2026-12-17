@@ -60,6 +60,7 @@ from vllm_tt_plugin.config import (
     is_tt_block_output_model,
     is_tt_device_grammar_preload_eligible,
 )
+from vllm_tt_plugin.exceptions import VTTRuntimeError
 from vllm_tt_plugin.host_sampler import create_host_sampler
 from vllm_tt_plugin.input_batch import (
     SEED_NONE_SENTINEL,
@@ -70,6 +71,7 @@ from vllm_tt_plugin.input_batch import (
     build_cached_request_state,
     clone_torch_generator,
     drop_unbounded_top_k_top_p,
+    full_vocab_device_batch,
     log_prefill_chunks,
     prefill_next_token_ids,
 )
@@ -123,12 +125,12 @@ from vllm_tt_plugin.spec_token_mask import (
 )
 from vllm_tt_plugin.stage_outputs import TTStageFrame, set_tt_stage_outputs
 from vllm_tt_plugin.structured_output import (
-    capture_structured_decode_request_ids,
+    check_decode_structured_rows,
+    get_scheduled_structured_req_ids,
     grammar_mask_stride,
-    has_structured_outputs,
-    reorder_grammar_bitmask_for_tt_batch,
-    scheduled_structured_output_request_ids,
-    spec_grammar_bitmask_for_tt_batch,
+    has_unseen_grammar,
+    reorder_grammar_bitmask,
+    unpack_spec_grammar_bitmask,
 )
 
 if TYPE_CHECKING:
@@ -2375,26 +2377,23 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
     def _decode_device_sampled(
         self,
         scheduler_output: SchedulerOutput,
-        grammar_output: GrammarOutput | None,
         req_indices: list[int],
     ) -> bool:
         """Whether a decode step samples on the device unless it becomes a
         ``logits`` verify.
 
         The standing ``check_perform_device_sampling`` decision over the step's
-        rows, with the structured-output rule the submission applies (a
-        grammar in the batch that this step does not schedule keeps the step
-        on the host). The ``logits``-mode override is not included, because the
+        rows, with the structured-output rule the submission applies: a
+        grammar that only vLLM tracks (``has_unseen_grammar``) keeps the step
+        on the host. The ``logits``-mode override is not included, because the
         mode is what this value helps decide (``_spec_decode_rows``).
         """
-        bitmask = grammar_output.grammar_bitmask if grammar_output is not None else None
-        has_structured = has_structured_outputs(
-            self.requests, scheduler_output, bitmask
-        )
-        if has_structured and not scheduled_structured_output_request_ids(
-            self.requests, scheduler_output
-        ):
+        if has_unseen_grammar(self.requests, scheduler_output):
             return False
+
+        has_structured = bool(
+            get_scheduled_structured_req_ids(self.requests, scheduler_output)
+        )
         return bool(
             self.check_perform_device_sampling(
                 is_decode=True,
@@ -2647,7 +2646,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
     def _prepare_model_inputs(
         self,
         scheduler_output: SchedulerOutput,
-        grammar_output: GrammarOutput | None,
         chain: ChainPlan | None = None,
     ) -> TTModelInput:
         """Build a ``TTModelInput`` for one prefill or decode step.
@@ -2663,10 +2661,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         Args:
             scheduler_output: Scheduler decisions for this step. Used to detect
-                prefill vs. decode and (for grammar) which requests carry
-                structured-output bitmasks.
-            grammar_output: Structured-output bitmasks for this step, or
-                ``None`` when no request uses guided decoding.
+                prefill vs. decode and which requests are structured.
 
         Returns:
             A ``TTModelInput`` with tokens, positions, block tables, sampling
@@ -2830,9 +2825,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             # the block: on a model declaring ``spec_ids_are_sampled`` that is
             # what lets the id walk certify a sampled request, and the
             # submission below applies its own overrides on top of it.
-            device_sampled = self._decode_device_sampled(
-                scheduler_output, grammar_output, req_indices
-            )
+            device_sampled = self._decode_device_sampled(scheduler_output, req_indices)
             # The live rows alone; the padding below widens with the block.
             spec = self._spec_decode_rows(
                 scheduler_output,
@@ -2949,12 +2942,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 self.requests[req_id].stage_inputs for req_id in row_req_ids
             ]
 
-        # If we're not using structured outputs, grammar_bitmask is None.
-        bitmask = grammar_output.grammar_bitmask if grammar_output is not None else None
-        has_structured = has_structured_outputs(
-            self.requests, scheduler_output, bitmask
-        )
-        scheduled_structured_req_ids = scheduled_structured_output_request_ids(
+        scheduled_structured_req_ids = get_scheduled_structured_req_ids(
             self.requests,
             scheduler_output,
         )
@@ -2970,41 +2958,17 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 )
             )
         else:
-            structured_output_req_ids = capture_structured_decode_request_ids(
+            structured_output_req_ids = check_decode_structured_rows(
                 scheduled_structured_req_ids,
                 row_req_ids,
-            )
-        if bitmask is not None:
-            # Using torch tensor instead of numpy array for consistency
-            # because we need it as tensor for gather.
-            bitmask = torch.from_numpy(bitmask)
-            # unpadded for prefill, padded for decode
-            batch_length = input_tokens.shape[0]
-            # `structured_output_request_ids` comes from GrammarOutput as a list
-            # of request IDs (bitmask blocks are in this order). This path reads
-            # one row per request, the first of its block.
-            structured_output_request_ids = (
-                grammar_output.structured_output_request_ids
-                if grammar_output is not None
-                else []
-            )
-            bitmask = reorder_grammar_bitmask_for_tt_batch(
-                bitmask=bitmask,
-                structured_output_request_ids=structured_output_request_ids,
-                row_req_ids=row_req_ids,
-                batch_length=batch_length,
-                expected_structured_output_request_ids=structured_output_req_ids,
-                mask_stride=grammar_mask_stride(self._num_speculative_tokens),
             )
 
         if is_prompt:
             perform_device_sampling = self.check_perform_device_sampling(
                 is_decode=False,
-                has_structured_outputs=has_structured,
+                has_structured_outputs=has_scheduled_structured,
                 sampling_rows=req_indices,
             )
-            if has_structured and not has_scheduled_structured:
-                perform_device_sampling = False
         else:
             # The standing decode decision, made once before the block
             # (``_decode_device_sampled``, the structured-output rule
@@ -3142,7 +3106,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             tt_sampling_params=tt_sampling_params,
             multi_modal_kwargs=multi_modal_kwargs,
             perform_device_sampling=perform_device_sampling,
-            grammar_bitmask=[bitmask],  # wrap to match DP case
+            grammar_bitmask=[None],
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
             decode_layout_changed=decode_layout_changed,
@@ -3224,7 +3188,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
     def build_model_input(
         self,
         scheduler_output: SchedulerOutput,
-        grammar_output: GrammarOutput | None,
         chain: ChainPlan | None = None,
     ) -> TTModelInput | None:
         """
@@ -3267,9 +3230,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             return None
 
         # Prepare model inputs only
-        model_input = self._prepare_model_inputs(
-            scheduler_output, grammar_output, chain=chain
-        )
+        model_input = self._prepare_model_inputs(scheduler_output, chain=chain)
         if chain is not None:
             # ``slot_remap`` stays: it names each row's predecessor row.
             if model_input.spec_mode is None:
@@ -3415,11 +3376,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             self._pending_samples.append(lambda _grammar: EMPTY_MODEL_RUNNER_OUTPUT)
             return None
 
-        # Grammar is applied at sample time, so the forward builds without it.
-        model_input = lane_batch.build_model_input(self, scheduler_output, None, plan)
+        model_input = lane_batch.build_model_input(self, scheduler_output, plan)
         if plan.is_decode:
-            # ``slot_grammar_bitmask`` reorders against the full decode capacity.
-            lane_total = plan.capacity
             if model_input.defer_device_sampling and not steady_decode_candidate:
                 self.async_decode.wait_for_all_pending_async_steps()
             if self.async_decode_scheduling and not model_input.defer_device_sampling:
@@ -3440,7 +3398,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                         self._finish_async_decode,
                         wrapper=wrapper,
                         model_input=model_input,
-                        lane_total=lane_total,
                     )
                 )
                 return None
@@ -3476,8 +3433,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             is_decode = True
         else:
             submission = None
-            # Prefill reorders against the per-lane request capacity.
-            lane_total = lane_batch.max_num_reqs
             tt_out = self.submit_prefill(model_input, model_input.unpadded_batch_size)
             lane_batch.note_prefill_completed(
                 scheduled_rows, model_input.intermediate_prefill_mask
@@ -3507,7 +3462,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 model_input=model_input,
                 scheduled_rows=scheduled_rows,
                 is_decode=is_decode,
-                lane_total=lane_total,
                 decode_submission=submission,
             )
         )
@@ -3522,7 +3476,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         model_input: TTModelInput,
         scheduled_rows: list[int],
         is_decode: bool,
-        lane_total: int,
         decode_submission: TTDecodeSubmission | None = None,
     ) -> ModelRunnerOutput | AsyncTTModelRunnerOutput:
         deferred = bool(getattr(model_input, "defer_device_sampling", False))
@@ -3535,7 +3488,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 model_input=model_input,
                 scheduled_rows=scheduled_rows,
                 is_decode=is_decode,
-                lane_total=lane_total,
                 decode_submission=decode_submission,
             )
         except Exception:
@@ -3552,13 +3504,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         model_input: TTModelInput,
         scheduled_rows: list[int],
         is_decode: bool,
-        lane_total: int,
         decode_submission: TTDecodeSubmission | None = None,
     ) -> ModelRunnerOutput | AsyncTTModelRunnerOutput:
         """Sample a lane forward, optionally deferring token readback."""
-        model_input = self._apply_grammar_to_input(
-            model_input, grammar_output, lane_total=lane_total
-        )
+        model_input = self._apply_grammar_to_input(model_input, grammar_output)
         if getattr(model_input, "defer_device_sampling", False):
             if decode_submission is None:
                 raise RuntimeError(
@@ -3683,18 +3632,19 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                     self.async_decode._chain_drains[reason] += 1
                 self.async_decode.wait_for_all_pending_async_steps()
 
-        # Grammar is applied at sample time, so the forward builds without it.
         model_input = (
-            self.build_model_input(scheduler_output, None)
+            self.build_model_input(scheduler_output)
             if chain is None
-            else self.build_model_input(scheduler_output, None, chain=chain)
+            else self.build_model_input(scheduler_output, chain=chain)
         )
         if model_input is None:
             if has_kv_transfer_group():
                 # The KV connector can do loads and saves even
                 # when there is no model input to run this step.
                 return TTModelRunner.kv_connector_no_forward(
-                    scheduler_output, self.vllm_config
+                    scheduler_output,
+                    self.vllm_config,
+                    model=getattr(self, "model", None),
                 )
             return EMPTY_MODEL_RUNNER_OUTPUT
 
@@ -3740,7 +3690,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                     self._finish_async_decode,
                     wrapper=wrapper,
                     model_input=model_input,
-                    lane_total=None,
                 )
             )
             return None
@@ -3774,22 +3723,52 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             return
         with (
             set_forward_context(None, self.vllm_config),
-            TTModelRunner.maybe_get_kv_connector_output(scheduler_output) as kv_out,
+            TTModelRunner.maybe_get_kv_connector_output(
+                scheduler_output, model=getattr(self, "model", None)
+            ) as kv_out,
         ):
             yield kv_out
 
-    def _reorder_grammar_bitmask(
+    def _grammar_bitmask_for_input(
         self,
         grammar_output: GrammarOutput | None,
         model_input: TTModelInput,
         *,
-        lane_total: int | None,
         require_complete: bool = True,
     ) -> torch.Tensor | None:
-        """Reorder a scheduler grammar bitmask into TT batch layout, or ``None``."""
+        """Build the step's grammar mask in TT row order, or ``None``.
+
+        Chooses ``unpack_spec_grammar_bitmask`` on a speculating launch and
+        ``reorder_grammar_bitmask`` otherwise.
+
+        Parameters
+        ----------
+        grammar_output : GrammarOutput or None
+            vLLM's grammar for the step, delivered at sample time.
+        model_input : TTModelInput
+            The submitted step; supplies its row IDs, structured requests and
+            speculative layout.
+        require_complete : bool, optional
+            Strict mode: every structured request in ``model_input`` must have
+            a mask. ``False`` for async steps, whose requests can finish while
+            in flight.
+
+        Returns
+        -------
+        torch.Tensor or None
+            The mask; ``None`` when vLLM sent no grammar and, in strict mode,
+            the step has no structured request.
+
+        Raises
+        ------
+        VTTRuntimeError
+            Strict mode and vLLM sent no grammar for a step with structured
+            requests; or raised by ``reorder_grammar_bitmask`` or
+            ``unpack_spec_grammar_bitmask``.
+        """
         if grammar_output is None or grammar_output.grammar_bitmask is None:
             if require_complete and model_input.structured_output_req_ids:
-                raise RuntimeError(
+                raise VTTRuntimeError(
                     "sample-time grammar output is absent for TT batch request IDs: "
                     f"{sorted(model_input.structured_output_req_ids)}"
                 )
@@ -3797,52 +3776,39 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         bitmask = torch.from_numpy(grammar_output.grammar_bitmask)
         row_req_ids = model_input.grammar_row_req_ids
-        if not row_req_ids:
-            raise RuntimeError(
-                "sample-time grammar remapping is missing the submitted TT row identity"
-            )
+
+        required_req_ids = (
+            model_input.structured_output_req_ids if require_complete else None
+        )
         if model_input.grammar_rows_per_request is not None:
-            # reorder_grammar_bitmask_for_tt_batch's coverage check, for the
-            # layout that function cannot read.
-            missing_ids = sorted(
-                model_input.structured_output_req_ids
-                - set(grammar_output.structured_output_request_ids)
-            )
-            if require_complete and missing_ids:
-                raise RuntimeError(
-                    "sample-time grammar output is missing TT batch request IDs: "
-                    f"{missing_ids}"
-                )
-            return spec_grammar_bitmask_for_tt_batch(
+            return unpack_spec_grammar_bitmask(
                 bitmask=bitmask,
-                structured_output_request_ids=grammar_output.structured_output_request_ids,
-                rows_per_request=model_input.grammar_rows_per_request,
+                bitmask_req_ids=grammar_output.structured_output_request_ids,
+                filled_rows=model_input.grammar_rows_per_request,
                 row_req_ids=row_req_ids,
-                batch_length=len(row_req_ids),
+                num_rows=len(row_req_ids),
                 width=(
                     int(model_input.input_tokens.shape[1])
                     if model_input.spec_mode is not None
                     else None
                 ),
                 mask_stride=grammar_mask_stride(self._num_speculative_tokens),
+                required_req_ids=required_req_ids,
             )
+
         # A launch that does not speculate: one row per structured request.
-        return reorder_grammar_bitmask_for_tt_batch(
+        return reorder_grammar_bitmask(
             bitmask=bitmask,
-            structured_output_request_ids=grammar_output.structured_output_request_ids,
+            bitmask_req_ids=grammar_output.structured_output_request_ids,
             row_req_ids=row_req_ids,
-            batch_length=len(row_req_ids),
-            expected_structured_output_request_ids=(
-                model_input.structured_output_req_ids if require_complete else None
-            ),
+            num_rows=len(row_req_ids),
+            required_req_ids=required_req_ids,
         )
 
     def _apply_grammar_to_input(
         self,
         model_input: TTModelInput,
         grammar_output: GrammarOutput | None,
-        *,
-        lane_total: int | None,
     ) -> TTModelInput:
         """Attach the bitmask; async deferred steps keep only masked structured IDs.
 
@@ -3854,10 +3820,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         allow_finished_rows = (
             model_input.defer_device_sampling and self.scheduler_config.async_scheduling
         )
-        bitmask = self._reorder_grammar_bitmask(
+        bitmask = self._grammar_bitmask_for_input(
             grammar_output,
             model_input,
-            lane_total=lane_total,
             require_complete=not allow_finished_rows,
         )
         if allow_finished_rows:
@@ -3882,7 +3847,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         *,
         wrapper: AsyncTTModelRunnerOutput,
         model_input: TTModelInput,
-        lane_total: int | None,
     ) -> AsyncTTModelRunnerOutput:
         """Attach the sample-time grammar bitmask to a deferred async decode.
 
@@ -3901,10 +3865,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             model_input.spec_mode is not None and model_input.defer_device_sampling
         )
         try:
-            bitmask = self._reorder_grammar_bitmask(
+            bitmask = self._grammar_bitmask_for_input(
                 grammar_output,
                 model_input,
-                lane_total=lane_total,
                 require_complete=False,
             )
             if deferred:
@@ -4479,9 +4442,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             )
         fwd = replace(
             fwd,
-            model_input=self._apply_grammar_to_input(
-                fwd.model_input, grammar_output, lane_total=None
-            ),
+            model_input=self._apply_grammar_to_input(fwd.model_input, grammar_output),
         )
         if fwd.model_input.spec_mode is not None:
             if fwd.model_input.defer_device_sampling:
@@ -4669,6 +4630,14 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # Always host-only sampling params: min_p, bad_words, logit_bias,
         # allowed_token_ids, min_tokens require host sampling.
         input_batch = self.input_batch
+        # Logprobs of the rows this forward samples. A lane prefill submits
+        # only some of the resident requests; one it leaves out produces no
+        # token here, so its logprobs request must not move the step to host.
+        max_lp = (
+            input_batch.max_num_logprobs
+            if sampling_rows is None
+            else input_batch.max_num_logprobs_for_rows(sampling_rows)
+        )
         max_top_k = self.model.model_capabilities.get("max_device_top_k")
         if max_top_k is not None or self.seeded_sampling_policy == "host":
             sampling = input_batch.sampling
@@ -4694,7 +4663,21 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             needs_unbounded_or_larger_k = (temperature != 0) & (
                 (top_k < 1) | (top_k > max_top_k)
             )
-            if needs_unbounded_or_larger_k.any():
+            # A model with the exact full-vocabulary device sampler takes
+            # unbounded rows too, when the whole batch fits that path.
+            if needs_unbounded_or_larger_k.any() and not (
+                self.model.model_capabilities.get(
+                    "supports_device_full_vocab_sampling", False
+                )
+                and full_vocab_device_batch(
+                    temperature,
+                    top_k,
+                    sampling.top_p[rows],
+                    sampling.seed[rows],
+                    self.vocab_size,
+                    has_logprobs=max_lp is not None,
+                )
+            ):
                 return False
         if not input_batch.no_penalties and not self.model.model_capabilities.get(
             "supports_device_penalties", True
@@ -4736,7 +4719,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # top-32 logprobs as a (logprobs, indices) tuple. Other models only
         # return the sampled token's logprob, so max_lp > 0 falls back to
         # host sampling to compute full top-N from logits.
-        max_lp = input_batch.max_num_logprobs
         if has_structured_outputs and max_lp is not None:
             # Grammar-aware device logprob parity is not part of the initial
             # contract. Keep the host path rather than publish incomplete

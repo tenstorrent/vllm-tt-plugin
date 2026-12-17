@@ -192,6 +192,45 @@ def test_multimodal_launch_of_a_model_without_mamba_spec_is_unchanged(monkeypatc
     assert get_tt_supports_multimodal_prefill_resume(config) is True
 
 
+@pytest.mark.parametrize(
+    "capabilities, message",
+    [
+        (
+            {"supports_device_full_vocab_sampling": "false"},
+            r"supports_device_full_vocab_sampling'\] as a boolean, got 'false'",
+        ),
+        (
+            {"supports_device_full_vocab_sampling": True},
+            r"supports_device_full_vocab_sampling'\]=True without",
+        ),
+    ],
+)
+def test_a_malformed_full_vocab_declaration_is_rejected(
+    monkeypatch, capabilities, message
+):
+    with pytest.raises(ValueError, match=message):
+        _launch(monkeypatch, mamba=False, multimodal=False, capabilities=capabilities)
+
+
+@pytest.mark.parametrize("max_device_top_k", [None, 32])
+def test_full_vocab_without_a_top_k_bound_warns(monkeypatch, max_device_top_k):
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "vllm_tt_plugin.platform.logger.warning",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+    capabilities = {
+        "supports_sample_on_device": True,
+        "supports_device_full_vocab_sampling": True,
+    }
+    if max_device_top_k is not None:
+        capabilities["max_device_top_k"] = max_device_top_k
+    _launch(monkeypatch, mamba=False, multimodal=False, capabilities=capabilities)
+
+    warned = [w for w in warnings if "supports_device_full_vocab_sampling" in w]
+    assert bool(warned) == (max_device_top_k is None)
+
+
 def _kv_transfer_launch(kv_transfer_config: KVTransferConfig) -> VllmConfig:
     """A launch with ``--kv-transfer-config`` of a model that resumes prefills."""
     model_config = ModelConfig(
@@ -273,3 +312,58 @@ def test_only_a_push_launch_builds_the_chunked_push_classes(
     assert (scheduler_cls is ChunkedPushScheduler) is chunked
     worker_cls = nixl_connector.NixlPushConnectorWorker
     assert (worker_cls is ChunkedPushWorker) is chunked
+
+
+def test_model_prefill_chunk_alignment_hook_sets_default_and_rejects_bad_budgets():
+    """``get_prefill_chunk_alignment`` records the grid outside user ``tt`` config,
+    rejects bad budgets/alignments with chunked prefill on, and allows 0 when off."""
+    from types import SimpleNamespace
+
+    from vllm_tt_plugin.config import (
+        get_tt_model_prefill_chunk_alignment,
+        get_tt_prefill_chunk_alignment,
+    )
+    from vllm_tt_plugin.platform import _apply_model_prefill_chunk_alignment
+
+    class GridModel:
+        @classmethod
+        def get_prefill_chunk_alignment(cls, vllm_config):
+            return 4096
+
+    def _cfg(mnbt: int, align=None, *, chunked: bool = True, max_model_len: int = 8192):
+        tt = {} if align is None else {"prefill_chunk_alignment": align}
+        return SimpleNamespace(
+            additional_config={"tt": tt},
+            cache_config=SimpleNamespace(block_size=8192),
+            model_config=SimpleNamespace(max_model_len=max_model_len),
+            scheduler_config=SimpleNamespace(
+                enable_chunked_prefill=chunked,
+                max_num_batched_tokens=mnbt,
+                max_num_scheduled_tokens=None,
+                long_prefill_token_threshold=0,
+            ),
+        )
+
+    ok_cfg = _cfg(mnbt=4096)
+    _apply_model_prefill_chunk_alignment(ok_cfg, GridModel)
+    assert get_tt_model_prefill_chunk_alignment(ok_cfg) == 4096
+    assert "prefill_chunk_alignment" not in ok_cfg.additional_config["tt"]
+    assert get_tt_prefill_chunk_alignment(ok_cfg) == 4096
+
+    # Short-context launch where every prompt fits in one step is allowed.
+    short_cfg = _cfg(mnbt=2048, max_model_len=2048)
+    _apply_model_prefill_chunk_alignment(short_cfg, GridModel)
+    assert get_tt_prefill_chunk_alignment(short_cfg) == 4096
+
+    # When chunked prefill is disabled, tt.prefill_chunk_alignment=0 is allowed.
+    disabled_cfg = _cfg(mnbt=1024, align=0, chunked=False)
+    _apply_model_prefill_chunk_alignment(disabled_cfg, GridModel)
+    assert get_tt_prefill_chunk_alignment(disabled_cfg) == 0
+
+    # Step budget below both max_model_len and the 4,096-token grid fails at startup.
+    with pytest.raises(ValueError, match="4096.*1024"):
+        _apply_model_prefill_chunk_alignment(_cfg(mnbt=1024), GridModel)
+
+    # Explicit alignment that is not a multiple of 4,096 fails at startup.
+    with pytest.raises(ValueError, match="prefill_chunk_alignment.*128.*4096"):
+        _apply_model_prefill_chunk_alignment(_cfg(mnbt=4096, align=128), GridModel)

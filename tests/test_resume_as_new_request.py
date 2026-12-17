@@ -209,7 +209,7 @@ def test_a_resume_replays_the_prompt_and_the_generated_tokens():
     step = _resume_step(len(HISTORY))
 
     runner._update_states(step)
-    model_input = runner._prepare_model_inputs(step, None)
+    model_input = runner._prepare_model_inputs(step)
 
     batch = runner.input_batch
     row = batch.req_id_to_index["a"]
@@ -229,7 +229,7 @@ def test_a_resume_replayed_in_chunks_samples_only_after_the_last():
     first = _resume_step(5)
 
     runner._update_states(first)
-    model_input = runner._prepare_model_inputs(first, None)
+    model_input = runner._prepare_model_inputs(first)
 
     assert model_input.input_tokens[0, :5].tolist() == HISTORY[:5]
     assert model_input.intermediate_prefill_mask.tolist() == [True]
@@ -398,7 +398,7 @@ def test_a_resume_replays_the_schedulers_history_not_a_stale_held_token():
         scheduled={"a": len(SCHEDULED_HISTORY)},
     )
     runner._update_states(resume)
-    model_input = runner._prepare_model_inputs(resume, None)
+    model_input = runner._prepare_model_inputs(resume)
     batch = runner.input_batch
     row = batch.req_id_to_index["a"]
     assert runner.requests["a"].output_token_ids == SCHEDULED_OUTPUT
@@ -455,7 +455,7 @@ def test_lane_resume_replays_the_schedulers_history_not_a_stale_held_token():
     resume.total_num_scheduled_tokens = len(SCHEDULED_HISTORY)
     plan = _plan({"a": 0}, capacity=2)
     b.apply_step_plan(resume, plan, requests, {})
-    model_input = b.build_model_input(_lane_runner(b, requests), resume, None, plan)
+    model_input = b.build_model_input(_lane_runner(b, requests), resume, plan)
 
     assert requests["a"].output_token_ids == SCHEDULED_OUTPUT
     assert b.num_tokens[0] == len(SCHEDULED_HISTORY)
