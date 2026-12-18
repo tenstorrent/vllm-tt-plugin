@@ -1074,10 +1074,12 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         # One record per region, in the order both servers list them.
         base_addresses: list[int] = []
         region_stripes: list[tuple[Any, ...]] = []
+        region_group_block_sizes: list[int] = []
         self._ssm_region_indices = []
         self._ple_block_len = None
         self._ple_region_index = None
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        transfer_groups = self.kv_cache_config.transfer_groups
         stripes_by_layer = layout.region_stripes or {}
         for name in sorted(layout.regions, key=base_worker._region_sort_key):
             layer_regions = layout.regions[name]
@@ -1087,20 +1089,31 @@ def _install_tt_nixl_dram_registration_patch() -> None:
                     f"KVDramLayout.region_stripes for layer {name!r} is missing "
                     "or does not match its regions."
                 )
+            group_id = group_by_layer[name]
+            group_block_size = int(transfer_groups[group_id].kv_cache_spec.block_size)
             for region, stripe in zip(layer_regions, layer_stripes):
                 bank = self.tt_dram_banks[region.card, region.addr >> 32]
                 base_addresses.append(bank.address + (region.addr & 0xFFFFFFFF))
                 self.block_len_per_layer.append(region.block_bytes)
                 self.block_stride_per_layer.append(region.block_stride)
-                self.region_group_ids.append(group_by_layer[name])
+                self.region_group_ids.append(group_id)
                 self.region_names.append(name)
                 self.region_num_blocks.append(num_blocks)
                 self._region_is_mla.append(self.use_mla)
                 region_stripes.append(stripe)
+                region_group_block_sizes.append(group_block_size)
+        if not base_addresses:
+            raise ValueError("KVDramLayout declares no DRAM regions to register.")
         self.tt_region_stripes = region_stripes
+        self.tt_region_group_block_sizes = region_group_block_sizes
         dram_layout_digest = hashlib.sha256(
             json.dumps(
-                [self.region_names, self.block_len_per_layer, region_stripes],
+                [
+                    self.region_names,
+                    self.block_len_per_layer,
+                    region_stripes,
+                    region_group_block_sizes,
+                ],
                 separators=(",", ":"),
             ).encode()
         ).hexdigest()[:16]
@@ -1110,11 +1123,12 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         self.tt_dram_backend_name = f"{self.backend_name}:tt_dram:{dram_layout_digest}"
         logger.info(
             "Registered TT card DRAM KV for NIXL: digest=%s regions=%d "
-            "layers=%d block_lens=%s stripes=%s",
+            "layers=%d block_lens=%s group_block_sizes=%s stripes=%s",
             dram_layout_digest,
             len(self.region_names),
             len(layout.regions),
             sorted(set(self.block_len_per_layer)),
+            sorted(set(region_group_block_sizes)),
             sorted(set(region_stripes), key=repr),
         )
         # Each address names its card's bank, so one device ID serves all.
@@ -1181,7 +1195,9 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
             region_members=self.region_members,
-            layer_group_ids={name: group_by_layer[name] for name in layout.regions},
+            layer_group_ids={
+                name: group_by_layer[name] for name in self._regions_by_layer
+            },
             packed_member_layouts={},
         )
         self.xfer_handshake_metadata = base_worker.NixlHandshakePayload(
@@ -1265,7 +1281,8 @@ def _install_tt_nixl_dram_registration_patch() -> None:
             if nixl_agent_meta.attn_backend_name != self.tt_dram_backend_name:
                 raise ValueError(
                     "KV in TT card DRAM needs identical physical bank striping "
-                    f"on both servers (engine {nixl_agent_meta.engine_id}): "
+                    "and per-group logical block sizes on both servers "
+                    f"(engine {nixl_agent_meta.engine_id}): "
                     f"local {self.tt_dram_backend_name!r} vs remote "
                     f"{nixl_agent_meta.attn_backend_name!r}."
                 )

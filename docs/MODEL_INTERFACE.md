@@ -196,6 +196,10 @@ def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
 
 It must describe every layer name in `kv_cache_config` and may use any part
 structure: K and V, one MLA latent, heads split or copied over any mesh shape.
+A layer that aliases another layer's physical KV buffer (for example a KV-shared
+sink layer) may declare an empty sequence `()` so connectors transfer the shared
+buffer once under its source layer; at least one layer must declare a non-empty
+part.
 Without the method, the plugin derives the layout of a `[k, v]` pair per
 attention layer (`kv_caches` in layer-index order, layer
 `model.layers.<idx>...` is entry `idx`, and no two layer names share an entry), each cache
