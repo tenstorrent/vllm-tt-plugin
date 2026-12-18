@@ -1441,6 +1441,12 @@ block:
 | `top_logprobs` | `[B, 1+K, N]` float32 | The `N >= MAX_SPEC_DEVICE_LOGPROBS` (20) largest raw logprobs of the column, descending. |
 | `top_token_ids` | `[B, 1+K, N]` int32 | Their token ids. |
 
+Only a row sent `0` or more needs meaningful entries. The entries of a row
+sent `-2` are unspecified: the runner checks the payload's shapes only and
+passes those entries on, and vLLM keeps logprobs only for the requests that
+ask. The model must not fail the verify over such a row, for example over a
+token that its logprob candidates lack.
+
 A verify returned unread (`read_from_device=False`) returns the pair
 `(ids, payload)` from `process_decode_output_host` (or its read); one that
 returns host ids sets `VerifyOutput.logprobs`. On a device-sampled step
