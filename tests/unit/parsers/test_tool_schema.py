@@ -5,16 +5,26 @@
 Each case runs the upstream ``qwen3_coder`` parser class after
 ``install_patches``, on the complete output and on the streamed output. The
 model writes every argument as text; the tool schema decides its JSON type.
+Native JSON values go through the ``llama3_json`` parser class.
 """
 
 import copy
+import json
 from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple
 
 import pytest
+from vllm.tool_parsers.llama_json_engine_tool_parser import LlamaJsonEngineToolParser
 
 from tests.support import parser_patches
-from tests.support.tool_calls import Call, call_text, extract, stream
+from tests.support.tool_calls import (
+    Call,
+    CharTokenizer,
+    call_text,
+    extract,
+    request,
+    stream,
+)
 from vllm_tt_plugin.parsers import tool_schema
 
 Parse = Callable[[dict[str, dict], str], list[Call]]
@@ -183,6 +193,34 @@ def test_string_union_keeps_value_as_written(
     """A union with ``string`` converts a scalar only when nothing is lost."""
     parameters = {"properties": {"arg": {"type": types}}}
     assert _parse_arg(parse, parameters, text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param("1.0", 1.0, id="whole-float"),
+        pytest.param("0.0", 0.0, id="zero"),
+        pytest.param("-0.0", 0.0, id="negative-zero"),
+        pytest.param("1e20", 1e20, id="exponent"),
+        pytest.param('"007"', "007", id="string"),
+    ],
+)
+def test_string_union_keeps_native_json_type(text: str, expected: Any):
+    """A JSON-native parser's number stays a number, and its string a string.
+
+    ``ParserEngine._coerce_value`` passes ``json.dumps`` of a native number to
+    ``coerce_to_schema_type``. That text is not what the model wrote, so the
+    string union must not keep it as a string.
+    """
+    req = request({"f": {"properties": {"arg": {"type": ["string", "number"]}}}})
+    parser = LlamaJsonEngineToolParser(CharTokenizer(), req.tools)
+    output = f'{{"name": "f", "parameters": {{"arg": {text}}}}}'
+
+    [call] = parser.extract_tool_calls(output, req).tool_calls
+    value = json.loads(call.function.arguments)["arg"]
+
+    assert isinstance(value, str) == isinstance(expected, str)
+    assert value == expected
 
 
 @pytest.mark.parametrize(

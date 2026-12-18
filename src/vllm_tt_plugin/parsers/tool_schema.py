@@ -15,13 +15,14 @@ declares for its parameter. In vLLM 0.34.0 that conversion has two defects:
   its value stays a JSON string (vLLM issue 46924, plugin issue 349).
 - ``coerce_to_schema_type`` tries the integer, number, boolean, and null types
   before ``string``. For a union such as ``["string", "integer"]`` it turns the
-  value ``007`` into ``7`` (vLLM issue 62252).
+  string ``007`` into ``7`` (vLLM issue 62252).
 
-``install_patches`` replaces the two names in the ``parser_engine`` module,
-which imports them from ``vllm.tool_parsers.utils``. The patches therefore
-change the arguments of every parser-engine parser. Parsers that import those
-functions into their own namespace (``deepseek_v4``, ``minimax_m3``, and the
-``k2_horizon`` and ``step3`` tool parsers) keep the upstream behavior.
+``install_patches`` replaces ``find_tool_properties`` in the ``parser_engine``
+module, which imports it from ``vllm.tool_parsers.utils``, and wraps
+``ParserEngine._coerce_value``. The patches therefore change the arguments of
+every parser-engine parser. Parsers that import those functions into their own
+namespace (``deepseek_v4``, ``minimax_m3``, and the ``k2_horizon`` and
+``step3`` tool parsers) keep the upstream behavior.
 
 TODO: remove each patch once the pinned vLLM fixes its issue.
 """
@@ -35,6 +36,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from vllm.parser.engine import parser_engine
+from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.tool_parsers import utils as tool_utils
 from vllm.tool_parsers.utils import Tool
 
@@ -57,10 +59,13 @@ _SCHEMA_ITEMS = ("items", "additionalProperties", "prefixItems", "anyOf", "oneOf
 # ``_merge`` cannot combine two different values of one of them.
 _TYPING_KEYS = ("enum", "anyOf", "oneOf", "allOf")
 
-# ``parser_engine`` functions that the patches wrap, with their parameters.
+# Upstream functions that the patches wrap or call, with their parameters. A
+# patched name keeps its upstream function in ``_original_name(name)``.
 _UPSTREAM_PARAMETERS = (
-    ("find_tool_properties", ["tools", "tool_name"]),
-    ("coerce_to_schema_type", ["value", "schema_type"]),
+    (parser_engine, "find_tool_properties", ["tools", "tool_name"]),
+    (parser_engine, "coerce_to_schema_type", ["value", "schema_type"]),
+    (parser_engine, "extract_types_from_schema", ["schema"]),
+    (ParserEngine, "_coerce_value", ["value", "schema"]),
 )
 # ``vllm.tool_parsers.utils`` names that ``_find_parameters`` and
 # ``keeps_raw_string`` read.
@@ -79,9 +84,8 @@ def install_patches() -> None:
     """Installs the ``$ref``/``allOf`` resolution and the string-union fix.
 
     Runs ``check_upstream`` before it changes anything. Each patch stores the
-    replaced function in a ``_tt_original_*`` attribute of
-    ``vllm.parser.engine.parser_engine``; a second call finds that marker and
-    changes nothing.
+    replaced function in a ``_tt_original_*`` attribute of the patched module
+    or class; a second call finds that marker and changes nothing.
 
     Raises
     ------
@@ -99,21 +103,19 @@ def check_upstream() -> None:
     Raises
     ------
     RuntimeError
-        If a ``parser_engine`` function in ``_UPSTREAM_PARAMETERS`` is
-        missing or takes other parameters, or ``vllm.tool_parsers.utils``
-        lacks a name in ``_UPSTREAM_NAMES``.
+        If a function in ``_UPSTREAM_PARAMETERS`` is missing or takes other
+        parameters, or ``vllm.tool_parsers.utils`` lacks a name in
+        ``_UPSTREAM_NAMES``.
     """
-    for name, expected in _UPSTREAM_PARAMETERS:
-        function = getattr(
-            parser_engine, "_tt_original_" + name, getattr(parser_engine, name, None)
-        )
+    for owner, name, expected in _UPSTREAM_PARAMETERS:
+        function = getattr(owner, _original_name(name), getattr(owner, name, None))
         found = (
             None if function is None else list(inspect.signature(function).parameters)
         )
         if found != expected:
             raise RuntimeError(
-                f"vllm.parser.engine.parser_engine.{name} takes {found}, expected "
-                f"{expected}; update vllm_tt_plugin.parsers.tool_schema."
+                f"{owner.__name__}.{name} takes {found}, expected {expected}; "
+                "update vllm_tt_plugin.parsers.tool_schema."
             )
     missing = [name for name in _UPSTREAM_NAMES if not hasattr(tool_utils, name)]
     if missing:
@@ -167,7 +169,7 @@ def keeps_raw_string(value: str, schema_type: str | list[str], result: Any) -> b
     Parameters
     ----------
     value
-        Raw argument text that the model wrote.
+        Argument text that the model wrote as a string.
     schema_type
         JSON schema type name or names of the parameter, before alias
         normalization (``"str"``, ``"int"``, ...).
@@ -202,10 +204,10 @@ def _install_properties_patch() -> None:
     The replacement returns upstream's result for a schema without ``$ref`` or
     ``allOf``, so only schemas that use them change.
     """
-    if hasattr(parser_engine, "_tt_original_find_tool_properties"):
+    if hasattr(parser_engine, _original_name("find_tool_properties")):
         return
     original = parser_engine.find_tool_properties
-    parser_engine._tt_original_find_tool_properties = original
+    setattr(parser_engine, _original_name("find_tool_properties"), original)
 
     def find_tool_properties(
         tools: list[Tool] | None, tool_name: str
@@ -219,19 +221,37 @@ def _install_properties_patch() -> None:
 
 
 def _install_string_union_patch() -> None:
-    """Keeps a value as written when ``keeps_raw_string`` says the coercion loses it."""
-    if hasattr(parser_engine, "_tt_original_coerce_to_schema_type"):
+    """Keeps a string value as written when ``keeps_raw_string`` says coercion loses it.
+
+    Wraps ``ParserEngine._coerce_value``, not ``coerce_to_schema_type``:
+    ``_coerce_value`` also passes ``json.dumps`` of a native JSON number, which
+    JSON-native parsers such as Llama 3 and Gemma 4 produce, to
+    ``coerce_to_schema_type``. That text is not what the model wrote, so for
+    ``["string", "number"]`` the number ``1.0`` would become the string
+    ``"1.0"``. Values that are not strings take the upstream path unchanged.
+    ``_coerce_value`` reaches nested values through ``ParserEngine``, so they
+    get the wrapper too.
+    """
+    if _original_name("_coerce_value") in vars(ParserEngine):
         return
-    original: Callable[[str, str | list[str]], Any] = (
-        parser_engine.coerce_to_schema_type
-    )
-    parser_engine._tt_original_coerce_to_schema_type = original
+    original: Callable[[object, dict], tuple[object, bool]] = ParserEngine._coerce_value
+    setattr(ParserEngine, _original_name("_coerce_value"), staticmethod(original))
 
-    def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
-        result = original(value, schema_type)
-        return value if keeps_raw_string(value, schema_type, result) else result
+    def coerce_value(value: object, schema: dict) -> tuple[object, bool]:
+        if not isinstance(value, str):
+            return original(value, schema)
+        types = parser_engine.extract_types_from_schema(schema)
+        result = parser_engine.coerce_to_schema_type(value, types)
+        if result is value or keeps_raw_string(value, types, result):
+            return value, False
+        return result, True
 
-    parser_engine.coerce_to_schema_type = coerce_to_schema_type
+    ParserEngine._coerce_value = staticmethod(coerce_value)
+
+
+def _original_name(name: str) -> str:
+    """Returns the attribute that keeps the upstream function of a patched ``name``."""
+    return "_tt_original_" + name.lstrip("_")
 
 
 def _find_parameters(tools: Sequence[Tool] | None, name: str) -> dict[str, Any] | None:

@@ -20,6 +20,7 @@ def snapshot() -> Callable[[], None]:
     """
     from vllm.parser import qwen3
     from vllm.parser.engine import parser_engine
+    from vllm.parser.engine.parser_engine import ParserEngine
     from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 
     targets = (
@@ -27,9 +28,8 @@ def snapshot() -> Callable[[], None]:
             parser_engine,
             "find_tool_properties",
             "_tt_original_find_tool_properties",
-            "coerce_to_schema_type",
-            "_tt_original_coerce_to_schema_type",
         ),
+        (ParserEngine, "_coerce_value", "_tt_original_coerce_value"),
         (
             qwen3,
             "_qwen3_arg_converter",

@@ -5,6 +5,7 @@
 import pytest
 from vllm.parser import qwen3
 from vllm.parser.engine import parser_engine
+from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 
 from tests.support.tool_calls import Call, extract
@@ -93,7 +94,7 @@ def test_incompatible_vllm_refuses_before_any_patch(
     monkeypatch.setattr(qwen3, name, replacement)
     untouched = [
         (parser_engine, "find_tool_properties"),
-        (parser_engine, "coerce_to_schema_type"),
+        (ParserEngine, "_coerce_value"),
         (qwen3, "_qwen3_arg_converter"),
         (qwen3, "_qwen3_arg_value_extender"),
         (StreamingParserEngine, "_on_terminal"),
@@ -107,6 +108,6 @@ def test_incompatible_vllm_refuses_before_any_patch(
     assert [owner.__dict__[attribute] for owner, attribute in untouched] == before
     assert not any(
         attribute.startswith("_tt_original")
-        for owner in (parser_engine, qwen3, StreamingParserEngine)
+        for owner in (parser_engine, ParserEngine, qwen3, StreamingParserEngine)
         for attribute in vars(owner)
     )
