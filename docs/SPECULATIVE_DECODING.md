@@ -208,6 +208,15 @@ that also asks for logprobs keeps the `logits` verify, and its ordinary decode
 samples on the host. Admission does not change (section 4l of
 [the contract](SPEC_DECODE_CONTRACT.md)).
 
+On an adapter declaring `supports_spec_device_top_p` (with
+`spec_ids_are_sampled`), a sampled request with `top_p` below 1 and no
+`top_k` speculates on a launch whose plan offers no `fused_sample`: its
+`argmax_ids` verify samples on the device although its top-k exceeds
+`max_device_top_k`, because the adapter draws from vLLM's full nucleus. Its
+ordinary decode steps sample on the host, no verify chains behind a verify
+that holds it, and no prefill runs behind such a verify (section 4m of
+[the contract](SPEC_DECODE_CONTRACT.md)).
+
 See [the model contract](SPEC_DECODE_CONTRACT.md) for candidate shapes,
 acceptance, K+1 lookahead reservation and lifecycle hooks. See
 [the capability reference](MODEL_CAPABILITIES.md) for defaults and
