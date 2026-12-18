@@ -80,11 +80,12 @@ _PREFILL_OVER_PENDING_SPEC_KEY = "_tt_prefill_over_pending_spec"
 _SPEC_DEVICE_MASK_KEY = "_tt_spec_device_mask"
 _SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY = "_tt_supports_prefill_next_token_ids"
 _MODEL_PREFILL_CHUNK_ALIGNMENT_KEY = "_tt_model_prefill_chunk_alignment"
-# TEMPORARY (Option A preemption guard until host-RAM KV frame swap is
-# integrated): records when a kv_consumer runs a model whose
-# ``initialize_vllm_model`` declares ``kv_role`` (decode-only build without a
-# prefill stack).
+# TEMPORARY (Option A preemption/routing guards until host-RAM KV frame swap is
+# integrated): records when kv_role == "kv_consumer" or "kv_producer" runs a
+# model whose ``initialize_vllm_model`` declares ``kv_role`` (role-specific
+# decode-only or prefill-only build).
 _KV_CONSUMER_DECODE_ONLY_KEY = "_tt_kv_consumer_decode_only"
+_KV_PRODUCER_PREFILL_ONLY_KEY = "_tt_kv_producer_prefill_only"
 
 
 def get_tt_data_parallel_size(vllm_config: "VllmConfig") -> int:
@@ -486,11 +487,16 @@ def get_tt_supports_stage_outputs(vllm_config: "VllmConfig") -> bool:
 def tt_requests_cannot_resume(vllm_config: "VllmConfig") -> bool:
     """Whether a running request's state is lost if it is preempted.
 
-    A resume re-prefills from the token history, which holds neither a block-output
-    model's half-generated canvas nor the stage frames a stage model already emitted.
+    A resume re-prefills from the token history, which holds neither a
+    block-output model's half-generated canvas nor the stage frames a stage
+    model already emitted; a decode-only ``kv_consumer`` has no prefill stack
+    to replay from position 0 (temporary Option A guard until host-RAM KV frame
+    swap is integrated).
     """
-    return is_tt_block_output_model(vllm_config) or get_tt_supports_stage_outputs(
-        vllm_config
+    return (
+        is_tt_block_output_model(vllm_config)
+        or get_tt_supports_stage_outputs(vllm_config)
+        or is_tt_kv_consumer_decode_only(vllm_config)
     )
 
 
@@ -1041,6 +1047,28 @@ def is_tt_kv_consumer_decode_only(vllm_config: "VllmConfig") -> bool:
     if not isinstance(additional, dict):
         return False
     return bool(additional.get(_KV_CONSUMER_DECODE_ONLY_KEY, False))
+
+
+def store_tt_kv_producer_prefill_only(vllm_config: "VllmConfig", enabled: bool) -> None:
+    """Record whether this launch is a prefill-only ``kv_producer`` build.
+
+    Stored outside the user ``tt`` namespace by
+    ``TTPlatform.check_and_update_config`` when ``kv_role == "kv_producer"``
+    and the model's ``initialize_vllm_model`` declares ``kv_role``.
+    """
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_KV_PRODUCER_PREFILL_ONLY_KEY] = bool(enabled)
+
+
+def is_tt_kv_producer_prefill_only(vllm_config: "VllmConfig") -> bool:
+    """Return whether this launch is a prefill-only ``kv_producer`` build."""
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        return False
+    return bool(additional.get(_KV_PRODUCER_PREFILL_ONLY_KEY, False))
 
 
 def get_tt_prefill_chunk_alignment(

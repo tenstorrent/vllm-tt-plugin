@@ -664,6 +664,7 @@ class TTScheduler(AsyncScheduler):
             )
             if self.connector is not None and self._kv_fetch_stages is None:
                 self._kv_fetch_stages = {}
+            self._install_decode_only_kv_holder_gate()
         # Adaptive: emit the block only on a solo decode step; batch >1 decodes
         # as plain baseline. Lets max_num_seqs>1 coexist with block-output.
         self._is_adaptive_block = is_tt_adaptive_block_output_model(self.vllm_config)
@@ -1340,32 +1341,65 @@ class TTScheduler(AsyncScheduler):
         limit, _ = _effective_prefill_step_limit(cfg)
         return limit
 
-    def _admits_inflight_kv_load(self) -> bool:
-        """Bound total KV-holding requests on a decode-only ``kv_consumer``.
+    def _count_kv_holding_requests(self) -> int:
+        """Total requests currently holding KV blocks on this scheduler.
 
-        TEMPORARY (Option A preemption guard until host-RAM KV frame swap is
-        integrated): upstream ``Scheduler._schedule`` can start async KV loads
-        for requests beyond ``max_num_seqs``, which can exhaust the KV pool and
-        force preemption of a running decode request. When
-        ``_cap_kv_holding_to_max_seqs`` is True, keep total KV-holding requests
-        (running + paused streaming + in-flight async KV loads +
-        completed-waiting loads + aborted loads whose blocks are still held)
-        strictly below ``max_num_running_reqs`` before starting another load.
-        Combined with ``_require_kv_for_every_sequence``, no running request
-        can run out of blocks or trigger preemption.
+        Counts running requests, paused streaming requests, in-flight async KV
+        loads, completed-waiting async loads, and aborted loads whose blocks
+        are still pinned until transfer completion.
         """
-        if not super()._admits_inflight_kv_load():
-            return False
-        if not getattr(self, "_cap_kv_holding_to_max_seqs", False):
-            return True
-        kv_holders = (
+        return (
             len(self.running)
             + self.num_waiting_for_streaming_input
             + self._kv_fetch_counts[KV_FETCH_IN_PROGRESS]
             + self._kv_fetch_counts[KV_FETCH_COMPLETED_WAITING]
             + len(self._aborted_kv_loads)
         )
-        return kv_holders < self.max_num_running_reqs
+
+    def _install_decode_only_kv_holder_gate(self) -> None:
+        """Gate brand-new KV block allocations on a decode-only ``kv_consumer``.
+
+        TEMPORARY (Option A preemption guard until host-RAM KV frame swap is
+        integrated): ``_admits_inflight_kv_load`` only runs for asynchronous
+        remote KV loads, so a direct local request (e.g. a 1-token prompt) can
+        otherwise enter ``running`` and take blocks while ``max_num_seqs``
+        async loads are already in flight, exhausting the pool and causing
+        preemption. Wrapping ``kv_cache_manager.allocate_slots`` blocks any
+        request that does not already hold KV blocks once
+        ``_count_kv_holding_requests() >= max_num_running_reqs`` while always
+        allowing existing block holders (running decodes and completed remote
+        loads entering ``running``) to allocate.
+        """
+        orig_allocate = self.kv_cache_manager.allocate_slots
+
+        def gated_allocate_slots(request: Request, *args, **kwargs):
+            already_holds = request in self.running or any(
+                self.kv_cache_manager.get_block_ids(request.request_id)
+            )
+            if (
+                not already_holds
+                and self._count_kv_holding_requests() >= self.max_num_running_reqs
+            ):
+                return None
+            return orig_allocate(request, *args, **kwargs)
+
+        self.kv_cache_manager.allocate_slots = gated_allocate_slots  # type: ignore[method-assign]
+
+    def _admits_inflight_kv_load(self) -> bool:
+        """Bound total KV-holding requests on a decode-only ``kv_consumer``.
+
+        TEMPORARY (Option A preemption guard until host-RAM KV frame swap is
+        integrated): keep total KV-holding requests strictly below
+        ``max_num_running_reqs`` before starting another async KV load.
+        Combined with ``_install_decode_only_kv_holder_gate`` and
+        ``_require_kv_for_every_sequence``, no running request can run out of
+        blocks or trigger preemption.
+        """
+        if not super()._admits_inflight_kv_load():
+            return False
+        if not getattr(self, "_cap_kv_holding_to_max_seqs", False):
+            return True
+        return self._count_kv_holding_requests() < self.max_num_running_reqs
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         # NOTE: `throttle_prefills` accepted for interface compatibility with the base
@@ -1790,8 +1824,8 @@ class TTScheduler(AsyncScheduler):
         if self._requests_cannot_resume and reset_running_requests and self.running:
             message = (
                 "Cannot reset prefix cache while a request that cannot resume "
-                "(block output or stage outputs) is running; finish or abort the "
-                "request first."
+                "(block output, stage outputs, or decode-only kv_consumer) is "
+                "running; finish or abort the request first."
             )
             # pause_generation(mode="keep") retains live requests on purpose,
             # so a refused reset is an expected result there: return the
