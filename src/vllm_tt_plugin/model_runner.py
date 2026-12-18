@@ -4201,24 +4201,6 @@ class TTModelRunner:
             needs_unbounded_or_larger_k = (temperature != 0) & unsupported_k
             if needs_unbounded_or_larger_k.any():
                 return False
-        if self.model.model_capabilities.get("device_sampler_full_vocab", False):
-            # Opt-in (default off): the model's device sampler draws exactly from the
-            # full-vocabulary distribution (temperature, greedy, penalties) and
-            # implements no top-k / top-p truncation. Unset top_k (< 1 or
-            # >= vocab_size) stays on device; any stochastic row with a bounding
-            # top_k or a top_p < 1 is sampled on the host.
-            fv_rows = (
-                list(input_batch.req_id_to_index.values())
-                if sampling_rows is None
-                else sampling_rows
-            )
-            fv = input_batch.sampling
-            fv_k = fv.top_k[fv_rows]
-            fv_bounded = (fv.temperature[fv_rows] != 0) & (
-                ((fv_k >= 1) & (fv_k < self.vocab_size)) | (fv.top_p[fv_rows] < 1.0)
-            )
-            if fv_bounded.any():
-                return False
         if not input_batch.no_penalties and not self.model.model_capabilities.get(
             "supports_device_penalties", True
         ):

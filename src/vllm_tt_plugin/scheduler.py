@@ -22,7 +22,6 @@ from vllm_tt_plugin.config import (
     get_tt_decode_interleave_config,
     get_tt_output_tokens_per_step,
     get_tt_prefill_chunk_alignment,
-    get_tt_prefill_rows_per_step,
     get_tt_spec_plan,
     get_tt_supports_stage_outputs,
     is_tt_adaptive_block_output_model,
@@ -452,7 +451,6 @@ class TTScheduler(AsyncScheduler):
         self._spec_session_owner: str | None = None
         self._pending_async_output_frames: dict[str, int] = {}
         self._widest_decode_batch_size = 0
-        self._prefill_rows_per_step = get_tt_prefill_rows_per_step(self.vllm_config)
         self._prefill_chunk_alignment = (
             get_tt_prefill_chunk_alignment(self.vllm_config)
             if self.scheduler_config.enable_chunked_prefill
@@ -1112,13 +1110,6 @@ class TTScheduler(AsyncScheduler):
         self.running = cast(list[Request], partial_prefills)
         self.max_num_running_reqs = max(0, saved_max - len(pure_decodes))
         self.max_num_active_reqs = max(0, saved_active - len(pure_decodes))
-        cap = getattr(self, "_prefill_rows_per_step", 0)
-        if cap > 0:
-            # partial continuations are always advanced; new requests are
-            # admitted only while the step carries fewer than ``cap`` rows
-            rows = max(cap, len(partial_prefills))
-            self.max_num_running_reqs = min(self.max_num_running_reqs, rows)
-            self.max_num_active_reqs = min(self.max_num_active_reqs, rows)
         try:
             result = super().schedule()
         finally:

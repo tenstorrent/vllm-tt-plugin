@@ -779,29 +779,6 @@ def get_tt_prefill_chunk_alignment(vllm_config: "VllmConfig") -> int:
     return value
 
 
-_PREFILL_ROWS_PER_STEP_KEY = "prefill_rows_per_step"
-_PREFILL_ROWS_PER_STEP_DEFAULT = 0
-
-
-def get_tt_prefill_rows_per_step(vllm_config: "VllmConfig") -> int:
-    """Most requests one prefill step may carry (0 = no cap, the default).
-
-    A model that runs the rows of a prefill step one after another gains
-    nothing from packing several requests into one step: the shared token
-    budget only cuts the extra rows into small chunks, each paying the model's
-    fixed per-chunk cost. With a cap of 1 every prefill step gives its whole
-    budget to one request.
-    """
-    tt_config = get_tt_config(vllm_config)
-    value = tt_config.get(_PREFILL_ROWS_PER_STEP_KEY, _PREFILL_ROWS_PER_STEP_DEFAULT)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(
-            f"additional_config['tt']['{_PREFILL_ROWS_PER_STEP_KEY}'] must be an "
-            f"integer >= 0 (0 = no cap), got {value!r}"
-        )
-    return value
-
-
 def get_tt_decode_interleave_config(
     vllm_config: "VllmConfig",
 ) -> tuple[bool, int, int]:
