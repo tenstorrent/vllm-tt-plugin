@@ -1388,14 +1388,18 @@ def _install_tool_call_patches() -> None:
     """Fix the tool-call arguments that vLLM's parser engine returns.
 
     ``parsers.tool_schema`` types arguments by ``$ref`` and ``allOf`` schemas
-    and keeps a string-union value as written; ``parsers.qwen3_arguments``
-    keeps an unclosed last parameter and literal ``</parameter>`` and
-    ``</function>`` text inside Qwen3 values. Both are idempotent.
+    and keeps a string-union value as written, for every parser-engine tool
+    parser; ``parsers.qwen3_arguments`` keeps an unclosed last parameter and
+    literal ``</parameter>`` and ``</function>`` text inside Qwen3 values. Both
+    modules check vLLM before either installs, so an incompatible vLLM raises
+    ``RuntimeError`` and changes nothing. Both installs are idempotent.
 
     TODO: remove once fixed in vLLM core; each module names its vLLM issues.
     """
     from vllm_tt_plugin.parsers import qwen3_arguments, tool_schema
 
+    tool_schema.check_upstream()
+    qwen3_arguments.check_upstream()
     tool_schema.install_patches()
     qwen3_arguments.install_patches()
 

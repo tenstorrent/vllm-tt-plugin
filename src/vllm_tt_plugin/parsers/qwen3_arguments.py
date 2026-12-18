@@ -14,7 +14,7 @@ The Qwen3 chat template writes a tool call as::
 
 vLLM's Qwen3 parser engine (``vllm.parser.qwen3``, used by the ``qwen3_coder``
 and ``qwen3_xml`` tool parsers) splits that text with three defects in vLLM
-0.33.0:
+0.34.0:
 
 - ``_qwen3_arg_converter`` drops a last parameter that has no
   ``</parameter>`` from the final arguments (vLLM issue 57699). This happens
@@ -35,6 +35,14 @@ builds afterwards uses the replacements: ``qwen3_coder``, ``qwen3_xml``, and
 the other parsers built on ``qwen3_config``. For arguments that the template
 wrote without such text, the arguments are the same as upstream's.
 
+``Qwen3Parser`` binds one ``qwen3._ClosedParams`` per parser to both functions
+as ``closed``, so that a streamed conversion resumes after the last closed
+parameter instead of reading all argument text again. The replacements keep
+that per-parser state with this module's rule for where a value ends: ``_scan``
+stores a parameter in it only when the text that has arrived decides the end of
+its value. ``check_upstream`` refuses a vLLM whose functions or
+``_ClosedParams`` differ from what the replacements expect.
+
 TODO: remove once the pinned vLLM fixes these defects.
 """
 
@@ -43,6 +51,7 @@ from __future__ import annotations
 import inspect
 import json
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import regex
 from vllm.parser import qwen3
@@ -54,7 +63,12 @@ from vllm.parser.engine.parser_engine_config import (
 )
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 
-__all__ = ("convert_arguments", "extend_open_value", "install_patches")
+__all__ = (
+    "check_upstream",
+    "convert_arguments",
+    "extend_open_value",
+    "install_patches",
+)
 
 _OPEN_RE = regex.compile(r"<\s*parameter\s*=\s*([^>]*)>")
 # A "<parameter=" at a line start ends a value that has no real "</parameter>".
@@ -79,31 +93,88 @@ _FUNCTION_END_PENDING = "_tt_function_end_pending"
 # Terminals that end the call when they follow a pending ``</function>``.
 _CALL_BOUNDARIES = frozenset(("TOOL_END", "TOOL_START", "FUNC_PREFIX"))
 
+# Upstream functions that the patches replace, wrap, or call, with the
+# parameters that the replacements and wrappers expect. A patched name keeps
+# its upstream function in ``"_tt_original" + name``.
+_UPSTREAM_PARAMETERS = (
+    (qwen3, "_qwen3_arg_converter", ["raw_args", "partial", "closed"]),
+    (qwen3, "_qwen3_arg_value_extender", ["raw_args", "closed"]),
+    (
+        StreamingParserEngine,
+        "_on_terminal",
+        ["self", "terminal", "value", "token_count"],
+    ),
+    (StreamingParserEngine, "_emit_for_state", ["self", "text", "token_count"]),
+    (
+        StreamingParserEngine,
+        "_apply_transition",
+        ["self", "transition", "value", "token_count"],
+    ),
+)
+# Fields of ``qwen3._ClosedParams`` that ``_scan`` reads and writes.
+_CLOSED_FIELDS = ("text", "end", "params")
+
 
 def install_patches() -> None:
     """Replaces the Qwen3 argument functions and patches ``StreamingParserEngine``.
 
-    Each patch stores the replaced functions in ``_tt_original_*`` attributes
-    of the patched module or class; a second call finds them and changes
-    nothing.
+    Runs ``check_upstream`` before it changes anything. Each patch stores the
+    replaced functions in ``_tt_original_*`` attributes of the patched module
+    or class; a second call finds them and changes nothing.
 
     Raises
     ------
     RuntimeError
-        If upstream ``_qwen3_arg_converter`` or ``_qwen3_arg_value_extender``
-        no longer takes the parameters that the parser engine passes to the
-        replacements.
+        From ``check_upstream``.
     """
+    check_upstream()
     _install_converter_patch()
     _install_function_end_patch()
 
 
-def convert_arguments(text: str, partial: bool) -> str:
+def check_upstream() -> None:
+    """Raises unless vLLM's Qwen3 parser engine matches what the patches expect.
+
+    The parser engine catches a ``TypeError`` from a converter and drops the
+    delta, so a replacement with the wrong parameters would lose arguments
+    without an error. Checking at install time turns that into a startup
+    error, before any vLLM attribute changes.
+
+    Raises
+    ------
+    RuntimeError
+        If a function in ``_UPSTREAM_PARAMETERS`` is missing or takes other
+        parameters, or ``qwen3._ClosedParams()`` lacks a field in
+        ``_CLOSED_FIELDS``.
+    """
+    for owner, name, expected in _UPSTREAM_PARAMETERS:
+        function = getattr(owner, "_tt_original" + name, getattr(owner, name, None))
+        found = (
+            None if function is None else list(inspect.signature(function).parameters)
+        )
+        if found != expected:
+            raise RuntimeError(
+                f"{owner.__name__}.{name} takes {found}, expected {expected}; "
+                "update vllm_tt_plugin.parsers.qwen3_arguments."
+            )
+    closed_params = getattr(qwen3, "_ClosedParams", None)
+    closed = closed_params() if closed_params is not None else None
+    missing = [name for name in _CLOSED_FIELDS if not hasattr(closed, name)]
+    if missing:
+        raise RuntimeError(
+            f"vllm.parser.qwen3._ClosedParams has no {missing}; "
+            "update vllm_tt_plugin.parsers.qwen3_arguments."
+        )
+
+
+def convert_arguments(
+    raw_args: str, partial: bool, closed: qwen3._ClosedParams | None = None
+) -> str:
     """Converts the argument text of one Qwen3 tool call to a JSON object.
 
     Parameters
     ----------
-    text
+    raw_args
         Text between ``<function=NAME>`` and the end of the call, as the
         parser engine collected it. It may end with ``</function>`` and
         ``</tool_call>`` tags, which are not part of any value.
@@ -111,6 +182,11 @@ def convert_arguments(text: str, partial: bool) -> str:
         True while the call is still streaming. A ``</parameter>`` whose
         following text has not arrived then stays out of the value, and the
         value stays open.
+    closed
+        Closed parameters of an earlier argument text of the same parser,
+        which ``Qwen3Parser`` binds. ``_scan`` reuses them when ``raw_args``
+        extends that text, and a streamed conversion updates them. None
+        scans all of ``raw_args``.
 
     Returns
     -------
@@ -128,17 +204,17 @@ def convert_arguments(text: str, partial: bool) -> str:
     >>> convert_arguments("<parameter=a>\\nhello\\n</function>\\n", False)
     '{"a": "hello"}'
     """
-    scan = _scan(text, partial)
-    params: dict[str, str] = {}
-    for name, value in scan.closed:
-        params[name] = qwen3._trim_wrapping_newlines(value)
+    scan = _scan(raw_args, partial, closed)
+    params = scan.params
     if scan.open_name is not None:
-        value = _strip_closers(text[scan.open_start : scan.open_end])
+        value = _strip_closers(raw_args[scan.open_start : scan.open_end])
         params[scan.open_name] = qwen3._trim_wrapping_newlines(value)
     return json.dumps(params, ensure_ascii=False)
 
 
-def extend_open_value(text: str) -> ArgValueExtender | None:
+def extend_open_value(
+    raw_args: str, closed: qwen3._ClosedParams | None = None
+) -> ArgValueExtender | None:
     """Returns a function that streams new text of the open last value.
 
     The parser engine calls this after each streamed conversion, and while
@@ -150,13 +226,15 @@ def extend_open_value(text: str) -> ArgValueExtender | None:
 
     Parameters
     ----------
-    text
+    raw_args
         Argument text converted so far.
+    closed
+        The per-parser closed parameters that ``convert_arguments`` takes.
 
     Returns
     -------
     ArgValueExtender or None
-        None when ``text`` does not end inside the value of its last
+        None when ``raw_args`` does not end inside the value of its last
         parameter, that parameter name appeared before, or the value ends
         with a call closer. Otherwise a function that maps
         each raw delta to the JSON-escaped text that ``convert_arguments``
@@ -164,14 +242,14 @@ def extend_open_value(text: str) -> ArgValueExtender | None:
         anything else. It holds back a trailing newline, which
         ``convert_arguments`` removes from a value end.
     """
-    scan = _scan(text, partial=True)
+    scan = _scan(raw_args, True, closed)
     name = scan.open_name
-    if name is None or scan.open_end != len(text):
+    if name is None or scan.open_end != len(raw_args):
         return None
     # A repeated key keeps its first position, so its value is not last.
-    if any(closed == name for closed, _ in scan.closed):
+    if name in scan.params:
         return None
-    value = text[scan.open_start :]
+    value = raw_args[scan.open_start :]
     if _strip_closer(value) is not None:
         return None
 
@@ -202,9 +280,10 @@ class _Scan:
 
     Attributes
     ----------
-    closed
-        ``(name, value)`` per parameter whose value ended, in text order.
-        Values keep the template's wrapping newlines.
+    params
+        Value per parameter whose value ended, without the template's
+        wrapping newlines, in order of first appearance. A repeated name
+        keeps its last value.
     open_name
         Name of the parameter whose value is still open at the end of the
         text, or None.
@@ -214,14 +293,74 @@ class _Scan:
         for the text that decides whether it ends the value.
     """
 
-    closed: list[tuple[str, str]] = field(default_factory=list)
+    params: dict[str, str] = field(default_factory=dict)
     open_name: str | None = None
     open_start: int = 0
     open_end: int = 0
 
 
-def _scan(text: str, partial: bool) -> _Scan:
+class _ValueEnd(NamedTuple):
+    """Where ``_value_end`` found the end of one parameter value.
+
+    Attributes
+    ----------
+    stop
+        End of the value text: the start of the ``</parameter>`` or line-start
+        ``<parameter=`` that ends it, or of a held ``</parameter>``, or the end
+        of the text.
+    closed
+        False while the value is still open at ``stop``.
+    resume
+        Where ``_scan`` searches for the next ``<parameter=``, or None when no
+        parameter follows.
+    """
+
+    stop: int
+    closed: bool
+    resume: int | None
+
+
+def _scan(text: str, partial: bool, closed: qwen3._ClosedParams | None) -> _Scan:
     """Splits Qwen3 argument text into parameter values.
+
+    ``_value_end`` decides where each value ends. Each decision depends only
+    on text up to a bounded distance after a tag, and with ``partial`` it
+    holds back every decision that later text could change. The parameters
+    that a streamed scan closes therefore stay closed, with the same values,
+    in every text that extends ``text``.
+
+    That makes ``closed`` safe to reuse. When ``text`` extends
+    ``closed.text``, the scan starts at ``closed.end`` with the parameters in
+    ``closed.params``. A streamed scan that closes more parameters stores
+    ``text``, the position after its last closed value, and its closed
+    parameters in ``closed``. A final scan stores nothing, because it closes a
+    value at the end of the text that later text could still extend.
+    """
+    scan = _Scan()
+    pos = 0
+    if closed is not None and text.startswith(closed.text):
+        scan.params.update(closed.params)
+        pos = closed.end
+    resumed_at = pos
+    while (opener := _OPEN_RE.search(text, pos)) is not None:
+        name, start = opener.group(1), opener.end()
+        end = _value_end(text, start, partial)
+        if not end.closed:
+            if name:
+                scan.open_name = name
+                scan.open_start, scan.open_end = start, end.stop
+            break
+        scan.params[name] = qwen3._trim_wrapping_newlines(text[start : end.stop])
+        if end.resume is None:
+            break
+        pos = end.resume
+    if closed is not None and partial and pos > resumed_at:
+        closed.text, closed.end, closed.params = text, pos, dict(scan.params)
+    return scan
+
+
+def _value_end(text: str, start: int, partial: bool) -> _ValueEnd:
+    """Finds the end of the parameter value that starts at ``start``.
 
     A ``</parameter>`` ends a value only when ``_NEXT_RE`` matches the text
     after it, or ``_END_RE`` does (whitespace and call closers up to the end).
@@ -232,44 +371,23 @@ def _scan(text: str, partial: bool) -> _Scan:
     A value with no real ``</parameter>`` ends at the next ``<parameter=``
     that starts a line (the model left out the closer). A ``<parameter=``
     inside a line stays in the value. A value that does not end runs to the
-    end of the text.
-
-    Each decision depends only on text up to a bounded distance after a tag,
-    so a value streamed by its prefix never has to be taken back.
+    end of the text and stays open.
     """
-    scan = _Scan()
-    opener = _OPEN_RE.search(text)
-    while opener is not None:
-        name, start = opener.group(1), opener.end()
-        implicit = _LINE_OPEN_RE.search(text, start)
-        limit = len(text) if implicit is None else implicit.start()
-        following = None if implicit is None else _OPEN_RE.search(text, limit)
-        end = None
-        for closer in _CLOSE_RE.finditer(text, start, limit):
-            after = closer.end()
-            next_tag = _NEXT_RE.match(text, after, partial=partial)
-            if next_tag is not None and not next_tag.partial:
-                end, following = closer.start(), _OPEN_RE.search(text, after)
-                break
-            at_end = _END_RE.match(text, after, partial=partial) is not None
-            if partial and (next_tag is not None or at_end):
-                if name:
-                    scan.open_name = name
-                    scan.open_start, scan.open_end = start, closer.start()
-                return scan
-            if at_end:
-                end, following = closer.start(), None
-                break
-        if end is None:
-            if implicit is None:
-                if name:
-                    scan.open_name = name
-                    scan.open_start, scan.open_end = start, len(text)
-                return scan
-            end = limit
-        scan.closed.append((name, text[start:end]))
-        opener = following
-    return scan
+    implicit = _LINE_OPEN_RE.search(text, start)
+    limit = len(text) if implicit is None else implicit.start()
+    for closer in _CLOSE_RE.finditer(text, start, limit):
+        after = closer.end()
+        next_tag = _NEXT_RE.match(text, after, partial=partial)
+        if next_tag is not None and not next_tag.partial:
+            return _ValueEnd(closer.start(), True, after)
+        at_end = _END_RE.match(text, after, partial=partial) is not None
+        if partial and (next_tag is not None or at_end):
+            return _ValueEnd(closer.start(), False, None)
+        if at_end:
+            return _ValueEnd(closer.start(), True, None)
+    if implicit is None:
+        return _ValueEnd(len(text), False, None)
+    return _ValueEnd(limit, True, limit)
 
 
 def _strip_closer(value: str) -> str | None:
@@ -314,18 +432,6 @@ def _install_converter_patch() -> None:
     """Makes ``qwen3_config`` build configurations with this module's functions."""
     if hasattr(qwen3, "_tt_original_qwen3_arg_converter"):
         return
-    # The engine catches TypeError from a converter and drops the delta, so a
-    # signature change upstream would fail silently per request.
-    for name, expected in (
-        ("_qwen3_arg_converter", ["raw_args", "partial"]),
-        ("_qwen3_arg_value_extender", ["raw_args"]),
-    ):
-        found = list(inspect.signature(getattr(qwen3, name)).parameters)
-        if found != expected:
-            raise RuntimeError(
-                f"vllm.parser.qwen3.{name} takes {found}, expected {expected}; "
-                "update vllm_tt_plugin.parsers.qwen3_arguments."
-            )
     qwen3._tt_original_qwen3_arg_converter = qwen3._qwen3_arg_converter
     qwen3._tt_original_qwen3_arg_value_extender = qwen3._qwen3_arg_value_extender
     qwen3._qwen3_arg_converter = convert_arguments

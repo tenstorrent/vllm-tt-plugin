@@ -14,9 +14,17 @@ from collections.abc import Callable, Iterator
 
 import pytest
 from vllm.parser import qwen3
+from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
 
 from tests.support import parser_patches
-from tests.support.tool_calls import Call, call_text, extract, stream
+from tests.support.tool_calls import (
+    Call,
+    CharTokenizer,
+    call_text,
+    extract,
+    request,
+    stream,
+)
 from vllm_tt_plugin.parsers import qwen3_arguments
 
 Parse = Callable[[dict[str, dict], str], list[Call]]
@@ -124,21 +132,9 @@ def test_streaming_matches_complete_output(seed: int):
     streaming cannot express that.
     """
     rng = random.Random(seed)
-    plain = ["x", " ", "\n", '"', "\\", "é", "<", ">", "/", "<div>", "</div>"]
-    tags = [
-        "</parameter>",
-        "</function>",
-        "</tool_call>",
-        "</parameter>\n",
-        "\n</function>\n",
-    ]
     tools = {"f": {"type": "object", "properties": {}}}
     for case in range(40):
-        atoms = plain + (tags if case % 2 else [])
-        params = {
-            key: "".join(rng.choice(atoms) for _ in range(rng.randint(0, 10)))
-            for key in rng.sample("abc", rng.randint(1, 3))
-        }
+        params = _random_params(rng, with_tags=bool(case % 2))
         output = call_text("f", params)
         if case % 3 == 0:
             output = output[
@@ -168,10 +164,10 @@ def test_plain_deltas_skip_conversion(monkeypatch: pytest.MonkeyPatch, value: st
     scans = 0
     scan = qwen3_arguments._scan
 
-    def counting_scan(text: str, partial: bool) -> qwen3_arguments._Scan:
+    def counting_scan(*args: object, **kwargs: object) -> qwen3_arguments._Scan:
         nonlocal scans
         scans += 1
-        return scan(text, partial)
+        return scan(*args, **kwargs)
 
     monkeypatch.setattr(qwen3_arguments, "_scan", counting_scan)
 
@@ -196,19 +192,157 @@ def test_install_is_idempotent():
     assert upstream is not qwen3_arguments.convert_arguments
 
 
-def test_install_rejects_changed_converter_signature(monkeypatch: pytest.MonkeyPatch):
-    """An upstream converter with other parameters fails at install time.
+def test_each_parser_binds_its_own_closed_params():
+    """``Qwen3Parser`` passes one ``closed`` object per parser to both replacements.
 
-    The parser engine swallows a ``TypeError`` from the converter, so a
-    replacement with the wrong parameters would drop arguments silently.
+    vLLM 0.34 binds ``closed=_ClosedParams()`` to the configured converter and
+    extender when they are ``qwen3``'s module functions. After
+    ``install_patches`` those are the replacements, so each parser keeps its
+    own closed parameters and no state is shared between requests.
     """
+    tools = request({"f": {"type": "object", "properties": {}}}).tools
+    engines = [
+        Qwen3EngineToolParser(CharTokenizer(), tools)._parser_engine for _ in range(2)
+    ]
 
-    def converter(raw_args: str, partial: bool, closed: object = None) -> str:
-        return "{}"
+    bound = []
+    for engine in engines:
+        converter, extender = engine._arg_converter, engine._arg_value_extender
+        assert converter.func is qwen3_arguments.convert_arguments
+        assert extender.func is qwen3_arguments.extend_open_value
+        assert converter.keywords["closed"] is extender.keywords["closed"]
+        bound.append(converter.keywords["closed"])
+    assert isinstance(bound[0], qwen3._ClosedParams)
+    assert bound[0] is not bound[1]
 
-    # As before the first install, with a converter that takes another argument.
-    monkeypatch.delattr(qwen3, "_tt_original_qwen3_arg_converter")
-    monkeypatch.setattr(qwen3, "_qwen3_arg_converter", converter)
 
-    with pytest.raises(RuntimeError, match="_qwen3_arg_converter"):
-        qwen3_arguments.install_patches()
+def _arguments(params: dict[str, str]) -> str:
+    """Returns the argument text that the parser engine collects for ``call_text``."""
+    return call_text("f", params).removeprefix("<tool_call>\n<function=f>")[
+        : -len("</tool_call>")
+    ]
+
+
+def _random_params(rng: random.Random, with_tags: bool) -> dict[str, str]:
+    """Returns up to three parameters with random values, tag text if ``with_tags``."""
+    plain = ["x", " ", "\n", '"', "\\", "é", "<", ">", "/", "<div>", "</div>"]
+    tags = [
+        "</parameter>",
+        "</function>",
+        "</tool_call>",
+        "</parameter>\n",
+        "\n</function>\n",
+    ]
+    atoms = plain + (tags if with_tags else [])
+    return {
+        key: "".join(rng.choice(atoms) for _ in range(rng.randint(0, 10)))
+        for key in rng.sample("abc", rng.randint(1, 3))
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(
+            _arguments({"a": "x</parameter>y", "b": "<p>\n</parameter>\n</p>"}),
+            id="literal-parameter-closers",
+        ),
+        pytest.param(
+            _arguments({"a": "a</function>b", "b": "\n</function>\n", "c": "z"}),
+            id="literal-function-closers",
+        ),
+        pytest.param(
+            "\n<parameter=a>\nx\n<parameter=b>\ny\n</parameter>\n<parameter=c>\nz",
+            id="closer-omitted",
+        ),
+        pytest.param(
+            _arguments({"a": "1", "b": "2"}) + "<parameter=a>\n3\n</parameter>\n",
+            id="repeated-name",
+        ),
+        pytest.param(
+            "\n<parameter=a>\nx\n</parameter>\n</function>\n<function=g>\n",
+            id="next-call-after-closer",
+        ),
+    ]
+    + [
+        pytest.param(
+            _arguments(_random_params(random.Random(seed), True)), id=f"random-{seed}"
+        )
+        for seed in range(8)
+    ],
+)
+def test_closed_params_give_the_full_scan_result(text: str):
+    """Reusing ``closed`` gives what a scan of the whole text gives, at every prefix.
+
+    The text grows one character at a time, as streamed arguments do, so
+    ``closed`` sees each partially closed value: a ``</parameter>`` before
+    the text that decides it, and literal tags inside values.
+    """
+    closed = qwen3._ClosedParams()
+    for end in range(len(text) + 1):
+        prefix, delta = text[:end], text[end : end + 4]
+        assert qwen3_arguments.convert_arguments(
+            prefix, True, closed
+        ) == qwen3_arguments.convert_arguments(prefix, True), prefix
+        reused = qwen3_arguments.extend_open_value(prefix, closed)
+        scanned = qwen3_arguments.extend_open_value(prefix)
+        assert (reused is None) == (scanned is None), prefix
+        if reused is not None:
+            assert reused(delta) == scanned(delta), prefix
+    assert qwen3_arguments.convert_arguments(
+        text, False, closed
+    ) == qwen3_arguments.convert_arguments(text, False)
+
+
+def test_consecutive_calls_keep_their_own_arguments(parse: Parse):
+    """Closed parameters of one call do not leak into the next call.
+
+    The second call starts like the first up to a ``</parameter>`` that the
+    first call's next ``<parameter=`` makes real and the second call's text
+    makes literal, so it must not reuse the first call's ``a``. The fourth
+    call starts like the first and may reuse it.
+    """
+    params = [
+        {"a": "x", "b": "y</parameter>z"},
+        {"a": "x\n</parameter>\nw"},
+        {"c": "w"},
+        {"a": "x", "d": "v"},
+    ]
+    output = "\n".join(call_text("f", one) for one in params)
+
+    assert parse({"f": {"type": "object", "properties": {}}}, output) == [
+        Call("f", one) for one in params
+    ]
+
+
+def test_long_stream_decides_each_parameter_once(
+    parse: Parse, monkeypatch: pytest.MonkeyPatch
+):
+    """A call with many parameters parses right and closes each value once.
+
+    Every third value holds a literal ``</parameter>``, so the converter runs
+    on most deltas. Without the closed parameters that ``Qwen3Parser`` binds,
+    each streamed conversion would close every earlier parameter again. The
+    last value closes only in the final conversion, which runs on complete
+    arguments.
+    """
+    closes = 0
+    value_end = qwen3_arguments._value_end
+
+    def counting_value_end(
+        text: str, start: int, partial: bool
+    ) -> qwen3_arguments._ValueEnd:
+        nonlocal closes
+        end = value_end(text, start, partial)
+        closes += partial and end.closed
+        return end
+
+    monkeypatch.setattr(qwen3_arguments, "_value_end", counting_value_end)
+    params = {
+        f"p{i}": f"v{i}</parameter>w" if i % 3 == 0 else f"v{i}" for i in range(200)
+    }
+
+    assert parse(
+        {"f": {"type": "object", "properties": {}}}, call_text("f", params)
+    ) == [Call("f", params)]
+    assert closes == len(params) - 1

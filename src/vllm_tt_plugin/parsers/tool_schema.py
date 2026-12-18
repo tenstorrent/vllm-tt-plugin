@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 """Types parser-engine tool-call arguments by the complete tool schema.
 
-vLLM's parser engine (``vllm.parser.engine.parser_engine``, used by the
-``qwen3_coder`` tool parser and the other engine parsers) receives argument
+``ParserEngine`` (``vllm.parser.engine.parser_engine``) is the base class of
+every engine-based parser in ``vllm.parser``, not only Qwen3: Qwen3, GLM-4.7,
+Gemma 4, MiniMax-M2, Kimi-K2, Mistral, and the others, and the ``*_engine``
+tool parsers built on them. ``ParserEngine._fix_arg_types`` receives argument
 values as text and converts each value to the JSON type that the tool schema
-declares for its parameter. In vLLM 0.33.0 that conversion has two defects:
+declares for its parameter. In vLLM 0.34.0 that conversion has two defects:
 
 - ``find_tool_properties`` returns the raw ``properties`` of the tool
   parameters. A parameter declared through a local ``$ref`` (Pydantic writes
@@ -16,8 +18,10 @@ declares for its parameter. In vLLM 0.33.0 that conversion has two defects:
   value ``007`` into ``7`` (vLLM issue 62252).
 
 ``install_patches`` replaces the two names in the ``parser_engine`` module,
-which imports them from ``vllm.tool_parsers.utils``. Parsers that import those
-functions into their own namespace keep the upstream behavior.
+which imports them from ``vllm.tool_parsers.utils``. The patches therefore
+change the arguments of every parser-engine parser. Parsers that import those
+functions into their own namespace (``deepseek_v4``, ``minimax_m3``, and the
+``k2_horizon`` and ``step3`` tool parsers) keep the upstream behavior.
 
 TODO: remove each patch once the pinned vLLM fixes its issue.
 """
@@ -25,6 +29,7 @@ TODO: remove each patch once the pinned vLLM fixes its issue.
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -33,7 +38,12 @@ from vllm.parser.engine import parser_engine
 from vllm.tool_parsers import utils as tool_utils
 from vllm.tool_parsers.utils import Tool
 
-__all__ = ("install_patches", "keeps_raw_string", "resolve_properties")
+__all__ = (
+    "check_upstream",
+    "install_patches",
+    "keeps_raw_string",
+    "resolve_properties",
+)
 
 # Bounds the nesting depth of ``_resolve`` on recursive or very deep schemas.
 _MAX_DEPTH = 32
@@ -42,17 +52,75 @@ _MAX_DEPTH = 32
 _SCHEMA_MAPS = ("properties", "patternProperties")
 # Schema keys whose value is one subschema, or a list of subschemas.
 _SCHEMA_ITEMS = ("items", "additionalProperties", "prefixItems", "anyOf", "oneOf")
+# Keys that the parser engine reads to type a value, besides ``type``,
+# ``properties``, and ``items``: ``extract_types_from_schema`` reads them.
+# ``_merge`` cannot combine two different values of one of them.
+_TYPING_KEYS = ("enum", "anyOf", "oneOf", "allOf")
+
+# ``parser_engine`` functions that the patches wrap, with their parameters.
+_UPSTREAM_PARAMETERS = (
+    ("find_tool_properties", ["tools", "tool_name"]),
+    ("coerce_to_schema_type", ["value", "schema_type"]),
+)
+# ``vllm.tool_parsers.utils`` names that ``_find_parameters`` and
+# ``keeps_raw_string`` read.
+_UPSTREAM_NAMES = (
+    "FunctionTool",
+    "NamespaceTool",
+    "CustomTool",
+    "iter_response_function_tool_info",
+    "_is_function_tool",
+    "_extract_tool_info",
+    "_TYPE_ALIASES",
+)
 
 
 def install_patches() -> None:
     """Installs the ``$ref``/``allOf`` resolution and the string-union fix.
 
-    Each patch stores the replaced function in a ``_tt_original_*`` attribute
-    of ``vllm.parser.engine.parser_engine``; a second call finds that marker
-    and changes nothing.
+    Runs ``check_upstream`` before it changes anything. Each patch stores the
+    replaced function in a ``_tt_original_*`` attribute of
+    ``vllm.parser.engine.parser_engine``; a second call finds that marker and
+    changes nothing.
+
+    Raises
+    ------
+    RuntimeError
+        From ``check_upstream``.
     """
+    check_upstream()
     _install_properties_patch()
     _install_string_union_patch()
+
+
+def check_upstream() -> None:
+    """Raises unless vLLM has the functions that the patches wrap and read.
+
+    Raises
+    ------
+    RuntimeError
+        If a ``parser_engine`` function in ``_UPSTREAM_PARAMETERS`` is
+        missing or takes other parameters, or ``vllm.tool_parsers.utils``
+        lacks a name in ``_UPSTREAM_NAMES``.
+    """
+    for name, expected in _UPSTREAM_PARAMETERS:
+        function = getattr(
+            parser_engine, "_tt_original_" + name, getattr(parser_engine, name, None)
+        )
+        found = (
+            None if function is None else list(inspect.signature(function).parameters)
+        )
+        if found != expected:
+            raise RuntimeError(
+                f"vllm.parser.engine.parser_engine.{name} takes {found}, expected "
+                f"{expected}; update vllm_tt_plugin.parsers.tool_schema."
+            )
+    missing = [name for name in _UPSTREAM_NAMES if not hasattr(tool_utils, name)]
+    if missing:
+        raise RuntimeError(
+            f"vllm.tool_parsers.utils has no {missing}; "
+            "update vllm_tt_plugin.parsers.tool_schema."
+        )
 
 
 def resolve_properties(parameters: dict[str, Any]) -> dict[str, Any]:
@@ -67,12 +135,16 @@ def resolve_properties(parameters: dict[str, Any]) -> dict[str, Any]:
     Returns
     -------
     dict
-        The ``properties`` of ``parameters`` after ``_resolve`` replaced each
-        local ``$ref`` (``#/...``) with its target and merged each ``allOf``,
-        including ``allOf`` at the schema root. Empty when the resolved schema
-        has no ``properties`` object. A reference that is not local, points
-        nowhere, or refers to a schema that contains it is dropped, so that
-        subschema is typed by its other keys as upstream types it.
+        The ``properties`` of ``parameters`` after ``_resolve`` merged each
+        ``allOf``, including ``allOf`` at the schema root, and each local
+        ``$ref`` (``#/...``) with the keys next to it. Merged ``type`` lists
+        hold only the types that every merged schema allows. Members that
+        ``_merge`` cannot combine stay under ``allOf``, and the parser engine
+        types the value by the union of their types, as upstream does. Empty
+        when the resolved schema has no ``properties`` object. A reference
+        that is not local, points nowhere, or refers to a schema that
+        contains it is dropped, so that subschema is typed by its other keys
+        as upstream types it.
 
     Examples
     --------
@@ -120,9 +192,7 @@ def keeps_raw_string(value: str, schema_type: str | list[str], result: Any) -> b
     """
     if not (result is None or isinstance(result, (int, float))):
         return False
-    types = [schema_type] if isinstance(schema_type, str) else schema_type
-    aliases = tool_utils._TYPE_ALIASES
-    names = {aliases.get(t.strip().lower(), t.strip().lower()) for t in types}
+    names = _type_names(schema_type) or set()
     return "string" in names and json.dumps(result) != value.strip()
 
 
@@ -220,20 +290,23 @@ def _resolve(node: Any, root: dict, refs: tuple[str, ...], depth: int = 0) -> An
 
     Notes
     -----
-    Keys next to a ``$ref`` override the same keys of its target. ``allOf``
-    members merge as ``_merge`` describes. Only subschemas under the keys in
-    ``_SCHEMA_MAPS`` and ``_SCHEMA_ITEMS`` are resolved; other values are
-    deep-copied.
+    A ``$ref`` target and the keys next to the ``$ref`` must both hold, so
+    ``_conjoin`` combines them as it combines ``allOf`` members. Only
+    subschemas under the keys in ``_SCHEMA_MAPS`` and ``_SCHEMA_ITEMS`` are
+    resolved; other values are deep-copied.
     """
     if not isinstance(node, dict) or depth >= _MAX_DEPTH:
         return node
     ref = node.get("$ref")
     if isinstance(ref, str):
         rest = {key: value for key, value in node.items() if key != "$ref"}
+        resolved_rest = _resolve(rest, root, refs, depth + 1)
         target = _resolve_pointer(root, ref) if ref.startswith("#") else None
         if ref in refs or not isinstance(target, dict):
-            return _resolve(rest, root, refs, depth + 1)
-        return _resolve({**target, **rest}, root, (*refs, ref), depth + 1)
+            return resolved_rest
+        return _conjoin(
+            resolved_rest, [_resolve(target, root, (*refs, ref), depth + 1)]
+        )
 
     resolved: dict[str, Any] = {}
     for key, value in node.items():
@@ -251,11 +324,16 @@ def _resolve(node: Any, root: dict, refs: tuple[str, ...], depth: int = 0) -> An
         else:
             resolved[key] = copy.deepcopy(value)
     members = node.get("allOf")
-    if isinstance(members, list):
-        for member in members:
-            if isinstance(member, dict):
-                resolved = _merge(resolved, _resolve(member, root, refs, depth + 1))
-    return resolved
+    if not isinstance(members, list):
+        return resolved
+    return _conjoin(
+        resolved,
+        [
+            _resolve(member, root, refs, depth + 1)
+            for member in members
+            if isinstance(member, dict)
+        ],
+    )
 
 
 def _resolve_pointer(root: dict, ref: str) -> Any:
@@ -274,27 +352,99 @@ def _resolve_pointer(root: dict, ref: str) -> Any:
     return node
 
 
-def _merge(base: dict, other: dict) -> dict:
-    """Returns ``base`` merged with an ``allOf`` member ``other``.
+def _conjoin(base: dict, members: list[dict]) -> dict:
+    """Returns one schema that requires ``base`` and every schema in ``members``.
 
-    ``properties`` merge per name, recursively when both sides are schemas.
-    ``required`` lists are joined without duplicates. For any other key, the
-    value in ``base`` wins, so the first declared ``type`` is kept.
+    ``_merge`` folds the members into ``base`` in order. If any step fails,
+    the result is ``base`` with the members added to its ``allOf``, which the
+    parser engine types by the union of all their types, as upstream does.
+    Whether a step fails does not depend on the order of ``members``.
+    """
+    merged: dict | None = base
+    for member in members:
+        merged = _merge(merged, member)
+        if merged is None:
+            return {**base, "allOf": [*base.get("allOf", ()), *members]}
+    return merged
+
+
+def _merge(base: dict, other: dict) -> dict | None:
+    """Returns one schema that requires both ``base`` and ``other``, or None.
+
+    Combines the keys that the parser engine reads to type a value:
+
+    - ``type``: ``_intersect_types`` keeps the types that both allow.
+    - ``properties``: per name; a name in both gets ``_conjoin`` of its two
+      schemas. ``items``: ``_conjoin`` of the two schemas.
+    - ``required``: lists are joined without duplicates.
+    - ``_TYPING_KEYS``: a value in both must be equal.
+
+    Any other key keeps the value in ``base``; the parser engine does not
+    read it.
+
+    Returns None when the two cannot be combined: the ``type`` intersection is
+    empty or a ``type`` is malformed, a key in ``_TYPING_KEYS`` differs, or
+    ``items`` differs and is not two schemas.
     """
     merged = dict(base)
     for key, value in other.items():
         if key not in merged:
             merged[key] = value
+            continue
+        current = merged[key]
+        if key == "type":
+            types = _intersect_types(current, value)
+            if types is None:
+                return None
+            merged[key] = types
         elif key == "properties" and isinstance(value, dict):
-            properties = dict(merged[key]) if isinstance(merged[key], dict) else {}
+            properties = dict(current) if isinstance(current, dict) else {}
             for name, schema in value.items():
-                current = properties.get(name)
-                if isinstance(current, dict) and isinstance(schema, dict):
-                    properties[name] = _merge(current, schema)
+                prior = properties.get(name)
+                if isinstance(prior, dict) and isinstance(schema, dict):
+                    properties[name] = _conjoin(prior, [schema])
                 else:
                     properties.setdefault(name, schema)
             merged[key] = properties
+        elif key == "items" and current != value:
+            if not (isinstance(current, dict) and isinstance(value, dict)):
+                return None
+            merged[key] = _conjoin(current, [value])
         elif key == "required" and isinstance(value, list):
-            current = merged[key] if isinstance(merged[key], list) else []
+            current = current if isinstance(current, list) else []
             merged[key] = current + [name for name in value if name not in current]
+        elif key in _TYPING_KEYS and current != value:
+            return None
     return merged
+
+
+def _intersect_types(first: Any, second: Any) -> str | list[str] | None:
+    """Returns the JSON types that both ``type`` values allow, or None.
+
+    Names are normalized as ``coerce_to_schema_type`` normalizes them
+    (``"int"`` is ``"integer"``). ``"integer"`` is part of ``"number"``, so
+    ``"number"`` and ``["integer", "string"]`` give ``"integer"``. The result
+    is one name, or a sorted list of names. None when the intersection is
+    empty or either value is neither a string nor a list of strings.
+    """
+    names = [_type_names(first), _type_names(second)]
+    if names[0] is None or names[1] is None:
+        return None
+    for one in names:
+        if "number" in one:
+            one.add("integer")
+    common = names[0] & names[1]
+    if "number" in common:
+        common.discard("integer")
+    if not common:
+        return None
+    return common.pop() if len(common) == 1 else sorted(common)
+
+
+def _type_names(schema_type: Any) -> set[str] | None:
+    """Returns the normalized names of a ``type`` value, or None if malformed."""
+    types = [schema_type] if isinstance(schema_type, str) else schema_type
+    if not isinstance(types, list) or not all(isinstance(t, str) for t in types):
+        return None
+    aliases = tool_utils._TYPE_ALIASES
+    return {aliases.get(t.strip().lower(), t.strip().lower()) for t in types}

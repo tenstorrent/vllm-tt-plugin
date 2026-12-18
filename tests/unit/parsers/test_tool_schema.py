@@ -185,6 +185,88 @@ def test_string_union_keeps_value_as_written(
     assert _parse_arg(parse, parameters, text) == expected
 
 
+@pytest.mark.parametrize(
+    "order", [pytest.param(1, id="as-written"), pytest.param(-1, id="reversed")]
+)
+@pytest.mark.parametrize(
+    ("members", "text", "expected"),
+    [
+        pytest.param(
+            [{"type": ["integer", "string"]}, {"type": "integer"}],
+            "007",
+            7,
+            id="integer-only",
+        ),
+        pytest.param(
+            [{"type": ["number", "string"]}, {"type": "integer"}],
+            "007",
+            7,
+            id="integer-within-number",
+        ),
+        pytest.param(
+            [{"type": ["integer", "string"]}, {"type": ["string", "integer"]}],
+            "007",
+            "007",
+            id="both-allow-string",
+        ),
+        pytest.param(
+            [{"type": ["str", "int"]}, {"type": "string"}], "42", "42", id="string-only"
+        ),
+    ],
+)
+def test_all_of_allows_only_common_types(
+    parse: Parse, order: int, members: list[dict], text: str, expected: Any
+):
+    """A value gets a type that every ``allOf`` member allows, in either order."""
+    parameters = {"properties": {"arg": {"allOf": members[::order]}}}
+    assert _parse_arg(parse, parameters, text) == expected
+
+
+@pytest.mark.parametrize(
+    ("target", "sibling"),
+    [
+        pytest.param(
+            {"type": "integer"}, {"type": ["integer", "string"]}, id="narrower-target"
+        ),
+        pytest.param(
+            {"type": ["integer", "string"]}, {"type": "integer"}, id="narrower-sibling"
+        ),
+    ],
+)
+def test_reference_and_sibling_type_both_hold(
+    parse: Parse, target: dict, sibling: dict
+):
+    """A ``$ref`` target and a ``type`` next to the ``$ref`` both restrict the value."""
+    parameters = {
+        "$defs": {"Id": target},
+        "properties": {"arg": {"$ref": "#/$defs/Id", **sibling}},
+    }
+    assert _parse_arg(parse, parameters, "007") == 7
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        pytest.param([{"type": "string"}, {"type": "integer"}], id="no-common-type"),
+        pytest.param(
+            [{"type": "integer", "enum": [1, 2]}, {"enum": [2, 3]}],
+            id="different-enums",
+        ),
+    ],
+)
+def test_conflicting_all_of_stays_unmerged(members: list[dict]):
+    """Members that one schema cannot express stay under ``allOf``.
+
+    The parser engine then types the value by the union of their types, as
+    upstream does, instead of by whichever member came first.
+    """
+    parameters = {"properties": {"arg": {"description": "d", "allOf": members}}}
+
+    assert tool_schema.resolve_properties(parameters) == {
+        "arg": {"description": "d", "allOf": members}
+    }
+
+
 def test_resolve_properties_leaves_request_schema_unchanged():
     """The request's schema is read, never modified."""
     parameters = {
