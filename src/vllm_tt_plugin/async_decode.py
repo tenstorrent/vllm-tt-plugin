@@ -32,6 +32,7 @@ from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_LOGITS,
     MODE_REQUIRED_FIELDS,
     PLACEHOLDER_TOKEN_ID,
+    SpecLogprobs,
     VerifyOutput,
 )
 from vllm_tt_plugin.spec_token_mask import spec_masks_on_device
@@ -221,7 +222,10 @@ class TTFinalizedDecode:
     """Normalized decode result after TT event waits and host processing."""
 
     tt_out: torch.Tensor | TTCompactedHostLogits
-    tt_log_probs: torch.Tensor | None
+    # An ordinary decode's device-sampler logprobs (a tensor, or a tuple that
+    # carries the top-K pair or the selected token ranks), or a verify's
+    # ``SpecLogprobs`` payload; ``None`` when the output carries none.
+    tt_log_probs: torch.Tensor | tuple[Any, ...] | SpecLogprobs | None
 
 
 def _is_host_decode_output(tt_out: Any) -> bool:
@@ -2115,10 +2119,18 @@ class TTAsyncDecodeController:
 
         tt_log_probs = None
         assert isinstance(submission.sampling_params.enable_log_probs, torch.Tensor)
-        if submission.verify_output is not None and isinstance(tt_out, tuple):
-            # An argmax_ids verify's ids with its SpecLogprobs payload, on a
-            # device-sampled step or not.
-            tt_out, tt_log_probs = tt_out
+        if submission.verify_output is not None:
+            # An argmax_ids verify's ids, with its SpecLogprobs payload when it
+            # was sent spec_num_logprobs, on a device-sampled step or not. A
+            # verify never answers with the device sampler's logprobs, even when
+            # an unscheduled slot of its block asks for logprobs.
+            if isinstance(tt_out, tuple):
+                if len(tt_out) != 2:
+                    raise ValueError(
+                        "expected an (ids, SpecLogprobs) pair from a verify, got "
+                        f"a tuple of length {len(tt_out)}"
+                    )
+                tt_out, tt_log_probs = tt_out
         elif (
             submission.perform_device_sampling
             and submission.sampling_params.enable_log_probs.any()
