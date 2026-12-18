@@ -282,3 +282,29 @@ class TestFrameAlignedChunkedPushScheduler:
         assert scheduler._reqs_need_save == {}
         assert scheduler._blocks_listed == {}
         assert scheduler._allocated_blocks == {}
+
+    def test_pre_aborted_remote_prefill_with_missing_peer_coords_does_not_crash(
+        self,
+    ) -> None:
+        """vLLM's _with_kv_transfer_rejection_cleanup injects an abort_immediately
+        request when admission rejects a malformed do_remote_prefill=True payload.
+        ChunkedPushScheduler.request_finished must ignore it instead of queuing an
+        incomplete recv that crashes build_connector_meta with KeyError."""
+        scheduler = _make_scheduler(block_size=8192, alignment=4096)
+        req = SimpleNamespace(
+            request_id="rejected-malformed",
+            kv_transfer_params={"do_remote_prefill": True},
+            status=RequestStatus.FINISHED_ABORTED,
+        )
+        delay_free, out_params = scheduler.request_finished(req, ())
+        assert delay_free is False and out_params is None
+        assert req.kv_transfer_params["do_remote_prefill"] is False
+        assert scheduler._reqs_need_recv == {}
+        meta = scheduler.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(req_ids=[], new_block_ids=[]),
+                num_scheduled_tokens={},
+            )
+        )
+        assert meta.reqs_to_recv == {}
