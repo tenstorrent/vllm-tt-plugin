@@ -54,10 +54,10 @@ _MAX_DEPTH = 32
 _SCHEMA_MAPS = ("properties", "patternProperties")
 # Schema keys whose value is one subschema, or a list of subschemas.
 _SCHEMA_ITEMS = ("items", "additionalProperties", "prefixItems", "anyOf", "oneOf")
-# Keys that the parser engine reads to type a value, besides ``type``,
-# ``properties``, and ``items``: ``extract_types_from_schema`` reads them.
-# ``_merge`` cannot combine two different values of one of them.
-_TYPING_KEYS = ("enum", "anyOf", "oneOf", "allOf")
+# Keys that ``extract_types_from_schema`` reads to type a value. It types a
+# schema by the union of what they allow, so ``_merge`` replaces them by one
+# ``type`` when both merged schemas have some of them.
+_TYPING_KEYS = ("type", "enum", "anyOf", "oneOf", "allOf")
 
 # Upstream functions that the patches wrap or call, with their parameters. A
 # patched name keeps its upstream function in ``_original_name(name)``.
@@ -139,8 +139,8 @@ def resolve_properties(parameters: dict[str, Any]) -> dict[str, Any]:
     dict
         The ``properties`` of ``parameters`` after ``_resolve`` merged each
         ``allOf``, including ``allOf`` at the schema root, and each local
-        ``$ref`` (``#/...``) with the keys next to it. Merged ``type`` lists
-        hold only the types that every merged schema allows. Members that
+        ``$ref`` (``#/...``) with the keys next to it. A merged schema allows
+        only the types that every merged schema allows. Members that
         ``_merge`` cannot combine stay under ``allOf``, and the parser engine
         types the value by the union of their types, as upstream does. Empty
         when the resolved schema has no ``properties`` object. A reference
@@ -393,18 +393,23 @@ def _merge(base: dict, other: dict) -> dict | None:
 
     Combines the keys that the parser engine reads to type a value:
 
-    - ``type``: ``_intersect_types`` keeps the types that both allow.
+    - ``_TYPING_KEYS``: when both schemas have some, the result has only a
+      ``type``: ``_intersect_types`` of the types that
+      ``extract_types_from_schema`` reads from each schema. The engine types
+      a schema by the union of these keys, so a ``type`` next to an ``anyOf``,
+      ``oneOf``, or ``enum`` from the other schema would add back types that
+      one schema excludes. When only one schema has some, they stay as
+      written.
     - ``properties``: per name; a name in both gets ``_conjoin`` of its two
       schemas. ``items``: ``_conjoin`` of the two schemas.
     - ``required``: lists are joined without duplicates.
-    - ``_TYPING_KEYS``: a value in both must be equal.
 
     Any other key keeps the value in ``base``; the parser engine does not
-    read it.
+    read it. The engine ignores ``properties`` and ``items`` inside an
+    ``anyOf`` or ``oneOf`` member, so replacing those keys loses nothing.
 
-    Returns None when the two cannot be combined: the ``type`` intersection is
-    empty or a ``type`` is malformed, a key in ``_TYPING_KEYS`` differs, or
-    ``items`` differs and is not two schemas.
+    Returns None when the two cannot be combined: the type intersection is
+    empty, or ``items`` differs and is not two schemas.
     """
     merged = dict(base)
     for key, value in other.items():
@@ -412,12 +417,7 @@ def _merge(base: dict, other: dict) -> dict | None:
             merged[key] = value
             continue
         current = merged[key]
-        if key == "type":
-            types = _intersect_types(current, value)
-            if types is None:
-                return None
-            merged[key] = types
-        elif key == "properties" and isinstance(value, dict):
+        if key == "properties" and isinstance(value, dict):
             properties = dict(current) if isinstance(current, dict) else {}
             for name, schema in value.items():
                 prior = properties.get(name)
@@ -433,8 +433,18 @@ def _merge(base: dict, other: dict) -> dict | None:
         elif key == "required" and isinstance(value, list):
             current = current if isinstance(current, list) else []
             merged[key] = current + [name for name in value if name not in current]
-        elif key in _TYPING_KEYS and current != value:
+    if any(key in base for key in _TYPING_KEYS) and any(
+        key in other for key in _TYPING_KEYS
+    ):
+        types = _intersect_types(
+            parser_engine.extract_types_from_schema(base),
+            parser_engine.extract_types_from_schema(other),
+        )
+        if types is None:
             return None
+        for key in _TYPING_KEYS:
+            merged.pop(key, None)
+        merged["type"] = types
     return merged
 
 

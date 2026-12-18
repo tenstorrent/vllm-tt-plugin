@@ -282,13 +282,54 @@ def test_reference_and_sibling_type_both_hold(
     assert _parse_arg(parse, parameters, "007") == 7
 
 
+INTEGER_OR_STRING = [{"type": "integer"}, {"type": "string"}]
+
+
+@pytest.mark.parametrize(
+    "order", [pytest.param(1, id="as-written"), pytest.param(-1, id="reversed")]
+)
+@pytest.mark.parametrize(
+    "union",
+    [
+        pytest.param({"anyOf": INTEGER_OR_STRING}, id="anyof"),
+        pytest.param({"oneOf": INTEGER_OR_STRING}, id="oneof"),
+        pytest.param({"enum": ["007", 7]}, id="enum"),
+    ],
+)
+def test_type_narrows_union_through_all_of(parse: Parse, order: int, union: dict):
+    """An ``allOf`` ``type`` member removes the types it excludes from a union.
+
+    The parser engine types a schema by the union of its ``type``, ``anyOf``,
+    ``oneOf``, and ``enum``, so the merged schema must not keep the wider
+    union next to the narrower ``type``.
+    """
+    members = [union, {"type": "integer"}][::order]
+    parameters = {"properties": {"arg": {"allOf": members}}}
+    assert _parse_arg(parse, parameters, "007") == 7
+
+
+@pytest.mark.parametrize(
+    "union",
+    [
+        pytest.param({"anyOf": INTEGER_OR_STRING}, id="anyof"),
+        pytest.param({"enum": ["007", 7]}, id="enum"),
+    ],
+)
+def test_type_next_to_reference_narrows_its_union(parse: Parse, union: dict):
+    """A ``type`` next to a ``$ref`` removes the types it excludes from the target."""
+    parameters = {
+        "$defs": {"Id": union},
+        "properties": {"arg": {"$ref": "#/$defs/Id", "type": "integer"}},
+    }
+    assert _parse_arg(parse, parameters, "007") == 7
+
+
 @pytest.mark.parametrize(
     "members",
     [
         pytest.param([{"type": "string"}, {"type": "integer"}], id="no-common-type"),
         pytest.param(
-            [{"type": "integer", "enum": [1, 2]}, {"enum": [2, 3]}],
-            id="different-enums",
+            [{"enum": ["a", "b"]}, {"type": "integer"}], id="enum-without-common-type"
         ),
     ],
 )
