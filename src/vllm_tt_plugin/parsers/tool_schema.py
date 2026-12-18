@@ -34,6 +34,7 @@ import inspect
 import json
 from collections.abc import Callable, Sequence
 from typing import Any
+from urllib.parse import unquote
 
 from vllm.parser.engine import parser_engine
 from vllm.parser.engine.parser_engine import ParserEngine
@@ -357,11 +358,19 @@ def _resolve(node: Any, root: dict, refs: tuple[str, ...], depth: int = 0) -> An
 
 
 def _resolve_pointer(root: dict, ref: str) -> Any:
-    """Returns the node that the JSON pointer fragment ``ref`` names, or None."""
+    """Returns the node that the JSON pointer fragment ``ref`` names, or None.
+
+    ``ref`` is a URI fragment: ``#`` and a percent-encoded RFC 6901 pointer
+    (empty, or ``/`` and tokens). Other fragments, such as ``$anchor`` names,
+    give None.
+    """
+    pointer = unquote(ref.removeprefix("#"))
+    if not pointer:
+        return root
+    if not pointer.startswith("/"):
+        return None
     node: Any = root
-    for part in ref[1:].split("/"):
-        if not part:
-            continue
+    for part in pointer[1:].split("/"):
         part = part.replace("~1", "/").replace("~0", "~")
         if isinstance(node, dict) and part in node:
             node = node[part]

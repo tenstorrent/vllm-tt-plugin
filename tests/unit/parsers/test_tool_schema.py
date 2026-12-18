@@ -169,6 +169,50 @@ def test_reference_gives_argument_type(parse: Parse, case: Case):
     assert _parse_arg(parse, case.parameters, case.text) == case.expected
 
 
+@pytest.mark.parametrize(
+    ("parameters", "expected"),
+    [
+        pytest.param(
+            {
+                "$defs": {"My Type": {"type": "integer"}},
+                "properties": {"n": {"$ref": "#/$defs/My%20Type"}},
+            },
+            {"n": {"type": "integer"}},
+            id="percent-encoded-name",
+        ),
+        pytest.param(
+            {
+                "$defs": {"a/b~c": {"type": "integer"}},
+                "properties": {"n": {"$ref": "#/$defs/a~1b~0c"}},
+            },
+            {"n": {"type": "integer"}},
+            id="escaped-name",
+        ),
+        pytest.param(
+            {"": {"type": "integer"}, "properties": {"n": {"$ref": "#/"}}},
+            {"n": {"type": "integer"}},
+            id="empty-name",
+        ),
+        pytest.param(
+            {
+                "$defs": {"X": {"$anchor": "properties", "type": "integer"}},
+                "properties": {"n": {"$ref": "#properties"}},
+            },
+            {"n": {}},
+            id="anchor-not-a-pointer",
+        ),
+    ],
+)
+def test_reference_follows_json_pointer_fragment(parameters: dict, expected: dict):
+    """A ``$ref`` fragment resolves as a percent-encoded RFC 6901 pointer.
+
+    A fragment that is not a pointer, such as a ``$anchor`` name, is
+    dropped like any other reference that points nowhere, so it cannot
+    select a key at the schema root.
+    """
+    assert tool_schema.resolve_properties(parameters) == expected
+
+
 def test_unresolvable_reference_keeps_string(parse: Parse):
     """A reference that points nowhere leaves the value a string, as upstream."""
     parameters = {"properties": {"arg": {"$ref": "#/$defs/Missing"}}}
