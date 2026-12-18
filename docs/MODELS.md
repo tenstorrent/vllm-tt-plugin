@@ -8,13 +8,15 @@ vLLM reads `architectures` from the checkpoint's `config.json`. The plugin
 adds `TT` to any unprefixed name when looking up the adapter. For example,
 it looks up `CohereForCausalLM` as `TTCohereForCausalLM`.
 
-When multiple sources register the same TT name, the first match wins.
+The plugin registers TT architectures in descending order of priority.
 
 1. [Class overrides](#selecting-a-serving-class-tt_model_class_overrides)
-   select a specific adapter for a launch.
+   (`TT_MODEL_CLASS_OVERRIDES`) replace existing registrations.
 2. [Model bundles](#registering-models-dynamically-extra_models_dir)
-   supply adapters and optional Transformers configurations.
-3. [Built-in registrations](#built-in-registrations) provide the defaults.
+   (`EXTRA_MODELS_DIR`) skip TT names that already have an adapter.
+   Bundles can also supply Transformers configurations.
+3. [Built-in registrations](#built-in-registrations) supply defaults for any
+   remaining TT names.
 
 ## Built-in registrations
 
