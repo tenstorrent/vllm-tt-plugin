@@ -15,6 +15,10 @@ holds back:
 - at most ``L`` multi-chunk requests advance, oldest first: running partial
   prefills in ``running`` order, then waiting requests in queue order;
 - a request that fits in one chunk is never held back;
+- a waiting request that vLLM's waiting loop would skip this step, such as
+  one whose structured-output grammar still compiles, is no candidate:
+  ``TTScheduler`` leaves it out of the waiting requests it passes, so it takes
+  no place and makes no multi-chunk request wait for it;
 - while a multi-chunk request that has a place under ``L`` waits next to
   waiting single-chunk requests, it is held back so that they go first, for
   at most ``SHORT_FIRST_MAX_STEPS`` consecutive prefill steps.
@@ -86,7 +90,8 @@ class PartialPrefillLimit:
             Running requests whose prompt is partly computed, in ``running``
             order.
         waiting
-            The waiting queue, in queue order.
+            The waiting requests that the base ``schedule()`` pass can admit
+            now, in queue order.
         is_multi_chunk
             Whether a request's uncached remainder needs more than one chunk.
 
@@ -103,15 +108,18 @@ class PartialPrefillLimit:
                     slots -= 1
                 else:
                     held_running.append(request)
+        multi_chunk_waiting = []
         held_waiting = []
-        placed: list[Request] = []
+        placed = False
         has_single_chunk = False
         for request in waiting:
             if not is_multi_chunk(request):
                 has_single_chunk = True
-            elif slots:
+                continue
+            multi_chunk_waiting.append(request)
+            if slots:
                 slots -= 1
-                placed.append(request)
+                placed = True
             else:
                 held_waiting.append(request)
         if (
@@ -120,7 +128,7 @@ class PartialPrefillLimit:
             and self._short_first_steps < SHORT_FIRST_MAX_STEPS
         ):
             self._short_first_steps += 1
-            held_waiting = [r for r in waiting if r in placed or r in held_waiting]
+            held_waiting = multi_chunk_waiting
         else:
             self._short_first_steps = 0
         return HeldPrefills(tuple(held_running), tuple(held_waiting))

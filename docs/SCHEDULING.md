@@ -287,6 +287,8 @@ Both need chunked prefill: the platform refuses either key on a launch where
 chunked prefill is off. Both are off when absent, and `TTScheduler` logs one
 line at startup for each key that is set.
 
+The platform also refuses `max_concurrent_partial_prefills` above 0 on a launch with a KV connector: `--kv-transfer-config`, or `--kv-offloading-size`, which vLLM turns into a connector. vLLM queues a request that may load KV asynchronously in `async_kv_waiting`, and a request whose remote KV has arrived in `kv_holding_waiting`. The limit selects only from `running` and `waiting`, so these requests would bypass it.
+
 `max_concurrent_partial_prefills` (integer, at least 0, default 0 = no limit)
 limits the *multi-chunk* requests of a step: requests whose uncached
 remainder needs more than one chunk. Without it, the base scheduler gives
@@ -302,6 +304,7 @@ reach their first token late. With a limit L above 0:
   waiting single-chunk requests, the single-chunk requests go first. This
   lasts at most 8 consecutive prefill steps (`SHORT_FIRST_MAX_STEPS`), so a
   stream of short prompts cannot starve a long one.
+- A waiting request that the base pass would skip in this step is not a candidate (`TTScheduler._can_start_waiting_request`): its structured-output grammar still compiles or failed to compile, its remote KV has not arrived, it waits for streaming input, or its output from before a preemption is still in flight. It takes no place under L, makes no multi-chunk request wait for it as a single-chunk request, and is not held. It stays in `waiting`, where the base pass promotes it when it is ready, or reports its grammar error. A grammar that finishes compiling after the selection and before the base pass reaches its request lets that request start in the same step, even when it needs more than one chunk and L requests already advance. From the next step it is a running partial prefill and counts against L.
 - One chunk is what `Scheduler.schedule` gives a request from where it
   starts: at most `max_num_scheduled_tokens`, `max_num_batched_tokens` less
   the draft slots, a positive `long_prefill_token_threshold` and the

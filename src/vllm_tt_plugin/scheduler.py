@@ -1689,7 +1689,10 @@ class TTScheduler(AsyncScheduler):
         saved_max = self.max_num_running_reqs
         saved_active = self.max_num_active_reqs
         num_hidden_running = len(pure_decodes) + len(held.running)
-        self.running = [r for r in partial_prefills if r not in held.running]
+        held_running_ids = {r.request_id for r in held.running}
+        self.running = [
+            r for r in partial_prefills if r.request_id not in held_running_ids
+        ]
         if held.waiting:
             self.waiting.remove_requests(held.waiting)
         self.max_num_running_reqs = max(0, saved_max - num_hidden_running)
@@ -1709,11 +1712,45 @@ class TTScheduler(AsyncScheduler):
 
     def _select_held_prefills(self, partial_prefills: list[Request]) -> HeldPrefills:
         """The requests ``max_concurrent_partial_prefills`` holds back from this
-        prefill pass; none when the key is absent."""
+        prefill pass; none when the key is absent.
+
+        Only waiting requests that the base pass can admit
+        (``_can_start_waiting_request``) are candidates. Any other waiting
+        request takes no place under the limit, holds no multi-chunk request
+        back as a single-chunk one, and is not held: it stays in ``waiting``,
+        where the base pass promotes it once it is ready or reports its
+        grammar error.
+        """
         limit = getattr(self, "_partial_prefill_limit", None)
         if limit is None:
             return HeldPrefills()
-        return limit.select(partial_prefills, list(self.waiting), self._is_multi_chunk)
+        waiting = [r for r in self.waiting if self._can_start_waiting_request(r)]
+        return limit.select(partial_prefills, waiting, self._is_multi_chunk)
+
+    def _can_start_waiting_request(self, request: Request) -> bool:
+        """Whether the base pass can admit waiting ``request`` now, if running
+        slots and token budget allow.
+
+        Answers as ``Scheduler.schedule`` decides whether to skip a waiting
+        request: ``_handle_blocked_waiting_request`` skips a request whose
+        structured-output grammar still compiles or failed to compile, whose
+        remote KV has not arrived, or that waits for streaming input, and the
+        check after it skips a request whose output from before a preemption
+        is still in flight. Unlike ``_handle_blocked_waiting_request``, it
+        changes no request status and records no grammar error.
+        """
+        status = request.status
+        if status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+            structured = request.structured_output_request
+            grammar = None if structured is None else structured.grammar
+            if grammar is None or isinstance(grammar, Exception):
+                return False
+        elif status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            if request.request_id not in self.finished_recving_kv_req_ids:
+                return False
+        elif status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+            return False
+        return not (request.num_stale_output_tokens and not request.drop_stale_output)
 
     def _restore_held_prefills(
         self,
@@ -1730,17 +1767,17 @@ class TTScheduler(AsyncScheduler):
         admitted stay out.
         """
         if held.running:
-            kept = {r.request_id for r in self.running}
+            keep = {r.request_id for r in (*held.running, *self.running)}
             known = {r.request_id for r in partial_prefills}
-            self.running = [
-                r for r in partial_prefills if r in held.running or r.request_id in kept
-            ] + [r for r in self.running if r.request_id not in known]
+            self.running = [r for r in partial_prefills if r.request_id in keep] + [
+                r for r in self.running if r.request_id not in known
+            ]
         if held.waiting:
             remaining = list(self.waiting)
-            present = {r.request_id for r in remaining}
+            keep = {r.request_id for r in (*held.waiting, *remaining)}
             known = {r.request_id for r in waiting_order}
             order = [r for r in remaining if r.request_id not in known] + [
-                r for r in waiting_order if r in held.waiting or r.request_id in present
+                r for r in waiting_order if r.request_id in keep
             ]
             self.waiting.remove_requests(remaining)
             for request in order:

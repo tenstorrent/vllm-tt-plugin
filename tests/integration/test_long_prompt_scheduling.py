@@ -18,6 +18,7 @@ output the TT model runner gives for it. The chunk-hook tests call
 """
 
 from collections.abc import Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,7 +34,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -47,7 +48,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_tt_plugin.partial_prefill_limit import (
@@ -195,9 +196,15 @@ def _scheduler(
     )
 
 
-def _request(request_id: str, prompt: int | list[int]) -> Request:
-    """A request of ``prompt`` tokens: a list, or a length of repeated 1s."""
-    params = SamplingParams(max_tokens=8, ignore_eos=True)
+def _request(
+    request_id: str, prompt: int | list[int], regex: str | None = None
+) -> Request:
+    """A request of ``prompt`` tokens: a list, or a length of repeated 1s.
+    With ``regex``, its output is constrained to it."""
+    structured = None if regex is None else StructuredOutputsParams(regex=regex)
+    params = SamplingParams(
+        max_tokens=8, ignore_eos=True, structured_outputs=structured
+    )
     params.update_from_generation_config({}, eos_token_id=2)
     return Request(
         request_id=request_id,
@@ -371,6 +378,84 @@ class TestPartialPrefillLimit:
         assert _waiting(scheduler) == ["b"]
 
 
+class _CompiledGrammar:
+    """A compiled structured-output grammar that accepts every token."""
+
+    def accept_tokens(self, request_id: str, tokens: list[int]) -> bool:
+        return True
+
+    def is_terminated(self) -> bool:
+        return False
+
+
+def _compiling(request_id: str, prompt: int) -> tuple[Request, Future]:
+    """A request with a regex whose grammar still compiles, and the future
+    that ``StructuredOutputManager.grammar_init`` completes when it is done."""
+    request = _request(request_id, prompt, regex="[0-9]+")
+    grammar: Future = Future()
+    request.structured_output_request.grammar = grammar
+    return request, grammar
+
+
+class TestRequestsTheBasePassSkips:
+    """A waiting request that vLLM's waiting loop skips, here because its
+    structured-output grammar still compiles, takes no place under
+    ``max_concurrent_partial_prefills`` and holds no multi-chunk request back
+    as a single-chunk one. It stays in ``waiting``, where vLLM promotes it
+    when its grammar is ready or fails it when its grammar cannot compile."""
+
+    def test_a_long_prompt_waiting_for_its_grammar_takes_no_place(self):
+        """The ready long prompt behind it advances in the first pass; once
+        its grammar is ready it waits for a place like any long prompt."""
+        scheduler = _scheduler({"max_concurrent_partial_prefills": 1})
+        a, grammar = _compiling("a", LONG)
+        scheduler.add_request(a)
+        scheduler.add_request(_request("b", LONG))
+
+        assert _step(scheduler).num_scheduled_tokens == {"b": 128}
+        assert _waiting(scheduler) == ["a"]
+        assert a.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+
+        grammar.set_result(_CompiledGrammar())
+
+        # "b" keeps the place while it needs more than one chunk; "a" starts
+        # beside its last chunk.
+        assert _prefill_chunks(scheduler, 3) == [
+            {"b": 128},
+            {"b": 128},
+            {"b": 16, "a": 128},
+        ]
+        assert a.status == RequestStatus.RUNNING
+
+    def test_a_grammar_that_fails_is_reported_while_a_ready_prompt_advances(self):
+        """vLLM still sees the request and fails it when its grammar fails."""
+        scheduler = _scheduler({"max_concurrent_partial_prefills": 1})
+        a, grammar = _compiling("a", LONG)
+        scheduler.add_request(a)
+        scheduler.add_request(_request("b", LONG))
+        assert _step(scheduler).num_scheduled_tokens == {"b": 128}
+
+        grammar.set_exception(ValueError("unbalanced parenthesis"))
+
+        assert _step(scheduler).num_scheduled_tokens == {"b": 128}
+        assert a.status == RequestStatus.FINISHED_ERROR
+        assert _waiting(scheduler) == []
+
+    def test_a_short_prompt_waiting_for_its_grammar_does_not_go_first(self):
+        """A short prompt that cannot start holds no long prompt back, so no
+        pass is empty; once its grammar is ready it joins the long prompt."""
+        scheduler = _scheduler({"max_concurrent_partial_prefills": 1})
+        short, grammar = _compiling("short", SHORT)
+        scheduler.add_request(short)
+        scheduler.add_request(_request("long", LONG))
+
+        steps = [dict(_step(scheduler).num_scheduled_tokens) for _ in range(2)]
+
+        assert steps == [{"long": 128}, {"long": 128}]
+        grammar.set_result(_CompiledGrammar())
+        assert _step(scheduler).num_scheduled_tokens == {"long": 128, "short": SHORT}
+
+
 # Chunk of the fake base pass below.
 CHUNK = 4096
 
@@ -387,6 +472,24 @@ class _FakeRequest:
         self.num_output_placeholders = 0
         self.mm_features = []
         self.has_encoder_inputs = False
+        self.status = RequestStatus.WAITING
+        self.structured_output_request = None
+        self.num_stale_output_tokens = 0
+        self.drop_stale_output = False
+
+
+class _CountingRequest(_FakeRequest):
+    """A ``_FakeRequest`` that counts the equality comparisons made with it,
+    so a test can tell a membership scan of a sequence from a set lookup by
+    identity (a ``Request`` equals only itself)."""
+
+    comparisons = 0
+
+    def __eq__(self, other: object) -> bool:
+        type(self).comparisons += 1
+        return self is other
+
+    __hash__ = _FakeRequest.__hash__
 
 
 def _bare(limit: int, waiting=(), running=()) -> TTScheduler:
@@ -412,6 +515,7 @@ def _bare(limit: int, waiting=(), running=()) -> TTScheduler:
     scheduler.kv_cache_manager = SimpleNamespace(
         prefix_cache_lookup_enabled=lambda request: False
     )
+    scheduler.finished_recving_kv_req_ids = set()
     return scheduler
 
 
@@ -531,6 +635,119 @@ class TestHidingAroundTheBasePass:
         scheduler._schedule_prefill_only()
 
         assert [r.request_id for r in scheduler.waiting] == ["P", "L"]
+
+    def test_a_large_short_first_pass_keeps_the_queue_order(self, monkeypatch):
+        """A pass that lets a short prompt go first puts 2000 held long prompts
+        back in their order, without comparing requests pairwise."""
+        longs = [_CountingRequest(f"W{i}", 9 * CHUNK) for i in range(2000)]
+        scheduler = _bare(1, waiting=[*longs, _CountingRequest("s", 50)])
+        advanced = []
+        _fake_base_pass(monkeypatch, advanced)
+        _CountingRequest.comparisons = 0
+
+        scheduler._schedule_prefill_only()
+
+        assert advanced == [["s"]]
+        assert list(scheduler.waiting) == longs
+        assert _CountingRequest.comparisons == 0
+
+    def test_large_held_queues_keep_their_order(self, monkeypatch):
+        """1000 running partial prefills and 2000 waiting long prompts, all but
+        one held, are back in their order without pairwise comparisons."""
+        running = [_CountingRequest(f"R{i}", 10 * CHUNK, CHUNK) for i in range(1000)]
+        longs = [_CountingRequest(f"W{i}", 9 * CHUNK) for i in range(2000)]
+        short = _CountingRequest("s", 50)
+        scheduler = _bare(1, waiting=[*longs, short], running=running)
+        scheduler.max_num_running_reqs = scheduler.max_num_active_reqs = 4000
+        advanced = []
+        _fake_base_pass(monkeypatch, advanced)
+        _CountingRequest.comparisons = 0
+
+        scheduler._schedule_prefill_only()
+
+        assert advanced == [["R0", "s"]]
+        assert scheduler.running == [*running, short]
+        assert list(scheduler.waiting) == longs
+        assert _CountingRequest.comparisons == 0
+
+
+def _admission_case(
+    status: RequestStatus = RequestStatus.WAITING,
+    grammar: object = None,
+    stale: int = 0,
+    drop_stale: bool = False,
+) -> _FakeRequest:
+    """A waiting request in ``status``; ``grammar`` is its compiled grammar,
+    an ``Exception`` or None while it compiles; ``stale`` output tokens from
+    before a preemption are still in flight unless ``drop_stale``."""
+    request = _FakeRequest("w", 100)
+    request.status = status
+    if status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+        request.structured_output_request = SimpleNamespace(grammar=grammar)
+    request.num_stale_output_tokens = stale
+    request.drop_stale_output = drop_stale
+    return request
+
+
+GRAMMAR = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+
+
+@pytest.mark.parametrize(
+    ("case", "arrived", "can_start"),
+    [
+        pytest.param(_admission_case(), False, True, id="waiting"),
+        pytest.param(_admission_case(GRAMMAR), False, False, id="grammar-compiling"),
+        pytest.param(
+            _admission_case(GRAMMAR, _CompiledGrammar()),
+            False,
+            True,
+            id="grammar-ready",
+        ),
+        pytest.param(
+            _admission_case(GRAMMAR, ValueError("bad")),
+            False,
+            False,
+            id="grammar-failed",
+        ),
+        pytest.param(
+            _admission_case(RequestStatus.WAITING_FOR_REMOTE_KVS),
+            False,
+            False,
+            id="remote-kv-pending",
+        ),
+        pytest.param(
+            _admission_case(RequestStatus.WAITING_FOR_REMOTE_KVS),
+            True,
+            True,
+            id="remote-kv-arrived",
+        ),
+        pytest.param(
+            _admission_case(RequestStatus.WAITING_FOR_STREAMING_REQ),
+            False,
+            False,
+            id="streaming-input",
+        ),
+        pytest.param(_admission_case(stale=2), False, False, id="stale-output"),
+        pytest.param(
+            _admission_case(stale=2, drop_stale=True), False, True, id="stale-dropped"
+        ),
+    ],
+)
+def test_only_requests_vllm_would_admit_are_candidates(
+    case: _FakeRequest, arrived: bool, can_start: bool
+):
+    """``_can_start_waiting_request`` answers as vLLM's waiting loop decides
+    whether to skip a request (``_handle_blocked_waiting_request`` and the
+    stale-output check), without promoting it. ``arrived`` puts the request's
+    remote KV in ``finished_recving_kv_req_ids``."""
+    scheduler = _bare(1)
+    if arrived:
+        scheduler.finished_recving_kv_req_ids.add(case.request_id)
+    status = case.status
+
+    assert scheduler._can_start_waiting_request(case) is can_start
+    assert case.status == status
+    assert scheduler.finished_recving_kv_req_ids == ({"w"} if arrived else set())
 
 
 class TestHybridCacheHitEstimate:
@@ -733,10 +950,18 @@ class TestChunkHook:
         assert hook._mamba_block_aligned_split(prompt, 900) == 128
 
 
-def _launch(tt: dict, chunked_prefill: bool) -> SimpleNamespace:
+def _launch(
+    tt: dict,
+    chunked_prefill: bool,
+    kv_transfer_config: SimpleNamespace | None = None,
+    kv_offloading_size: float | None = None,
+) -> SimpleNamespace:
+    """The ``VllmConfig`` fields ``_validate_long_prompt_scheduling`` reads."""
     return SimpleNamespace(
         additional_config={"tt": tt},
         scheduler_config=SimpleNamespace(enable_chunked_prefill=chunked_prefill),
+        kv_transfer_config=kv_transfer_config,
+        cache_config=SimpleNamespace(kv_offloading_size=kv_offloading_size),
     )
 
 
@@ -764,3 +989,38 @@ class TestPlatformValidation:
         launch = _launch({"prefill_chunk_cap_table": [[0, -1]]}, chunked_prefill=True)
         with pytest.raises(ValueError, match="max_chunk_tokens >= 1"):
             _validate_long_prompt_scheduling(launch)
+
+    @pytest.mark.parametrize(
+        ("connector", "named"),
+        [
+            pytest.param(
+                {"kv_transfer_config": SimpleNamespace(kv_connector="NixlConnector")},
+                "kv_connector='NixlConnector'",
+                id="kv-transfer-config",
+            ),
+            pytest.param(
+                {"kv_offloading_size": 4.0},
+                "--kv-offloading-size=4.0",
+                id="kv-offloading-size",
+            ),
+        ],
+    )
+    def test_the_limit_is_refused_beside_a_kv_connector(self, connector, named):
+        """Requests that load KV through a connector wait in
+        ``async_kv_waiting`` or ``kv_holding_waiting``, which the limit does
+        not see; the cap table does not depend on those queues."""
+        limited = _launch(
+            {"max_concurrent_partial_prefills": 2}, chunked_prefill=True, **connector
+        )
+        with pytest.raises(ValueError) as refusal:
+            _validate_long_prompt_scheduling(limited)
+        assert "max_concurrent_partial_prefills']=2" in str(refusal.value)
+        assert named in str(refusal.value)
+
+        capped = {
+            "max_concurrent_partial_prefills": 0,
+            "prefill_chunk_cap_table": [[0, 256]],
+        }
+        _validate_long_prompt_scheduling(
+            _launch(capped, chunked_prefill=True, **connector)
+        )
