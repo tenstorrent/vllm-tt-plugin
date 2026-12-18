@@ -181,7 +181,10 @@ def convert_arguments(
     partial
         True while the call is still streaming. A ``</parameter>`` whose
         following text has not arrived then stays out of the value, and the
-        value stays open.
+        value stays open. So does text at the end of the arguments that can
+        still grow into a ``_TAG_RE`` tag, such as ``</parameter `` (the
+        lexer passes tags with inner whitespace as text, one delta at a
+        time), because that tag would remove the text from the value.
     closed
         Closed parameters of an earlier argument text of the same parser,
         which ``Qwen3Parser`` binds. ``_scan`` reuses them when ``raw_args``
@@ -207,7 +210,10 @@ def convert_arguments(
     scan = _scan(raw_args, partial, closed)
     params = scan.params
     if scan.open_name is not None:
-        value = _strip_closers(raw_args[scan.open_start : scan.open_end])
+        value = raw_args[scan.open_start : scan.open_end]
+        if partial and scan.open_end == len(raw_args):
+            value = value[: len(value) - len(_tag_window(value))]
+        value = _strip_closers(value)
         params[scan.open_name] = qwen3._trim_wrapping_newlines(value)
     return json.dumps(params, ensure_ascii=False)
 
@@ -239,8 +245,10 @@ def extend_open_value(
         with a call closer. Otherwise a function that maps
         each raw delta to the JSON-escaped text that ``convert_arguments``
         would append to that value, or to None when the delta may change
-        anything else. It holds back a trailing newline, which
-        ``convert_arguments`` removes from a value end.
+        anything else. It holds back what streamed ``convert_arguments``
+        holds back: text that can still grow into a ``_TAG_RE`` tag, and a
+        trailing newline, which ``convert_arguments`` removes from a value
+        end.
     """
     scan = _scan(raw_args, True, closed)
     name = scan.open_name
@@ -250,12 +258,14 @@ def extend_open_value(
     if name in scan.params:
         return None
     value = raw_args[scan.open_start :]
-    if _strip_closer(value) is not None:
+    window = _tag_window(value)
+    # ``convert_arguments`` strips closers after it holds back ``window``.
+    shown = value[: len(value) - len(window)]
+    if _strip_closer(value) is not None or _strip_closer(shown) is not None:
         return None
 
-    window = _tag_window(value)
     started = bool(value)
-    held = "\n" if value.endswith("\n") and value != "\n" else ""
+    held = ("\n" if shown.endswith("\n") and shown != "\n" else "") + window
 
     def extend(delta: str) -> str | None:
         nonlocal window, started, held
@@ -263,12 +273,14 @@ def extend_open_value(
         if _TAG_RE.search(tail):
             return None
         window = _tag_window(tail)
-        chunk = held + delta
+        text = held + delta
+        chunk = text[: len(text) - len(window)]
         if not started and chunk:
             started = True
             chunk = chunk.removeprefix("\n")
-        held = "\n" if chunk.endswith("\n") else ""
-        chunk = chunk[: len(chunk) - len(held)]
+        newline = "\n" if chunk.endswith("\n") else ""
+        held = newline + window
+        chunk = chunk[: len(chunk) - len(newline)]
         return json.dumps(chunk, ensure_ascii=False)[1:-1]
 
     return extend

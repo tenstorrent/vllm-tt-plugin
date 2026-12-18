@@ -123,6 +123,27 @@ def test_call_boundaries_match_template(
     assert parse(TOOLS, output) == expected
 
 
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param("</parameter >\n</function>\n</tool_call>", id="parameter-gt"),
+        pytest.param("< /parameter>\n</function>\n</tool_call>", id="parameter-slash"),
+        pytest.param("</function >\n</tool_call>", id="function-gt"),
+        pytest.param("< /function>\n</tool_call>", id="function-slash"),
+        pytest.param("</tool_call >", id="tool-call-gt"),
+    ],
+)
+def test_closer_with_inner_whitespace_ends_value(parse: Parse, tail: str):
+    """A closer with whitespace inside the tag ends the value on every path.
+
+    The lexer passes such a tag to the arguments as text, one delta at a
+    time. A stream that showed its first characters as value text could not
+    take them back when the tag completes, and its JSON would not close.
+    """
+    output = f"{HEAD}<parameter=text>\nhello\n{tail}"
+    assert parse(TOOLS, output) == [Call("edit", {"path": "a.html", "text": "hello"})]
+
+
 @pytest.mark.parametrize("seed", range(4))
 def test_streaming_matches_complete_output(seed: int):
     """Streamed and non-streamed arguments agree for random values and tags.
@@ -232,6 +253,9 @@ def _random_params(rng: random.Random, with_tags: bool) -> dict[str, str]:
         "</tool_call>",
         "</parameter>\n",
         "\n</function>\n",
+        "</parameter >",
+        "< /function>",
+        "</tool_call >",
     ]
     atoms = plain + (tags if with_tags else [])
     return {
