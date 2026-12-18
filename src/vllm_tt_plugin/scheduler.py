@@ -1406,7 +1406,69 @@ class TTScheduler(AsyncScheduler):
             self.waiting.remove_request(r)
             self.waiting.prepend_request(r)
             self._policy_stats["waiting_moved"] += 1
-        return [], 1
+        return [], 1 + self._pfshort_extras(r, free - 1)
+
+    def _pfshort_batch(self) -> tuple[int, int]:
+        """DSV41_PFSHORT_BATCH=<n> (default 0 = off): up to n new short prompts in one prefill step (``_pfshort_extras``); DSV41_PFSHORT_BATCH_TOKENS (default
+        1024, the model's small prefill size): the longest prompt that counts as short. DSV41_PFSHORT_BATCH_FILE: a live switch, "0" = off (read per step).
+        -> (n, tokens)"""
+        n = int(os.environ.get("DSV41_PFSHORT_BATCH", "0") or 0)
+        f = os.environ.get("DSV41_PFSHORT_BATCH_FILE")
+        if n > 1 and f:
+            try:
+                with open(f) as fh:
+                    if fh.read().strip() == "0":
+                        n = 0
+            except OSError:
+                pass
+        return n, int(os.environ.get("DSV41_PFSHORT_BATCH_TOKENS", "1024") or 1024)
+
+    def _pfshort_extras(self, head: Request, room: int) -> int:
+        """With the policy's pick ``head`` (a new request, at the head of the waiting queue) short, the next short new requests of the waiting queue join
+        the same prefill step: one engine step and one model sync for all of them instead of one each, and the model enqueues the next prompt's work while
+        the previous one runs. A short prompt is a whole prompt of at most DSV41_PFSHORT_BATCH_TOKENS tokens, no prefix computed, no images, not pre-bound
+        and not marked for a restart / retry; the step's tokens stay within the step unit. The joiners move right behind the head (srpt ranks short work
+        first anyway). -> the number of extra admissions (0 when off)"""
+        n, short = self._pfshort_batch()
+        if n <= 1 or room <= 0:
+            return 0
+        skip = set(getattr(self, "_prebound", {})) | set(getattr(self, "_restart_pending", ())) | set(getattr(self, "_retry_pending", ()))
+        skip |= set(getattr(self, "_no_hit_once", ()))
+
+        def ok(q):
+            return (
+                q.num_computed_tokens == 0
+                and int(q.num_tokens) <= short
+                and not getattr(q, "mm_features", None)
+                and q.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                and q.request_id not in skip
+            )
+
+        if head.num_computed_tokens != 0 or int(head.num_tokens) > short or getattr(head, "mm_features", None):
+            return 0
+        budget = int(getattr(self, "_step_tokens", 0) or 0) or int(self.max_num_scheduled_tokens)
+        used, picked = int(head.num_tokens), []
+        for k, q in enumerate(self.waiting):
+            if k > 8 or len(picked) >= min(n - 1, room):
+                break
+            if q is head or not ok(q):
+                continue
+            if used + int(q.num_tokens) > budget:
+                break
+            picked.append(q)
+            used += int(q.num_tokens)
+        if not picked:
+            return 0
+        for q in picked:
+            self.waiting.remove_request(q)
+        self.waiting.remove_request(head)
+        for q in reversed(picked):
+            self.waiting.prepend_request(q)
+        self.waiting.prepend_request(head)
+        st = self._policy_stats
+        st["pfshort_steps"] = st.get("pfshort_steps", 0) + 1
+        st["pfshort_extra"] = st.get("pfshort_extra", 0) + len(picked)
+        return len(picked)
 
     def _note_step_unit(self, result: SchedulerOutput, chosen: list[Request], admit: int) -> None:
         """Stamp what this prefill pass served (``_pick_step_unit``); a chosen candidate that got nothing goes to the back of the round too."""
