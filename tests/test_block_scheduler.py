@@ -32,7 +32,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tests.support.platform import LOCAL_MODEL_CONFIG
+from tests.support.platform import LOCAL_MODEL_CONFIG, ResumingStubModel, StubModel
 from tests.support.platform import stub_model_resolution as _stub_model_resolution
 from vllm_tt_plugin.config import (
     resolve_tt_supports_stage_outputs,
@@ -90,7 +90,8 @@ def _scheduler(
         cache_dtype="auto",
         enable_prefix_caching=False,
     )
-    with _stub_model_resolution():
+    stub = StubModel if kv_transfer_config is None else ResumingStubModel
+    with _stub_model_resolution(stub):
         config = VllmConfig(
             scheduler_config=scheduler_config,
             model_config=model_config,
@@ -194,7 +195,6 @@ def _runner_output(
     req_id = next(iter(scheduler_output.num_scheduled_tokens))
     return ModelRunnerOutput(
         req_ids=[req_id],
-        req_id_to_index={req_id: 0},
         sampled_token_ids=[tokens],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -238,7 +238,6 @@ def test_prefill_fallback_releases_finished_runner_state(async_scheduling):
         prefill,
         ModelRunnerOutput(
             req_ids=["A", "B"],
-            req_id_to_index={"A": 0, "B": 1},
             sampled_token_ids=[[2], [2]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -278,7 +277,6 @@ def test_scheduler_records_the_actual_widest_decode_batch():
     req_ids = list(prefill.num_scheduled_tokens)
     output = ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={req_id: index for index, req_id in enumerate(req_ids)},
         sampled_token_ids=[[7], [8]],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -658,7 +656,7 @@ def test_mixed_token_embeds_bypassed_prompt_drops_the_embeds():
     params.update_from_generation_config({}, eos_token_id=2)
     request = Request(
         request_id="mixed-0",
-        prompt_token_ids=[1, 0, 3, 0, 5, 6, 7, 8],
+        prompt_token_ids=[1, 999999, 3, 999999, 5, 6, 7, 8],
         prompt_embeds=torch.zeros(8, 4),
         prompt_is_token_ids=[True, False, True, False, True, True, True, True],
         sampling_params=params,
@@ -670,7 +668,8 @@ def test_mixed_token_embeds_bypassed_prompt_drops_the_embeds():
 
     assert request.prompt_embeds is None
     assert request.prompt_is_token_ids is None
-    assert request.prompt_token_ids == [1, 0, 3, 0, 5, 6, 7, 8]
+    assert list(request.prompt_token_ids) == [1, 0, 3, 0, 5, 6, 7, 8]
+    assert list(request.prefill_token_ids) == [1, 0, 3, 0, 5, 6, 7, 8]
 
 
 def test_embeds_only_bypassed_prompt_is_replaced_with_placeholders():
@@ -926,7 +925,7 @@ def _pause_guarded_engine(scheduler: TTScheduler) -> SimpleNamespace:
     _install_block_output_pause_guard_patch()
     return SimpleNamespace(
         scheduler=scheduler,
-        _finish_pause=lambda clear_cache: None,
+        _finish_pause=lambda clear_cache, reset_connector=True: None,
     )
 
 
@@ -969,13 +968,23 @@ def test_keep_pause_guard_covers_engine_core_proc():
 
 def test_keep_pause_without_clear_cache_pauses_block_requests():
     scheduler, request, _ = _scheduled()
+    seen: list[tuple[bool, bool]] = []
     engine = _pause_guarded_engine(scheduler)
+    engine._finish_pause = lambda clear_cache, reset_connector=True: seen.append(
+        (clear_cache, reset_connector)
+    )
 
-    assert EngineCore.pause_scheduler(engine, mode="keep", clear_cache=False) is None
+    assert (
+        EngineCore.pause_scheduler(
+            engine, mode="keep", clear_cache=False, reset_connector=False
+        )
+        is None
+    )
 
     assert scheduler.pause_state == PauseState.PAUSED_ALL
     assert scheduler.running == [request]
     assert request.status == RequestStatus.RUNNING
+    assert seen == [(False, False)]
 
 
 def test_deferred_keep_reset_returns_false_without_preempting_block_request():
@@ -1322,7 +1331,6 @@ def test_adaptive_batched_decode_commits_single_tokens():
     assert len(submitted.num_scheduled_tokens) == 2
     anchor_output = ModelRunnerOutput(
         req_ids=["req-a", "req-b"],
-        req_id_to_index={"req-a": 0, "req-b": 1},
         sampled_token_ids=[[5], [6]],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -1337,7 +1345,6 @@ def test_adaptive_batched_decode_commits_single_tokens():
         assert req.num_output_placeholders == 1
     decode_output = ModelRunnerOutput(
         req_ids=["req-a", "req-b"],
-        req_id_to_index={"req-a": 0, "req-b": 1},
         sampled_token_ids=[[7], [9]],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -1374,7 +1381,6 @@ def test_adaptive_batch_prefilled_request_never_blocks():
     assert scheduler._spec_session_owner is None
     anchor_output = ModelRunnerOutput(
         req_ids=["req-a", "req-b"],
-        req_id_to_index={"req-a": 0, "req-b": 1},
         sampled_token_ids=[[5], [2]],  # req-b hits max_tokens=1 and finishes
         logprobs=None,
         prompt_logprobs_dict={},
@@ -1426,7 +1432,6 @@ def test_adaptive_batched_decode_drops_the_session_permanently():
         batched,
         ModelRunnerOutput(
             req_ids=["req-a", "req-b"],
-            req_id_to_index={"req-a": 0, "req-b": 1},
             sampled_token_ids=[[6], [2]],  # req-b stops on EOS
             logprobs=None,
             prompt_logprobs_dict={},
@@ -1772,7 +1777,6 @@ def test_a_block_width_output_on_a_baseline_step_is_refused():
         submitted,
         ModelRunnerOutput(
             req_ids=["req-a", "req-b"],
-            req_id_to_index={"req-a": 0, "req-b": 1},
             sampled_token_ids=[[5], [6]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -1791,7 +1795,6 @@ def test_a_block_width_output_on_a_baseline_step_is_refused():
             submitted,
             ModelRunnerOutput(
                 req_ids=["req-a", "req-b"],
-                req_id_to_index={"req-a": 0, "req-b": 1},
                 sampled_token_ids=[list(range(CANVAS)), [7]],
                 logprobs=None,
                 prompt_logprobs_dict={},

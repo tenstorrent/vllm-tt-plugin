@@ -131,7 +131,12 @@ class TTModelInput:
     # layer-index order. ``None`` for non-hybrid models (the runner only
     # populates this when ``self._layer_to_group_idx`` was set at
     # ``initialize_kv_cache`` time, which itself only fires when the
-    # model class exposes ``get_kv_cache_spec``).
+    # model class exposes ``get_kv_cache_spec``). Within one step the layers
+    # of a kv_cache_group share one tensor object (the group's table, or its
+    # one padded copy): a consumer may do per-table work once per object in
+    # that call and must not write to it. Each step hands new tensors, so an
+    # object (or its address or version) says nothing about content across
+    # steps: compare content, or hold the tensor you keyed.
     block_tables_per_layer: list[torch.Tensor] | None
     unpadded_batch_size: int | list[int]  # List is used for DP
     tt_sampling_params: TTSamplingParams
@@ -142,7 +147,8 @@ class TTModelInput:
 
     # Lists preserve the sampling-helper interface; each independent runner and
     # each merged lane step supplies one element.
-    # If not used, [None]. ``[rows, W]`` packed for a step that commits one
+    # Builds set [None]; ``TTModelRunner._apply_grammar_to_input`` attaches the
+    # mask at sample time. ``[rows, W]`` packed for a step that commits one
     # token per row; ``[rows, 1+K, W]``, one row per candidate column, for a
     # verify.
     grammar_bitmask: list[torch.Tensor | None]

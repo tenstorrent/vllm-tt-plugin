@@ -40,9 +40,15 @@ if TYPE_CHECKING:
 #                  temperature, top-k, top-p and the penalties, and applies
 #                  structured output, the token filters (allowed_token_ids,
 #                  bad_words, min_tokens) and logprobs at every candidate
-#                  column. It is the only mode that serves those controls, so
-#                  a greedy row carrying one also needs it; a launch without
-#                  it refuses them. It pays a [B, 1+K, V] readback.
+#                  column. A greedy row carrying one of those controls also
+#                  needs it, unless the row's argmax_ids verify carries a
+#                  device token mask (supports_spec_device_mask, which covers
+#                  all but logprobs; admitted on a plan that offers argmax_ids
+#                  and keeps narrow decode, with device sampling and no TT
+#                  lanes, SPEC_DECODE_CONTRACT.md section 4j); a launch serving
+#                  neither refuses them, except structured output under narrow
+#                  decode, which decodes such a row without speculation. It
+#                  pays a [B, 1+K, V] readback.
 #   "argmax_ids"   returns the verify argmax ids [B, 1+K]. The host walks
 #                  acceptance greedily, comparing ids, so no logits cross. This
 #                  mode is greedy only.

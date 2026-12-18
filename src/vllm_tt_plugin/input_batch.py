@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
@@ -34,15 +34,12 @@ from vllm_tt_plugin.sample.logits_processor import (
 from vllm_tt_plugin.sample.metadata import SamplingMetadata
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_LOGITS
 from vllm_tt_plugin.structured_output import (
-    capture_structured_decode_request_ids,
-    grammar_mask_stride,
-    has_structured_outputs,
-    reorder_grammar_bitmask_for_tt_batch,
-    scheduled_structured_output_request_ids,
+    check_decode_structured_rows,
+    get_scheduled_structured_req_ids,
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.core.sched.output import SchedulerOutput
 
     from vllm_tt_plugin.lane_scheduler import TTStepPlan
     from vllm_tt_plugin.model_runner import TTModelRunner
@@ -177,11 +174,9 @@ def build_cached_request_state(
     caller still holds keeps ``held.stage_inputs`` and its record's payload is
     not read.
 
-    ``NewRequestData.prefill_token_ids`` seeds ``output_token_ids``. vLLM's V2
+    ``NewRequestData.prefill_token_ids`` seeds ``output_token_ids``. vLLM's
     scheduler output delivers a request resumed after preemption as a new
-    request, and that field is the only place its generated tokens appear. Only
-    the V1 scheduler output leaves the field ``None``, so ``None`` is refused:
-    ``_pin_v2_model_runner`` should have made it impossible.
+    request, and that field is the only place its generated tokens appear.
 
     ``held`` is the state the caller still holds for this request id, or
     ``None``: a request resumed after preemption, or a resumable streaming-input
@@ -200,12 +195,10 @@ def build_cached_request_state(
         raise NotImplementedError("TT backend does not support prompt_embeds yet")
     num_prompt_tokens = len(new_req_data.prompt_token_ids)
     prefill_token_ids = new_req_data.prefill_token_ids
-    if prefill_token_ids is None or len(prefill_token_ids) < num_prompt_tokens:
+    if len(prefill_token_ids) < num_prompt_tokens:
         raise ValueError(
-            f"Request {new_req_data.req_id}: prefill_token_ids is "
-            f"{'None' if prefill_token_ids is None else len(prefill_token_ids)}, "
-            f"expected at least its {num_prompt_tokens} prompt tokens. The TT "
-            "runner reads only vLLM's V2 scheduler output."
+            f"Request {new_req_data.req_id}: prefill_token_ids contains "
+            f"{len(prefill_token_ids)} tokens, expected at least {num_prompt_tokens}"
         )
     # Copied, never kept by reference: in a single-process engine
     # prefill_token_ids can be the scheduler's own Request._all_token_ids,
@@ -285,6 +278,44 @@ def drop_unbounded_top_k_top_p(
     if bool((top_p == 1.0).all()):
         top_p = None
     return top_k, top_p
+
+
+# Temperatures tt-metal's exact full-vocabulary sampler takes
+# (``full_vocab.MIN_TEMPERATURE`` / ``MAX_TEMPERATURE``); outside them its
+# FP32 scores could overflow or underflow, so such rows sample on the host.
+FULL_VOCAB_MIN_TEMPERATURE = 2.0**-64
+FULL_VOCAB_MAX_TEMPERATURE = 2.0**64
+
+
+def full_vocab_device_batch(
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    seed: torch.Tensor,
+    vocab_size: int,
+    *,
+    has_logprobs: bool,
+) -> bool:
+    """Whether a model's exact full-vocabulary device sampler takes these rows.
+
+    The full-vocab path of tt-metal's TTSampling (capability
+    ``supports_device_full_vocab_sampling``) samples a batch exactly when every
+    row is greedy (temperature 0, top_k 1 or top_p 0) or has no top-k / top-p filter
+    (top_k normalized to ``vocab_size``, top_p 1) and a temperature from
+    ``FULL_VOCAB_MIN_TEMPERATURE`` to ``FULL_VOCAB_MAX_TEMPERATURE``, no row
+    carries a request seed and no logprobs are requested. Any other batch keeps
+    the device's bounded top-k sampler, so its unbounded rows must go to the
+    host. Mirrors
+    ``batch_route`` in tt-metal ``models/common/sampling/full_vocab.py``.
+    """
+    if has_logprobs or bool((seed != SEED_NONE_SENTINEL).any()):
+        return False
+    greedy = (temperature == 0) | (top_k == 1) | (top_p == 0.0)
+    in_range = (temperature >= FULL_VOCAB_MIN_TEMPERATURE) & (
+        temperature <= FULL_VOCAB_MAX_TEMPERATURE
+    )
+    unbounded = ((top_k < 1) | (top_k >= vocab_size)) & (top_p == 1.0) & in_range
+    return bool((greedy | unbounded).all())
 
 
 class SamplingInputBatch:
@@ -483,6 +514,34 @@ class InputBatch:
             len(self.presence_penalties_reqs) == 0
             and len(self.frequency_penalties_reqs) == 0
             and len(self.repetition_penalties_reqs) == 0
+        )
+
+    def has_prefill_work(
+        self, row: int, output_tokens_per_step: int | None = None
+    ) -> bool:
+        """Check fresh request state for uncomputed prompt or replay tokens.
+
+        Parameters
+        ----------
+        row : int
+            Batch row with a current scheduler snapshot. Completed output can
+            advance ``num_tokens`` independently of ``num_computed_tokens_cpu``;
+            omitted lane rows must use their retained prefill status instead.
+        output_tokens_per_step : int, optional
+            Pending output width of a normal decode step. Defaults to the
+            batch's width; a larger uncomputed output tail is replay work.
+
+        Returns
+        -------
+        bool
+            Whether a prompt token or more than one output step is uncomputed.
+        """
+        if output_tokens_per_step is None:
+            output_tokens_per_step = self.output_tokens_per_step
+        num_computed = self.num_computed_tokens_cpu[row]
+        return bool(
+            num_computed < self.num_prompt_tokens[row]
+            or num_computed + output_tokens_per_step < self.num_tokens[row]
         )
 
     def add_request(
@@ -803,6 +862,23 @@ class InputBatch:
             return None
         return max_val
 
+    def max_num_logprobs_for_rows(self, rows: Sequence[int]) -> int | None:
+        """Max logprobs over ``rows`` only, or None if none of them need logprobs.
+
+        A forward that samples only some of the resident rows reads its
+        logprobs from those rows: an occupied slot the step did not schedule (a
+        request partway through its prefill while the lane decodes, or a
+        decoding request beside a lane prefill) produces no token, so its
+        logprobs request must neither reach a verify, whose ``argmax_ids`` mode
+        refuses a step that carries one, nor move a prefill to the host.
+        """
+        if not rows:
+            return None
+        max_val = int(self.sampling.num_logprobs[list(rows)].max().item())
+        if max_val < 0:
+            return None
+        return max_val
+
     @property
     def no_allowed_token_ids(self) -> bool:
         """True if no requests have allowed_token_ids set."""
@@ -1013,6 +1089,9 @@ class TTLaneInputBatch(InputBatch):
         # gaps, instead of always appending at ``num_reqs``.
         self._req_ids = [None] * self.max_num_reqs
         self.req_output_token_ids = [None] * self.max_num_reqs
+        # Omitted rows keep their scheduler snapshot while completed output
+        # advances their token count. Track prefill separately from that gap.
+        self._prefill_rows: set[int] = set()
 
     # ------------------------------------------------------------------
     # Lane geometry / membership
@@ -1048,6 +1127,10 @@ class TTLaneInputBatch(InputBatch):
         if self._req_ids[row] is not None and self._req_ids[row] != request.req_id:
             raise ValueError(f"row {row} is already occupied")
         super().add_request(request, row)
+        if self.has_prefill_work(row):
+            self._prefill_rows.add(row)
+        else:
+            self._prefill_rows.discard(row)
         return row
 
     def remove_request(self, req_id: str) -> int | None:
@@ -1068,6 +1151,7 @@ class TTLaneInputBatch(InputBatch):
         self.num_tokens[row] = 0
         self.num_prompt_tokens[row] = 0
         self.num_computed_tokens_cpu[row] = 0
+        self._prefill_rows.discard(row)
 
     def condense(self, empty_req_indices: list[int]) -> None:
         """No-op: lane slots are stable.
@@ -1188,8 +1272,42 @@ class TTLaneInputBatch(InputBatch):
             self.add_request_to_row(requests[req_id], plan.req_id_to_row[req_id])
             layout_changed = True
 
+        # The coordinator schedules prefill and decode separately. Omission
+        # changes neither a request's prefill status nor its resident inputs.
+        if plan.is_decode:
+            self._prefill_rows.difference_update(plan.scheduled_rows)
+        else:
+            self._prefill_rows.update(plan.scheduled_rows)
+
         self.refresh_logitsprocs()
         return layout_changed
+
+    def note_prefill_completed(
+        self, rows: list[int], intermediate_prefill_mask: torch.Tensor
+    ) -> None:
+        """Record progress after a synchronous prefill has run.
+
+        Parameters
+        ----------
+        rows : list[int]
+            Stable batch rows, in the submitted prefill's order.
+        intermediate_prefill_mask : torch.Tensor
+            CPU boolean tensor of shape ``[len(rows)]``. True retains a row's
+            prefill status; False makes that row ready for decode.
+
+        Notes
+        -----
+        Call after prefill submission invalidates resident decode inputs, so
+        the next decode reloads positions for intermediate and final chunks.
+        Scheduler token-count snapshots remain unchanged.
+        """
+        for row, intermediate in zip(
+            rows, intermediate_prefill_mask.tolist(), strict=True
+        ):
+            if intermediate:
+                self._prefill_rows.add(row)
+            else:
+                self._prefill_rows.discard(row)
 
     def _free_row(
         self,
@@ -1244,22 +1362,6 @@ class TTLaneInputBatch(InputBatch):
         if self.num_reqs == 0:
             return None
         max_val = int(self.sampling.num_logprobs[: self.max_num_reqs].max().item())
-        if max_val < 0:
-            return None
-        return max_val
-
-    def max_num_logprobs_for_rows(self, rows: Sequence[int]) -> int | None:
-        """Max logprobs over ``rows`` only, or None if none of them need logprobs.
-
-        The speculative decode input is read per scheduled row: an occupied
-        slot the step did not schedule (a request partway through its prefill
-        while the lane decodes) produces no token, so its logprobs request must
-        not reach the verify, whose ``argmax_ids`` mode refuses a step that
-        carries one.
-        """
-        if not rows:
-            return None
-        max_val = int(self.sampling.num_logprobs[list(rows)].max().item())
         if max_val < 0:
             return None
         return max_val
@@ -1440,33 +1542,6 @@ class TTLaneInputBatch(InputBatch):
             self.sampling, torch.as_tensor(rows, dtype=torch.long)
         )
 
-    def slot_grammar_bitmask(
-        self,
-        grammar_output: "GrammarOutput | None",
-        batch_length: int,
-        expected_structured_output_request_ids: Collection[str] | None = None,
-        mask_stride: int = 1,
-    ) -> torch.Tensor | None:
-        """Reorder the scheduler grammar bitmask into a full slot-batch tensor.
-
-        Each structured-output request's bitmask row is placed at its device
-        slot row; every other slot is left all-ones (all tokens allowed), so the
-        mask lines up with the full slot logits the host sampler reads.
-        """
-        if grammar_output is None or grammar_output.grammar_bitmask is None:
-            return None
-        bitmask = torch.from_numpy(grammar_output.grammar_bitmask)
-        return reorder_grammar_bitmask_for_tt_batch(
-            bitmask=bitmask,
-            structured_output_request_ids=grammar_output.structured_output_request_ids,
-            row_req_ids=self.req_ids[:batch_length],
-            batch_length=batch_length,
-            expected_structured_output_request_ids=(
-                expected_structured_output_request_ids
-            ),
-            mask_stride=mask_stride,
-        )
-
     # ------------------------------------------------------------------
     # Merged model-input assembly (decode/prefill) and output extraction
     # ------------------------------------------------------------------
@@ -1481,21 +1556,17 @@ class TTLaneInputBatch(InputBatch):
         self,
         runner: "TTModelRunner",
         scheduler_output: "SchedulerOutput",
-        grammar_output: "GrammarOutput | None",
         plan: "TTStepPlan",
     ) -> TTModelInput:
         """Build the merged device input for one lane step (decode or prefill)."""
         if plan.is_decode:
-            return self._build_decode_input(
-                runner, scheduler_output, grammar_output, plan
-            )
-        return self._build_prefill_input(runner, scheduler_output, grammar_output, plan)
+            return self._build_decode_input(runner, scheduler_output, plan)
+        return self._build_prefill_input(runner, scheduler_output, plan)
 
     def _build_decode_input(
         self,
         runner: "TTModelRunner",
         scheduler_output: "SchedulerOutput",
-        grammar_output: "GrammarOutput | None",
         plan: "TTStepPlan",
     ) -> TTModelInput:
         """Build the merged decode input straight from the slot-ordered batch.
@@ -1511,9 +1582,14 @@ class TTLaneInputBatch(InputBatch):
 
         num_tokens = lane_batch.num_tokens
         positions_np = num_tokens[:total].astype(np.int32) - 1  # gaps -> -1
+        # Prefill and replay rows must not read unwritten KV or write through
+        # incomplete page tables. Omitted ordinary decoders keep their tables;
+        # a stale computed-token snapshot does not make them prefill rows.
+        decoding = [row for row in occupied if row not in lane_batch._prefill_rows]
+        positions_np[sorted(set(occupied) - set(decoding))] = -1
         input_positions = torch.from_numpy(positions_np)
         tokens_np = np.zeros((total, 1), dtype=np.int32)
-        for row in occupied:
+        for row in decoding:
             tokens_np[row, 0] = lane_batch.token_ids_cpu[row, num_tokens[row] - 1]
         input_tokens = torch.from_numpy(tokens_np)
 
@@ -1529,9 +1605,7 @@ class TTLaneInputBatch(InputBatch):
         # front-packed path makes it (``_prepare_model_inputs``): on a model
         # declaring ``spec_ids_are_sampled`` it is what certifies a sampled
         # slot, and the submission below reuses it.
-        device_sampled = runner._decode_device_sampled(
-            scheduler_output, grammar_output, occupied
-        )
+        device_sampled = runner._decode_device_sampled(scheduler_output, occupied)
         spec = runner._spec_decode_rows(
             scheduler_output,
             row_req_ids,
@@ -1549,22 +1623,17 @@ class TTLaneInputBatch(InputBatch):
         walk_samples = spec.spec_mode == ACCEPT_MODE_LOGITS
 
         block_tables_per_group = lane_batch.slot_block_tables(
-            occupied, zero_gaps=True, total=total, width=runner.max_num_blocks_per_req
+            decoding, zero_gaps=True, total=total, width=runner.max_num_blocks_per_req
         )
         rows_all = list(range(total))
         tt_sampling_params = lane_batch.slot_sampling_params(rows_all)
 
-        bitmask = lane_batch.slot_grammar_bitmask(
-            grammar_output,
-            total,
-            mask_stride=grammar_mask_stride(runner._num_speculative_tokens),
-        )
-        scheduled_structured_req_ids = scheduled_structured_output_request_ids(
+        scheduled_structured_req_ids = get_scheduled_structured_req_ids(
             runner.requests,
             scheduler_output,
         )
         has_scheduled_structured = bool(scheduled_structured_req_ids)
-        structured_output_req_ids = capture_structured_decode_request_ids(
+        structured_output_req_ids = check_decode_structured_rows(
             scheduled_structured_req_ids,
             lane_batch.req_ids[:total],
         )
@@ -1621,7 +1690,7 @@ class TTLaneInputBatch(InputBatch):
             tt_sampling_params=tt_sampling_params,
             multi_modal_kwargs={},
             perform_device_sampling=perform_device_sampling,
-            grammar_bitmask=[bitmask],
+            grammar_bitmask=[None],
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
             decode_layout_changed=decode_layout_changed,
@@ -1661,7 +1730,6 @@ class TTLaneInputBatch(InputBatch):
         self,
         runner: "TTModelRunner",
         scheduler_output: "SchedulerOutput",
-        grammar_output: "GrammarOutput | None",
         plan: "TTStepPlan",
     ) -> TTModelInput:
         """Build the prefill input for the requests scheduled this step.
@@ -1720,12 +1788,7 @@ class TTLaneInputBatch(InputBatch):
         tt_sampling_params = lane_batch.slot_sampling_params(rows)
         batch_size_per_dp = list(plan.batch_size_per_dp)
 
-        bitmask = lane_batch.slot_grammar_bitmask(
-            grammar_output,
-            lane_batch.max_num_reqs,
-            mask_stride=grammar_mask_stride(runner._num_speculative_tokens),
-        )
-        scheduled_structured_req_ids = scheduled_structured_output_request_ids(
+        scheduled_structured_req_ids = get_scheduled_structured_req_ids(
             runner.requests,
             scheduler_output,
         )
@@ -1736,12 +1799,9 @@ class TTLaneInputBatch(InputBatch):
             and not bool(intermediate_prefill_mask[local_row])
         )
         prefill_rows = set(rows)
-        has_structured = has_structured_outputs(
-            runner.requests, scheduler_output, bitmask
-        )
         perform_device_sampling = runner.check_perform_device_sampling(
             is_decode=False,
-            has_structured_outputs=has_structured,
+            has_structured_outputs=bool(scheduled_structured_req_ids),
             sampling_rows=rows,
         )
         if intermediate_prefill_mask.any():
@@ -1777,14 +1837,14 @@ class TTLaneInputBatch(InputBatch):
             tt_sampling_params=tt_sampling_params,
             multi_modal_kwargs=multi_modal_kwargs,
             perform_device_sampling=perform_device_sampling,
-            grammar_bitmask=[bitmask],
+            grammar_bitmask=[None],
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
             decode_layout_changed=False,
             slot_remap=None,
             allowed_token_ids_mask_list=[None],
             bad_words_token_ids_list=[{}],
-            max_num_logprobs=[lane_batch.max_num_logprobs],
+            max_num_logprobs=[lane_batch.max_num_logprobs_for_rows(rows)],
             logitsprocs_list=[None],
             generators_list=[{}],
             prefill_empty_slots=(

@@ -377,6 +377,8 @@ def test_per_model_branch_with_sliding_window(cfg):
 class _UnresolvedLayoutCacheConfig(SimpleNamespace):
     """Mirror vllm.config.CacheConfig before the engine core resolves the layout."""
 
+    enable_extensible_kv_cache: bool = False
+
     def get_resolved_kv_cache_layout(self):
         from vllm.v1.kv_cache_layout import KVCacheLayout
 

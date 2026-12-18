@@ -62,7 +62,7 @@ from vllm_tt_plugin.spec_admission import (
 )
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS, PLACEHOLDER_TOKEN_ID
 from vllm_tt_plugin.spec_token_mask import chains_token_masks
-from vllm_tt_plugin.structured_output import has_structured_outputs
+from vllm_tt_plugin.structured_output import get_scheduled_structured_req_ids
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -117,14 +117,13 @@ def plan_chain(
         return None, "top_p"
     if (
         scheduler_output.scheduled_new_reqs
-        or scheduler_output.scheduled_cached_reqs.resumed_req_ids
         or scheduler_output.preempted_req_ids
         or get_tt_forced_reset_discard_counts(scheduler_output)
         or scheduler_output_has_prefill_work(scheduler_output)
     ):
         return None, "lifecycle"
-    structured = scheduler_output.pending_structured_output_tokens or (
-        has_structured_outputs(runner.requests, scheduler_output, None)
+    structured = scheduler_output.pending_structured_output_tokens or bool(
+        get_scheduled_structured_req_ids(runner.requests, scheduler_output)
     )
     # A model chaining token-masked verifies takes a structured row's mask at
     # sample_tokens, after vLLM applied this step's predecessor; the row must
@@ -263,7 +262,7 @@ def _samples_on_device(
     batch = runner.input_batch
     return bool(
         runner._decode_device_sampled(
-            scheduler_output, None, [batch.req_id_to_index[r] for r in rows]
+            scheduler_output, [batch.req_id_to_index[r] for r in rows]
         )
     )
 

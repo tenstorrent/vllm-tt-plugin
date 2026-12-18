@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
-"""Rows with top-k off and top_p below 1 on device verifies (``supports_spec_device_top_p``).
+"""Top-p rows with top-k off on device verifies (``supports_spec_device_top_p``).
 
 The engine-level behavior (such a row's steps are device-sampled verifies that
 never chain and never have a prefill behind them) is covered by
