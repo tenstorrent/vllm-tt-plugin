@@ -1453,6 +1453,8 @@ class TTAsyncDecodeController:
                 assert model_input.output_tokens is not None
                 kwargs["prompt_tokens"] = model_input.prompt_tokens
                 kwargs["output_tokens"] = model_input.output_tokens
+        elif getattr(model_input, "seeded_plan", None) is not None:
+            kwargs["seeded_plan"] = model_input.seeded_plan
         # Standalone-plugin models already receive state-slot remaps in both
         # sampling modes. Preserve that behavior for legacy adapters too.
         if model_input.slot_remap is not None:

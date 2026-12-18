@@ -17,6 +17,8 @@ from vllm.v1.sample.ops.topk_topp_sampler import (
 )
 from vllm.v1.sample.sampler import Sampler
 
+from vllm_tt_plugin.mixed_sampling import TTChosenGenerators, sample_remaining
+
 
 @dataclass
 class _PrefetchedNoise:
@@ -53,6 +55,8 @@ class TTTopKTopPSampler(TopKTopPSampler):
         )
 
     def forward_native(self, logits, generators, k, p):
+        if isinstance(generators, TTChosenGenerators):
+            return sample_remaining(self.forward_native, logits, generators, k, p)
         batch, vocab = logits.shape
         if (
             logits.device.type != "cpu"

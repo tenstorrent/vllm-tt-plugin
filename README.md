@@ -305,6 +305,14 @@ their existing routing. Models that own multi-token sampling and speculative
 decoding configurations reject this option. It does not promise
 batch-independent model logits or waive tests.
 
+An adapter declaring `device_seeded_companions` can retain device draws
+for seeded full-vocabulary rows during a compatible host forward. This
+requires `sample_on_device_mode=all` and `seeded_sampling_policy=auto`.
+Logprobs, penalties or bounded sampling in other rows still require host
+logits. Grammar masks, custom processors, active logit bias, minimum-token
+constraints, allowed IDs and bad words disable the split for the whole
+forward. For details see [model capabilities](docs/MODEL_CAPABILITIES.md).
+
 For vision models, start the server with the correct `--model`, then send a chat
 completion request with image content. Qwen 2.5-VL models can use either a
 base64 `data:image/...` URL or a real URL such as

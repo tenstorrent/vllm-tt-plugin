@@ -76,6 +76,7 @@ from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
+from vllm_tt_plugin.mixed_sampling import TTChosenGenerators, selected_plan
 from vllm_tt_plugin.model_input import (
     TTModelInput,
     TTSamplingParams,
@@ -2929,8 +2930,19 @@ class TTModelRunner:
             slot_remap = self._decode_state_slot_remap(row_req_ids)
 
         grammar_rows_per_request = self._spec_grammar_rows_per_request(scheduler_output)
+        seeded_plan = None
+        if not perform_device_sampling:
+            seeded_plan = selected_plan(
+                self,
+                tt_sampling_params,
+                req_indices,
+                intermediate_prefill_mask,
+                has_structured or has_scheduled_structured,
+                SEED_NONE_SENTINEL,
+            )
 
         return TTModelInput(
+            seeded_plan=seeded_plan,
             input_tokens=input_tokens,
             input_positions=input_positions,
             prompt_lens=prompt_lens,
@@ -4371,6 +4383,8 @@ class TTModelRunner:
                 for s in sampling_param_dict["seed"]
             ]
             kwargs["sampling_params"] = TTSamplingParams(**sampling_param_dict)
+        elif getattr(model_input, "seeded_plan", None) is not None:
+            kwargs["seeded_plan"] = model_input.seeded_plan
         # The slots go to the model whenever the build supplied them: a stateful
         # model's ``range(N)`` default clobbers live state, DP=1 included.
         empty_slots = model_input.prefill_empty_slots
@@ -4606,6 +4620,10 @@ class TTModelRunner:
                 all_random = (temperature != 0.0).all().item()
 
                 generators = model_input.generators_list[dp_rank]
+                if getattr(model_input, "seeded_plan", None) is not None:
+                    generators = TTChosenGenerators(
+                        generators, model_input.seeded_plan, sz, self.vocab_size
+                    )
 
                 # Determine if penalties are needed
                 no_penalties = (
