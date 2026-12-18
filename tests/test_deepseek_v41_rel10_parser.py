@@ -108,9 +108,13 @@ def _prompt_ids(thinking):
     return [7, _THINK if thinking else _END_THINK]
 
 
-def _stream(parser_cls, text, chunk, thinking, tool_choice="auto", tools=TOOLS):
+def _stream(
+    parser_cls, text, chunk, thinking, tool_choice="auto", tools=TOOLS, stream_args=True
+):
     request = _request(thinking, tool_choice, tools)
-    parser = _new(parser_cls, request)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("DSV41_PARSER_STREAM_ARGS", "1" if stream_args else "0")
+        parser = _new(parser_cls, request)
     pieces = [text[i : i + chunk] for i in range(0, len(text), chunk)] or [""]
     content, reasoning, calls = [], [], {}
     for n, piece in enumerate(pieces):
@@ -130,9 +134,24 @@ def _stream(parser_cls, text, chunk, thinking, tool_choice="auto", tools=TOOLS):
             slot["id"] = slot["id"] or tc.id
             slot["name"] += tc.function.name or ""
             slot["arguments"] += tc.function.arguments or ""
-    out_calls = [calls[i] for i in sorted(calls)]
     assert sorted(calls) == list(range(len(calls)))
+    # An invoke dropped after its start streamed keeps its index; its arguments
+    # never become JSON, so a client cannot run it.
+    out_calls = []
+    for i in sorted(calls):
+        if _is_json(calls[i]["arguments"]):
+            out_calls.append(calls[i])
+        else:
+            assert stream_args and calls[i]["arguments"].startswith("{"), calls[i]
     return "".join(content) or None, "".join(reasoning) or None, out_calls
+
+
+def _is_json(text):
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
 
 
 def _parse(parser_cls, text, thinking, tool_choice="auto", tools=TOOLS):
@@ -151,7 +170,14 @@ def _plain(calls):
 
 
 def _check(
-    parser_cls, text, thinking, content, reasoning, calls, tool_choice="auto", tools=TOOLS
+    parser_cls,
+    text,
+    thinking,
+    content,
+    reasoning,
+    calls,
+    tool_choice="auto",
+    tools=TOOLS,
 ):
     """Non-streaming and every streaming chunking give the same result."""
     results = [("full", _parse(parser_cls, text, thinking, tool_choice, tools))]
@@ -159,6 +185,12 @@ def _check(
         results.append(
             (chunk, _stream(parser_cls, text, chunk, thinking, tool_choice, tools))
         )
+    # DSV41_PARSER_STREAM_ARGS=0: one delta per complete call, nothing else.
+    for chunk in (1, 7, max(len(text), 1)):
+        got = _stream(
+            parser_cls, text, chunk, thinking, tool_choice, tools, stream_args=False
+        )
+        results.append((f"atomic {chunk}", got))
     for how, (got_content, got_reasoning, got_calls) in results:
         assert got_content == content, how
         assert got_reasoning == reasoning, how
