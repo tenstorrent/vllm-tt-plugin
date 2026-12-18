@@ -305,6 +305,11 @@ their existing routing. Models that own multi-token sampling and speculative
 decoding configurations reject this option. It does not promise
 batch-independent model logits or waive tests.
 
+Adapters declaring `supports_logprob_token_ids` can serve specific output
+token scores via the host sampler on a front-packed, single-rank,
+non-speculative runner. The request's selected IDs travel with its forward.
+Ordinary top-k score requests keep their own selections in mixed batches.
+
 An adapter declaring `device_seeded_companions` can retain device draws
 for seeded full-vocabulary rows during a compatible host forward. This
 requires `sample_on_device_mode=all` and `seeded_sampling_policy=auto`.

@@ -257,6 +257,9 @@ class TTModelInput:
     # request's output has grown.
     spec_min_tokens: dict[int, tuple[int, tuple[int, ...]]] | None = None
 
+    # Explicit score selections in front-packed forward order.
+    logprob_token_ids: dict[int, list[int]] | None = None
+
     # Optional per-submit device draws within a host sampling forward.
     seeded_plan: Any | None = None
 

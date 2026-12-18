@@ -63,7 +63,7 @@ def params(v=37, n=8):
     )
 
 
-def sample(r, data, p, plan, gens, k, decode=True):
+def sample(r, data, p, plan, gens, k, decode=True, explicit=None):
     return TTModelRunner._get_output_tokens(
         r,
         data.clone(),
@@ -72,6 +72,7 @@ def sample(r, data, p, plan, gens, k, decode=True):
         NS(
             intermediate_prefill_mask=None,
             grammar_bitmask=[None],
+            logprob_token_ids=explicit,
             max_num_logprobs=[k],
             generators_list=[gens],
             seeded_plan=plan,
@@ -294,3 +295,35 @@ def test_decode_host_wire_and_reload():
     second = model.calls[-1]
     assert second["reload_inputs"] and second["reload_sampling_params"]
     assert second["reset_sampling_state"] and "seeded_plan" not in second
+
+
+@pytest.mark.parametrize("decode", [True, False])
+@pytest.mark.parametrize("width", [0, 1, 5])
+@pytest.mark.parametrize("seeded", [True, False])
+def test_selected_scores(decode, width, seeded):
+    r = runner()
+    p = params()
+    p.temperature[2] = 0
+    p.presence_penalty[1] = 1.7
+    p.top_k[3] = 4
+    plan = selected_plan(r, p, list(range(4)), None, False, -1) if seeded else None
+    if plan:
+        assert plan.rows == (0,)
+        plan.tokens[0] = 17
+    explicit = {0: [2, 0, 17], 2: [5], 3: [6, 11]}
+    data = torch.randn(4, 1, 37, generator=torch.Generator().manual_seed(33))
+    refs = {i: torch.Generator().manual_seed(i + 7) for i in range(4)}
+    gens = {i: torch.Generator().manual_seed(i + 7) for i in range(4)}
+    (control,), (expected,) = sample(r, data, p, plan, refs, width, decode)
+    (ids,), (got,) = sample(r, data, p, plan, gens, width, decode, explicit)
+    assert torch.equal(ids, control)
+    for i, g in gens.items():
+        assert torch.equal(g.get_state(), refs[i].get_state())
+    raw = data[:, 0, :].log_softmax(-1)
+    assert torch.equal(expected.selected_token_ranks, got.selected_token_ranks)
+    for i in range(4):
+        wanted = explicit.get(i, expected.logprob_token_ids[i, 1:].tolist())
+        want_ids = [ids[i, 0].item(), *wanted]
+        assert got.logprob_token_ids[i, : len(want_ids)].tolist() == want_ids
+        assert torch.equal(got.logprobs[i, : len(want_ids)], raw[i, want_ids])
+        assert torch.isneginf(got.logprobs[i, len(want_ids) :]).all()

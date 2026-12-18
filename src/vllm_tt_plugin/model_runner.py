@@ -758,6 +758,17 @@ class TTModelRunner:
                 output_tokens_per_step=self._output_tokens_per_step,
             )
 
+            if (
+                get_model_capability_flag(
+                    getattr(self, "model", None), "supports_logprob_token_ids"
+                )
+                and self.tt_data_parallel_size == 1
+                and self._output_tokens_per_step == 1
+                and not self._num_speculative_tokens
+                and not self._is_block_output_model
+            ):
+                self.input_batch.logprob_token_ids = {}
+
         # The block tables in the persistent input batch have
         # max_num_blocks_per_req = cdiv(max_model_len, block_size) but this
         # does not take into account num blocks in KV cache. Actual max is
@@ -2942,6 +2953,11 @@ class TTModelRunner:
             )
 
         return TTModelInput(
+            logprob_token_ids=(
+                input_batch.selected_logprob_ids(row_req_ids)
+                if getattr(input_batch, "logprob_token_ids", None)
+                else None
+            ),
             seeded_plan=seeded_plan,
             input_tokens=input_tokens,
             input_positions=input_positions,
@@ -4214,6 +4230,8 @@ class TTModelRunner:
         # Always host-only sampling params: bad_words, logit_bias,
         # allowed_token_ids, min_tokens require host sampling.
         input_batch = self.input_batch
+        if getattr(input_batch, "logprob_token_ids", None):
+            return False
         max_top_k = self.model.model_capabilities.get("max_device_top_k")
         if max_top_k is not None or self.seeded_sampling_policy == "host":
             sampling = input_batch.sampling
@@ -4704,6 +4722,11 @@ class TTModelRunner:
                     logitsprocs=logitsprocs,
                 )
 
+                explicit = getattr(model_input, "logprob_token_ids", None)
+                if explicit:
+                    self.host_sampler.select_logprobs(
+                        logits, sampling_metadata, explicit
+                    )
                 sampler_output = self.host_sampler(
                     logits=logits,
                     sampling_metadata=sampling_metadata,

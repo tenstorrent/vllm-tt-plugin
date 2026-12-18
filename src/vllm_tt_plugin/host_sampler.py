@@ -174,6 +174,28 @@ class TTTopKTopPSampler(TopKTopPSampler):
 
 
 class TTHostSampler(Sampler):
+    def select_logprobs(self, logits, metadata, explicit):
+        """Pass one gather plan to vLLM without displacing companion top-k scores.
+
+        vLLM prioritizes an explicit score map over top-k for the whole batch.
+        A mixed batch needs the other rows' ordinary top-k IDs from the same
+        raw distribution. The output processor trims to each request's width.
+        """
+        if self.logprobs_mode != "raw_logprobs":
+            raise ValueError(
+                f"Explicit IDs require raw logprobs, got {self.logprobs_mode}"
+            )
+        ids = dict(explicit)
+        width = metadata.max_num_logprobs
+        if width:
+            others = [i for i in range(len(logits)) if i not in ids]
+            if others:
+                raw = self.compute_logprobs(logits[others])
+                top_ids = raw.topk(width, dim=-1).indices.tolist()
+                ids.update(zip(others, top_ids, strict=True))
+        metadata.max_num_logprobs = None
+        metadata.logprob_token_ids = ids
+
     @staticmethod
     def apply_temperature(logits, temp, all_random):
         # CPU metadata needs no synchronization. Avoid touching the entire

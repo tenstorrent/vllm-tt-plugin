@@ -381,6 +381,9 @@ class InputBatch:
         self.max_num_reqs = max_num_reqs
         self.max_model_len = max_model_len
         self.vocab_size = vocab_size
+        # Enabled only on a front-packed runner that can return full logits.
+        # Key by request so condense and slot reuse cannot move the wrong list.
+        self.logprob_token_ids: dict[str, list[int]] | None = None
         self.disable_logprobs = disable_logprobs
         self.output_tokens_per_step = output_tokens_per_step
 
@@ -589,11 +592,17 @@ class InputBatch:
         if request.generator is not None:
             self.sampling.generators[req_index] = request.generator
 
+        if self.logprob_token_ids is not None:
+            self.logprob_token_ids.pop(req_id, None)
         # Block-output models cannot return per-token logprobs. Keep this
         # worker-side guard even if a prebuilt EngineCoreRequest bypasses the
         # frontend validation.
         if self.disable_logprobs:
             self.sampling.num_logprobs[req_index] = LOGPROBS_NONE_SENTINEL
+        elif self.logprob_token_ids is not None and sampling_params.logprob_token_ids:
+            self.logprob_token_ids[req_id] = list(sampling_params.logprob_token_ids)
+            # Need scores, but contribute zero to the ordinary top-k width.
+            self.sampling.num_logprobs[req_index] = 0
         # Logprobs (-1 means all vocab logprobs, remap to vocab_size)
         elif sampling_params.logprobs is not None:
             self.sampling.num_logprobs[req_index] = (
@@ -638,6 +647,8 @@ class InputBatch:
         req_index = self.req_id_to_index.pop(req_id, None)
         if req_index is None:
             return None
+        if self.logprob_token_ids is not None:
+            self.logprob_token_ids.pop(req_id, None)
         self.sampling.batch_update_builder.removed_append(req_index)
         self._req_ids[req_index] = None
         self.req_output_token_ids[req_index] = None
@@ -753,6 +764,15 @@ class InputBatch:
         # Trim lists to the batch size.
         del self._req_ids[self.num_reqs :]
         del self.req_output_token_ids[self.num_reqs :]
+
+    def selected_logprob_ids(self, req_ids: list[str]) -> dict[int, list[int]] | None:
+        """Snapshot the submitted rows before the next async scheduler update."""
+        ids = self.logprob_token_ids
+        if not ids:
+            return None
+        return {
+            i: ids[rid].copy() for i, rid in enumerate(req_ids) if rid in ids
+        } or None
 
     @property
     def max_num_logprobs(self) -> int | None:
