@@ -2518,9 +2518,13 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         leave the host (``check_perform_device_sampling`` with
         ``token_masks``). ``_spec_decode_rows`` then asks for a masked
         ``argmax_ids`` verify where every row is certifiable under the mask.
-        Read before the block, like ``_decode_device_sampled``.
+        Read before the block, like ``_decode_device_sampled``. A grammar that
+        only vLLM tracks (``has_unseen_grammar``) keeps the step on the host, as
+        there.
         """
-        if not spec_masks_on_device(self):
+        if not spec_masks_on_device(self) or has_unseen_grammar(
+            self.requests, scheduler_output
+        ):
             return False
         if not any(
             self._needs_token_mask(self.input_batch.req_ids[row]) for row in req_indices
@@ -3798,7 +3802,13 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 f"{self.async_decode_scheduling}, is_decode={is_decode}, "
                 f"defer_device_sampling={model_input.defer_device_sampling}"
             )
-        if model_input.defer_device_sampling and not steady_decode_candidate:
+        # A chained verify is submitted over its unread predecessor, which
+        # complete_chain reads after the submission.
+        if (
+            model_input.defer_device_sampling
+            and not steady_decode_candidate
+            and chain is None
+        ):
             self.async_decode.wait_for_all_pending_async_steps()
         if async_decode:
             steady_decode_fast_path = self.async_decode.can_use_steady_decode_fast_path(

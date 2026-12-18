@@ -22,6 +22,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm_tt_plugin.async_decode import AsyncTTSpecDecodeOutput
 from vllm_tt_plugin.spec_admission import (
     SUPPORTS_CHAINED_SPEC_VERIFY,
+    SUPPORTS_SPEC_DEVICE_MASK,
     validate_chained_spec_verify,
 )
 from vllm_tt_plugin.spec_chain import chained_rows, fill_chained_input, plan_chain
@@ -147,14 +148,19 @@ def test_the_predecessor_commit_fills_each_row_from_its_own_count():
         )
 
 
+@pytest.mark.parametrize("masks", [False, True], ids=["unmasked", "masked-chains"])
 @pytest.mark.parametrize("pending", [True, False], ids=["pending", "no-grammar"])
-def test_a_grammar_only_vllm_tracks_drains_the_chain(pending: bool) -> None:
+def test_a_grammar_only_vllm_tracks_drains_the_chain(
+    pending: bool, masks: bool
+) -> None:
     """A pending grammar token the runner cannot see stops the chain.
 
     vLLM can keep a request's grammar after a streaming continuation replaces
     its sampling parameters with plain ones. The chained verify would then be
     built before the mask exists, so ``plan_chain`` must drain for it as it
-    does for a grammar it can see.
+    does for a grammar it can see. A model that chains token-masked verifies
+    drains too: the runner sends vLLM no drafts for that grammar, so vLLM cuts
+    the row's drafts at sample time below the count the chain program fixed.
     """
     predecessor = AsyncTTSpecDecodeOutput.__new__(AsyncTTSpecDecodeOutput)
     predecessor._model_input = SimpleNamespace(
@@ -164,11 +170,23 @@ def test_a_grammar_only_vllm_tracks_drains_the_chain(pending: bool) -> None:
         async_decode_scheduling=True,
         _num_speculative_tokens=K,
         _spec_drafts_from_model=True,
-        model=SimpleNamespace(model_capabilities={SUPPORTS_CHAINED_SPEC_VERIFY: True}),
+        model=SimpleNamespace(
+            model_capabilities={
+                SUPPORTS_CHAINED_SPEC_VERIFY: True,
+                SUPPORTS_SPEC_DEVICE_MASK: masks,
+            }
+        ),
+        _spec_accept_modes=(ACCEPT_MODE_ARGMAX_IDS,),
+        sample_on_device_mode="decode_only",
+        _is_lane_mode=False,
         _steady_decode_lock=Lock(),
         _pending_async_steps=deque([predecessor]),
         _completed_decode_steps=deque(),
-        requests={"a": SimpleNamespace(sampling_params=SamplingParams(temperature=0))},
+        requests={
+            "a": SimpleNamespace(
+                sampling_params=SamplingParams(temperature=0, allowed_token_ids=[10])
+            )
+        },
         input_batch=SimpleNamespace(req_ids=["a"], num_reqs=1),
         model_config=SimpleNamespace(max_model_len=256),
     )
