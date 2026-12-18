@@ -2841,6 +2841,27 @@ class TTModelRunner:
                     ]
                 )
 
+        # A resumed prefill can include generated tokens. Keep the original
+        # prompt and committed output separate for host penalties and bad words.
+        # Fresh prefills and device sampling need no extra tensors here.
+        if (
+            is_prompt
+            and not perform_device_sampling
+            and get_model_capability_flag(
+                getattr(self, "model", None), "host_resume_sampling_history"
+            )
+            and (
+                not input_batch.no_penalties or input_batch.sampling.bad_words_token_ids
+            )
+            and (
+                input_batch.num_tokens[req_indices]
+                > input_batch.num_prompt_tokens[req_indices]
+            ).any()
+        ):
+            output_tokens = input_batch.make_output_token_ids_tensor(req_indices)
+            if not input_batch.no_penalties:
+                prompt_tokens = input_batch.make_prompt_token_ids_tensor(req_indices)
+
         # Build host-only sampling params from input_batch. The host sampler
         # interprets every per-request key/index as a row in the batch it is
         # handed, so each of these must be reindexed to this build's rows
@@ -4578,7 +4599,10 @@ class TTModelRunner:
 
                 # Output history as list[list[int]] (filter TT -1 padding).
                 output_token_ids: list[list[int]] = []
-                if is_decode and model_input.output_tokens is not None:
+                read_history = is_decode or get_model_capability_flag(
+                    getattr(self, "model", None), "host_resume_sampling_history"
+                )
+                if read_history and model_input.output_tokens is not None:
                     output_token_ids = penalty_history(_take(model_input.output_tokens))
                 else:
                     output_token_ids = [[] for _ in range(sz)]
@@ -4587,7 +4611,7 @@ class TTModelRunner:
                 # valid index (vocab_size), not TT's -1 sentinel.
                 prompt_token_ids: torch.Tensor | None = None
                 if not no_penalties:
-                    if is_decode and model_input.prompt_tokens is not None:
+                    if read_history and model_input.prompt_tokens is not None:
                         prompt_token_ids = penalty_prompt_ids(
                             _take(model_input.prompt_tokens), self.vocab_size
                         )

@@ -537,6 +537,52 @@ def test_decode_with_bad_words_carries_the_output_history_without_penalties():
     assert torch.isfinite(logits[0, :10]).all()
 
 
+@pytest.mark.parametrize("opt_in", [False, True])
+@pytest.mark.parametrize("penalty", [False, True])
+def test_resumed_host_prefill_history(opt_in, penalty):
+    """Only generated IDs affect presence, frequency and bad-word matches."""
+    params = SamplingParams(temperature=1.0, frequency_penalty=float(penalty))
+    params._bad_words_token_ids = [[9, 10]]
+    batch, request = _batch_with_one_request(8, 2, 8, sampling_params=params)
+    runner = _fake_runner(batch, request)
+    runner.model = SimpleNamespace(
+        model_capabilities={"host_resume_sampling_history": opt_in}
+    )
+    runner._is_block_output_model = False
+    runner.vocab_size = VOCAB_SIZE
+    runner._check_host_logits = TTModelRunner._check_host_logits.__get__(runner)
+    metadata = []
+
+    def capture(logits, sampling_metadata):
+        metadata.append(sampling_metadata)
+        return SimpleNamespace(
+            sampled_token_ids=logits.argmax(-1), logprobs_tensors=None
+        )
+
+    runner.host_sampler = capture
+    model_input = _prepare(runner, ("r", 2, 8, 2))
+    assert model_input.prompt_lens.tolist() == [10]
+    TTModelRunner._get_output_tokens(
+        runner,
+        torch.zeros(1, 1, VOCAB_SIZE),
+        None,
+        model_input.tt_sampling_params,
+        model_input,
+        [1],
+        perform_device_sampling=False,
+        is_decode=False,
+    )
+    md = metadata[0]
+    assert md.output_token_ids == ([[8, 9]] if opt_in else [[]])
+    if penalty:
+        assert md.prompt_token_ids.tolist() == [list(range(8 if opt_in else 10))]
+    else:
+        assert md.prompt_token_ids is None
+    logits = torch.zeros(1, VOCAB_SIZE)
+    apply_bad_words(logits, md.bad_words_token_ids, md.output_token_ids)
+    assert torch.isneginf(logits[0, 10]).item() == opt_in
+
+
 # endregion Decode input construction
 
 # region Output state
