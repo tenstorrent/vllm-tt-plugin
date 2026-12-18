@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections import deque
@@ -42,6 +43,8 @@ from vllm_tt_plugin.async_decode import (
     TTDecodeSubmission,
 )
 from vllm_tt_plugin.config import (
+    get_model_capability_flag,
+    get_model_supports_prefill_sampling_mask,
     get_tt_data_parallel_size,
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
@@ -54,6 +57,8 @@ from vllm_tt_plugin.config import (
     is_tt_adaptive_block_output_model,
     is_tt_block_output_model,
     is_tt_device_grammar_preload_eligible,
+    resolve_tt_preserve_prefill_state_slots,
+    resolve_tt_supports_original_prompt_lens,
 )
 from vllm_tt_plugin.host_sampler import create_host_sampler
 from vllm_tt_plugin.input_batch import (
@@ -283,6 +288,52 @@ def _notify_model_slot_moves(runner, moves: dict[int, int]) -> None:
     note = getattr(getattr(runner, "model", None), "note_state_slots_moved", None)
     if callable(note):
         note(dict(moves))
+
+
+def _alloc_preserved_prefill_state_slots(runner, row_req_ids: list[str]) -> list[int]:
+    """``_alloc_prefill_state_slots`` for a model declaring
+    ``preserve_prefill_state_slots``: keep continuing prefills in their owned
+    slots. New requests prefer their decode row when free, without displacing any
+    live owner.
+
+    Exhaustion is unreachable: holders and new requests both count against
+    ``max_num_seqs``, which is ``n_slots``. Getting here means the map has stopped
+    describing the device, and nothing on the host can recover it, so fail rather
+    than guess and return plausible, wrong text.
+    """
+    n_slots = runner.tt_per_lane_max_num_seqs
+    if len(row_req_ids) > n_slots:
+        raise RuntimeError(
+            f"{len(row_req_ids)} prefill(s) exceed the {n_slots} device state "
+            "slots; admission is the scheduler's job, not this function's"
+        )
+    owners = {
+        req_id: slot
+        for req_id, slot in runner._req_state_slot.items()
+        if req_id in runner.requests
+    }
+    # Reserve continuations before assigning newcomers: row order need not
+    # match the slot order from the preceding chunk, and prefill has no gather.
+    held = set(owners.values())
+    slots: list[int] = []
+    for row, req_id in enumerate(row_req_ids):
+        if req_id in owners:
+            slot = owners[req_id]
+        elif row not in held:
+            slot = row
+        else:
+            free = [s for s in range(n_slots) if s not in held]
+            if not free:
+                raise RuntimeError(
+                    f"no free device state slot for {len(row_req_ids)} prefill(s): "
+                    f"held={sorted(held)}, capacity={n_slots}, "
+                    f"map={runner._req_state_slot}"
+                )
+            slot = free[0]
+        held.add(slot)
+        runner._req_state_slot[req_id] = slot
+        slots.append(slot)
+    return slots
 
 
 # Multimodal item kinds a TT model forward may consume (images, video frames
@@ -1113,6 +1164,34 @@ class TTModelRunner:
         if removed_req_indices:
             self.input_batch.condense(removed_req_indices)
             persistent_batch_layout_changed = True
+        # Opt-in (TT_DECODE_SLOT_ORDER=1, default off): a TT step is prefill-only
+        # or decode-only, so every prefill step unschedules (removes) the running
+        # decoders and the new request lands at index 0. On the next decode step
+        # the decoders are re-added behind it, the rows come out rotated against
+        # the device state slots, and the model must permute every live
+        # request's state. Rebuilding the persistent batch in state-slot order
+        # (the same remove/add the decoders already go through on every prefill
+        # step) makes that remap the identity.
+        if (
+            os.environ.get("TT_DECODE_SLOT_ORDER", "0") == "1"
+            # Not lane mode: rows never move there.
+            and type(self.input_batch).__name__ == "InputBatch"
+            and not scheduler_output.scheduled_new_reqs
+            and self.input_batch.num_reqs > 1
+        ):
+            ids = [r for r in self.input_batch.req_ids if r is not None]
+            slots = [self._req_state_slot.get(r) for r in ids]
+            if (
+                None not in slots
+                and len(set(slots)) == len(slots)
+                and slots != sorted(slots)
+            ):
+                ordered = [r for _, r in sorted(zip(slots, ids))]
+                for req_id in ids:
+                    self.input_batch.remove_request(req_id)
+                for req_id in ordered:
+                    self.input_batch.add_request(self.requests[req_id], None)
+                persistent_batch_layout_changed = True
         # Mark decode layout changed if persistent batch changed. This is
         # sticky across steps and will be consumed by the next decode batch.
         if persistent_batch_layout_changed:
@@ -1325,6 +1404,12 @@ class TTModelRunner:
         stopped describing the device, and nothing on the host can recover it, so fail
         rather than guess and return plausible, wrong text.
         """
+        # Opt-in: a continuing chunked prefill keeps its owned slot. Without the
+        # declaration the body below runs unchanged.
+        if resolve_tt_preserve_prefill_state_slots(
+            getattr(getattr(self, "model", None), "model_capabilities", None)
+        ):
+            return _alloc_preserved_prefill_state_slots(self, row_req_ids)
         n_slots = self.tt_per_lane_max_num_seqs
         if len(row_req_ids) > n_slots:
             raise RuntimeError(
@@ -1557,8 +1642,9 @@ class TTModelRunner:
         """
         if draft_cap is None:
             draft_cap = num_drafts
-        if not 1 <= draft_cap <= num_drafts:
-            raise ValueError(f"draft_cap must be in [1, {num_drafts}], got {draft_cap}")
+        # 0 only from a k_by_rows entry of a supports_narrow_decode model.
+        if not 0 <= draft_cap <= num_drafts:
+            raise ValueError(f"draft_cap must be in [0, {num_drafts}], got {draft_cap}")
         drafts = torch.full(
             (len(row_req_ids), num_drafts), PLACEHOLDER_TOKEN_ID, dtype=torch.int32
         )
@@ -2691,10 +2777,18 @@ class TTModelRunner:
             # (``_decode_device_sampled``, the structured-output rule
             # included); the overrides below are this submission's own.
             perform_device_sampling = device_sampled
-        if intermediate_prefill_mask is not None and intermediate_prefill_mask.any():
+        if (
+            intermediate_prefill_mask is not None
+            and intermediate_prefill_mask.any()
+            and not get_model_supports_prefill_sampling_mask(
+                getattr(self, "model", None)
+            )
+        ):
             # Device sampling advances device RNG state for every row it reads,
             # which an intermediate chunk must not do. Host sampling can hand
-            # those rows a generator clone instead.
+            # those rows a generator clone instead. A model declaring
+            # supports_prefill_sampling_mask receives the final-row mask and
+            # preserves intermediate token/RNG state itself.
             perform_device_sampling = False
         if spec_mode == ACCEPT_MODE_LOGITS:
             # The host walk samples from the logits this verify returns, so the
@@ -2808,6 +2902,14 @@ class TTModelRunner:
             input_tokens=input_tokens,
             input_positions=input_positions,
             prompt_lens=prompt_lens,
+            original_prompt_lens=(
+                input_batch.num_prompt_tokens[req_indices].tolist()
+                if is_prompt
+                and resolve_tt_supports_original_prompt_lens(
+                    getattr(getattr(self, "model", None), "model_capabilities", None)
+                )
+                else None
+            ),
             block_tables=block_tables,
             block_tables_per_group=block_tables_per_group,
             block_tables_per_layer=self._block_tables_per_layer(block_tables_per_group),
@@ -3361,9 +3463,17 @@ class TTModelRunner:
         previous step's output. A request that finished there has no grammar
         row: its row samples unrestricted and vLLM drops the token. Every other
         step requires a row for each structured request.
+
+        A model declaring ``reconcile_async_grammar_rows`` applies the same
+        sample-time rule to every async submission, host-sampled ones included.
         """
         allow_finished_rows = (
             model_input.defer_device_sampling and self.scheduler_config.async_scheduling
+        ) or (
+            get_model_capability_flag(
+                getattr(self, "model", None), "reconcile_async_grammar_rows"
+            )
+            and self.scheduler_config.async_scheduling
         )
         bitmask = self._reorder_grammar_bitmask(
             grammar_output,
@@ -4082,10 +4192,32 @@ class TTModelRunner:
         if max_top_k is not None:
             temperature = sampling.temperature[rows]
             top_k = sampling.top_k[rows]
-            needs_unbounded_or_larger_k = (temperature != 0) & (
-                (top_k < 1) | (top_k > max_top_k)
-            )
+            unsupported_k = (top_k < 1) | (top_k > max_top_k)
+            if get_model_capability_flag(self.model, "supports_device_top_k_unset"):
+                # InputBatch normalizes unset top-k to vocab_size. The opting-in
+                # adapter owns and documents its unset-top-k sampling policy;
+                # explicit values above max_device_top_k still use the host.
+                unsupported_k &= (top_k > 0) & (top_k != self.vocab_size)
+            needs_unbounded_or_larger_k = (temperature != 0) & unsupported_k
             if needs_unbounded_or_larger_k.any():
+                return False
+        if self.model.model_capabilities.get("device_sampler_full_vocab", False):
+            # Opt-in (default off): the model's device sampler draws exactly from the
+            # full-vocabulary distribution (temperature, greedy, penalties) and
+            # implements no top-k / top-p truncation. Unset top_k (< 1 or
+            # >= vocab_size) stays on device; any stochastic row with a bounding
+            # top_k or a top_p < 1 is sampled on the host.
+            fv_rows = (
+                list(input_batch.req_id_to_index.values())
+                if sampling_rows is None
+                else sampling_rows
+            )
+            fv = input_batch.sampling
+            fv_k = fv.top_k[fv_rows]
+            fv_bounded = (fv.temperature[fv_rows] != 0) & (
+                ((fv_k >= 1) & (fv_k < self.vocab_size)) | (fv.top_p[fv_rows] < 1.0)
+            )
+            if fv_bounded.any():
                 return False
         if not input_batch.no_penalties and not self.model.model_capabilities.get(
             "supports_device_penalties", True
@@ -4148,6 +4280,30 @@ class TTModelRunner:
             "prompt_lens": model_input.prompt_lens,
             "start_pos": model_input.input_positions,
         }
+        if get_model_supports_prefill_sampling_mask(self.model):
+            intermediate = model_input.intermediate_prefill_mask
+            row_count = len(model_input.prompt_lens)
+            if intermediate is not None and (
+                not isinstance(intermediate, torch.Tensor)
+                or intermediate.dtype != torch.bool
+                or intermediate.ndim != 1
+                or intermediate.numel() != row_count
+            ):
+                raise ValueError(
+                    "intermediate_prefill_mask must be a one-dimensional boolean "
+                    f"tensor with {row_count} rows, got {intermediate!r}"
+                )
+            # Forward even on the host-compatibility route: intermediate rows
+            # need state updates, not terminal projection or logits readback.
+            kwargs["prefill_sampling_mask"] = (
+                [True] * row_count if intermediate is None else (~intermediate).tolist()
+            )
+        if resolve_tt_supports_original_prompt_lens(
+            getattr(self.model, "model_capabilities", None)
+        ):
+            if model_input.original_prompt_lens is None:
+                raise ValueError("Prefill is missing captured original_prompt_lens")
+            kwargs["original_prompt_lens"] = list(model_input.original_prompt_lens)
         # Hybrid attention models route per-layer block tables; the
         # runner already expanded ``block_tables_per_group`` into a
         # per-layer list at submission time when the kv_cache_config has

@@ -17,6 +17,29 @@ TT_SCHEDULER_CLS = "vllm_tt_plugin.scheduler.TTScheduler"
 TT_LANE_SCHEDULER_CLS = "vllm_tt_plugin.lane_scheduler.TTLaneCoordinator"
 
 
+def get_model_supports_prefill_sampling_mask(model: Any) -> bool:
+    """Validate the class/instance opt-in to scheduler-owned prefill masks."""
+    capabilities = getattr(model, "model_capabilities", None) or {}
+    value = capabilities.get("supports_prefill_sampling_mask", False)
+    if not isinstance(value, bool):
+        raise ValueError(
+            "model_capabilities['supports_prefill_sampling_mask'] must be a "
+            f"boolean, got {value!r}"
+        )
+    return value
+
+
+def get_model_capability_flag(model: Any, name: str) -> bool:
+    """Validate a boolean model_capabilities opt-in that defaults to False."""
+    capabilities = getattr(model, "model_capabilities", None) or {}
+    value = capabilities.get(name, False)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"model_capabilities['{name}'] must be a boolean, got {value!r}"
+        )
+    return value
+
+
 def _extract_tt_config(
     config: dict[str, Any], config_name: str
 ) -> tuple[dict[str, Any], bool]:
@@ -36,6 +59,44 @@ def get_tt_config(vllm_config: "VllmConfig") -> dict[str, Any]:
         getattr(vllm_config, "additional_config", {}) or {}, "additional_config"
     )
     return dict(additional_config)
+
+
+def resolve_tt_preserve_prefill_state_slots(model_capabilities: dict | None) -> bool:
+    """Validate the opt-in that keeps a continuing prefill in its owned slot."""
+    preserve = (model_capabilities or {}).get("preserve_prefill_state_slots", False)
+    if not isinstance(preserve, bool):
+        raise ValueError(
+            "model_capabilities['preserve_prefill_state_slots'] must be a boolean, "
+            f"got {preserve!r}"
+        )
+    return preserve
+
+
+def resolve_tt_supports_original_prompt_lens(model_capabilities: dict | None) -> bool:
+    """Validate the opt-in to authoritative original prompt lengths on prefill."""
+    supported = (model_capabilities or {}).get("supports_original_prompt_lens", False)
+    if not isinstance(supported, bool):
+        raise ValueError(
+            "model_capabilities['supports_original_prompt_lens'] must be a boolean, "
+            f"got {supported!r}"
+        )
+    return supported
+
+
+def resolve_tt_prefix_cache_recurrent_state_in_model(
+    model_capabilities: dict | None,
+) -> bool:
+    """Validate the declaration that the model snapshots its own recurrent state
+    for prefix caching (so vLLM only manages attention KV blocks)."""
+    in_model = (model_capabilities or {}).get(
+        "prefix_cache_recurrent_state_in_model", False
+    )
+    if not isinstance(in_model, bool):
+        raise ValueError(
+            "model_capabilities['prefix_cache_recurrent_state_in_model'] must be a "
+            f"boolean, got {in_model!r}"
+        )
+    return in_model
 
 
 def get_tt_seeded_sampling_policy(
@@ -714,6 +775,29 @@ def get_tt_prefill_chunk_alignment(vllm_config: "VllmConfig") -> int:
         raise ValueError(
             f"additional_config['tt']['{_PREFILL_CHUNK_ALIGNMENT_KEY}'] must be an "
             f"integer >= 0 (0 disables), got {value!r}"
+        )
+    return value
+
+
+_PREFILL_ROWS_PER_STEP_KEY = "prefill_rows_per_step"
+_PREFILL_ROWS_PER_STEP_DEFAULT = 0
+
+
+def get_tt_prefill_rows_per_step(vllm_config: "VllmConfig") -> int:
+    """Most requests one prefill step may carry (0 = no cap, the default).
+
+    A model that runs the rows of a prefill step one after another gains
+    nothing from packing several requests into one step: the shared token
+    budget only cuts the extra rows into small chunks, each paying the model's
+    fixed per-chunk cost. With a cap of 1 every prefill step gives its whole
+    budget to one request.
+    """
+    tt_config = get_tt_config(vllm_config)
+    value = tt_config.get(_PREFILL_ROWS_PER_STEP_KEY, _PREFILL_ROWS_PER_STEP_DEFAULT)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(
+            f"additional_config['tt']['{_PREFILL_ROWS_PER_STEP_KEY}'] must be an "
+            f"integer >= 0 (0 = no cap), got {value!r}"
         )
     return value
 

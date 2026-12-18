@@ -308,7 +308,10 @@ def test_apply_step_plan_finished_request_releases_slot():
     assert b.occupied_rows() == []
 
 
-def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(monkeypatch):
+@pytest.mark.parametrize("masked_sampling", [False, True])
+def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(
+    monkeypatch, masked_sampling
+):
     from vllm.v1.core.sched.output import SchedulerOutput
 
     from vllm_tt_plugin.lane_scheduler import TTStepPlan
@@ -340,6 +343,9 @@ def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(monkeypatch):
             check_perform_device_sampling=lambda **_: True,
             _output_tokens_per_step=1,
             model_config=SimpleNamespace(is_multimodal_model=False),
+            model=SimpleNamespace(
+                model_capabilities={"supports_prefill_sampling_mask": masked_sampling}
+            ),
             requests={"request": request},
         )
     )
@@ -358,8 +364,8 @@ def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(monkeypatch):
     assert model_input.prompt_lens.tolist() == [3]
     assert model_input.input_tokens.tolist() == [[0, 1, 2]]
     assert model_input.intermediate_prefill_mask.tolist() == [True]
-    # An intermediate chunk must not advance device RNG state.
-    assert model_input.perform_device_sampling is False
+    # Opted-in models suppress intermediate RNG updates on device.
+    assert model_input.perform_device_sampling is masked_sampling
 
 
 def test_lane_structured_decode_captures_expected_grammar_request_ids():
