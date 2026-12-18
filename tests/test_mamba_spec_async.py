@@ -1615,6 +1615,45 @@ def test_without_chained_masks_a_token_masked_row_drains_the_chain():
     assert h.device.chained > 0
 
 
+def _bad_word_run(chained: bool, word: list[int] | None) -> _AsyncHarness:
+    """``_sampled_scenario`` with a greedy request ``gb`` that bans the bad
+    word ``word`` (``None``: no bad word), on a model drawing its verifies
+    under the token mask."""
+    h = _AsyncHarness(
+        SAMPLED_BLOCKS,
+        mode="none",
+        asynchronous=True,
+        chained=chained,
+        sampled_ids=True,
+        token_masks=True,
+    )
+    _sampled_scenario(h, unseeded=False)
+    h.add("gb", 1300, max_tokens=24)
+    if word is not None:
+        # What ``update_from_tokenizer`` leaves; the harness has no tokenizer.
+        h.requests["gb"].sampling_params._bad_words_token_ids = [word]
+    h.run()
+    return h
+
+
+def test_a_bad_word_row_chains_to_its_unchained_output() -> None:
+    """A two-token bad word is masked at a column whose history ends with its
+    first token, a history the predecessor's commit and the filled drafts give
+    a chained verify (``fill_token_masked_successor``). The row chains, and
+    its output equals that of unchained token-masked verifies."""
+    free = _bad_word_run(chained=False, word=None).outputs["gb"]
+    word = free[5:7]
+
+    unchained = _bad_word_run(chained=False, word=word)
+    h = _bad_word_run(chained=True, word=word)
+
+    output = h.outputs["gb"]
+    assert output == unchained.outputs["gb"]
+    assert output != free, "the bad word never fired"
+    assert all(output[i : i + 2] != word for i in range(len(output) - 1)), output
+    assert any(record.chained and "gb" in record.rows for record in h.device.records)
+
+
 def test_a_sampled_row_reaching_its_min_tokens_keeps_chaining() -> None:
     """A pending ``min_tokens`` is a control the token mask carries. The
     commit that reaches it can land after the step's ``refresh_logitsprocs``
