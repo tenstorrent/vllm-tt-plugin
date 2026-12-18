@@ -324,6 +324,11 @@ class SamplingInputBatch:
                 return proc.min_p_cpu_tensor[:rows].tolist()
         return [0.0] * rows
 
+    def prefill_min_p(self, rows: list[int]) -> torch.Tensor:
+        """Snapshot only the current request rows in scheduled prefill order."""
+        thresholds = self.decode_min_p(max(rows, default=-1) + 1)
+        return torch.tensor([thresholds[i] for i in rows], dtype=torch.float32)
+
     def has_active_logitsprocs(self, *, ignore_min_p: bool = False) -> bool:
         """True if any applicable logits processors have active request state."""
         for proc in self.logitsprocs.all:

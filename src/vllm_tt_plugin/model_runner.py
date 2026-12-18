@@ -2772,6 +2772,17 @@ class TTModelRunner:
             )
             if has_structured and not has_scheduled_structured:
                 perform_device_sampling = False
+            if (
+                perform_device_sampling
+                and get_model_capability_flag(self.model, "device_sampler_full_vocab")
+                and get_model_capability_flag(self.model, "device_prefill_min_p")
+            ):
+                # Use the same rows as temperature and seed. Persistent slots
+                # may be reordered or released before submission.
+                tt_sampling_params = replace(
+                    tt_sampling_params,
+                    min_p=input_batch.sampling.prefill_min_p(req_indices),
+                )
         else:
             # The standing decode decision, made once before the block
             # (``_decode_device_sampled``, the structured-output rule
@@ -4241,8 +4252,14 @@ class TTModelRunner:
             )
             if fv_bounded.any():
                 return False
-        if not input_batch.no_penalties and not self.model.model_capabilities.get(
-            "supports_device_penalties", True
+        prefill_min_p = (
+            not is_decode
+            and full_vocab
+            and get_model_capability_flag(self.model, "device_prefill_min_p")
+        )
+        if not input_batch.no_penalties and (
+            prefill_min_p
+            or not self.model.model_capabilities.get("supports_device_penalties", True)
         ):
             return False
         has_always_host_only_sampling_params = (
@@ -4250,7 +4267,7 @@ class TTModelRunner:
             or input_batch.sampling.bad_words_token_ids  # bad_words set
             or (
                 input_batch.sampling.has_active_logitsprocs(ignore_min_p=True)
-                if full_vocab and is_decode
+                if (full_vocab and is_decode) or prefill_min_p
                 else input_batch.sampling.has_active_logitsprocs()
             )
             or bool(self.model_config.logits_processors)  # custom logitsprocs
