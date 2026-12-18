@@ -223,6 +223,11 @@ class TTModelInput:
     # ``supports_stage_inputs``.
     stage_inputs: list[Any] | None = None
 
+    # Prefill-only, captured in submitted row order for a model declaring
+    # ``supports_original_prompt_lens``, including replayed outputs. The original
+    # prompt length can exceed an intermediate chunk's end.
+    original_prompt_lens: list[int] | None = None
+
     # Decode-only: retain device logits until sample_tokens supplies the grammar,
     # then invoke the model's device sampler. Structured prefills stay on host.
     defer_device_sampling: bool = False

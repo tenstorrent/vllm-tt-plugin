@@ -39,6 +39,7 @@ keyword arguments below, not a `TTModelInput` object. Source:
 | Keyword | Meaning |
 |---|---|
 | `tokens` | CPU integer tensor `[B, T]`, containing token history from position 0 through the largest scheduled chunk end. |
+| `original_prompt_lens` | Supplied only when `supports_original_prompt_lens=True`: a CPU list of original prompt token counts, one per submitted row. Captured when building the submission, in the same order as `tokens` and `empty_slots`; stable across chunks and resumed replay. This count may exceed the end of an intermediate chunk. |
 | `start_pos` | One absolute chunk start per row. Front-packed prefill supplies a NumPy array; lane-DP supplies a torch tensor. |
 | `prompt_lens` | One exclusive chunk end per row, supplied as a NumPy array. `prompt_lens[i]` is not the chunk length. |
 | `page_table`, `kv_cache` | Block addresses and the object returned by the adapter's KV allocator. |
@@ -46,6 +47,7 @@ keyword arguments below, not a `TTModelInput` object. Source:
 | `empty_slots` | When supplied, one destination device-state slot per submitted row. Preserve state belonging to other slots. |
 | `page_tables_per_layer` | Supplied for multiple KV groups, as described above. |
 | `sampling_params` | Supplied only when this prefill uses device sampling. See the sampling section. |
+| `prefill_sampling_mask` | Supplied only when `supports_prefill_sampling_mask=True`, on both device and host sampling routes. A boolean list with one entry per submitted row: `True` means the scheduled prefill/replay completes and may emit a token; `False` means update model/KV state only. See the masked-prefill contract below. |
 | `stage_inputs` | Supplied only when the model declares `supports_stage_inputs`. One entry per row: the request's stage payload as a plain dict, or `None`. The same payload arrives with every prefill of a request, so a chunked or resumed prefill sees it again. Decode receives none; see [stage inputs](MODEL_LIFECYCLE.md#stage-inputs). |
 
 For row `i`, `prefill_forward` computes
@@ -56,9 +58,29 @@ Resume prefill can replay generated tokens to rebuild KV state.
 
 The model adapter returns host logits `[B, 1, V]` for host sampling, or sampled
 token IDs for device sampling. The plugin has no separate prefill readback
-hook. `TTModelRunner` suppresses output for intermediate prefill chunks and
-selects host sampling when a submitted prefill contains intermediate chunks,
-so intermediate chunks must not advance a device sampler.
+hook. `TTModelRunner` suppresses output for intermediate prefill chunks.
+Without `supports_prefill_sampling_mask=True`, it selects host sampling when a
+submitted prefill contains intermediate chunks, so they do not advance the
+device sampler. Existing model calls and routing remain unchanged.
+
+With `supports_prefill_sampling_mask=True`, the plugin passes the inverse of
+its intermediate-row mask in submitted row order, independent of `empty_slots`.
+An unchunked/final-only submission receives all `True`. This declaration permits
+an otherwise device-eligible mixed batch to remain on the device sampler; it
+does not enable device sampling or override host-only features such as logprobs,
+penalties, token filters, or structured-prefill requirements.
+
+The adapter must process every row's scheduled tokens and preserve its resulting
+KV/recurrent state. For a `False` row, it must skip terminal-logit readback and
+must not sample, advance that request's RNG, or overwrite its resident sampled
+token. For `True` rows it follows the selected device or host sampling contract.
+Device output still has one token/placeholder row per submitted row; the plugin
+suppresses masked placeholders. Host output retains `[B, 1, V]` row order, with
+host-created placeholders for intermediate rows and actual logits read only for
+final rows. Existing host sampling protects intermediate request generators and
+suppresses their outputs. An all-intermediate step has no token to sample.
+Models must validate mask length and boolean values, preserve off-batch state,
+and prepare every supported masked execution shape before trace capture.
 
 ### Multimodal inputs and request-specific RoPE
 
