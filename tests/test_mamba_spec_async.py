@@ -1615,6 +1615,31 @@ def test_without_chained_masks_a_token_masked_row_drains_the_chain():
     assert h.device.chained > 0
 
 
+def test_a_sampled_row_reaching_its_min_tokens_keeps_chaining() -> None:
+    """A pending ``min_tokens`` is a control the token mask carries. The
+    commit that reaches it can land after the step's ``refresh_logitsprocs``
+    (``complete_chain``, ``apply_completed_decode_steps_before_build``), while
+    ``MinTokensLogitsProcessor.min_toks`` still holds the request. The steps
+    after it still sample on the device, so the sampled row keeps chaining
+    and no step drains for ``sampling``."""
+    h = _AsyncHarness(
+        SAMPLED_BLOCKS,
+        mode="none",
+        asynchronous=True,
+        chained=True,
+        sampled_ids=True,
+        token_masks=True,
+    )
+    _sampled_scenario(h, unseeded=False)
+    h.add("sm", 2500, max_tokens=24, temperature=0.8, top_k=5, seed=21, min_tokens=6)
+    h.run()
+
+    assert len(h.outputs["sm"]) == 24
+    assert EOS not in h.outputs["sm"][:6]
+    assert h.runner.async_decode._chain_drains["sampling"] == 0
+    assert h.device.chained_masked > 0
+
+
 @pytest.mark.parametrize("deferred", [True, False], ids=["token-masked", "unmasked"])
 def test_a_failed_chain_completion_poisons_only_a_deferred_verify(
     deferred: bool,
