@@ -390,6 +390,68 @@ def test_conflicting_all_of_stays_unmerged(members: list[dict]):
     }
 
 
+@pytest.mark.parametrize(
+    "order", [pytest.param(1, id="as-written"), pytest.param(-1, id="reversed")]
+)
+@pytest.mark.parametrize(
+    ("boolean", "expected"),
+    [
+        pytest.param(True, {"type": "integer"}, id="true-allows-anything"),
+        pytest.param(False, False, id="false-allows-nothing"),
+    ],
+)
+def test_boolean_property_schema_merges_in_either_order(
+    order: int, boolean: bool, expected: Any
+):
+    """A boolean property schema in ``allOf`` combines with a schema the same way.
+
+    ``true`` gives way to the other schema and ``false`` replaces it,
+    whichever ``allOf`` member comes first.
+    """
+    members = [
+        {"properties": {"a": boolean}},
+        {"properties": {"a": {"type": "integer"}}},
+    ]
+    parameters = {"allOf": members[::order]}
+
+    assert tool_schema.resolve_properties(parameters) == {"a": expected}
+
+
+def test_streamed_call_resolves_its_schema_once(monkeypatch: pytest.MonkeyPatch):
+    """A streamed call resolves its tool's schema once, not on every delta.
+
+    The parser engine looks up the properties on every streamed conversion.
+    A request with another schema object still gets its own types.
+    """
+    resolves = 0
+    resolve = tool_schema.resolve_properties
+
+    def counting_resolve(parameters: dict[str, Any]) -> dict[str, Any]:
+        nonlocal resolves
+        resolves += 1
+        return resolve(parameters)
+
+    monkeypatch.setattr(tool_schema, "resolve_properties", counting_resolve)
+    params = {"n": "12345", "m": "678"}
+
+    def parameters(count_type: str) -> dict:
+        return {
+            "$defs": {"Count": {"type": count_type}},
+            "properties": {
+                "n": {"$ref": "#/$defs/Count"},
+                "m": {"$ref": "#/$defs/Count"},
+            },
+        }
+
+    assert stream({"f": parameters("integer")}, call_text("f", params)) == [
+        Call("f", {"n": 12345, "m": 678})
+    ]
+    assert resolves == 1
+    assert stream({"f": parameters("string")}, call_text("f", params)) == [
+        Call("f", params)
+    ]
+
+
 def test_resolve_properties_leaves_request_schema_unchanged():
     """The request's schema is read, never modified."""
     parameters = {

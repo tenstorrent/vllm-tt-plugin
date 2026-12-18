@@ -204,19 +204,37 @@ def _install_properties_patch() -> None:
 
     The replacement returns upstream's result for a schema without ``$ref`` or
     ``allOf``, so only schemas that use them change.
+
+    The parser engine looks up the properties on every streamed conversion.
+    The replacement keeps the result for the last ``parameters`` object it
+    saw, compared by identity, and holds that object so its ``id`` cannot be
+    reused. vLLM does not change a request's tool schemas while it parses the
+    output. Concurrent requests replace each other's entry, which costs a
+    new resolution but cannot give another schema's result.
     """
     if hasattr(parser_engine, _original_name("find_tool_properties")):
         return
     original = parser_engine.find_tool_properties
     setattr(parser_engine, _original_name("find_tool_properties"), original)
+    # (parameters, resolved properties or None for upstream's result), replaced
+    # as one tuple so a concurrent reader never pairs two different schemas.
+    last: tuple[dict | None, dict | None] = (None, None)
 
     def find_tool_properties(
         tools: list[Tool] | None, tool_name: str
     ) -> dict[str, Any]:
+        nonlocal last
         parameters = _find_parameters(tools, tool_name)
-        if isinstance(parameters, dict) and _uses_ref_or_all_of(parameters):
-            return resolve_properties(parameters)
-        return original(tools, tool_name)
+        if not isinstance(parameters, dict):
+            return original(tools, tool_name)
+        seen, resolved = last
+        if seen is not parameters:
+            if _uses_ref_or_all_of(parameters):
+                resolved = resolve_properties(parameters)
+            else:
+                resolved = None
+            last = (parameters, resolved)
+        return original(tools, tool_name) if resolved is None else resolved
 
     parser_engine.find_tool_properties = find_tool_properties
 
@@ -410,7 +428,9 @@ def _merge(base: dict, other: dict) -> dict | None:
       one schema excludes. When only one schema has some, they stay as
       written.
     - ``properties``: per name; a name in both gets ``_conjoin`` of its two
-      schemas. ``items``: ``_conjoin`` of the two schemas.
+      schemas. The boolean schema ``true`` allows anything and ``false``
+      nothing, so ``true`` gives way to the other schema and ``false``
+      replaces it. ``items``: ``_conjoin`` of the two schemas.
     - ``required``: lists are joined without duplicates.
 
     Any other key keeps the value in ``base``; the parser engine does not
@@ -429,11 +449,11 @@ def _merge(base: dict, other: dict) -> dict | None:
         if key == "properties" and isinstance(value, dict):
             properties = dict(current) if isinstance(current, dict) else {}
             for name, schema in value.items():
-                prior = properties.get(name)
+                prior = properties.get(name, True)
                 if isinstance(prior, dict) and isinstance(schema, dict):
                     properties[name] = _conjoin(prior, [schema])
-                else:
-                    properties.setdefault(name, schema)
+                elif prior is True or schema is False:
+                    properties[name] = schema
             merged[key] = properties
         elif key == "items" and current != value:
             if not (isinstance(current, dict) and isinstance(value, dict)):
