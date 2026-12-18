@@ -128,7 +128,7 @@ def test_a_decode_step_with_a_penalty_samples_on_the_device_when_the_verify_appl
         capabilities, num_speculative_tokens=num_speculative_tokens
     )
     decided = TTModelRunner._decode_device_sampled(
-        runner, SchedulerOutput.make_empty(), None, [0]
+        runner, SchedulerOutput.make_empty(), None, verify=True
     )
     assert decided is expected
     prefill = runner.check_perform_device_sampling(
@@ -143,14 +143,16 @@ def _certifying_runner(capabilities, req_ids):
         input_batch=SimpleNamespace(
             random_reqs={"sampled_penalised"},
             presence_penalties_reqs={PENALISED, "sampled_penalised"},
-            frequency_penalties_reqs=set(),
+            frequency_penalties_reqs={"frequency"},
             repetition_penalties_reqs={"repeat"},
         ),
         requests={},
     )
 
 
-@pytest.mark.parametrize("req_id", [PENALISED, "sampled_penalised", "repeat"])
+@pytest.mark.parametrize(
+    "req_id", [PENALISED, "sampled_penalised", "frequency", "repeat"]
+)
 def test_a_penalised_request_is_certifiable_on_a_declaring_models_device_step(
     req_id,
 ):
@@ -256,3 +258,34 @@ def test_an_ordinary_decode_samples_a_penalised_logprobs_row_on_the_host(
     )
 
     assert decided is (verify or logprobs is None)
+
+
+@pytest.mark.parametrize("penalty", [*PENALTIES, None])
+def test_a_penalised_row_keeps_a_token_masked_verify_but_not_the_payload(
+    penalty: str | None,
+) -> None:
+    """With ``supports_spec_device_mask`` declared beside
+    ``supports_spec_device_penalties``, a penalised allowlisted row keeps its
+    token-masked verify on the device (``_decode_mask_sampled``) for each
+    penalty kind; without the penalty declaration the model cannot apply the
+    penalty there. The verify's ``SpecLogprobs`` payload never answers a
+    penalised row (``_spec_payload_serves``)."""
+    sampling = PENALTIES[penalty] if penalty else {}
+    params = {
+        "masked": SamplingParams(temperature=0.0, allowed_token_ids=[2], **sampling),
+        "asking": SamplingParams(temperature=0.0, logprobs=0, **sampling),
+    }
+    declared = {
+        **MTP_CAPABILITIES,
+        "supports_spec_device_mask": True,
+        "supports_spec_device_logprobs": True,
+    }
+    runner = _batch_runner(declared, params)
+    scheduler_output = SchedulerOutput.make_empty()
+
+    assert runner._decode_mask_sampled(scheduler_output, [0]) is True
+    assert runner._spec_payload_serves("asking") is (penalty is None)
+    runner = _batch_runner(
+        {**declared, "supports_spec_device_penalties": False}, params
+    )
+    assert runner._decode_mask_sampled(scheduler_output, [0]) is (penalty is None)
