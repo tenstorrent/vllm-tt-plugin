@@ -654,7 +654,13 @@ class TTAsyncDecodeController:
         # bypass the slower path that preserves per-token logprob metadata.
         if max_num_logprobs is not None:
             return False
-        if input_batch.sampling.has_active_logitsprocs():
+        # A full-vocabulary sampler consumes min_p on the device. Keep
+        # overlap eligibility consistent with check_perform_device_sampling.
+        if (
+            input_batch.sampling.has_active_logitsprocs(ignore_min_p=True)
+            if get_model_capability_flag(runner.model, "device_sampler_full_vocab")
+            else input_batch.sampling.has_active_logitsprocs()
+        ):
             return False
         if runner.model_config.logits_processors:
             return False

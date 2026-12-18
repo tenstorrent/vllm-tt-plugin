@@ -1498,8 +1498,29 @@ def test_full_vocab_min_p_decode_uses_current_slots_and_keeps_other_filters():
     def on_device(decode=True):
         return TTModelRunner.check_perform_device_sampling(runner, decode, False)
 
+    runner._decode_layout_changed_since_last_decode = False
+    runner.requests = {}
+    runner.check_perform_device_sampling = partial(
+        TTModelRunner.check_perform_device_sampling, runner
+    )
+    controller._decode_chain_valid = True
+    controller._previous_device_sampling = True
+    output = SimpleNamespace(
+        num_scheduled_tokens={"a": 1},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=_cached_reqs(["a"]),
+        pending_structured_output_tokens=False,
+    )
+
+    def can_overlap():
+        return controller.steady_decode_scheduler_invariants_met(
+            output, decode_layout_changed=False
+        )
+
     assert not on_device()
+    assert not can_overlap()
     model.model_capabilities["device_sampler_full_vocab"] = True
+    assert can_overlap()
     assert not on_device(decode=False)
     assert on_device()
     _submit(controller)
@@ -1522,3 +1543,4 @@ def test_full_vocab_min_p_decode_uses_current_slots_and_keeps_other_filters():
     sampling.top_k[0] = 1000
     bias.biases[0] = {4: 1.0}
     assert not on_device()
+    assert not can_overlap()
