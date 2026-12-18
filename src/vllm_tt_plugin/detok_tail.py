@@ -8,7 +8,7 @@ primed with every prompt id. The stream decodes those ids on the first output
 step, on the API server thread, before the first token is sent: about 4 ms at
 8K prompt tokens, 15 ms at 32K and 66 ms at 128K (more in TTFT, from contention
 on that thread). Only the last few ids matter for decoding the next token's
-text, so with ``VLLM_DETOK_PRIME_TAIL=N`` (N > 0) the stream is primed with a
+text, so with ``TT_DETOK_PRIME_TAIL=N`` (N > 0) the stream is primed with a
 prompt tail of at least N ids. Unset or 0 keeps vLLM's behaviour. ``file:PATH``
 reads N from a file at each new request (for in-process A/B tests).
 
@@ -39,7 +39,7 @@ import types
 from collections.abc import Sequence
 from typing import Any
 
-_ENV = "VLLM_DETOK_PRIME_TAIL"
+_ENV = "TT_DETOK_PRIME_TAIL"
 _GROW = 64  # ids a tail may grow past N before falling back to full priming
 _local = threading.local()
 

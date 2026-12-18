@@ -6,7 +6,7 @@
 vLLM's ``harmony_utils.render_for_completion`` renders the whole conversation on
 every request, on the API server thread. On multi-turn traffic each request
 repeats the earlier turns, so the render grows with the history (several ms per
-request at long histories, in TTFT). With ``VLLM_HARM_CACHE=1`` the
+request at long histories, in TTFT). With ``TT_HARM_CACHE=1`` the
 conversation renders as its leading system / developer messages together, then
 each later message on its own, then the completion header; each piece (with
 vLLM's legacy tool-call header rewrite, which never crosses a message) is cached
@@ -15,7 +15,7 @@ request re-renders only its new messages. A system
 or developer message after the leading ones renders with conversation-wide
 context (for example whether the conversation has function tools), so a request
 with one falls back to the stock render. The result is token-identical to the
-one-shot render; ``VLLM_HARM_CACHE=2`` checks that on
+one-shot render; ``TT_HARM_CACHE=2`` checks that on
 every request (renders both, serves the stock one, logs mismatches). Unset or 0
 keeps vLLM's behaviour; ``file:PATH`` reads the mode from a file per request.
 
@@ -31,7 +31,7 @@ import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
-_ENV = "VLLM_HARM_CACHE"
+_ENV = "TT_HARM_CACHE"
 _HU = "vllm.entrypoints.openai.parser.harmony_utils"
 _BY_NAME = (
     "vllm.renderers.online_renderer",

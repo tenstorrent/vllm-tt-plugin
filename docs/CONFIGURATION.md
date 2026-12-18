@@ -199,11 +199,13 @@ Two environment variables cut API-server work before a request's first token.
 Both are off unless set. Each one patches a vLLM frontend function when the
 plugin registers, and keeps the output text the same. If a patch cannot be
 applied, the plugin logs a warning and serves with vLLM's own function.
+The names stay outside vLLM's reserved `VLLM_` prefix, so vLLM's environment
+validation, including `--fail-on-environ-validation`, accepts them.
 
 | Variable | Effect |
 | --- | --- |
-| `VLLM_DETOK_PRIME_TAIL=N` | Prime the incremental detokenizer with a prompt tail of at least `N` ids instead of every prompt id. The tail grows (up to `N + 64` ids) until it decodes to text that does not start inside a character. A prompt that ends inside a character, a missing tokenizer, or a decoder that is not a plain ByteLevel decoder keeps full priming. `0` or unset: off. `file:PATH`: read `N` from `PATH` at each new request. |
-| `VLLM_HARM_CACHE=1` | Cache the Harmony render of a chat conversation per message (LRU, at most 256 MiB of keys and token arrays), so a multi-turn request renders only its new messages. A request with a system or developer message after the leading ones uses the stock render. `2`: render both ways, serve the stock render, and log any token mismatch. `0` or unset: off. `file:PATH`: read the mode from `PATH` at each request. |
+| `TT_DETOK_PRIME_TAIL=N` | Prime the incremental detokenizer with a prompt tail of at least `N` ids instead of every prompt id. The tail grows (up to `N + 64` ids) until it decodes to text that does not start inside a character. A prompt that ends inside a character, a missing tokenizer, or a decoder that is not a plain ByteLevel decoder keeps full priming. `0` or unset: off. `file:PATH`: read `N` from `PATH` at each new request. |
+| `TT_HARM_CACHE=1` | Cache the Harmony render of a chat conversation per message (LRU, at most 256 MiB of keys and token arrays), so a multi-turn request renders only its new messages. A request with a system or developer message after the leading ones uses the stock render. `2`: render both ways, serve the stock render, and log any token mismatch. `0` or unset: off. `file:PATH`: read the mode from `PATH` at each request. |
 
 The priming cost grows with the prompt (about 4 ms at 8K prompt tokens and
 66 ms at 128K), and the Harmony render grows with the conversation history.

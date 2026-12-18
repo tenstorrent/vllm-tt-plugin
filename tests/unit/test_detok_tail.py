@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
-"""VLLM_DETOK_PRIME_TAIL: off by default, and the priming-tail selection rules."""
+"""TT_DETOK_PRIME_TAIL: off by default, and the priming-tail selection rules."""
 
 import types
 
@@ -11,9 +11,9 @@ from vllm_tt_plugin import detok_tail
 
 def test_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unset or 0 leaves vLLM's detokenizer alone."""
-    monkeypatch.delenv("VLLM_DETOK_PRIME_TAIL", raising=False)
+    monkeypatch.delenv("TT_DETOK_PRIME_TAIL", raising=False)
     assert detok_tail.apply() is False
-    monkeypatch.setenv("VLLM_DETOK_PRIME_TAIL", "0")
+    monkeypatch.setenv("TT_DETOK_PRIME_TAIL", "0")
     assert detok_tail.apply() is False
 
 

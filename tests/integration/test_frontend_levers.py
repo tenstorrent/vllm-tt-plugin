@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
-"""VLLM_DETOK_PRIME_TAIL and VLLM_HARM_CACHE installed into vLLM modules.
+"""TT_DETOK_PRIME_TAIL and TT_HARM_CACHE installed into vLLM modules.
 
 These tests replace or patch process-global vLLM modules, so they live in the
 integration suite. The Harmony test renders real messages with vLLM's stock
@@ -68,6 +68,30 @@ class _CleanTok:
         return "x" * len(ids)
 
 
+@pytest.mark.parametrize(
+    ("module", "name", "value"),
+    [
+        (detok_tail, "TT_DETOK_PRIME_TAIL", "64"),
+        (harm_cache, "TT_HARM_CACHE", "1"),
+    ],
+    ids=["detok_tail", "harm_cache"],
+)
+def test_setting_passes_strict_vllm_environ_validation(
+    monkeypatch: pytest.MonkeyPatch, module: types.ModuleType, name: str, value: str
+) -> None:
+    """Each setting alone passes ``--fail-on-environ-validation``.
+
+    vLLM rejects unknown names with its reserved ``VLLM_`` prefix when
+    ``EngineArgs.create_engine_config`` calls ``validate_environ`` with
+    ``hard_fail=True``.
+    """
+    from vllm_tt_plugin.platform import TTPlatform
+
+    assert name == module._ENV
+    monkeypatch.setenv(module._ENV, value)
+    TTPlatform.validate_environ(hard_fail=True)
+
+
 def test_detok_tail_trims_priming_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     """The patch trims priming ids inside vLLM's detokenizer module only."""
     seen = []
@@ -77,7 +101,7 @@ def test_detok_tail_trims_priming_ids(monkeypatch: pytest.MonkeyPatch) -> None:
         return "stream"
 
     real, det = _fake_detokenizer_module(monkeypatch, decode_stream)
-    monkeypatch.setenv("VLLM_DETOK_PRIME_TAIL", "4")
+    monkeypatch.setenv("TT_DETOK_PRIME_TAIL", "4")
 
     assert detok_tail.apply() is True
     assert det.tokenizers is not real and det.tokenizers.other == "kept"
@@ -127,7 +151,7 @@ def test_detok_tail_output_matches_full_priming(
     tok = _byte_level_tokenizer()
     real_stream = tokenizers.decoders.DecodeStream
     _, det = _fake_detokenizer_module(monkeypatch, real_stream)
-    monkeypatch.setenv("VLLM_DETOK_PRIME_TAIL", "1")
+    monkeypatch.setenv("TT_DETOK_PRIME_TAIL", "1")
     assert detok_tail.apply() is True
     special = [tok.token_to_id("<|start|>"), tok.token_to_id("<|end|>")]
 
@@ -164,7 +188,7 @@ def test_detok_tail_full_priming_for_a_composed_decoder(
     tok.add_tokens(["x", "a", "b"])
     real_stream = tokenizers.decoders.DecodeStream
     _, det = _fake_detokenizer_module(monkeypatch, real_stream)
-    monkeypatch.setenv("VLLM_DETOK_PRIME_TAIL", "1")
+    monkeypatch.setenv("TT_DETOK_PRIME_TAIL", "1")
     assert detok_tail.apply() is True
     x, a, b = (tok.token_to_id(c) for c in "xab")
     assert not detok_tail.tail_safe(tok)
@@ -214,7 +238,7 @@ def test_harm_cache_stock_render_for_a_later_system_message(
     monkeypatch.setitem(sys.modules, harm_cache._HU, hu)
     for name in harm_cache._BY_NAME:
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    monkeypatch.setenv("VLLM_HARM_CACHE", "1")
+    monkeypatch.setenv("TT_HARM_CACHE", "1")
     assert harm_cache.apply() is True
 
     leading = [msg("system", "s"), msg("developer", "d"), msg("user", "u")]
@@ -313,7 +337,7 @@ def test_harm_cache_matches_stock_render_with_real_harmony(
     # the turns exercise analysis dropping and the legacy tool-call header
     assert len(hu.auto_drop_analysis_messages(turns[2])) < len(turns[2])
 
-    monkeypatch.setenv("VLLM_HARM_CACHE", "1")
+    monkeypatch.setenv("TT_HARM_CACHE", "1")
     assert harm_cache.apply() is True
     cached = hu.render_for_completion
     assert cached is not stock

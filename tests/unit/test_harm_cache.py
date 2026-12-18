@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
-"""VLLM_HARM_CACHE: off by default, and the mode parsing."""
+"""TT_HARM_CACHE: off by default, and the mode parsing."""
 
 import pathlib
 
@@ -11,10 +11,10 @@ from vllm_tt_plugin import harm_cache
 
 def test_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unset, 0, or an unreadable value leaves vLLM's Harmony render alone."""
-    monkeypatch.delenv("VLLM_HARM_CACHE", raising=False)
+    monkeypatch.delenv("TT_HARM_CACHE", raising=False)
     assert harm_cache.apply() is False
     for raw in ("0", "no"):
-        monkeypatch.setenv("VLLM_HARM_CACHE", raw)
+        monkeypatch.setenv("TT_HARM_CACHE", raw)
         assert harm_cache.apply() is False
 
 
