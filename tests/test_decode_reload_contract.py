@@ -20,6 +20,7 @@ from vllm_tt_plugin.async_decode import (
     SubmittedStepContext,
     TTAsyncDecodeController,
 )
+from vllm_tt_plugin.input_batch import LOGPROBS_NONE_SENTINEL, InputBatch
 from vllm_tt_plugin.model_input import TTDecodeReloadPlan, TTSamplingParams
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.spec_decode import VerifyOutput
@@ -918,12 +919,6 @@ def test_scheduler_context_phase_distinguishes_chunked_prefill_from_decode():
     runner.requests = {}
     scheduler_output.pending_structured_output_tokens = None
     input_batch.no_penalties = True
-    input_batch.no_allowed_token_ids = True
-    input_batch.sampling = SimpleNamespace(
-        bad_words_token_ids={},
-        logprob_token_ids={},
-        has_active_logitsprocs=lambda: False,
-    )
     input_batch.max_num_logprobs = None
     runner.check_perform_device_sampling = lambda **kwargs: True
     assert controller.steady_decode_scheduler_invariants_met(
@@ -944,21 +939,17 @@ def test_scheduler_prediction_rejects_every_front_packed_layout_transition(
     """
     # region Prepare two requests and a controller continuing device sampling
     req_ids = ["a", "b"]
-    input_batch = SimpleNamespace(
-        req_id_to_index={"a": 0, "b": 1},
-        no_penalties=True,
-        no_allowed_token_ids=True,
-        sampling=SimpleNamespace(
-            bad_words_token_ids={},
-            logprob_token_ids={},
-            has_active_logitsprocs=lambda: False,
-        ),
-        max_num_logprobs=None,
+    input_batch = InputBatch(
+        max_num_reqs=2, max_model_len=16, vocab_size=64, block_sizes=[16]
     )
+    input_batch.req_id_to_index.update(a=0, b=1)
     runner = SimpleNamespace(
         model=SimpleNamespace(
             decode_input_update_contract=1,
-            model_capabilities={"supports_async_decode": True},
+            model_capabilities={
+                "supports_async_decode": True,
+                "supports_sample_on_device": True,
+            },
         ),
         input_batch=input_batch,
         requests={
@@ -1042,16 +1033,19 @@ def test_scheduler_prediction_rejects_every_front_packed_layout_transition(
     )
     # endregion
 
-    # region Check even logprobs=0 prevents overlap
+    # region Check host-only filters and even logprobs=0 prevent overlap
     runner.supports_device_grammar = True
-    input_batch.max_num_logprobs = 0
+    input_batch.sampling.bad_words_token_ids[0] = [[1, 2]]
+    assert not controller.steady_decode_scheduler_invariants_met(output(req_ids))
+    input_batch.sampling.bad_words_token_ids.clear()
+    input_batch.sampling.num_logprobs[0] = 0
     assert not controller.steady_decode_scheduler_invariants_met(output(req_ids)), (
         "Requesting logprobs=0 should still prevent overlap."
     )
     # endregion
 
     # region Check a pending grammar flag without structured requests prevents overlap
-    input_batch.max_num_logprobs = None
+    input_batch.sampling.num_logprobs[0] = LOGPROBS_NONE_SENTINEL
     if structured_signal != "none":
         for req in runner.requests.values():
             req.sampling_params = None

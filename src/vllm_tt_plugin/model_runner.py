@@ -50,6 +50,7 @@ from vllm_tt_plugin.config import (
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
     get_tt_per_lane_max_num_seqs,
+    get_tt_sample_on_device_mode,
     get_tt_seeded_sampling_policy,
     get_tt_spec_plan,
     get_tt_supports_device_grammar,
@@ -71,7 +72,6 @@ from vllm_tt_plugin.input_batch import (
     build_cached_request_state,
     clone_torch_generator,
     drop_unbounded_top_k_top_p,
-    full_vocab_device_batch,
     log_prefill_chunks,
     prefill_next_token_ids,
 )
@@ -91,7 +91,6 @@ from vllm_tt_plugin.model_input import (
     penalty_prompt_ids,
     slice_tt_sampling_params,
 )
-from vllm_tt_plugin.platform import TTPlatform
 from vllm_tt_plugin.pooling import execute_pooling_step, supported_pooling_tasks
 from vllm_tt_plugin.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from vllm_tt_plugin.sample.metadata import SamplingMetadata
@@ -139,6 +138,17 @@ if TYPE_CHECKING:
 import numpy as np
 
 logger = init_tt_logger(__name__)
+
+# Number of scores in the device logprob result, independent of sampling k.
+_DEVICE_LOGPROB_WIDTH = 32
+
+
+def _device_sampler_capabilities(model: Any) -> dict[str, Any]:
+    """Return no capabilities if the loaded layout has no device sampler."""
+    capabilities = getattr(model, "model_capabilities", None) or {}
+    if not capabilities.get("supports_sample_on_device", False):
+        return {}
+    return capabilities
 
 
 @dataclass(frozen=True)
@@ -405,9 +415,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             self.supports_device_grammar = False
         # Runtime-discovered physical device count, supplied by the worker.
         self.num_devices = num_devices
-        # Whether to sample on device
-        self.sample_on_device_mode = getattr(TTPlatform, "sample_on_device_mode", None)
-        assert self.sample_on_device_mode in (None, "all", "decode_only")
+        self.sample_on_device_mode = get_tt_sample_on_device_mode(vllm_config)
         self.seeded_sampling_policy = get_tt_seeded_sampling_policy(vllm_config)
         if self.supports_device_grammar and self.sample_on_device_mode is None:
             logger.info(
@@ -603,12 +611,44 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         )
 
     def load_model(self) -> None:
+        """Load the adapter and resolve runtime sampling support before warmup.
+
+        Raises
+        ------
+        ValueError
+            If the loaded adapter declares an invalid stochastic top-k limit
+            or a block-output adapter declares any such limit.
+        """
         loader = TTModelLoader(self.load_config)
         # As upstream's loader: a model reads the config when it builds its pooler.
         with set_current_vllm_config(self.vllm_config):
             self.model = loader.load_model(
                 vllm_config=self.vllm_config, model_config=self.model_config
             )
+        capabilities = getattr(self.model, "model_capabilities", None) or {}
+        limit = capabilities.get("max_device_top_k")
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 0
+        ):
+            raise ValueError(
+                f"{type(self.model).__name__} declares max_device_top_k={limit!r}, "
+                "expected None or a nonnegative integer"
+            )
+        if limit is not None and self._output_tokens_per_step > 1:
+            raise ValueError(
+                f"{type(self.model).__name__} declares max_device_top_k={limit!r}, "
+                "which requires host sampling fallback unavailable to block-output "
+                f"models (output_tokens_per_step={self._output_tokens_per_step})"
+            )
+        if not _device_sampler_capabilities(self.model):
+            if self.sample_on_device_mode is not None:
+                logger.warning(
+                    "Loaded %s has no device sampler for sample_on_device_mode=%r, "
+                    "using host sampling",
+                    type(self.model).__name__,
+                    self.sample_on_device_mode,
+                )
+            self.supports_device_grammar = False
         if self.supports_device_grammar:
             activate = getattr(self.model, "enable_device_grammar", None)
             if callable(activate):
@@ -4619,31 +4659,16 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         if not want_device_sampling:
             return False
 
-        # The loaded model can narrow the class capability when its mesh has
-        # no device sampler, even if platform setup admitted this mode.
-        if not self.model.model_capabilities.get("supports_sample_on_device", True):
+        capabilities = _device_sampler_capabilities(self.model)
+        if not capabilities:
             return False
 
-        # Calculate number of devices per DP rank
-        num_devices = self.num_devices // self.tt_data_parallel_size
-
-        # Always host-only sampling params: min_p, bad_words, logit_bias,
-        # allowed_token_ids, min_tokens require host sampling.
+        # Prefill can submit only some of the resident lane requests. Ordinary
+        # merged decode submits every occupant, even across physical slot gaps.
         input_batch = self.input_batch
-        # Logprobs of the rows this forward samples. A lane prefill submits
-        # only some of the resident requests; one it leaves out produces no
-        # token here, so its logprobs request must not move the step to host.
-        max_lp = (
-            input_batch.max_num_logprobs
-            if sampling_rows is None
-            else input_batch.max_num_logprobs_for_rows(sampling_rows)
-        )
-        max_top_k = self.model.model_capabilities.get("max_device_top_k")
+        sampling = input_batch.sampling
+        max_top_k = capabilities.get("max_device_top_k")
         if max_top_k is not None or self.seeded_sampling_policy == "host":
-            sampling = input_batch.sampling
-            # Prefill can submit only a subset of the resident lane requests.
-            # An unscheduled decode request must not change its sampling route.
-            # Steady decode omits the selection because it submits all occupants.
             rows = (
                 list(input_batch.req_id_to_index.values())
                 if sampling_rows is None
@@ -4657,51 +4682,18 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 and (sampling.seed[rows] != SEED_NONE_SENTINEL).any()
             ):
                 return False
-        if max_top_k is not None:
-            temperature = sampling.temperature[rows]
-            top_k = sampling.top_k[rows]
-            needs_unbounded_or_larger_k = (temperature != 0) & (
-                (top_k < 1) | (top_k > max_top_k)
-            )
-            # A model with the exact full-vocabulary device sampler takes
-            # unbounded rows too, when the whole batch fits that path.
-            if needs_unbounded_or_larger_k.any() and not (
-                self.model.model_capabilities.get(
-                    "supports_device_full_vocab_sampling", False
+            if max_top_k is not None:
+                temperature = sampling.temperature[rows]
+                top_k = sampling.top_k[rows]
+                needs_unbounded_or_larger_k = (temperature != 0) & (
+                    (top_k < 1) | (top_k > max_top_k)
                 )
-                and full_vocab_device_batch(
-                    temperature,
-                    top_k,
-                    sampling.top_p[rows],
-                    sampling.seed[rows],
-                    self.vocab_size,
-                    has_logprobs=max_lp is not None,
-                )
-            ):
-                return False
-        if not input_batch.no_penalties and not self.model.model_capabilities.get(
-            "supports_device_penalties", True
-        ):
+                if needs_unbounded_or_larger_k.any():
+                    return False
+        device_penalties = capabilities.get("supports_device_penalties", True)
+        if not device_penalties and input_batch.has_penalties_for_rows(sampling_rows):
             return False
-        has_always_host_only_sampling_params = (
-            (
-                not token_masks
-                and (
-                    not input_batch.no_allowed_token_ids  # allowed_token_ids set
-                    or input_batch.sampling.bad_words_token_ids  # bad_words set
-                )
-            )
-            # logprob_token_ids: the device sampler returns no full-vocab logprobs
-            or input_batch.sampling.logprob_token_ids
-            # min_p, logit_bias, custom logits processors, min_tokens (unless
-            # the token mask carries it)
-            or (
-                input_batch.sampling.has_active_logitsprocs(include_min_tokens=False)
-                if token_masks
-                else input_batch.sampling.has_active_logitsprocs()
-            )
-        )
-        if has_always_host_only_sampling_params:
+        if input_batch.requires_host_processing(sampling_rows, token_masks=token_masks):
             return False
 
         # Prefill stays on host so its first token is grammar-safe.
@@ -4719,18 +4711,18 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # top-32 logprobs as a (logprobs, indices) tuple. Other models only
         # return the sampled token's logprob, so max_lp > 0 falls back to
         # host sampling to compute full top-N from logits.
-        if has_structured_outputs and max_lp is not None:
-            # Grammar-aware device logprob parity is not part of the initial
-            # contract. Keep the host path rather than publish incomplete
-            # or force-argmax placeholder metadata.
-            return False
-        if max_lp is not None:
-            if num_devices not in (8, 32):
-                return False
-            if max_lp > 0 and not self.supports_topk_logprobs:
-                return False
-
-        return True
+        max_lp = input_batch.max_num_logprobs_for_rows(sampling_rows)
+        if max_lp is None:
+            return True
+        num_devices = self.num_devices // self.tt_data_parallel_size
+        return (
+            not has_structured_outputs
+            and num_devices in (8, 32)
+            and (
+                max_lp == 0
+                or (self.supports_topk_logprobs and 0 < max_lp <= _DEVICE_LOGPROB_WIDTH)
+            )
+        )
 
     def submit_prefill(
         self,
@@ -5497,8 +5489,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         return runner_output
 
     def warmup_model(self) -> None:
-        # Two-phase warmup: eager preparation, then trace-enabled warmup.
-        #
+        """Warm up eagerly, then repeat only the phases that need traces."""
         # Phase 1 warms the eager prefill/decode paths without capturing
         # traces. Generators own preparation of the programs and persistent
         # buffers their traces need. Keep prefill first in Phase 2 because
@@ -5518,19 +5509,22 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # See: https://github.com/tenstorrent/tt-metal/commit/5043de3df5
         trace_prefill_mode = self.trace_mode in ["all"]
         trace_decode_mode = self.trace_mode in ["all", "decode_only"]
-        sample_on_device_mode = getattr(TTPlatform, "sample_on_device_mode", None)
-        assert sample_on_device_mode in (None, "all", "decode_only")
+        mode = (
+            self.sample_on_device_mode
+            if _device_sampler_capabilities(self.model)
+            else None
+        )
         prefill_kwargs = dict(
             kv_cache=self.kv_caches,
-            can_sample_on_device=sample_on_device_mode == "all",
+            can_sample_on_device=mode == "all",
         )
         decode_kwargs = dict(
             kv_cache=self.kv_caches,
             max_batch_size=self.tt_max_batch_size,
             num_blocks=self.max_num_blocks_per_req,
-            can_sample_on_device=sample_on_device_mode in ("all", "decode_only"),
+            can_sample_on_device=mode is not None,
         )
-        if self.supports_device_grammar:
+        if mode is not None and self.supports_device_grammar:
             decode_kwargs["can_sample_device_grammar"] = True
 
         # Phase 1: eager warmup (no trace capture). tt-metal #55343 also
@@ -5539,10 +5533,6 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         self.model.warmup_model_prefill(enable_trace=False, **prefill_kwargs)
         self.model.warmup_model_decode(enable_trace=False, **decode_kwargs)
 
-        # Reset prefill warmup flag so Phase 2 re-runs with tracing
-        if hasattr(self.model, "already_warmed_up_prefill"):
-            self.model.already_warmed_up_prefill = False
-
         # Phase 2: capture prefill before decode. Custom adapters such as
         # Qwen can defer persistent prefill allocations / compilation until
         # this trace-enabled warmup; they must not run behind decode traces.
@@ -5550,6 +5540,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # restoring this order does not require allocating them after prefill
         # capture. Older tt-metal revisions lack that protection (see #122).
         if trace_prefill_mode:
+            # Reset only for recapture. A pending warmup at the first request
+            # could consume live page-table rows.
+            if hasattr(self.model, "already_warmed_up_prefill"):
+                self.model.already_warmed_up_prefill = False
             self.model.warmup_model_prefill(enable_trace=True, **prefill_kwargs)
         if trace_decode_mode:
             self.model.warmup_model_decode(enable_trace=True, **decode_kwargs)

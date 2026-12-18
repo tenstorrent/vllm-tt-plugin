@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
+"""Verify lane-DP host sampling preserves the rows chosen before transfer."""
+
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,25 +16,27 @@ from vllm_tt_plugin.model_input import TTCompactedHostLogits
 from vllm_tt_plugin.sample.sampler import Sampler
 
 
-@pytest.mark.parametrize("capability", [False, True])
-@pytest.mark.parametrize("independent", [False, True])
-@pytest.mark.parametrize("rows", [None, [6, 1]])
-def test_readback_requires_capability_and_independent_scheduled_rows(
-    capability, independent, rows
-):
-    calls = []
+@pytest.mark.parametrize("rows", [None, [6, 1]], ids=["no-rows", "processors-inactive"])
+def test_full_read_stays_full(rows: list[int] | None) -> None:
+    """Finishing a full read must not choose a new row order at sample time."""
     full_logits = torch.arange(8 * VOCAB).reshape(8, 1, VOCAB).float()
 
-    def readback(value, **kwargs):
-        calls.append(kwargs)
-        return full_logits[kwargs.get("sample_rows", list(range(8)))].clone(), None
+    def readback(
+        value: object, *, is_tokens: bool, sample_rows: list[int] | None = None
+    ) -> tuple[torch.Tensor, None]:
+        """Return full logits after a full transfer."""
+        assert sample_rows is None
+        return full_logits.clone(), None
 
     runner = SimpleNamespace(
         model=SimpleNamespace(
-            model_capabilities={"supports_compact_host_logits": capability},
+            model_capabilities={
+                "supports_selective_host_readback": True,
+                "supports_compact_host_logits": True,
+            },
             process_decode_output_host=readback,
         ),
-        lane_batch=SimpleNamespace(can_compact_host_sampling=lambda: independent),
+        lane_batch=SimpleNamespace(can_compact_host_sampling=lambda: True),
     )
     controller = TTAsyncDecodeController.__new__(TTAsyncDecodeController)
     controller.runner = runner
@@ -44,14 +48,24 @@ def test_readback_requires_capability_and_independent_scheduled_rows(
         False,
     )
     output = controller.finalize_decode(submission, sampling_rows=rows)
-    compact = capability and independent and rows is not None
-    assert ("sample_rows" in calls[0]) == compact
-    assert isinstance(output.tt_out, TTCompactedHostLogits) == compact
-    if compact:
-        assert output.tt_out.rows == tuple(rows)
-        torch.testing.assert_close(output.tt_out.logits, full_logits[rows])
-    else:
-        torch.testing.assert_close(output.tt_out, full_logits)
+    assert output is not None
+    torch.testing.assert_close(output.tt_out, full_logits)
+
+
+def test_selective_read_requires_adapter_handle() -> None:
+    """Reject ambiguous host tensors that bypass selected-row processing."""
+    controller = TTAsyncDecodeController.__new__(TTAsyncDecodeController)
+    controller.runner = SimpleNamespace(model=object())
+    submission = TTDecodeSubmission(
+        torch.zeros(2, 1, VOCAB),
+        None,
+        [8],
+        SimpleNamespace(enable_log_probs=torch.tensor([False])),
+        False,
+        readback_rows=(6, 1),
+    )
+    with pytest.raises(TypeError, match=r"adapter handle.*\(6, 1\)"):
+        controller.finalize_decode(submission, sampling_rows=[6, 1])
 
 
 def test_compact_readback_preserves_grammar_slot_alignment():
@@ -113,39 +127,66 @@ def test_compact_readback_rejects_incompatible_output(invalid):
         )
 
 
-@pytest.mark.parametrize("capability", [False, True])
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        pytest.param({"supports_compact_host_logits": True}, id="legacy-compact-only"),
+        pytest.param(
+            {
+                "supports_compact_host_logits": True,
+                "supports_selective_host_readback": True,
+            },
+            id="legacy-both",
+        ),
+        pytest.param({"supports_selective_host_readback": True}, id="selective"),
+    ],
+)
 @pytest.mark.parametrize("independent", [False, True])
 @pytest.mark.parametrize("device_sampling", [False, True])
 @pytest.mark.parametrize("async_read", [False, True])
 def test_selective_readback_captures_rows_before_transfer(
-    capability, independent, device_sampling, async_read, monkeypatch
-):
+    capabilities: dict[str, bool],
+    independent: bool,
+    device_sampling: bool,
+    async_read: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use the same rows for both callbacks or omit them from both."""
     import vllm_tt_plugin.async_decode as mod
 
-    calls = []
-    waits = []
+    calls: list[tuple[str, dict[str, object]]] = []
+    waits: list[str] = []
+    handle = object()
     full_logits = torch.arange(8 * VOCAB).reshape(8, 1, VOCAB).float()
 
     class Model:
-        decode_input_update_contract = 1
-        model_capabilities = {
-            "supports_async_decode": True,
-            "supports_compact_host_logits": True,
-            "supports_selective_host_readback": capability,
-        }
+        """Track the rows and handle across submission and completion."""
 
-        def decode_forward(self, **kwargs):
+        decode_input_update_contract = 1
+        model_capabilities = {"supports_async_decode": True, **capabilities}
+
+        def decode_forward(self, **kwargs: object) -> object:
+            """Produce host tensors or a pending device result."""
             calls.append(("forward", kwargs))
             return torch.zeros(8, 1, VOCAB) if kwargs["read_from_device"] else object()
 
-        def read_decode_output(self, value, **kwargs):
+        def read_decode_output(
+            self, value: object, **kwargs: object
+        ) -> tuple[object, list[str]]:
+            """Start a read and keep its handle until completion."""
             calls.append(("read", kwargs))
-            return object(), ["completed"]
+            return handle, ["completed"]
 
-        def process_decode_output_host(self, value, **kwargs):
+        def process_decode_output_host(
+            self, value: object, **kwargs: object
+        ) -> torch.Tensor:
+            """Process the submitted handle only after the event completes."""
+            assert value is handle
             assert waits == ["completed"]
             calls.append(("process", kwargs))
-            return full_logits[kwargs.get("sample_rows", list(range(8)))].clone()
+            selected = kwargs.get("sample_rows", list(range(8)))
+            assert isinstance(selected, list)
+            return full_logits[selected].clone()
 
     runner = _accepted_decode_hooks(
         SimpleNamespace(
@@ -166,7 +207,11 @@ def test_selective_readback_captures_rows_before_transfer(
         async_read=async_read,
         sampling_rows=rows,
     )
-    selective = capability and independent and not device_sampling
+    selective = (
+        capabilities.get("supports_selective_host_readback", False)
+        and independent
+        and not device_sampling
+    )
     assert submission.readback_rows == ((6, 1) if selective else None)
     if selective:
         assert calls[0][1]["read_from_device"] is False
@@ -184,12 +229,8 @@ def test_selective_readback_captures_rows_before_transfer(
         assert all("sample_rows" not in kwargs for name, kwargs in calls)
         result = controller.finalize_decode(submission, sampling_rows=rows)
         if async_read:
-            if independent and not device_sampling:
-                # A compact-only adapter reads all slots, then selects on host.
-                torch.testing.assert_close(result.tt_out.logits, full_logits[rows])
-            else:
-                torch.testing.assert_close(result.tt_out, full_logits)
-                assert "sample_rows" not in calls[-1][1]
+            torch.testing.assert_close(result.tt_out, full_logits)
+            assert "sample_rows" not in calls[-1][1]
         else:
             assert waits == []
             assert isinstance(result.tt_out, torch.Tensor)

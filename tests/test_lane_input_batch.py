@@ -974,13 +974,148 @@ def test_runner_is_lane_mode_property():
     assert not _runner_with(data_parallel_size=4, tt_data_parallel_size=4)._is_lane_mode
 
 
+def _lane_routing_runner(
+    batch: TTLaneInputBatch, *requests: CachedRequestState
+) -> SimpleNamespace:
+    """Use the real routing decision on a two-lane, four-device host fixture."""
+    runner = _without_speculation(
+        SimpleNamespace(
+            input_batch=batch,
+            sample_on_device_mode="all",
+            seeded_sampling_policy="host",
+            num_devices=4,
+            tt_data_parallel_size=2,
+            model=SimpleNamespace(
+                model_capabilities={
+                    "supports_sample_on_device": True,
+                    "max_device_top_k": 32,
+                    "supports_device_penalties": False,
+                }
+            ),
+            model_config=SimpleNamespace(is_multimodal_model=False),
+            max_num_blocks_per_req=MAX_MODEL_LEN // BLOCK,
+            _decode_layout_changed_since_last_decode=False,
+            _output_tokens_per_step=1,
+            _block_tables_per_layer=lambda _: None,
+            requests={r.req_id: r for r in requests},
+            supports_prefill_next_token_ids=False,
+        )
+    )
+    runner.check_perform_device_sampling = MethodType(
+        TTModelRunner.check_perform_device_sampling, runner
+    )
+    return runner
+
+
+@pytest.mark.parametrize(
+    "controls",
+    [
+        pytest.param(dict(seed=0), id="seed"),
+        pytest.param(dict(presence_penalty=1.0), id="presence"),
+        pytest.param(dict(frequency_penalty=1.0), id="frequency"),
+        pytest.param(dict(repetition_penalty=1.1), id="repetition"),
+        pytest.param(dict(allowed_token_ids=[7]), id="allowed"),
+        pytest.param(dict(_bad_words_token_ids=[[1, 2]]), id="bad-words"),
+        pytest.param(dict(min_p=0.1), id="min-p"),
+        pytest.param(dict(min_tokens=2, stop_token_ids=[5]), id="min-tokens"),
+        pytest.param(dict(logit_bias={2: 1}), id="bias"),
+        pytest.param(dict(logprobs=0), id="sampled-score"),
+        pytest.param(dict(logprobs=3), id="top-scores"),
+        pytest.param(dict(logprob_token_ids=[3]), id="named-score"),
+    ],
+)
+def test_lane_prefill_selects_controls_by_slot(controls: dict[str, object]) -> None:
+    """Only submitted rows determine sampling, penalty uploads and score requests."""
+    batch = _lane_batch(num_lanes=2, per_lane=2, with_custom=False)
+    prompt = _make_req("prompt", [1, 2], [], dict(top_k=20))
+    other = _make_req("other", [3, 4], [], dict(top_k=20, **controls))
+    for row, request in ((0, other), (3, prompt)):
+        request.num_computed_tokens = 0
+        batch.add_request_to_row(request, row)
+    batch.refresh_logitsprocs()
+    runner = _lane_routing_runner(batch, prompt, other)
+    output = _step_output()
+    output.num_scheduled_tokens = {"prompt": 2}
+    output.total_num_scheduled_tokens = 2
+    plan = _plan({"prompt": 3}, num_lanes=2)
+    first = batch.build_model_input(runner, output, plan)
+    assert first.perform_device_sampling
+    assert first.prompt_tokens is None and first.output_tokens is None
+    assert first.max_num_logprobs == [None]
+    metadata = batch.build_merged_sampling_metadata([3])
+    assert metadata.max_num_logprobs is None
+    assert metadata.logprob_token_ids is None
+
+    output.num_scheduled_tokens["other"] = 2
+    output.total_num_scheduled_tokens = 4
+    plan = _plan({"prompt": 3, "other": 0}, num_lanes=2)
+    both = batch.build_model_input(runner, output, plan)
+    assert not both.perform_device_sampling
+    assert both.max_num_logprobs == [controls.get("logprobs")]
+
+    batch.remove_request("other")
+    batch.add_request_to_row(_make_req("new", [5], [], dict(top_k=20)), 0)
+    batch.refresh_logitsprocs()
+    assert runner.check_perform_device_sampling(False, False, sampling_rows=[0, 3])
+
+
+@pytest.mark.parametrize("scores, expected", [(32, True), (33, False), (-1, False)])
+def test_lane_score_width_is_independent_of_sampling_k(
+    scores: int, expected: bool
+) -> None:
+    """The device can report 32 scores even when sampling five candidates."""
+    batch = _lane_batch(num_lanes=2, per_lane=2, with_custom=False)
+    prompt = _make_req("prompt", [1], [], dict(top_k=5, logprobs=scores))
+    other = _make_req("other", [2], [], dict(top_k=5, logprobs=33))
+    batch.add_request_to_row(prompt, 3)
+    batch.add_request_to_row(other, 0)
+    runner = _lane_routing_runner(batch, prompt, other)
+    runner.num_devices = 16
+    runner.supports_topk_logprobs = True
+    assert (
+        runner.check_perform_device_sampling(False, False, sampling_rows=[3])
+        is expected
+    )
+    assert not runner.check_perform_device_sampling(True, False)
+
+
+def test_lane_prefill_zero_logprobs_with_idle_top_scores() -> None:
+    """Eight devices can return a sampled token score without top-N support."""
+    batch = _lane_batch(num_lanes=2, per_lane=2, with_custom=False)
+    prompt = _make_req("prompt", [1], [], dict(top_k=20, logprobs=0))
+    other = _make_req("other", [2], [], dict(top_k=20, logprobs=3))
+    batch.add_request_to_row(prompt, 3)
+    batch.add_request_to_row(other, 0)
+    batch.refresh_logitsprocs()
+    runner = _lane_routing_runner(batch, prompt, other)
+    runner.num_devices = 16
+    runner.supports_topk_logprobs = False
+    assert runner.check_perform_device_sampling(False, False, sampling_rows=[3])
+    assert batch.build_merged_sampling_metadata([3]).max_num_logprobs == 0
+    assert not runner.check_perform_device_sampling(False, False, sampling_rows=[0, 3])
+
+
+def test_lane_prefill_custom_processor_is_launch_wide() -> None:
+    """A custom processor may affect any request in any lane."""
+    batch = _lane_batch(num_lanes=2, per_lane=2)
+    prompt = _make_req("prompt", [1], [], dict(top_k=20))
+    other = _make_req("other", [2], [], dict(top_k=20))
+    batch.add_request_to_row(prompt, 3)
+    batch.add_request_to_row(other, 0)
+    batch.refresh_logitsprocs()
+    runner = _lane_routing_runner(batch, prompt, other)
+    assert not runner.check_perform_device_sampling(False, False, sampling_rows=[3])
+
+
 @pytest.mark.parametrize("scheduled_top_k", [20, 64])
 @pytest.mark.parametrize("is_decode", [False, True])
-def test_lane_top_k_uses_rows_in_submitted_step(scheduled_top_k, is_decode):
+def test_lane_top_k_uses_rows_in_submitted_step(
+    scheduled_top_k: int, is_decode: bool
+) -> None:
+    """Prefill samples scheduled rows, but merged decode samples occupied rows."""
     from vllm.v1.core.sched.output import SchedulerOutput
 
     from vllm_tt_plugin.lane_scheduler import TTStepPlan
-    from vllm_tt_plugin.model_runner import TTModelRunner
 
     batch = _lane_batch(num_lanes=2, per_lane=2, with_custom=False)
     prompt = _make_req(
@@ -1003,25 +1138,7 @@ def test_lane_top_k_uses_rows_in_submitted_step(scheduled_top_k, is_decode):
         batch_size_per_dp=(1, 1) if is_decode else (1, 0),
         prefill_empty_slots=None if is_decode else (row,),
     )
-    runner = SimpleNamespace(
-        input_batch=batch,
-        sample_on_device_mode="all",
-        seeded_sampling_policy="auto",
-        num_devices=4,
-        tt_data_parallel_size=2,
-        model=SimpleNamespace(model_capabilities={"max_device_top_k": 32}),
-        model_config=SimpleNamespace(is_multimodal_model=False),
-        max_num_blocks_per_req=MAX_MODEL_LEN // BLOCK,
-        _decode_layout_changed_since_last_decode=False,
-        _output_tokens_per_step=1,
-        _block_tables_per_layer=lambda _: None,
-        requests={"prompt": prompt, "waiting": waiting},
-        supports_prefill_next_token_ids=False,
-    )
-    _without_speculation(runner)
-    runner.check_perform_device_sampling = (
-        lambda **kwargs: TTModelRunner.check_perform_device_sampling(runner, **kwargs)
-    )
+    runner = _lane_routing_runner(batch, prompt, waiting)
     result = batch.build_model_input(runner, output, plan)
     # Prefill submits only the selected row; merged decode submits every
     # occupied slot, including the waiting top-k 64 request in the other lane.

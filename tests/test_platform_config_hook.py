@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 """``TTPlatform.check_and_update_config`` run inside a real ``VllmConfig``."""
 
-from unittest.mock import patch
+import pickle
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -20,6 +21,100 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 from tests.support.platform import ResumingStubModel, stub_model_resolution
 from tests.test_block_scheduler import LOCAL_MODEL_CONFIG, _stub_model_resolution
 from vllm_tt_plugin.config import get_tt_supports_multimodal_prefill_resume
+from vllm_tt_plugin.model_runner import TTModelRunner
+
+
+def _sampling_config(**tt: object) -> VllmConfig:
+    """Run TT platform validation for a model that supports device sampling."""
+
+    class Model:
+        model_capabilities = {
+            "supports_sample_on_device": True,
+            "supports_device_grammar": True,
+        }
+
+    model_config = ModelConfig(
+        model=str(LOCAL_MODEL_CONFIG),
+        dtype="float16",
+        seed=42,
+        skip_tokenizer_init=True,
+    )
+    with stub_model_resolution(Model):
+        return VllmConfig(
+            model_config=model_config,
+            scheduler_config=SchedulerConfig(
+                max_model_len=model_config.max_model_len,
+                is_encoder_decoder=False,
+                async_scheduling=False,
+            ),
+            cache_config=CacheConfig(block_size=128),
+            parallel_config=ParallelConfig(),
+            device_config=DeviceConfig(device="cpu"),
+            additional_config={"tt": tt},
+        )
+
+
+@pytest.mark.parametrize(
+    "mode, other_mode",
+    [("all", "decode_only"), ("decode_only", None), (None, "all")],
+)
+@pytest.mark.parametrize("delay_runner", [False, True])
+@pytest.mark.parametrize("support", [True, False, None])
+def test_engine_keeps_sampling_mode_during_runner_init_and_warmup(
+    mode: str | None, other_mode: str | None, delay_runner: bool, support: bool | None
+) -> None:
+    """Another engine cannot change an existing runner or a worker starting later."""
+    settings = {"sample_on_device_mode": mode} if mode else {}
+    other_settings = {"sample_on_device_mode": other_mode} if other_mode else {}
+    first = _sampling_config(always_compat_sampling=False, **settings)
+    worker_config = pickle.loads(pickle.dumps(first))
+    if delay_runner:
+        _sampling_config(**other_settings)
+    runner = TTModelRunner(
+        vllm_config=worker_config,
+        mesh_device=None,
+        trace_mode="all",
+        enable_model_warmup=True,
+        num_devices=1,
+    )
+    if not delay_runner:
+        _sampling_config(**other_settings)
+    assert runner.sample_on_device_mode == mode
+    assert runner.supports_device_grammar is (mode is not None)
+
+    capabilities = {} if support is None else {"supports_sample_on_device": support}
+    runner.model = Mock(model_capabilities=capabilities)
+    runner.kv_caches = []
+    runner.max_num_blocks_per_req = 4
+    runner.warmup_model()
+    decode = bool(support and mode)
+    for call in runner.model.warmup_model_decode.call_args_list:
+        assert call.kwargs.get("can_sample_device_grammar", False) is decode
+    for warmup, enabled in (
+        (runner.model.warmup_model_prefill, decode and mode == "all"),
+        (runner.model.warmup_model_decode, decode),
+    ):
+        assert [
+            (call.kwargs["enable_trace"], call.kwargs["can_sample_on_device"])
+            for call in warmup.call_args_list
+        ] == [(False, enabled), (True, enabled)]
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("sample_on_device_mode", None),
+        ("sample_on_device_mode", True),
+        ("sample_on_device_mode", "off"),
+        ("always_compat_sampling", True),
+        ("always_compat_sampling", None),
+        ("always_compat_sampling", 0),
+    ],
+)
+def test_platform_rejects_invalid_sampling_options(key: str, value: object) -> None:
+    """The platform rejects invalid modes and unsupported compatibility sampling."""
+    with pytest.raises(ValueError, match=key):
+        _sampling_config(**{key: value})
 
 
 def test_the_tt_class_decides_multimodal_input_support(monkeypatch):
@@ -190,45 +285,6 @@ def test_multimodal_launch_of_a_model_without_mamba_spec_is_unchanged(monkeypatc
     assert config.scheduler_config.enable_chunked_prefill is True
     assert config.scheduler_config.disable_chunked_mm_input is True
     assert get_tt_supports_multimodal_prefill_resume(config) is True
-
-
-@pytest.mark.parametrize(
-    "capabilities, message",
-    [
-        (
-            {"supports_device_full_vocab_sampling": "false"},
-            r"supports_device_full_vocab_sampling'\] as a boolean, got 'false'",
-        ),
-        (
-            {"supports_device_full_vocab_sampling": True},
-            r"supports_device_full_vocab_sampling'\]=True without",
-        ),
-    ],
-)
-def test_a_malformed_full_vocab_declaration_is_rejected(
-    monkeypatch, capabilities, message
-):
-    with pytest.raises(ValueError, match=message):
-        _launch(monkeypatch, mamba=False, multimodal=False, capabilities=capabilities)
-
-
-@pytest.mark.parametrize("max_device_top_k", [None, 32])
-def test_full_vocab_without_a_top_k_bound_warns(monkeypatch, max_device_top_k):
-    warnings: list[str] = []
-    monkeypatch.setattr(
-        "vllm_tt_plugin.platform.logger.warning",
-        lambda msg, *args: warnings.append(msg % args),
-    )
-    capabilities = {
-        "supports_sample_on_device": True,
-        "supports_device_full_vocab_sampling": True,
-    }
-    if max_device_top_k is not None:
-        capabilities["max_device_top_k"] = max_device_top_k
-    _launch(monkeypatch, mamba=False, multimodal=False, capabilities=capabilities)
-
-    warned = [w for w in warnings if "supports_device_full_vocab_sampling" in w]
-    assert bool(warned) == (max_device_top_k is None)
 
 
 def _kv_transfer_launch(kv_transfer_config: KVTransferConfig) -> VllmConfig:

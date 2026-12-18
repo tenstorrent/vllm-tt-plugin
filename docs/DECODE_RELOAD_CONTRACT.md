@@ -195,18 +195,9 @@ current scheduler allocation even when token and position tensors are stale.
 
 ## Host sampling output and selective reads
 
-Host sampling can reduce CPU work by processing only the scheduled rows.
-These output capabilities are independent of `decode_input_update_contract`:
+Host sampling can reduce transfers and CPU work by reading only the scheduled rows. Set `supports_selective_host_readback=True` only when both `read_decode_output` and `process_decode_output_host` accept `sample_rows`. The default is `False`. This declaration is independent of `decode_input_update_contract` and device sampling.
 
-| Model capability | Default | Required adapter support |
-| --- | --- | --- |
-| `supports_compact_host_logits` | `False` | `process_decode_output_host` accepts `sample_rows` and returns logits in that order. |
-| `supports_selective_host_readback` | `False` | `read_decode_output` also accepts `sample_rows` and retains the data needed to complete the selected read. |
-
-An adapter that declares selective readback must also declare compact host
-logits support. Compact host logits alone permit a full device read followed
-by host compaction. These capabilities do not change device sampling or the
-rules for reloading forward inputs.
+The plugin ignores the former `supports_compact_host_logits` declaration. An older adapter that declared only `supports_compact_host_logits` returns all slots. When targeting older plugins as well, selective adapters must keep both declarations so those plugins pass the same rows to both callbacks.
 
 ### Row selection
 
@@ -236,10 +227,7 @@ temporary device slices and host transfer buffers until the read completes.
 Each returned event must cover the corresponding transfer. The plugin waits
 for these events before it processes the host output.
 
-For selective reads, `host_output` must be an adapter-owned handle that requires
-`process_decode_output_host`. A plain PyTorch tensor or a tuple of PyTorch
-tensors bypasses that callback. Such values use the existing full slot path
-and cannot carry compact rows through this interface.
+For selective reads, `host_output` must be an adapter-owned handle that requires `process_decode_output_host`. Finalization rejects a plain PyTorch tensor or tuple of PyTorch tensors for a selective read because those outputs bypass the callback.
 
 Host processing then uses the same row list:
 
@@ -265,19 +253,13 @@ must not discard model-provided logprobs to enter it.
 
 ### Full slot fallback
 
-Adapters without these capabilities keep their existing callback signatures.
-The plugin omits `sample_rows` during device sampling and when active or custom
-logits processors require persistent slot indices. Such requests use the full
-slot layout, including gaps. Compact-logit support must therefore retain the
-adapter's existing behavior when `sample_rows` is absent.
+The plugin omits `sample_rows` from both callbacks when the adapter lacks selective readback, during device sampling and when active or custom logits processors require persistent slot indices. The adapter then returns all slots, including gaps. For host sampling, `TTLaneInputBatch.extract_output` can still gather the scheduled rows from the full logits tensor when processors allow it.
 
 The plugin fixes selective transfer rows before starting the read. A later
 metadata change cannot change which rows the adapter transferred. Extraction
 rejects compact output if the processor state then requires the full layout.
 
-Model-interface tests must cover unsorted rows, gaps, asynchronous completion,
-and mismatched row lists. They must also cover adapters without either
-capability, device sampling, and active/custom processor fallback.
+Model-interface tests must cover unsorted rows, gaps, asynchronous completion and mismatched row lists. They must also cover adapters without selective readback, device sampling and active or custom processor fallback.
 
 ## Host input authority
 

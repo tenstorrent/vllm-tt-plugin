@@ -23,10 +23,8 @@ is enabled, decode warmup also receives `can_sample_device_grammar=True`.
 
 1. `TTModelRunner.warmup_model` calls `warmup_model_prefill` and then
    `warmup_model_decode` with `enable_trace=False`.
-2. `TTModelRunner.warmup_model` resets `already_warmed_up_prefill=False` if
-   the adapter exposes `already_warmed_up_prefill`.
-3. For `tt.trace_mode="all"`, `TTModelRunner.warmup_model` calls
-   `warmup_model_prefill(enable_trace=True)`.
+2. For `tt.trace_mode="all"`, `TTModelRunner.warmup_model` sets `already_warmed_up_prefill=False` if the adapter exposes it, then calls `warmup_model_prefill(enable_trace=True)`.
+3. For `tt.trace_mode="decode_only"` or `"none"`, `TTModelRunner.warmup_model` preserves the completed eager prefill warmup. This prevents a generator from repeating warmup on the first request's page tables.
 4. For `tt.trace_mode="all"` or `"decode_only"`,
    `TTModelRunner.warmup_model` calls `warmup_model_decode(enable_trace=True)`.
 

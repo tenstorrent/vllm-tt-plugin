@@ -7,14 +7,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-# `TTPlatform.check_and_update_config` records its results on the class rather
-# than on the config it is handed, so one test that calls it configures every
-# test that runs after it, across files.
+# Keep process-wide device groups and the request admission handle local to
+# the test that ran TTPlatform.check_and_update_config.
 _TT_PLATFORM_CONFIG_ATTRS = (
     "_standard_dp_visible_device_groups",
     "_standard_dp_mesh_grids",
-    "sample_on_device_mode",
-    "always_compat_sampling",
     "_tt_vllm_config",
 )
 
