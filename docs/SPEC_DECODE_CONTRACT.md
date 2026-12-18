@@ -1594,6 +1594,11 @@ proven: the model draws it again, computing the nucleus in at least float64.
 vLLM's own host cut adds float32 probabilities in ascending order, so for a
 cut within float32 rounding of `1 - top_p` the two can keep different tokens;
 outside that band the ids the model returns are draws from the same nucleus.
+Equal logits at the cut are one more exception: the nucleus keeps only part of
+such a group, the model keeps it in its own order (a Qwen3.8 model keeps the
+lowest ids), and vLLM's host cut sorts equal values in an unspecified order.
+Both keep the same logits with the same probabilities; which ids of the group
+they keep can differ.
 
 **What the runner does.** A read may draw columns again from device logits, so
 the runner keeps every device operation that could overwrite those logits
