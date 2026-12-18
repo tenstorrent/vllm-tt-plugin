@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 """
-Tests for sampling parameters which require host ("compat") sampling.
+Tests for sampling parameters that may require host sampling.
 """
 
+import asyncio
 import string
 
+import httpx
 import openai
 import pytest
 
@@ -19,6 +21,52 @@ def _assert_refused(tt_server, tt_model_name, config):
     with pytest.raises(openai.BadRequestError) as refused:
         run_concurrent_batch(tt_server, tt_model_name, [config])
     assert refused.value.status_code == 400
+
+
+def test_min_p_mixed_top_k(
+    tt_server_url: str, tt_model_name: str, server_speculates: bool
+) -> None:
+    """Submit different sampling controls concurrently and check CPU fallback."""
+    if server_speculates:
+        pytest.skip("vLLM rejects min_p with speculative decoding")
+
+    async def exercise() -> None:
+        """Check token IDs without asking for logprobs, which can change routing."""
+        async with httpx.AsyncClient(base_url=tt_server_url, timeout=120) as client:
+
+            async def generate(
+                top_k: int, min_p: float = 0.0, allowed: list[int] | None = None
+            ) -> None:
+                """Verify each completion, including the host-only allowlist."""
+                response = await client.post(
+                    "/v1/completions",
+                    json={
+                        "model": tt_model_name,
+                        "prompt": f"Count to {top_k + 10} starting at one: ",
+                        "temperature": 1.0,
+                        "top_p": 1.0,
+                        "top_k": top_k,
+                        "min_p": min_p,
+                        "max_tokens": 12,
+                        "ignore_eos": True,
+                        "return_token_ids": True,
+                        **({"allowed_token_ids": allowed} if allowed else {}),
+                    },
+                )
+                response.raise_for_status()
+                choice = response.json()["choices"][0]
+                ids = choice["token_ids"]
+                assert choice["finish_reason"] == "length"
+                assert len(ids) == 12
+                assert all(isinstance(token, int) and token >= 0 for token in ids)
+                if allowed:
+                    assert set(ids) <= set(allowed)
+
+            await asyncio.gather(generate(32), generate(100, 0.05), generate(0))
+            await generate(100, 0.05, allowed=[1111, 1112])
+            await generate(32)
+
+    asyncio.run(exercise())
 
 
 class TestHostOnlyParameters:

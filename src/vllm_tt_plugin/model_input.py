@@ -84,6 +84,28 @@ class TTSamplingParams:
     num_logprobs: torch.Tensor | list[int] | int | None = None
     enable_log_probs: torch.Tensor | list[bool] | None = None
 
+    @property
+    def min_p(self) -> torch.Tensor | list[float] | None:
+        """Keep the original dataclass fields for callers without a threshold."""
+        return None
+
+
+@dataclass(frozen=True)
+class TTMinPSamplingParams(TTSamplingParams):
+    """Carry thresholds only on a batch with active min_p controls."""
+
+    min_p: torch.Tensor | list[float] | None = None
+
+
+def select_min_p(
+    min_p: torch.Tensor | None, rows: torch.Tensor | list[int]
+) -> torch.Tensor | None:
+    """Omit the optional field when no submitted row uses a threshold."""
+    if min_p is None:
+        return None
+    selected = min_p[rows]
+    return selected if selected.any() else None
+
 
 def slice_tt_sampling_params(
     sampling: TTSamplingParams, rows: torch.Tensor | list[int]
@@ -94,7 +116,10 @@ def slice_tt_sampling_params(
     means the sampled token only).
     """
     num_logprobs = sampling.num_logprobs[rows]
-    return TTSamplingParams(
+    min_p = select_min_p(sampling.min_p, rows)
+    cls = TTMinPSamplingParams if min_p is not None else TTSamplingParams
+    return cls(
+        **({"min_p": min_p} if min_p is not None else {}),
         temperature=sampling.temperature[rows],
         top_k=sampling.top_k[rows],
         top_p=sampling.top_p[rows],

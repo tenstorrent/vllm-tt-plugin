@@ -84,11 +84,13 @@ from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
 from vllm_tt_plugin.mamba_state import MambaCacheGroups, mamba_cache_groups
 from vllm_tt_plugin.model_input import (
+    TTMinPSamplingParams,
     TTModelInput,
     TTSamplingParams,
     live_row_index,
     penalty_history,
     penalty_prompt_ids,
+    select_min_p,
     slice_tt_sampling_params,
 )
 from vllm_tt_plugin.pooling import execute_pooling_step, supported_pooling_tasks
@@ -1421,7 +1423,13 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             return torch.cat([local, defaults[name][:pad_count]])
 
         num_logprobs = take("num_logprobs")
-        return TTSamplingParams(
+        min_p = select_min_p(sample_params.min_p, req_indices[:pad_to])
+        cls = TTMinPSamplingParams if min_p is not None else TTSamplingParams
+        extra = {}
+        if min_p is not None:
+            extra["min_p"] = torch.nn.functional.pad(min_p, (0, pad_to - len(min_p)))
+        return cls(
+            **extra,
             temperature=take("temperature"),
             top_k=take("top_k"),
             top_p=take("top_p"),
@@ -2961,13 +2969,14 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
 
         row_req_ids = [input_batch.req_ids[i] for i in req_indices]
 
-        tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
         if not is_prompt and input_tokens.shape[0] > len(req_indices):
             # Decode inputs are padded to the rank batch size; pad the sampling
             # params to match, right-filling padding rows with neutral defaults.
             tt_sampling_params = self._sampling_params_for_padded_decode(
                 sample_params, req_indices, input_tokens.shape[0]
             )
+        else:
+            tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
 
         if self.model_config.is_multimodal_model and is_prompt:
             multi_modal_kwargs = self._gather_multi_modal_inputs(
@@ -4693,7 +4702,11 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         device_penalties = capabilities.get("supports_device_penalties", True)
         if not device_penalties and input_batch.has_penalties_for_rows(sampling_rows):
             return False
-        if input_batch.requires_host_processing(sampling_rows, token_masks=token_masks):
+        if input_batch.requires_host_processing(
+            sampling_rows,
+            token_masks=token_masks,
+            full_vocab_decode=is_decode and max_top_k is None and not token_masks,
+        ):
             return False
 
         # Prefill stays on host so its first token is grammar-safe.
@@ -4768,7 +4781,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 None if s == SEED_NONE_SENTINEL else s
                 for s in sampling_param_dict["seed"]
             ]
-            kwargs["sampling_params"] = TTSamplingParams(**sampling_param_dict)
+            kwargs["sampling_params"] = type(sampling_params)(**sampling_param_dict)
         # The slots go to the model whenever the build supplied them: a stateful
         # model's ``range(N)`` default clobbers live state, DP=1 included.
         empty_slots = model_input.prefill_empty_slots

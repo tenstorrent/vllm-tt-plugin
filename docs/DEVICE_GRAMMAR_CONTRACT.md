@@ -115,7 +115,8 @@ are both eligible. These conditions send the step to host sampling:
 | A row with temperature above 0 and `top_k` unset or above `max_device_top_k` | Only when `max_device_top_k` is declared. Otherwise the sampler clamps `top_k`. See [default top-k](CONFIGURATION.md#default-top-k-for-device-sampling). |
 | Penalties, with `supports_device_penalties=False` | The default is `True`. A request that omits a penalty gets the server default, which the model's generation config can set. |
 | A seeded row, with `seeded_sampling_policy: host` | |
-| `min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`, `min_tokens`, custom logits processors | Host-only sampling options. |
+| Positive `min_p` with a bounded sampler or an older TT-Metal payload | With the updated payload, the unbounded sampler can combine per-row thresholds with a decode grammar mask. |
+| `logit_bias`, `bad_words`, `allowed_token_ids`, `min_tokens`, custom logits processors | Host-only sampling options. |
 | Any row requests logprobs while the step has grammar, including `logprobs=0` | |
 | A speculative verify in `logits` accept mode | The host applies the grammar. |
 
@@ -450,5 +451,5 @@ device:
 - row-sharded sampling (`sampling_dp > 1`);
 - speculative `logits` verifies;
 - block-output models;
-- host-only options (`min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`,
+- host-only options (`logit_bias`, `bad_words`, `allowed_token_ids`,
   `min_tokens`, custom logits processors).

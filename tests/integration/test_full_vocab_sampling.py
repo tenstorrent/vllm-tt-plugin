@@ -19,7 +19,11 @@ from tests.support.front_packed import (
     step,
 )
 from vllm_tt_plugin.async_decode import TTAsyncDecodeController
-from vllm_tt_plugin.model_input import TTSamplingParams, slice_tt_sampling_params
+from vllm_tt_plugin.model_input import (
+    TTMinPSamplingParams,
+    TTSamplingParams,
+    slice_tt_sampling_params,
+)
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.sample.logits_processor import build_logitsprocs
 
@@ -137,6 +141,125 @@ def test_controls_follow_prefill_compaction_and_steady_decode(
         assert [call.kwargs[command] for call in calls] == [True, False, True]
 
 
+@pytest.mark.parametrize("async_decode", [False, True])
+@pytest.mark.parametrize(
+    "mode, limit, device",
+    [(None, None, False), ("decode_only", 32, False), ("decode_only", None, True)],
+)
+def test_mixed_decode_sampling(
+    runner: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str | None,
+    limit: int | None,
+    device: bool,
+    async_decode: bool,
+) -> None:
+    """Keep distinct top_k and min_p values in the same scheduled decode."""
+    monkeypatch.setattr("vllm_tt_plugin.input_batch._metal_sampling_fields", {"min_p"})
+    runner.input_batch.vocab_size = 256
+    runner.sample_on_device_mode = mode
+    runner.async_decode_scheduling = async_decode
+    caps = runner.model.model_capabilities
+    caps["supports_async_decode"] = async_decode
+    if limit is not None:
+        caps["max_device_top_k"] = limit
+    prefill = _admit(
+        runner,
+        SamplingParams(top_k=32),
+        SamplingParams(top_k=100, min_p=0.05),
+        SamplingParams(top_k=0),
+    )
+    assert not runner._prepare_model_inputs(prefill, None).perform_device_sampling
+    decode = step(scheduled={"0": 1, "1": 1, "2": 1})
+    inputs = runner._prepare_model_inputs(decode, None)
+    assert inputs.perform_device_sampling is device
+    if device:
+        runner.async_decode.submit_decode(inputs, read_from_device=True)
+        params = runner.model.decode_forward.call_args.kwargs["sampling_params"]
+        assert params.top_k == [32, 100, 256, 1]
+        assert params.min_p == pytest.approx([0, 0.05, 0, 0])
+
+
+@pytest.mark.parametrize("top_k", [1, 32, 64, 65, -1])
+@pytest.mark.parametrize("threshold", [0.05, 1.0])
+def test_decode_min_p_compacts_and_clears(
+    runner: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    top_k: int,
+    threshold: float,
+) -> None:
+    """Move a threshold to a new slot, then remove it on a live decode."""
+    monkeypatch.setattr("vllm_tt_plugin.input_batch._metal_sampling_fields", {"min_p"})
+    runner.input_batch.vocab_size = 256
+    prefill = _admit(
+        runner,
+        SamplingParams(top_k=32),
+        SamplingParams(top_k=5),
+        SamplingParams(top_k=top_k, min_p=threshold, top_p=0.9, seed=7),
+    )
+    assert not runner._prepare_model_inputs(prefill, None).perform_device_sampling
+    for finished, live, expected in [
+        ([], ["0", "1", "2"], [0, 0, threshold, 0]),
+        (["0"], ["1", "2"], [threshold, 0, 0, 0]),
+        (["2"], ["1"], None),
+    ]:
+        decode = step(finished=finished, scheduled={r: 1 for r in live})
+        runner._update_states(decode)
+        inputs = runner._prepare_model_inputs(decode, None)
+        assert inputs.perform_device_sampling
+        runner.async_decode.submit_decode(inputs, read_from_device=True)
+        args = runner.model.decode_forward.call_args.kwargs
+        assert args["reload_sampling_params"]
+        params = args["sampling_params"]
+        if expected is None:
+            assert params.min_p is None
+        else:
+            assert params.min_p == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "reason", ["legacy", "bounded", "bias", "seed", "allowlist", "named"]
+)
+def test_min_p_keeps_host_filters(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """One unsupported control keeps all rows on CPU, including the min_p processor."""
+    monkeypatch.setattr(
+        "vllm_tt_plugin.input_batch._metal_sampling_fields",
+        set() if reason == "legacy" else {"min_p"},
+    )
+    if reason == "bounded":
+        runner.model.model_capabilities["max_device_top_k"] = 32
+    if reason == "seed":
+        runner.seeded_sampling_policy = "host"
+    other = {
+        "bias": dict(logit_bias={1: 0.3}),
+        "seed": dict(seed=7),
+        "allowlist": dict(allowed_token_ids=[1]),
+        "named": dict(logprob_token_ids=[3]),
+    }
+    _admit(
+        runner,
+        SamplingParams(top_k=32, min_p=0.1),
+        SamplingParams(top_k=32, **other.get(reason, {})),
+    )
+    assert not runner.check_perform_device_sampling(True, False)
+    assert runner.input_batch.sampling.has_active_logitsprocs(rows=[0])
+
+
+def test_padded_decode_omits_unselected_min_p(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exclude a resident threshold when selecting and padding a different row."""
+    monkeypatch.setattr("vllm_tt_plugin.input_batch._metal_sampling_fields", {"min_p"})
+    _admit(runner, SamplingParams(min_p=0.05), SamplingParams(top_k=32))
+    params = runner._sampling_params_for_padded_decode(
+        runner.input_batch.sampling, [1], 4
+    )
+    assert type(params) is TTSamplingParams
+    assert params.top_k.tolist() == [32, 1, 1, 1]
+
+
 def test_wide_rows_keep_their_controls_when_sliced(runner: SimpleNamespace) -> None:
     """Select noncontiguous rows in the order the adapter consumes them."""
     _admit(
@@ -176,8 +299,9 @@ def test_bounded_adapter_retains_host_fallback(
     [
         pytest.param(dict(seed=0), True, id="seeded-device"),
         pytest.param(dict(frequency_penalty=0.2), True, id="device-penalty"),
-        pytest.param(dict(seed=17, min_p=0.1), False, id="seeded-min-p"),
-        pytest.param(dict(min_p=0.05), False, id="min-p"),
+        pytest.param(
+            dict(seed=17, min_p=0.1, logit_bias={1: 1.0}), False, id="seeded-min-p-bias"
+        ),
         pytest.param(dict(logprobs=0), False, id="sampled-logprob"),
         pytest.param(dict(logprob_token_ids=[3]), False, id="named-logprob"),
         pytest.param(dict(logit_bias={1: 0.3}), False, id="logit-bias"),
@@ -227,14 +351,19 @@ def test_decode_only_and_host_seed_policy(runner: SimpleNamespace) -> None:
     assert runner._prepare_model_inputs(remaining, None).perform_device_sampling
 
 
-def test_wide_structured_decode_defers_sampling(runner: SimpleNamespace) -> None:
-    """Retain the k and p settings until the request's grammar mask arrives."""
+@pytest.mark.parametrize("min_p", [0.0, 0.05])
+def test_wide_structured_decode_defers_sampling(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, min_p: float
+) -> None:
+    """Retain top_k, top_p and min_p until the request's grammar mask arrives."""
+    monkeypatch.setattr("vllm_tt_plugin.input_batch._metal_sampling_fields", {"min_p"})
     runner.supports_device_grammar = True
     prefill = _admit(
         runner,
         SamplingParams(
             top_k=40,
             top_p=0.8,
+            min_p=min_p,
             structured_outputs=StructuredOutputsParams(json_object=True),
         ),
     )
@@ -251,3 +380,9 @@ def test_wide_structured_decode_defers_sampling(runner: SimpleNamespace) -> None
     assert kwargs["grammar_bitmask"] is mask
     assert kwargs["sampling_params"].top_k == [40, 1, 1, 1]
     assert kwargs["sampling_params"].top_p == pytest.approx([0.8, 1, 1, 1])
+    params = kwargs["sampling_params"]
+    if min_p:
+        assert isinstance(params, TTMinPSamplingParams)
+        assert params.min_p == pytest.approx([min_p, 0, 0, 0])
+    else:
+        assert type(params) is TTSamplingParams

@@ -29,6 +29,7 @@ from tests.support.lane import plan as _plan
 from tests.support.lane import step_output as _step_output
 from vllm_tt_plugin import input_batch as input_batch_module
 from vllm_tt_plugin.input_batch import InputBatch, TTLaneInputBatch
+from vllm_tt_plugin.model_input import TTSamplingParams
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.request_state import CachedRequestState
 from vllm_tt_plugin.sample.logits_processor import build_logitsprocs
@@ -1057,6 +1058,31 @@ def test_lane_prefill_selects_controls_by_slot(controls: dict[str, object]) -> N
     batch.add_request_to_row(_make_req("new", [5], [], dict(top_k=20)), 0)
     batch.refresh_logitsprocs()
     assert runner.check_perform_device_sampling(False, False, sampling_rows=[0, 3])
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_lane_prefill_omits_idle_min_p(
+    monkeypatch: pytest.MonkeyPatch, bounded: bool
+) -> None:
+    """Keep the original adapter fields when only an idle slot has min_p."""
+    monkeypatch.setattr(input_batch_module, "_metal_sampling_fields", {"min_p"})
+    batch = _lane_batch(num_lanes=2, per_lane=2, with_custom=False)
+    idle = _make_req("idle", [1], [2], dict(top_k=32, min_p=0.05))
+    prompt = _make_req("prompt", [3, 4], [], dict(top_k=32))
+    prompt.num_computed_tokens = 0
+    batch.add_request_to_row(idle, 0)
+    batch.add_request_to_row(prompt, 3)
+    batch.refresh_logitsprocs()
+    runner = _lane_routing_runner(batch, prompt, idle)
+    if not bounded:
+        del runner.model.model_capabilities["max_device_top_k"]
+    output = _step_output()
+    output.num_scheduled_tokens = {"prompt": 2}
+    output.total_num_scheduled_tokens = 2
+    inputs = batch.build_model_input(runner, output, _plan({"prompt": 3}, num_lanes=2))
+    assert inputs.perform_device_sampling
+    assert type(inputs.tt_sampling_params) is TTSamplingParams
+    assert batch.slot_sampling_params([0]).min_p.tolist() == pytest.approx([0.05])
 
 
 @pytest.mark.parametrize("scores, expected", [(32, True), (33, False), (-1, False)])
