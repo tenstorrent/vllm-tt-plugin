@@ -103,6 +103,13 @@ def test_k_by_rows_selects_the_first_cap_covering_the_live_rows():
         plan.draft_cap(9)
 
 
+def test_a_narrow_decode_model_may_cap_a_large_batch_at_zero_drafts():
+    plan = _plan(effective_k=3, supports_narrow_decode=True, k_by_rows=((8, 3), (16, 1), (32, 0)))
+    assert [plan.draft_cap(rows) for rows in (8, 9, 16, 17, 32)] == [3, 1, 1, 0, 0]
+    with pytest.raises(ValueError, match="k_by_rows"):
+        _plan(effective_k=3, k_by_rows=((8, 3), (32, 0)))
+
+
 @pytest.mark.parametrize("live_rows", [0, -1, True, 2.0])
 def test_draft_cap_refuses_a_row_count_that_is_not_a_positive_integer(live_rows):
     with pytest.raises(ValueError, match="live_rows"):

@@ -24,6 +24,10 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.worker.block_table import MultiGroupBlockTable
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+from vllm_tt_plugin.config import (
+    get_model_supports_prefill_sampling_mask,
+    resolve_tt_supports_original_prompt_lens,
+)
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
 from vllm_tt_plugin.model_input import (
@@ -1647,10 +1651,16 @@ class TTLaneInputBatch(InputBatch):
             has_structured_outputs=has_structured,
             sampling_rows=rows,
         )
-        if intermediate_prefill_mask.any():
+        if (
+            intermediate_prefill_mask.any()
+            and not get_model_supports_prefill_sampling_mask(
+                getattr(runner, "model", None)
+            )
+        ):
             # Device sampling advances device RNG state for every row it reads,
             # which an intermediate chunk must not do. Host sampling can hand
-            # those rows a generator clone instead.
+            # those rows a generator clone instead. Only a model declaring
+            # supports_prefill_sampling_mask suppresses those updates itself.
             perform_device_sampling = False
 
         # Device-side penalties only; host sampling rebuilds these in
@@ -1671,6 +1681,13 @@ class TTLaneInputBatch(InputBatch):
             input_tokens=input_tokens,
             input_positions=input_positions,
             prompt_lens=prompt_lens,
+            original_prompt_lens=(
+                lane_batch.num_prompt_tokens[rows_np].tolist()
+                if resolve_tt_supports_original_prompt_lens(
+                    getattr(getattr(runner, "model", None), "model_capabilities", None)
+                )
+                else None
+            ),
             block_tables=block_tables_per_group[0],
             block_tables_per_group=block_tables_per_group,
             block_tables_per_layer=runner._block_tables_per_layer(
@@ -1744,10 +1761,13 @@ class TTLaneInputBatch(InputBatch):
                 # tokens are dropped by the caller.
                 return torch.zeros((n, 1), dtype=torch.int32), None
         if model_input.perform_device_sampling:
-            assert not intermediate_rows, (
-                "Intermediate prefill rows must use host sampling so their "
-                "device RNG state is not advanced."
-            )
+            if not get_model_supports_prefill_sampling_mask(
+                getattr(runner, "model", None)
+            ):
+                assert not intermediate_rows, (
+                    "Intermediate prefill rows must use host sampling so their "
+                    "device RNG state is not advanced."
+                )
             assert model_input.grammar_bitmask[0] is None, (
                 "grammar bitmask is set but device sampling can't apply it"
             )

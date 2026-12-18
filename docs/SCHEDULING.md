@@ -219,10 +219,15 @@ Two things follow for the TT execution path:
   sequence length. The generator processes `tokens[start_pos:prompt_lens]`.
 - A chunk that does not finish the prompt is *intermediate*: its forward writes
   KV state but emits no token. Those rows are marked in
-  `TTModelInput.intermediate_prefill_mask`, force the step onto host sampling
-  (device sampling would advance device RNG state for them), get a generator
-  clone so the request's RNG does not drift, and report `[]` in the
-  `ModelRunnerOutput` instead of a sampled token.
+  `TTModelInput.intermediate_prefill_mask` and report `[]` in the
+  `ModelRunnerOutput` instead of a sampled token. By default, they force the
+  step onto host sampling and get a generator clone so their request RNG does
+  not drift. A model declaring `supports_prefill_sampling_mask=True` receives
+  the inverse mask as `prefill_sampling_mask` and preserves intermediate token
+  and RNG state itself; otherwise device-eligible batches then stay on device.
+  Existing host-only request features still select the host path. The mask also
+  reaches opted-in models on that path so they can avoid intermediate logits
+  readback. See [masked prefill](MODEL_EXECUTION.md#prefill).
 
 ### Decode interleave
 
