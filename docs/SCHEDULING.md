@@ -304,9 +304,15 @@ reach their first token late. With a limit L above 0:
   order. A request whose remainder fits in one chunk (a short prompt, or the
   last chunk of a long one) is always admitted, within the step budget.
 - While a waiting multi-chunk request that has a place under L waits next to
-  waiting single-chunk requests, the single-chunk requests go first. This
-  lasts at most 8 consecutive prefill steps (`SHORT_FIRST_MAX_STEPS`), so a
-  stream of short prompts cannot starve a long one.
+  waiting single-chunk requests, the single-chunk requests go first, also
+  ahead of a multi-chunk request of higher priority under
+  `--scheduling-policy priority`. This lasts at most 8 consecutive prefill
+  steps that admit a request ahead of it (`SHORT_FIRST_MAX_STEPS`), so a
+  stream of short prompts cannot starve a long one. A prefill pass that
+  admits nothing, because running decodes hold every slot, the scheduler is
+  paused or KV blocks run short, does not count. Once the bound is reached,
+  single-chunk requests stop going first until a multi-chunk request that has
+  a place is admitted.
 - A waiting request that the base pass would skip in this step is not a candidate (`TTScheduler._can_start_waiting_request`): its structured-output grammar still compiles or failed to compile, its remote KV has not arrived, it waits for streaming input, or its output from before a preemption is still in flight. It takes no place under L, makes no multi-chunk request wait for it as a single-chunk request, and is not held. It stays in `waiting`, where the base pass promotes it when it is ready, or reports its grammar error. A grammar that finishes compiling after the selection and before the base pass reaches its request lets that request start in the same step, even when it needs more than one chunk and L requests already advance. From the next step it is a running partial prefill and counts against L.
 - One chunk is what `Scheduler.schedule` gives a request from where it
   starts: at most `max_num_scheduled_tokens`, `max_num_batched_tokens` less
@@ -321,8 +327,12 @@ reach their first token late. With a limit L above 0:
   a model with `MambaSpec` groups, the hit holds only up to a block boundary
   where the GDN state block is cached too, so a follow-up turn whose cached
   attention blocks reach past the last cached GDN state is not taken for a
-  short prompt. A model's `confirm_prefix_cache_hit` and a KV connector's
-  external tokens are not asked.
+  short prompt. The lookup has the bound that `get_computed_blocks` uses
+  (`Request.get_max_cache_hit_length`), so a request that asks for prompt
+  logprobs counts at most its `prompt_logprob_start` tokens, and none unless
+  it sets `skip_reading_prefix_cache` False. A model's
+  `confirm_prefix_cache_hit` and a KV connector's external tokens are not
+  asked.
 
 `_schedule_prefill_only` hides the requests the limit holds back (held
 requests, `HeldPrefills`) from its base `schedule()` pass, like the running
@@ -332,7 +342,15 @@ and lowers both `max_num_running_reqs` and `max_num_active_reqs` for the pass.
 threshold stays on the prompt that runs while they wait. Outside the pass
 nothing is hidden: `_has_pending_prefill`, the decode interleave, the decode
 fallback and a prefill kept in `_deferred_prefill` see every request. Requests
-in `kv_holding_waiting` are neither held nor counted.
+in `kv_holding_waiting` are neither held nor counted. vLLM queues a waiting
+request there when it holds KV blocks (`Scheduler._enqueue_waiting_request`).
+Without a KV connector, which the platform refuses beside the limit, that is
+a resumable streaming-input request whose earlier input is computed.
+
+In single-process lane-DP, each lane's `TTScheduler` applies
+`max_concurrent_partial_prefills` to its own requests only, so one prefill
+step of N lanes can advance up to N times L multi-chunk requests, at most L
+on each lane.
 
 `prefill_chunk_cap_table` (list of `[start_tokens, max_chunk_tokens]` integer
 pairs, default empty) caps a text chunk by the depth it starts at: a chunk
