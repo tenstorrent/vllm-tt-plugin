@@ -233,6 +233,12 @@ contain per-row Python lists: `temperature`, `top_k`, `top_p`,
 `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`,
 `num_logprobs`, and `enable_log_probs`. The plugin converts unspecified seeds
 to `None` and pads decode sampling rows with neutral defaults.
+For `device_sampler_full_vocab=True` the decode call also receives a row-aligned
+`min_p` list. A stochastic row retains tokens whose probability after
+temperature scaling is at least `min_p` times that row's largest probability.
+Zero disables the filter and greedy rows ignore it. The plugin snapshots the
+built-in vLLM processor's current values after slot moves. Other models and
+prefill calls leave `min_p` unset and active min_p selects host sampling.
 
 `supports_sample_on_device` permits device sampling; the declaration does not
 force device sampling. `TTModelRunner.check_perform_device_sampling` selects

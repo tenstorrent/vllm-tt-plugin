@@ -81,6 +81,8 @@ class TTSamplingParams:
     seed: torch.Tensor | list[int | None] | int = 0
     num_logprobs: torch.Tensor | list[int] | int | None = None
     enable_log_probs: torch.Tensor | list[bool] | None = None
+    # Populated at submission only for full-vocabulary device decode.
+    min_p: list[float] | None = None
 
 
 def slice_tt_sampling_params(

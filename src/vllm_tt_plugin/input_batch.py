@@ -317,10 +317,21 @@ class SamplingInputBatch:
         # req_index -> bad_words_token_ids
         self.bad_words_token_ids: dict[int, list[list[int]]] = {}
 
-    def has_active_logitsprocs(self) -> bool:
-        """True if any logits processors have active per-request state."""
-        for proc in self.logitsprocs.all:
+    def decode_min_p(self, rows: int) -> list[float]:
+        """Snapshot vLLM's slot-indexed thresholds, including neutral padding."""
+        for proc in self.logitsprocs.argmax_invariant:
             if isinstance(proc, MinPLogitsProcessor) and proc.min_p_count:
+                return proc.min_p_cpu_tensor[:rows].tolist()
+        return [0.0] * rows
+
+    def has_active_logitsprocs(self, *, ignore_min_p: bool = False) -> bool:
+        """True if any applicable logits processors have active request state."""
+        for proc in self.logitsprocs.all:
+            if (
+                not ignore_min_p
+                and isinstance(proc, MinPLogitsProcessor)
+                and proc.min_p_count
+            ):
                 return True
             if isinstance(proc, LogitBiasLogitsProcessor) and proc.biases:
                 return True

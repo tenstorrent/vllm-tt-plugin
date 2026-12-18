@@ -13,6 +13,7 @@ import torch
 import ttnn
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
 
+from vllm_tt_plugin.config import get_model_capability_flag
 from vllm_tt_plugin.input_batch import SEED_NONE_SENTINEL
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.model_input import TTCompactedHostLogits
@@ -1433,6 +1434,10 @@ class TTAsyncDecodeController:
                 None if s == SEED_NONE_SENTINEL else s
                 for s in sampling_param_dict["seed"]
             ]
+            if get_model_capability_flag(runner.model, "device_sampler_full_vocab"):
+                sampling_param_dict["min_p"] = runner.input_batch.sampling.decode_min_p(
+                    model_input.input_tokens.shape[0]
+                )
             device_sampling_params = type(sampling_params)(**sampling_param_dict)
             if deferred_device_sampling:
                 kwargs["defer_device_sampling"] = True

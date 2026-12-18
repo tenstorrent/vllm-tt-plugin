@@ -1457,3 +1457,68 @@ def test_unscheduled_live_request_keeps_accepted_token_in_cached_state():
     )
 
     assert request_state.output_token_ids == [7]
+
+
+def test_full_vocab_min_p_decode_uses_current_slots_and_keeps_other_filters():
+    from vllm.v1.sample.logits_processor import (
+        LogitBiasLogitsProcessor,
+        LogitsProcessors,
+        MinPLogitsProcessor,
+        MoveDirectionality,
+    )
+
+    from vllm_tt_plugin.input_batch import SamplingInputBatch
+
+    cfg = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4))
+    min_p = MinPLogitsProcessor(cfg, torch.device("cpu"), False)
+    bias = LogitBiasLogitsProcessor(cfg, torch.device("cpu"), False)
+    sampling = SamplingInputBatch(4, LogitsProcessors([min_p, bias]))
+    sampling.top_k[:] = 1000
+    sampling.temperature[:] = 1.0
+    builder = sampling.batch_update_builder
+    builder.added.append((0, SamplingParams(min_p=0.005), [], []))
+    min_p.update_state(builder.get_and_reset(1))
+    controller, model = _verifying_controller()
+    model.model_capabilities = {}
+    runner = controller.runner
+    runner.sample_on_device_mode = "all"
+    runner.seeded_sampling_policy = "auto"
+    runner.num_devices = 4
+    runner.tt_data_parallel_size = 1
+    runner.vocab_size = 1000
+    runner.model_config = SimpleNamespace(logits_processors=[])
+    runner.input_batch = SimpleNamespace(
+        sampling=sampling,
+        req_id_to_index={"a": 0},
+        no_penalties=True,
+        no_allowed_token_ids=True,
+        max_num_logprobs=None,
+    )
+
+    def on_device(decode=True):
+        return TTModelRunner.check_perform_device_sampling(runner, decode, False)
+
+    assert not on_device()
+    model.model_capabilities["device_sampler_full_vocab"] = True
+    assert not on_device(decode=False)
+    assert on_device()
+    _submit(controller)
+    params = model.calls[-1]["sampling_params"]
+    assert params.min_p == pytest.approx([0.005])
+    builder.added.append((0, SamplingParams(min_p=0.1), [], []))
+    min_p.update_state(builder.get_and_reset(1))
+    assert sampling.decode_min_p(4) == pytest.approx([0.1, 0, 0, 0])
+    builder.added.append((1, SamplingParams(min_p=0.25), [], []))
+    min_p.update_state(builder.get_and_reset(2))
+    builder.moved.append((1, 0, MoveDirectionality.UNIDIRECTIONAL))
+    min_p.update_state(builder.get_and_reset(1))
+    assert sampling.decode_min_p(4) == pytest.approx([0.25, 0, 0, 0])
+    assert params.min_p == pytest.approx([0.005])
+    sampling.top_p[0] = 0.9
+    assert not on_device()
+    sampling.top_p[0] = 1.0
+    sampling.top_k[0] = 32
+    assert not on_device()
+    sampling.top_k[0] = 1000
+    bias.biases[0] = {4: 1.0}
+    assert not on_device()

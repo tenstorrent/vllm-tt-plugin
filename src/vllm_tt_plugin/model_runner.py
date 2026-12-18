@@ -4167,7 +4167,7 @@ class TTModelRunner:
         # Calculate number of devices per DP rank
         num_devices = self.num_devices // self.tt_data_parallel_size
 
-        # Always host-only sampling params: min_p, bad_words, logit_bias,
+        # Always host-only sampling params: bad_words, logit_bias,
         # allowed_token_ids, min_tokens require host sampling.
         input_batch = self.input_batch
         max_top_k = self.model.model_capabilities.get("max_device_top_k")
@@ -4201,7 +4201,8 @@ class TTModelRunner:
             needs_unbounded_or_larger_k = (temperature != 0) & unsupported_k
             if needs_unbounded_or_larger_k.any():
                 return False
-        if self.model.model_capabilities.get("device_sampler_full_vocab", False):
+        full_vocab = get_model_capability_flag(self.model, "device_sampler_full_vocab")
+        if full_vocab:
             # Opt-in (default off): the model's device sampler draws exactly from the
             # full-vocabulary distribution (temperature, greedy, penalties) and
             # implements no top-k / top-p truncation. Unset top_k (< 1 or
@@ -4226,8 +4227,11 @@ class TTModelRunner:
         has_always_host_only_sampling_params = (
             not input_batch.no_allowed_token_ids  # allowed_token_ids set
             or input_batch.sampling.bad_words_token_ids  # bad_words set
-            or input_batch.sampling.has_active_logitsprocs()  # min_p, logit_bias,
-            # min_tokens
+            or (
+                input_batch.sampling.has_active_logitsprocs(ignore_min_p=True)
+                if full_vocab and is_decode
+                else input_batch.sampling.has_active_logitsprocs()
+            )
             or bool(self.model_config.logits_processors)  # custom logitsprocs
         )
         if has_always_host_only_sampling_params:
