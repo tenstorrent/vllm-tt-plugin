@@ -506,6 +506,7 @@ class TestDeferredSample:
             spec_token_mask=static_mask,
             num_valid_drafts=torch.tensor([1, 1]),
         )
+        wrapper.model_input = verify_input
 
         result = TTModelRunner._finish_async_decode(
             runner,

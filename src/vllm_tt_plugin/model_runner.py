@@ -118,7 +118,9 @@ from vllm_tt_plugin.spec_decode import (
     accept_greedy_drafts,
 )
 from vllm_tt_plugin.spec_token_mask import (
+    chains_token_masks,
     compose_token_mask,
+    fill_token_masked_successor,
     mask_may_allow_nothing,
     spec_masks_on_device,
     step_static_token_mask,
@@ -131,6 +133,7 @@ from vllm_tt_plugin.structured_output import (
     has_unseen_grammar,
     reorder_grammar_bitmask,
     unpack_spec_grammar_bitmask,
+    uses_structured_output,
 )
 
 if TYPE_CHECKING:
@@ -1906,9 +1909,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         ) and bool(params.all_stop_token_ids)
         if params.logprobs is not None:
             return False
+        structured = uses_structured_output(req_state)
         if masked:
             return not mask_may_allow_nothing(
-                structured=params.structured_outputs is not None,
+                structured=structured,
                 allowed_ids=params.allowed_token_ids,
                 bad_words=params.bad_words_token_ids or (),
                 stop_ids=params.all_stop_token_ids or (),
@@ -1916,7 +1920,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 vocab_size=self.vocab_size,
             )
         return not (
-            params.structured_outputs is not None
+            structured
             or bool(params.allowed_token_ids)
             or bool(params.bad_words_token_ids)
             or min_tokens_pending
@@ -2168,14 +2172,17 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                     "skipped at their predecessor's commit"
                 )
             chain_successor.fill_chained(
-                fill_chained_input(
-                    successor,
-                    model_input,
-                    committed,
-                    counts,
-                    draft_token_ids,
-                    offered_by_row,
-                    max_model_len,
+                fill_token_masked_successor(
+                    self,
+                    fill_chained_input(
+                        successor,
+                        model_input,
+                        committed,
+                        counts,
+                        draft_token_ids,
+                        offered_by_row,
+                        max_model_len,
+                    ),
                 )
             )
             for req_id in chained:
@@ -2414,9 +2421,13 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         leave the host (``check_perform_device_sampling`` with
         ``token_masks``). ``_spec_decode_rows`` then asks for a masked
         ``argmax_ids`` verify where every row is certifiable under the mask.
-        Read before the block, like ``_decode_device_sampled``.
+        Read before the block, like ``_decode_device_sampled``. A grammar that
+        only vLLM tracks (``has_unseen_grammar``) keeps the step on the host, as
+        there.
         """
-        if not spec_masks_on_device(self):
+        if not spec_masks_on_device(self) or has_unseen_grammar(
+            self.requests, scheduler_output
+        ):
             return False
         if not any(
             self._needs_token_mask(self.input_batch.req_ids[row]) for row in req_indices
@@ -2438,7 +2449,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         if params is None:
             return False
         return bool(
-            params.structured_outputs is not None
+            uses_structured_output(req_state)
             or params.allowed_token_ids
             or params.bad_words_token_ids
             or (
@@ -2531,7 +2542,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                     f"{ {r: d for r, d in scheduled_drafts.items() if d} } or "
                     f"padding rows among {row_req_ids}"
                 )
-            check_chained_rows_certifiable(self, row_req_ids, device_sampled)
+            check_chained_rows_certifiable(
+                self, row_req_ids, device_sampled or mask_sampled, mask_sampled
+            )
             spec_plan = getattr(self, "_spec_plan", None)
             cap = (
                 spec_plan.draft_cap(num_live)
@@ -2542,7 +2555,13 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 input_positions, self._num_speculative_tokens, cap
             )
             return SpecDecodeRows(
-                tokens, positions, drafts, num_valid, counts, ACCEPT_MODE_ARGMAX_IDS
+                tokens,
+                positions,
+                drafts,
+                num_valid,
+                counts,
+                ACCEPT_MODE_ARGMAX_IDS,
+                token_mask=mask_sampled,
             )
         if (
             self._spec_supports_narrow_decode
@@ -2835,7 +2854,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 device_sampled=device_sampled,
                 chain=chain,
                 mask_sampled=(
-                    chain is None
+                    (chain is None or chains_token_masks(self))
                     and spec_masks_on_device(self)
                     and self._decode_mask_sampled(scheduler_output, req_indices)
                 ),
@@ -3139,7 +3158,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             spec_min_tokens=spec_min_tokens,
             spec_token_mask=(
                 step_static_token_mask(self, row_req_ids, spec_drafts, num_valid_drafts)
-                if token_mask
+                if token_mask and chain is None
                 else None
             ),
         )
@@ -3150,13 +3169,18 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         drafts: torch.Tensor,
         num_valid_drafts: torch.Tensor,
     ) -> dict[str, list[int]]:
-        """The drafts a verify carries for its structured-output rows, by request."""
+        """The drafts a verify carries for its structured-output rows, by request.
+
+        A row is structured when vLLM holds its grammar
+        (``uses_structured_output``): vLLM builds a bitmask row for every such
+        request, and ``_grammar_validated_drafts`` cuts the drafts of one whose
+        drafts were not handed over.
+        """
         structured: dict[str, list[int]] = {}
         for row, req_id in enumerate(row_req_ids):
             req_state = self.requests.get(req_id)
-            params = getattr(req_state, "sampling_params", None)
             valid = int(num_valid_drafts[row])
-            if params is None or params.structured_outputs is None or not valid:
+            if not uses_structured_output(req_state) or not valid:
                 continue
             structured[req_id] = [int(token) for token in drafts[row, :valid]]
         return structured
@@ -3660,18 +3684,26 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             )
         )
         if chain is not None and (
-            not async_decode or model_input.defer_device_sampling
+            not async_decode
+            or (model_input.defer_device_sampling and not chains_token_masks(self))
         ):
             # Only the asynchronous decode path calls complete_chain, which
-            # commits the predecessor verify into the chained rows, and only
-            # for a verify that samples at submission.
+            # commits the predecessor verify into the chained rows, and a
+            # chained verify defers its sampling only on a model that chains
+            # token-masked verifies.
             raise RuntimeError(
                 "plan_chain chained a step that builds for a path without "
                 f"complete_chain: async_decode_scheduling="
                 f"{self.async_decode_scheduling}, is_decode={is_decode}, "
                 f"defer_device_sampling={model_input.defer_device_sampling}"
             )
-        if model_input.defer_device_sampling and not steady_decode_candidate:
+        # A chained verify is submitted over its unread predecessor, which
+        # complete_chain reads after the submission.
+        if (
+            model_input.defer_device_sampling
+            and not steady_decode_candidate
+            and chain is None
+        ):
             self.async_decode.wait_for_all_pending_async_steps()
         if async_decode:
             steady_decode_fast_path = self.async_decode.can_use_steady_decode_fast_path(
@@ -3684,7 +3716,15 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 )
             wrapper.kv_connector_output = kv_out
             if chain is not None:
-                self.async_decode.complete_chain(chain, wrapper, scheduler_output)
+                try:
+                    self.async_decode.complete_chain(chain, wrapper, scheduler_output)
+                except Exception:
+                    # A token-masked verify's forward has run, and the model
+                    # holds its payload until sample_deferred_decode, which a
+                    # failed fill never reaches.
+                    if model_input.defer_device_sampling:
+                        self.async_decode.fail_deferred_device_sampling()
+                    raise
             self._pending_samples.append(
                 partial(
                     self._finish_async_decode,
@@ -3871,14 +3911,17 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 require_complete=False,
             )
             if deferred:
+                # A chained verify's rows are its predecessor's commit, which
+                # ``complete_chain`` filled into the wrapper's input.
+                ran = wrapper.model_input
                 wrapper.sample_deferred(
                     compose_token_mask(
-                        model_input.spec_token_mask, bitmask, vocab_size=self.vocab_size
+                        ran.spec_token_mask, bitmask, vocab_size=self.vocab_size
                     ),
                     (
-                        model_input.num_valid_drafts
+                        ran.num_valid_drafts
                         if bitmask is None
-                        else self._grammar_validated_drafts(model_input, grammar_output)
+                        else self._grammar_validated_drafts(ran, grammar_output)
                     ),
                 )
                 return wrapper

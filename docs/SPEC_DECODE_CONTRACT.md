@@ -1367,7 +1367,10 @@ runner's own grammar reorder and mask composition included, is terminal: the
 runner poisons itself as for device grammar
 (`TTAsyncDecodeController.complete_deferred_spec_sampling`, and
 `TTModelRunner._finish_async_decode` or `_finish_front_packed_sync` around the
-composition).
+composition). On a chained token-masked verify (below) the predecessor's read,
+commit and proposal and the fill of the static mask
+(`TTAsyncDecodeController.complete_chain`) also run after the forward, and
+`TTModelRunner.execute_model` poisons the runner when they raise.
 
 **The mask.** `spec_token_mask.step_static_token_mask` builds every control
 but the grammar at build time, because the controls read the committed output
@@ -1386,12 +1389,48 @@ walk rules out.
 **Paths.** Under asynchronous scheduling the verify is registered as a
 pending step at `execute_model` and sampled, with its read started, at
 `sample_tokens` (`AsyncTTSpecDecodeOutput.sample_deferred`), before anything
-resolves it. `plan_chain` drains a step with these rows as before
-(`"grammar"`, or `"sampling"` for the three other controls), and a chained
-step never defers its sampling. Synchronously the step is sampled and read at
+resolves it. Synchronously the step is sampled and read at
 `sample_tokens` (`TTModelRunner._sample_token_masked_verify`). The runner
 counts verifies by accept mode, and the token-masked ones, on the
 `TT submissions` cadence (`TT verifies by accept mode`).
+
+**Chaining.** A model that also declares `supports_chained_spec_verify`
+chains these rows (`spec_token_mask.chains_token_masks`): a chained verify may
+then defer its sampling. `execute_model` submits it with `spec_predecessor`,
+`defer_device_sampling=True` and the step's `sampling_params` (its chain
+program derives each drawing row's seeds on the device), and the model queues
+the chain program and the verify forward only. `complete_chain` reads, commits
+and proposes the predecessor, which fills the chained rows; the runner then
+builds the static part of the mask from them
+(`spec_token_mask.fill_token_masked_successor`) and hands the structured rows'
+drafts to the scheduler through `take_draft_token_ids`. vLLM computes the
+step's bitmask only after it applied the predecessor (the order
+`tests/spec/test_spec_grammar_step_order.py` pins), and `sample_tokens` hands
+the model the mask; the model then queues the masked draws and the device work
+that depends on them: the acceptance the next chained verify reads, and the
+drafter. The model must keep every row it draws at submission drawing at
+sample time, and the valid drafts the chain program counted. `plan_chain`
+stops draining `"grammar"` for such rows, and `"sampling"` for the other three
+controls; a row whose mask can allow no token still drains. vLLM keeps a
+request's grammar when a streaming-input continuation replaces its sampling
+params with ones that set no `structured_outputs`, and so does the runner:
+`TTCachedRequestState.use_structured_output` stays set until the request
+leaves, and `structured_output.uses_structured_output` makes such a request a
+structured row for every rule above, its drafts handed to the scheduler
+included. A step where vLLM marks a structured token pending and no scheduled
+request is structured for the runner (`has_unseen_grammar`) drains: the runner
+would hand vLLM no drafts for that grammar, so vLLM would cut the row's drafts
+at sample time below the count the chain program fixed. `execute_model` waits for no
+pending step before such a submission. Without either capability `plan_chain`
+drains such a step as before.
+
+The two declarations together promise the combined call: `decode_forward`
+with both `spec_predecessor` and `defer_device_sampling=True`, then
+`sample_deferred_decode` on its payload. A model that declares both but
+refuses that call fails the first chained token-masked verify, so a model
+release that adds `supports_spec_device_mask` to a model that already chains
+must also implement chained deferred sampling, or this plugin version must
+not run with it.
 
 **On a plan offering `fused_sample`.** A masked step is an unchained
 `argmax_ids` verify like any other: the host walks its ids and commits at most
