@@ -1499,7 +1499,7 @@ describe the device sampler's own logprobs. For a step that may be an
 `argmax_ids` verify, whose logprobs come from the payload, they do not apply
 when the payload serves every logprobs row of the step
 (`spec_verify=True`); a step that is then built as an ordinary decode
-(section 4d) decides again with them.
+(section 4d), front-packed or on TT lanes, decides again with them.
 
 **The walk.** The id walk commits `argmax_ids[row, t]` at every committed
 column `t`, so the payload covers every committed token for any accepted

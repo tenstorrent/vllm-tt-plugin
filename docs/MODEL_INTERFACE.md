@@ -330,7 +330,10 @@ does not certify every chained row. The call then carries the step's
 
 A host-sampled step, and a row the draws do not certify (a penalty, logprobs,
 structured output, a token filter, a pending `min_tokens`), drain the
-predecessor first.
+predecessor first. Logprobs do not drain on a model declaring
+`supports_spec_device_logprobs` when the verify's `(ids, SpecLogprobs)` answer
+(`VerifyOutput.logprobs` for host ids) serves the row
+([section 4k](SPEC_DECODE_CONTRACT.md#4k-logprobs-from-an-argmax_ids-verify-supports_spec_device_logprobs)).
 
 A model that also declares `supports_spec_device_mask` chains the rows a token
 mask certifies (structured output, `allowed_token_ids`, `bad_words`, a pending
