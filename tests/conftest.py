@@ -129,6 +129,7 @@ def reset_tt_platform_class_state():
         )
         worker_cls = nixl_worker.NixlBaseConnectorWorker
         for name in (
+            "__init__",
             "register_kv_caches",
             "add_remote_agent",
             "shutdown",

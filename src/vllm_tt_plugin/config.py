@@ -786,6 +786,21 @@ def validate_tt_kv_transfer_config(
             '"tt_kv_parts" in kv_connector_extra_config must be a positive '
             f"integer, the other server's chip count; got {parts!r}."
         )
+    bidirectional = (kv_transfer_config.kv_connector_extra_config or {}).get(
+        "bidirectional_kv_xfer", False
+    )
+    if (
+        kv_transfer_config.kv_connector in NIXL_CONNECTORS
+        and bidirectional
+        and not get_tt_supports_prefill_resume_inside_kv_block(vllm_config)
+    ):
+        raise ValueError(
+            "kv_connector_extra_config['bidirectional_kv_xfer']=True is not "
+            "supported for models that declare "
+            "model_capabilities['supports_prefill_resume_inside_kv_block']=False: "
+            "a remote turn-1 prefix from D can end inside a KV block, which "
+            "would require P to resume a multi-token prefill inside a block."
+        )
 
 
 def resolve_tt_scheduler_cls(
