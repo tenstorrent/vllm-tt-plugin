@@ -43,7 +43,7 @@ Start the server in the activated tt-metal environment.
 
 ```bash
 export HF_MODEL=Qwen/Qwen3-0.6B
-MESH_DEVICE=P150 vllm serve "$HF_MODEL" --max-num-seqs 1
+MESH_DEVICE=P150 vllm serve "$HF_MODEL" --max-num-seqs 8
 ```
 
 Once the server is ready, send a completion request from another terminal.
@@ -70,12 +70,13 @@ curl http://localhost:8000/v1/completions \
 PYTHONPATH=tests/host-stubs "$VIRTUAL_ENV/bin/python" -m pytest tests/ --ignore=tests/tt
 ```
 
-**Device tests** target the [Qwen3 server above](#serving) from a second terminal.
+**Device tests** run against a live server. With the [example server](#serving)
+running, open a second terminal and use the same model and batch size.
 
 ```bash
-"$VIRTUAL_ENV/bin/python" -m pytest tests/tt -v \
+"$VIRTUAL_ENV/bin/python" -m pytest tests/tt -v -rs \
   --tt-server-url=http://localhost:8000 \
-  --tt-model-name=Qwen/Qwen3-0.6B --tt-max-num-seqs=1
+  --tt-model-name=Qwen/Qwen3-0.6B --tt-max-num-seqs=8
 ```
 
 See the testing guide for [host setup](tests/README.md#host-only-setup),
