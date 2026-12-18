@@ -21,14 +21,16 @@ holds back:
   no place and makes no multi-chunk request wait for it;
 - while a multi-chunk request that has a place under ``L`` waits next to
   waiting single-chunk requests, it is held back so that they go first, for
-  at most ``SHORT_FIRST_MAX_STEPS`` consecutive prefill steps.
+  at most ``SHORT_FIRST_MAX_STEPS`` consecutive prefill steps that admit one.
 
 ``TTScheduler._schedule_prefill_only`` decides which request is multi-chunk,
-hides the selected requests from its base ``schedule()`` pass and restores
-them before it returns. This module does not touch scheduler queues.
+hides the selected requests from its base ``schedule()`` pass, restores them
+before it returns, and then reports to ``PartialPrefillLimit.record`` which
+waiting requests the pass admitted. This module does not touch scheduler
+queues.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 
 from vllm.v1.request import Request
@@ -49,10 +51,18 @@ class HeldPrefills:
         Running partial prefills, in ``running`` order.
     waiting
         Waiting requests, in queue order.
+    placed
+        Waiting multi-chunk requests that have a place under the limit, in
+        queue order.
+    short_first
+        Whether the step holds ``placed`` back so that waiting single-chunk
+        requests go first.
     """
 
     running: tuple[Request, ...] = ()
     waiting: tuple[Request, ...] = ()
+    placed: tuple[Request, ...] = ()
+    short_first: bool = False
 
 
 class PartialPrefillLimit:
@@ -65,9 +75,11 @@ class PartialPrefillLimit:
 
     Notes
     -----
-    The owning ``TTScheduler`` calls ``select`` once per prefill pass. The
-    instance counts the consecutive passes that held a waiting multi-chunk
-    request back for single-chunk ones; any other pass resets that count.
+    The owning ``TTScheduler`` calls ``select`` before each prefill pass and
+    ``record`` after it. The instance counts the consecutive passes that held
+    a waiting multi-chunk request back and admitted a waiting request ahead of
+    it. A pass that admits nothing, because no running slot is free, the
+    scheduler is paused or KV blocks run short, leaves the count as it is.
     """
 
     def __init__(self, limit: int) -> None:
@@ -99,6 +111,7 @@ class PartialPrefillLimit:
         -------
         HeldPrefills
             The requests to hide from this step's base ``schedule()`` pass.
+            ``select`` changes no state; ``record`` counts the step.
         """
         slots = self.limit
         held_running = []
@@ -110,7 +123,7 @@ class PartialPrefillLimit:
                     held_running.append(request)
         multi_chunk_waiting = []
         held_waiting = []
-        placed = False
+        placed = []
         has_single_chunk = False
         for request in waiting:
             if not is_multi_chunk(request):
@@ -119,16 +132,43 @@ class PartialPrefillLimit:
             multi_chunk_waiting.append(request)
             if slots:
                 slots -= 1
-                placed = True
+                placed.append(request)
             else:
                 held_waiting.append(request)
-        if (
-            placed
+        short_first = (
+            bool(placed)
             and has_single_chunk
             and self._short_first_steps < SHORT_FIRST_MAX_STEPS
-        ):
-            self._short_first_steps += 1
+        )
+        if short_first:
             held_waiting = multi_chunk_waiting
-        else:
+        return HeldPrefills(
+            tuple(held_running), tuple(held_waiting), tuple(placed), short_first
+        )
+
+    def record(self, held: HeldPrefills, admitted: Collection[str]) -> None:
+        """Count the prefill step that ``select`` chose ``held`` for, after
+        its base ``schedule()`` pass has run.
+
+        Parameters
+        ----------
+        held
+            What ``select`` returned for the step.
+        admitted
+            Request ids of the waiting requests the pass admitted.
+
+        Notes
+        -----
+        A step that held its placed multi-chunk requests back counts towards
+        ``SHORT_FIRST_MAX_STEPS`` only if a waiting request went ahead of them.
+        The count starts again once a placed multi-chunk request is admitted,
+        or when no waiting multi-chunk request has a place. A pass that admits
+        nothing changes neither, so the bound counts only steps that let a
+        request go first, and a step that lets the long request through but
+        has no slot for it keeps letting it through.
+        """
+        if held.short_first:
+            if admitted:
+                self._short_first_steps += 1
+        elif not held.placed or any(r.request_id in admitted for r in held.placed):
             self._short_first_steps = 0
-        return HeldPrefills(tuple(held_running), tuple(held_waiting))

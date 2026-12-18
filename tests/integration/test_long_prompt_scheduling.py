@@ -197,13 +197,19 @@ def _scheduler(
 
 
 def _request(
-    request_id: str, prompt: int | list[int], regex: str | None = None
+    request_id: str,
+    prompt: int | list[int],
+    regex: str | None = None,
+    *,
+    max_tokens: int = 8,
 ) -> Request:
     """A request of ``prompt`` tokens: a list, or a length of repeated 1s.
     With ``regex``, its output is constrained to it."""
     structured = None if regex is None else StructuredOutputsParams(regex=regex)
     params = SamplingParams(
-        max_tokens=8, ignore_eos=True, structured_outputs=structured
+        max_tokens=max_tokens,
+        ignore_eos=True,
+        structured_outputs=structured,
     )
     params.update_from_generation_config({}, eos_token_id=2)
     return Request(
@@ -330,6 +336,25 @@ class TestPartialPrefillLimit:
             "long": 128,
             f"short-{SHORT_FIRST_MAX_STEPS}": SHORT,
         }
+
+    def test_steps_that_admit_nothing_do_not_use_up_the_short_first_steps(self):
+        # Decodes hold every running slot, so each prefill pass admits nothing
+        # and the step falls back to decode. No short prompt went first in
+        # those steps, so the first free slot still goes to the short prompt.
+        scheduler = _scheduler({"max_concurrent_partial_prefills": 1})
+        decodes = {f"decode-{index}" for index in range(MAX_NUM_SEQS)}
+        for request_id in sorted(decodes):
+            scheduler.add_request(_request(request_id, SHORT, max_tokens=64))
+        assert set(_step(scheduler).num_scheduled_tokens) == decodes
+        scheduler.add_request(_request("long", LONG))
+        scheduler.add_request(_request("short", SHORT))
+        for _ in range(SHORT_FIRST_MAX_STEPS):
+            assert set(_step(scheduler).num_scheduled_tokens) == decodes
+
+        scheduler.finish_requests("decode-0", RequestStatus.FINISHED_ABORTED)
+
+        assert _step(scheduler).num_scheduled_tokens == {"short": SHORT}
+        assert _waiting(scheduler) == ["long"]
 
     def test_decode_interleave_still_sees_the_held_prompt(self):
         # "b" is held from every prefill pass but stays pending prefill work,

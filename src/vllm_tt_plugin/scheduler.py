@@ -1690,6 +1690,10 @@ class TTScheduler(AsyncScheduler):
         Every hidden request is back in its queue, in its place, when this
         returns, so a prefill kept in ``_deferred_prefill`` and
         ``prefill_qualifies_behind_verify`` see only what the pass scheduled.
+        ``PartialPrefillLimit.record`` then learns which waiting requests the
+        pass admitted: a pass that admits nothing, beside decodes that hold
+        every running slot or under a pause, must not use up the steps in
+        which single-chunk requests go first.
         """
         pure_decodes = [r for r in self.running if not r.is_prefill_chunk]
         partial_prefills = [r for r in self.running if r.is_prefill_chunk]
@@ -1711,6 +1715,10 @@ class TTScheduler(AsyncScheduler):
         self._held_prefills = held
         try:
             result = super().schedule()
+            partial_ids = {r.request_id for r in partial_prefills}
+            admitted = {
+                r.request_id for r in self.running if r.request_id not in partial_ids
+            }
         finally:
             self._restore_held_prefills(held, partial_prefills, waiting_order)
             self.running.extend(pure_decodes)
@@ -1718,6 +1726,9 @@ class TTScheduler(AsyncScheduler):
             self.max_num_active_reqs = saved_active
             self._num_hidden_decodes = 0
             self._held_prefills = HeldPrefills()
+        limit = getattr(self, "_partial_prefill_limit", None)
+        if limit is not None:
+            limit.record(held, admitted)
         return result
 
     def _select_held_prefills(self, partial_prefills: list[Request]) -> HeldPrefills:
