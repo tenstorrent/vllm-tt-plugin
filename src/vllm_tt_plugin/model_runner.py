@@ -761,10 +761,15 @@ class TTModelRunner:
         # max_num_blocks_per_req = cdiv(max_model_len, block_size) but this
         # does not take into account num blocks in KV cache. Actual max is
         # min of these two. Used to slice block tables during input prep.
-        self.max_num_blocks_per_req = min(
-            cdiv(max_model_len, self.cache_config.block_size),
-            kv_cache_config.num_blocks,
+        # A sliding-window group's table spans every logical block of the request (blocks that left the window
+        # are the null block), so its width can exceed the pool: clamping it to num_blocks would cut positions past
+        # num_blocks * block_size out of the table. Clamp only when no group has a sliding window.
+        has_sliding = any(
+            getattr(g.kv_cache_spec, "sliding_window", None) for g in getattr(kv_cache_config, "kv_cache_groups", [])
         )
+        self.max_num_blocks_per_req = cdiv(max_model_len, self.cache_config.block_size)
+        if not has_sliding:
+            self.max_num_blocks_per_req = min(self.max_num_blocks_per_req, kv_cache_config.num_blocks)
 
         # Cache layer→group index mapping for hybrid models so submit_*
         # can expand ``block_tables_per_group`` into ``block_tables_per_layer``
