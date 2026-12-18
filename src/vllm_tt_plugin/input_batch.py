@@ -36,6 +36,7 @@ from vllm_tt_plugin.spec_decode import ACCEPT_MODE_LOGITS
 from vllm_tt_plugin.structured_output import (
     check_decode_structured_rows,
     get_scheduled_structured_req_ids,
+    uses_structured_output,
 )
 
 if TYPE_CHECKING:
@@ -139,6 +140,12 @@ class TTCachedRequestState(CachedRequestState):
     # the cached state (``build_cached_request_state`` takes it from the held
     # state), so a resumed prefill sees it again, and dropped on finish or abort.
     stage_inputs: Any = None
+    # vLLM's ``Request.use_structured_output``: vLLM holds a grammar for the
+    # request. vLLM keeps the grammar for the request's whole life, also when a
+    # streaming-input continuation replaces the sampling params with ones that
+    # set no ``structured_outputs``, so the value is kept across rebuilds and
+    # dropped only with the request (finish or abort).
+    use_structured_output: bool = False
 
 
 def _decode_stage_inputs(payload: Any) -> dict | None:
@@ -186,7 +193,9 @@ def build_cached_request_state(
     would repeat the draws already made. A streaming-input continuation that
     brings a different seed gets a generator seeded from it, because
     ``InputBatch.add_request`` gives the device path that new seed, as vLLM's V2
-    runner does for its own sampler.
+    runner does for its own sampler. A held request that is structured
+    (``uses_structured_output``) stays structured, because vLLM keeps its
+    grammar whatever the continuation's sampling params set.
     """
     assert new_req_data.sampling_params is not None, (
         "Pooling is not supported for TT yet"
@@ -236,6 +245,10 @@ def build_cached_request_state(
         lora_request=new_req_data.lora_request,
         prompt_embeds=new_req_data.prompt_embeds,
         stage_inputs=stage_inputs,
+        use_structured_output=(
+            sampling_params.structured_outputs is not None
+            or (held is not None and uses_structured_output(held))
+        ),
     )
 
 
@@ -380,10 +393,17 @@ class SamplingInputBatch:
 
     def has_active_logitsprocs(self, include_min_tokens: bool = True) -> bool:
         """True if custom logits processors are loaded, or a built-in one has
-        per-request state.
+        work for some request.
 
         ``include_min_tokens`` False leaves out ``min_tokens``, which a
         verify's device token mask applies (``supports_spec_device_mask``).
+        ``min_tokens`` has work for a request whose output is still shorter
+        than its ``min_tokens`` and that has stop ids to hold back, the rule
+        ``TTModelRunner._needs_token_mask`` reads. It is read from the output
+        list ``MinTokensLogitsProcessor.min_toks`` holds by reference, which
+        the runner extends at every commit: ``min_toks`` drops a request only
+        at ``refresh_logitsprocs``, and under asynchronous scheduling a commit
+        can come after the step's refresh.
         """
         if self.logitsprocs.custom is not None:
             return True
@@ -395,7 +415,10 @@ class SamplingInputBatch:
             if (
                 include_min_tokens
                 and isinstance(proc, MinTokensLogitsProcessor)
-                and proc.min_toks
+                and any(
+                    len(output) < min_tokens and stop_ids
+                    for min_tokens, output, stop_ids, _ in proc.min_toks.values()
+                )
             ):
                 return True
         return False
@@ -1377,8 +1400,17 @@ class TTLaneInputBatch(InputBatch):
         self._update_logitsprocs(batch_update)
 
     def can_compact_host_sampling(self) -> bool:
-        """Whether sampling can operate independently of persistent slot rows."""
-        return not self.sampling.has_active_logitsprocs()
+        """Whether sampling can operate independently of persistent slot rows.
+
+        ``MinTokensLogitsProcessor`` masks stop ids by slot row for every
+        ``min_toks`` entry until the next ``refresh_logitsprocs``, including a
+        request that has reached its ``min_tokens`` since, so compacted rows
+        also need ``min_toks`` empty.
+        """
+        return not self.sampling.has_active_logitsprocs() and not any(
+            isinstance(proc, MinTokensLogitsProcessor) and proc.min_toks
+            for proc in self.sampling.logitsprocs.all
+        )
 
     def build_merged_sampling_metadata(
         self,
@@ -1605,7 +1637,9 @@ class TTLaneInputBatch(InputBatch):
         # front-packed path makes it (``_prepare_model_inputs``): on a model
         # declaring ``spec_ids_are_sampled`` it is what certifies a sampled
         # slot, and the submission below reuses it.
-        device_sampled = runner._decode_device_sampled(scheduler_output, occupied)
+        device_sampled = runner._decode_device_sampled(
+            scheduler_output, occupied, verify=True
+        )
         spec = runner._spec_decode_rows(
             scheduler_output,
             row_req_ids,
@@ -1614,6 +1648,16 @@ class TTLaneInputBatch(InputBatch):
             live_rows=scheduled_rows,
             device_sampled=device_sampled,
         )
+        if (
+            spec.spec_mode is None
+            and device_sampled
+            and lane_batch.max_num_logprobs_for_rows(occupied) is not None
+        ):
+            # An ordinary decode returns the device sampler's logprobs, not a
+            # verify's payload, so its own rules decide.
+            device_sampled = runner._decode_device_sampled(
+                scheduler_output, occupied, verify=False
+            )
         input_tokens, input_positions = spec.input_tokens, spec.input_positions
         # A ``logits`` verify is walked on the host from the step's own copies
         # of the live rows' sampling (``spec_sampling_inputs``), so it is

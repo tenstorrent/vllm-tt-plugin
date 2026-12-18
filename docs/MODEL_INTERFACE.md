@@ -331,10 +331,14 @@ does not certify every chained row. The call then carries the step's
 A host-sampled step, and a row the draws do not certify (logprobs the verify
 payload does not serve, structured output, a token filter, a pending
 `min_tokens`, and a penalty unless the model declares
-`supports_spec_device_penalties`), drain the predecessor first. A model
-declaring `supports_spec_device_penalties` also chains penalised rows: the
-step's `output_tokens` lack the predecessor's commit, and the model adds that
-commit to the row's penalty history itself
+`supports_spec_device_penalties`), drain the predecessor first. Logprobs do
+not drain on a model declaring `supports_spec_device_logprobs` when the
+verify's `(ids, SpecLogprobs)` answer (`VerifyOutput.logprobs` for host ids)
+serves the row
+([section 4k](SPEC_DECODE_CONTRACT.md#4k-logprobs-from-an-argmax_ids-verify-supports_spec_device_logprobs)).
+A model declaring `supports_spec_device_penalties` also chains penalised rows:
+the step's `output_tokens` lack the predecessor's commit, and the model adds
+that commit to the row's penalty history itself
 ([penalties on the verify](SPEC_DECODE_CONTRACT.md#4l-penalties-on-the-verify-supports_spec_device_penalties)).
 
 A model that also declares `supports_spec_device_mask` chains the rows a token

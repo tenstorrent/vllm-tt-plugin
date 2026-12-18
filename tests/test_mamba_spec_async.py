@@ -2038,3 +2038,102 @@ def test_a_token_masked_verify_carries_penalised_rows_and_not_a_penalised_logpro
         "a deferred verify lacked a penalised row's prompt"
     )
     assert device.masked_verifies >= len(masked)
+
+
+def _bad_word_run(chained: bool, word: list[int] | None) -> _AsyncHarness:
+    """``_sampled_scenario`` with a greedy request ``gb`` that bans the bad
+    word ``word`` (``None``: no bad word), on a model drawing its verifies
+    under the token mask."""
+    h = _AsyncHarness(
+        SAMPLED_BLOCKS,
+        mode="none",
+        asynchronous=True,
+        chained=chained,
+        sampled_ids=True,
+        token_masks=True,
+    )
+    _sampled_scenario(h, unseeded=False)
+    h.add("gb", 1300, max_tokens=24)
+    if word is not None:
+        # What ``update_from_tokenizer`` leaves; the harness has no tokenizer.
+        h.requests["gb"].sampling_params._bad_words_token_ids = [word]
+    h.run()
+    return h
+
+
+def test_a_bad_word_row_chains_to_its_unchained_output() -> None:
+    """A two-token bad word is masked at a column whose history ends with its
+    first token, a history the predecessor's commit and the filled drafts give
+    a chained verify (``fill_token_masked_successor``). The row chains, and
+    its output equals that of unchained token-masked verifies."""
+    free = _bad_word_run(chained=False, word=None).outputs["gb"]
+    word = free[5:7]
+
+    unchained = _bad_word_run(chained=False, word=word)
+    h = _bad_word_run(chained=True, word=word)
+
+    output = h.outputs["gb"]
+    assert output == unchained.outputs["gb"]
+    assert output != free, "the bad word never fired"
+    assert all(output[i : i + 2] != word for i in range(len(output) - 1)), output
+    assert any(record.chained and "gb" in record.rows for record in h.device.records)
+
+
+def test_a_sampled_row_reaching_its_min_tokens_keeps_chaining() -> None:
+    """A pending ``min_tokens`` is a control the token mask carries. The
+    commit that reaches it can land after the step's ``refresh_logitsprocs``
+    (``complete_chain``, ``apply_completed_decode_steps_before_build``), while
+    ``MinTokensLogitsProcessor.min_toks`` still holds the request. The steps
+    after it still sample on the device, so the sampled row keeps chaining
+    and no step drains for ``sampling``."""
+    h = _AsyncHarness(
+        SAMPLED_BLOCKS,
+        mode="none",
+        asynchronous=True,
+        chained=True,
+        sampled_ids=True,
+        token_masks=True,
+    )
+    _sampled_scenario(h, unseeded=False)
+    h.add("sm", 2500, max_tokens=24, temperature=0.8, top_k=5, seed=21, min_tokens=6)
+    h.run()
+
+    assert len(h.outputs["sm"]) == 24
+    assert EOS not in h.outputs["sm"][:6]
+    assert h.runner.async_decode._chain_drains["sampling"] == 0
+    assert h.device.chained_masked > 0
+
+
+@pytest.mark.parametrize("deferred", [True, False], ids=["token-masked", "unmasked"])
+def test_a_failed_chain_completion_poisons_only_a_deferred_verify(
+    deferred: bool,
+) -> None:
+    """``complete_chain`` reads, commits and proposes the predecessor after
+    the chained verify's forward was submitted. A token-masked verify leaves
+    the model an unsampled payload, so a failure there poisons the runner; a
+    verify that sampled in its forward leaves none."""
+    h = _AsyncHarness(
+        SAMPLED_BLOCKS,
+        mode="none",
+        asynchronous=True,
+        chained=True,
+        sampled_ids=True,
+        token_masks=deferred,
+    )
+    if deferred:
+        _masked_scenario(h)
+    else:
+        _sampled_scenario(h, unseeded=False)
+    controller = h.runner.async_decode
+    complete = controller.complete_chain
+
+    def complete_chain(chain, wrapper, scheduler_output):
+        """``complete_chain``, failing on the verify kind under test."""
+        if wrapper.model_input.defer_device_sampling is deferred:
+            raise RuntimeError("the chain fill failed")
+        return complete(chain, wrapper, scheduler_output)
+
+    controller.complete_chain = complete_chain
+    with pytest.raises(RuntimeError, match="the chain fill failed"):
+        h.run()
+    assert getattr(h.runner, "_device_grammar_poisoned", False) is deferred
