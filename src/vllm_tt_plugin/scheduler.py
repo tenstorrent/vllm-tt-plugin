@@ -1845,7 +1845,9 @@ class TTScheduler(AsyncScheduler):
         ``request`` now.
 
         Asks the KV cache coordinator's ``find_longest_cache_hit`` with the
-        bound ``get_computed_blocks`` uses (``num_tokens - 1``). For a hybrid
+        bound ``get_computed_blocks`` uses (``get_max_cache_hit_length``: at
+        most ``num_tokens - 1``, and at most ``prompt_logprob_start`` for a
+        request that asks for prompt logprobs). For a hybrid
         model the hit must hold in every KV cache group, so a full-attention
         hit counts only up to a block boundary where each ``MambaSpec`` group
         also has a cached GDN state block. The lookup only reads the block
@@ -1858,7 +1860,7 @@ class TTScheduler(AsyncScheduler):
         if not manager.prefix_cache_lookup_enabled(request):
             return 0
         _, hit, _ = manager.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            request.block_hashes, request.get_max_cache_hit_length()
         )
         return hit
 

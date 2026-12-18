@@ -110,6 +110,7 @@ def _scheduler(
     threshold: int = THRESHOLD,
     hybrid: bool = False,
     async_scheduling: bool = False,
+    prefix_caching: bool = False,
 ) -> TTScheduler:
     """A real ``TTScheduler`` with chunked prefill.
 
@@ -118,7 +119,8 @@ def _scheduler(
     pending. ``hybrid`` gives the model a full-attention group and a
     ``MambaSpec`` group in mode ``align`` with prefix caching, and declares
     ``supports_prefill_resume_inside_kv_block`` False, as Qwen3.8 does, so
-    chunks end on KV block boundaries.
+    chunks end on KV block boundaries. ``prefix_caching`` turns prefix
+    caching on for the full-attention model.
     """
     capabilities = {"supports_chunked_prefill": True}
     if hybrid:
@@ -165,6 +167,8 @@ def _scheduler(
             ),
         )
     ]
+    if prefix_caching:
+        cache_config.enable_prefix_caching = True
     if hybrid:
         cache_config.enable_prefix_caching = True
         cache_config.mamba_cache_mode = "align"
@@ -202,14 +206,20 @@ def _request(
     regex: str | None = None,
     *,
     max_tokens: int = 8,
+    prompt_logprob_start: int | None = None,
 ) -> Request:
     """A request of ``prompt`` tokens: a list, or a length of repeated 1s.
-    With ``regex``, its output is constrained to it."""
+    With ``regex``, its output is constrained to it. With
+    ``prompt_logprob_start``, it asks for prompt logprobs from that token and
+    reads the prefix cache before it (``skip_reading_prefix_cache`` False)."""
     structured = None if regex is None else StructuredOutputsParams(regex=regex)
     params = SamplingParams(
         max_tokens=max_tokens,
         ignore_eos=True,
         structured_outputs=structured,
+        prompt_logprobs=None if prompt_logprob_start is None else 1,
+        prompt_logprob_start=prompt_logprob_start,
+        skip_reading_prefix_cache=None if prompt_logprob_start is None else False,
     )
     params.update_from_generation_config({}, eos_token_id=2)
     return Request(
@@ -835,6 +845,34 @@ class TestHybridCacheHitEstimate:
         _step(scheduler)
         scheduler.add_request(follow_up)
         assert _prefill_chunks(scheduler, 1) == [{"long": 128, "follow-up": 128}]
+
+
+class TestPromptLogprobsCacheHitEstimate:
+    """A request that asks for prompt logprobs and sets
+    ``skip_reading_prefix_cache`` False reads at most its
+    ``prompt_logprob_start`` tokens from the prefix cache
+    (``Request.get_max_cache_hit_length``), and vLLM computes the rest again,
+    so the multi-chunk decision counts only that part of a hit."""
+
+    def test_only_the_hit_the_request_may_read_is_counted(self):
+        scheduler = _scheduler(
+            {"max_concurrent_partial_prefills": 1}, prefix_caching=True
+        )
+        scheduler.add_request(_request("first", LONG))
+        assert _prefill_chunks(scheduler, 1) == [{"first": LONG}]
+        # The whole prompt is cached, but only its first THRESHOLD tokens may
+        # be read: the 272 tokens after them need more than one chunk.
+        scored = _request("scored", LONG, prompt_logprob_start=THRESHOLD)
+
+        assert scheduler._estimated_cache_hit(scored) == THRESHOLD
+        assert scheduler._is_multi_chunk(scored)
+
+        # So it waits while another multi-chunk prompt holds the one place.
+        scheduler.add_request(_request("long", list(range(1000, 1000 + LONG))))
+        assert _step(scheduler).num_scheduled_tokens == {"long": THRESHOLD}
+        scheduler.add_request(scored)
+        assert _step(scheduler).num_scheduled_tokens == {"long": THRESHOLD}
+        assert _waiting(scheduler) == ["scored"]
 
 
 class TestPrefillChunkCapTable:
