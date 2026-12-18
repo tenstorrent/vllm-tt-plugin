@@ -1036,6 +1036,16 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         if kv_cfg is None or kv_cfg.kv_buffer_device != "tt":
             upstream_init(self, vllm_config, *args, **kwargs)
             return
+        kv_cache_cfg = kwargs.get("kv_cache_config")
+        if kv_cache_cfg is None and len(args) >= 2:
+            kv_cache_cfg = args[1]
+        has_mamba_spec = kv_cache_cfg is not None and any(
+            isinstance(g.kv_cache_spec, MambaSpec)
+            for g in getattr(kv_cache_cfg, "kv_cache_groups", ())
+        )
+        if not has_mamba_spec:
+            upstream_init(self, vllm_config, *args, **kwargs)
+            return
         orig_dim_first = mamba_utils.is_conv_state_dim_first
         orig_derive = base_worker.derive_mamba_conv_split
         mamba_utils.is_conv_state_dim_first = lambda: True

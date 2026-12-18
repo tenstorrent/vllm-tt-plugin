@@ -115,9 +115,14 @@ registration supports attention, MLA (`MLAAttentionSpec`), and recurrent state
 (`MambaSpec`, transferred as whole paged DRAM blocks; the NIXL scheduler backs
 off P by 1 token so D executes a 1-token prompt tail at `start_pos = N - 1`,
 which models declaring `supports_prefill_resume_inside_kv_block = False` must
-handle in `prefill_forward`), and refuses pipeline parallelism and kernel blocks
-smaller than vLLM's block. Data parallelism is refused at launch. The DRAM
-layout refuses the cases listed under "KV in DRAM banks" below.
+handle in `prefill_forward` when `start_pos` falls inside a block), and refuses
+pipeline parallelism and kernel blocks smaller than vLLM's block. Bidirectional
+pull (`kv_connector_extra_config["bidirectional_kv_xfer"] = true`) is refused
+at launch for models declaring `supports_prefill_resume_inside_kv_block = False`
+because a remote turn-1 prefix from D can end inside a KV block and force P to
+resume a multi-token prefill inside a block. Data parallelism is refused at
+launch. The DRAM layout refuses the cases listed under "KV in DRAM banks"
+below.
 
 ### Packed multi-layer logical KV spec
 

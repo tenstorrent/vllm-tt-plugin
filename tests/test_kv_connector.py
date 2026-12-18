@@ -1154,8 +1154,11 @@ class TestNixlConnectorOnTT:
             kv_role: str,
             role: KVConnectorRole = KVConnectorRole.WORKER,
             mamba_mode: str = "align",
+            max_model_len: int | None = None,
         ):
             vllm_config = _real_scheduler(output_width=1).vllm_config
+            if max_model_len is not None:
+                vllm_config.model_config.max_model_len = max_model_len
             vllm_config.kv_transfer_config = KVTransferConfig(
                 kv_connector=connector_name,
                 kv_role=kv_role,
@@ -1229,10 +1232,14 @@ class TestNixlConnectorOnTT:
         prefill = build("kv_producer")
         decode = build("kv_consumer")
         bad_peer = build("kv_producer")
+        none_p = build("kv_producer", mamba_mode="none", max_model_len=4096)
+        none_d = build("kv_consumer", mamba_mode="none", max_model_len=8192)
         try:
             prefill.register_kv_caches(make_layout(0))
             decode.register_kv_caches(make_layout(1))
             bad_peer.register_kv_caches(make_layout(2, mamba_heads=2))
+            none_p.register_kv_caches(make_layout(0))
+            none_d.register_kv_caches(make_layout(1))
 
             d_worker = decode.connector_worker
             assert d_worker._has_mamba is False
@@ -1256,10 +1263,192 @@ class TestNixlConnectorOnTT:
             # Mismatched Mamba block_lens is refused before preparing descriptors.
             with pytest.raises(ValueError, match="block_lens"):
                 d_worker.add_remote_agent(_handshake_metadata(bad_peer))
+
+            # Mode "none" peers with different max_model_len normalize MambaSpec
+            # group_block_size to 0 and handshake cleanly, while refusing "align".
+            none_agent = none_d.connector_worker.add_remote_agent(
+                _handshake_metadata(none_p)
+            )
+            assert (
+                len(none_d.connector_worker.nixl_wrapper.prepared[none_agent][0])
+                == 4 * BANKS
+            )
+            with pytest.raises(ValueError, match="group_block_sizes"):
+                none_d.connector_worker.add_remote_agent(_handshake_metadata(prefill))
         finally:
             prefill.shutdown()
             decode.shutdown()
             bad_peer.shutdown()
+            none_p.shutdown()
+            none_d.shutdown()
+
+    def test_attention_only_tt_worker_init_does_not_patch_mamba_globals(
+        self, fake_nixl, cluster, monkeypatch
+    ):
+        """Attention-only TT models must not temporarily replace vLLM's
+        process-wide Mamba helper functions during worker construction."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+        from vllm.model_executor.layers.mamba import mamba_utils
+
+        worker_cls = base_worker.NixlBaseConnectorWorker
+        orig_init = getattr(worker_cls.__init__, "upstream", worker_cls.__init__)
+        orig_reg = getattr(
+            worker_cls.register_kv_caches, "upstream", worker_cls.register_kv_caches
+        )
+        orig_add = getattr(
+            worker_cls.add_remote_agent, "upstream", worker_cls.add_remote_agent
+        )
+        orig_shut = getattr(worker_cls.shutdown, "upstream", worker_cls.shutdown)
+        orig_dim_first = mamba_utils.is_conv_state_dim_first
+        orig_derive = base_worker.derive_mamba_conv_split
+        observed = {}
+
+        def spy_upstream(self, *args, **kwargs):
+            observed["dim_first_same"] = (
+                mamba_utils.is_conv_state_dim_first is orig_dim_first
+            )
+            observed["derive_same"] = base_worker.derive_mamba_conv_split is orig_derive
+            return orig_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(worker_cls, "__init__", spy_upstream)
+        monkeypatch.setattr(worker_cls, "register_kv_caches", orig_reg)
+        monkeypatch.setattr(worker_cls, "add_remote_agent", orig_add)
+        monkeypatch.setattr(worker_cls, "shutdown", orig_shut)
+
+        conn = _nixl_connector()
+        try:
+            assert observed == {"dim_first_same": True, "derive_same": True}
+        finally:
+            conn.shutdown()
+
+    def test_bidirectional_pull_refused_when_model_cannot_resume_inside_kv_block(self):
+        """validate_tt_kv_transfer_config rejects bidirectional_kv_xfer=True for
+        models declaring supports_prefill_resume_inside_kv_block=False, while
+        allowing one-way pull/push and allowing bidirectional pull on models
+        that can resume inside a block."""
+        from vllm_tt_plugin.config import (
+            validate_and_store_tt_supports_prefill_resume_inside_kv_block,
+            validate_tt_kv_transfer_config,
+        )
+
+        class _NoMidBlockResume:
+            pass
+
+        def make_cfg(
+            *,
+            connector_name: str,
+            bidirectional: bool,
+            supports_resume_inside: bool,
+        ):
+            cfg = _real_scheduler(output_width=1).vllm_config
+            cfg.kv_transfer_config = KVTransferConfig(
+                kv_connector=connector_name,
+                kv_role="kv_producer",
+                kv_buffer_device="tt",
+                kv_connector_extra_config=(
+                    {"bidirectional_kv_xfer": True} if bidirectional else {}
+                ),
+            )
+            validate_and_store_tt_supports_prefill_resume_inside_kv_block(
+                cfg,
+                {"supports_prefill_resume_inside_kv_block": supports_resume_inside},
+                _NoMidBlockResume,
+            )
+            return cfg
+
+        with pytest.raises(ValueError, match="bidirectional_kv_xfer"):
+            validate_tt_kv_transfer_config(
+                make_cfg(
+                    connector_name="NixlConnector",
+                    bidirectional=True,
+                    supports_resume_inside=False,
+                ),
+                supports_prefix_caching=True,
+            )
+
+        # Ordinary one-way pull and push stay valid when mid-block resume is False.
+        validate_tt_kv_transfer_config(
+            make_cfg(
+                connector_name="NixlConnector",
+                bidirectional=False,
+                supports_resume_inside=False,
+            ),
+            supports_prefix_caching=True,
+        )
+        validate_tt_kv_transfer_config(
+            make_cfg(
+                connector_name="NixlPushConnector",
+                bidirectional=False,
+                supports_resume_inside=False,
+            ),
+            supports_prefix_caching=True,
+        )
+        # Bidirectional pull stays valid when mid-block resume is True.
+        validate_tt_kv_transfer_config(
+            make_cfg(
+                connector_name="NixlConnector",
+                bidirectional=True,
+                supports_resume_inside=True,
+            ),
+            supports_prefix_caching=True,
+        )
+
+    def test_mamba_state_step_state_mixed_batch_checkpoint_and_one_token_tail(self):
+        """In a mixed prefill batch with num_prefill_checkpoint_blocks=1, a
+        normal multi-block prefill row receives its checkpoint while a D-side
+        1-token tail row receives checkpoint_positions == 0."""
+        from vllm_tt_plugin.mamba_state import mamba_cache_groups
+
+        vllm_config = _real_scheduler(output_width=1).vllm_config
+        vllm_config.cache_config.block_size = BLOCK_SIZE
+        vllm_config.cache_config.mamba_cache_mode = "align"
+        vllm_config.cache_config.prefix_cache_retention_interval = 0
+        vllm_config.scheduler_config.enable_chunked_prefill = True
+
+        mamba_spec = MambaSpec(
+            shapes=((4, 32), (8, 8, 8)),
+            dtypes=(torch.bfloat16, torch.float32),
+            block_size=BLOCK_SIZE,
+            mamba_type="gdn_attention",
+            mamba_cache_mode="align",
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=BLOCK_SIZE,
+        )
+        attn_spec = FullAttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=4,
+            head_size=64,
+            dtype=torch.bfloat16,
+        )
+        kv_cfg = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(["model.layers.3.self_attn"], attn_spec),
+                KVCacheGroupSpec(["model.layers.0.linear_attn"], mamba_spec),
+            ],
+        )
+        groups = mamba_cache_groups(kv_cfg, vllm_config)
+        assert groups is not None
+
+        attn_table = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.int32)
+        mamba_table = torch.tensor(
+            [[10, 11, 12, 13], [20, 21, 22, 23]], dtype=torch.int32
+        )
+        step = groups.step_state(
+            block_tables_per_group=[attn_table, mamba_table],
+            row_req_ids=["req-normal", "req-pd-tail"],
+            num_computed_tokens=[0, 149],
+            num_scheduled_tokens=[BLOCK_SIZE + 20, 1],
+            num_rows=2,
+        )
+        assert step.checkpoint_positions is not None
+        assert int(step.checkpoint_positions[0, 0]) == BLOCK_SIZE
+        assert int(step.checkpoint_positions[1, 0]) == 0
+        (grp,) = step.groups
+        assert grp.checkpoint_blocks is not None
+        assert int(grp.checkpoint_blocks[0, 0]) > 0
+        assert int(grp.checkpoint_blocks[1, 0]) == 0
 
     @pytest.mark.parametrize(
         ("mode", "prompt_len", "spec_k", "expect_same_block"),
