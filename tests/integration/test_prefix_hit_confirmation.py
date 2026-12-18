@@ -512,7 +512,6 @@ def test_schedule_starts_a_request_at_the_hit_the_model_confirms(answer, served)
         step,
         ModelRunnerOutput(
             req_ids=["first"],
-            req_id_to_index={"first": 0},
             sampled_token_ids=[[7]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -540,7 +539,6 @@ def _commit(scheduler: TTScheduler, step, token: int) -> None:
         step,
         ModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
             sampled_token_ids=[[token] for _ in req_ids],
             logprobs=None,
             prompt_logprobs_dict={},

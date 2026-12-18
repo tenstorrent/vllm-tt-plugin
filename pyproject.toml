@@ -9,13 +9,13 @@ description = "Tenstorrent backend plugin for vLLM"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = "Apache-2.0"
-# The prepared environment owns the runtime stack; see README.md#dependency-ownership.
+# The prepared environment owns the runtime stack; see docs/INSTALLATION.md#dependency-ownership.
 dependencies = ["PyYAML", "regex"]
 
 [project.optional-dependencies]
 # Offline Qwen-VL example support.
 examples = ["qwen-vl-utils"]
-# Tool pins and their rationale: AGENTS.md sections 3 and 4.
+# Tool pins and their rationale: CONTRIBUTING.md (linting) and tests/README.md.
 dev = ["pre-commit", "ruff==0.14.0", "pytest>=8,<9"]
 
 [project.entry-points."vllm.general_plugins"]

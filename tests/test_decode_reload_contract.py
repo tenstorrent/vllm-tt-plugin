@@ -169,9 +169,7 @@ def _cached_reqs(req_ids, *, context_phase=()):
     context_phase = set(context_phase)
     return CachedRequestData(
         req_ids=req_ids,
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in req_ids],
-        all_token_ids={},
         new_block_ids=[None for _ in req_ids],
         num_computed_tokens=[1 for _ in req_ids],
         num_output_tokens=[0 if req_id in context_phase else 1 for req_id in req_ids],
@@ -872,7 +870,6 @@ def test_transition_applies_drained_token_before_host_authoritative_reload():
         logprobs=None,
         context=SubmittedStepContext(
             req_ids=["request"],
-            req_id_to_index={"request": 0},
             submit_time_ns=1,
             request_states=(request_state,),
         ),
@@ -1225,7 +1222,6 @@ def _completed_step(
         logprobs=None,
         context=SubmittedStepContext(
             req_ids=["request"],
-            req_id_to_index={"request": 0},
             submit_time_ns=1,
             request_states=(request_state,),
         ),
@@ -1259,14 +1255,23 @@ def _async_apply_runner(request_state):
     return runner
 
 
-def test_finished_async_result_updates_neither_runner_nor_published_output():
+def test_finished_async_result_updates_neither_runner_nor_published_output() -> None:
+    """Scrub the finished request in published row order and keep the live row."""
     request_state = SimpleNamespace(output_token_ids=[])
     runner_output = SimpleNamespace(
-        req_id_to_index={"request": 0}, sampled_token_ids=[[7]]
+        req_ids=["live", "request"], sampled_token_ids=[[11], [7]]
     )
     runner = _async_apply_runner(request_state)
+    live_state = SimpleNamespace(output_token_ids=[])
+    runner.requests["live"] = live_state
     controller = TTAsyncDecodeController(runner)
-    completed = _completed_step(7, runner_output, request_state)
+    completed = CompletedDecodeStep(
+        sampled_token_ids=torch.tensor([[11], [7]], dtype=torch.int32),
+        logprobs=None,
+        context=controller.capture_submitted_step_context(["live", "request"]),
+        completion_time_ns=2,
+        runner_output=runner_output,
+    )
 
     controller.apply_completed_decode_step(
         completed,
@@ -1275,15 +1280,14 @@ def test_finished_async_result_updates_neither_runner_nor_published_output():
     )
 
     assert request_state.output_token_ids == []
-    assert runner_output.sampled_token_ids == [[]]
+    assert live_state.output_token_ids == [11]
+    assert runner_output.sampled_token_ids == [[11], []]
 
 
 @pytest.mark.parametrize("lifecycle", ["preempted", "resumed"])
 def test_ordinary_preemption_or_resume_keeps_inflight_token(lifecycle):
     request_state = SimpleNamespace(output_token_ids=[])
-    runner_output = SimpleNamespace(
-        req_id_to_index={"request": 0}, sampled_token_ids=[[7]]
-    )
+    runner_output = SimpleNamespace(req_ids=["request"], sampled_token_ids=[[7]])
     runner = _async_apply_runner(request_state)
     controller = TTAsyncDecodeController(runner)
     scheduler_output = SimpleNamespace(
@@ -1329,9 +1333,7 @@ def test_a_result_submitted_before_a_rebuild_is_published_but_not_applied():
     submitted_for = SimpleNamespace(output_token_ids=[])
     runner = _async_apply_runner(submitted_for)
     controller = TTAsyncDecodeController(runner)
-    runner_output = SimpleNamespace(
-        req_id_to_index={"request": 0}, sampled_token_ids=[[7]]
-    )
+    runner_output = SimpleNamespace(req_ids=["request"], sampled_token_ids=[[7]])
     runner._completed_decode_steps.append(
         _completed_step(7, runner_output, submitted_for)
     )
@@ -1350,7 +1352,7 @@ def test_forced_reset_skips_only_newest_counted_runner_state_frames():
     runner = _async_apply_runner(request_state)
     controller = TTAsyncDecodeController(runner)
     outputs = [
-        SimpleNamespace(req_id_to_index={"request": 0}, sampled_token_ids=[[token]])
+        SimpleNamespace(req_ids=["request"], sampled_token_ids=[[token]])
         for token in (5, 6, 7)
     ]
     runner._completed_decode_steps.extend(
@@ -1370,13 +1372,14 @@ def test_forced_reset_skips_only_newest_counted_runner_state_frames():
     ]
 
 
-def test_async_scheduled_final_prefill_uses_forced_reset_lifecycle():
+def test_async_scheduled_final_prefill_uses_forced_reset_lifecycle() -> None:
+    """Discard the final prefill token when another request is mid-prompt."""
     request_state = SimpleNamespace(output_token_ids=[])
     runner = _async_apply_runner(request_state)
     controller = TTAsyncDecodeController(runner)
     runner.async_decode = controller
     runner_output = SimpleNamespace(
-        req_id_to_index={"request": 0}, sampled_token_ids=[[7]]
+        req_ids=["mid-prompt", "request"], sampled_token_ids=[[], [7]]
     )
 
     TTModelRunner._enqueue_deferred_state_apply(
@@ -1389,7 +1392,7 @@ def test_async_scheduled_final_prefill_uses_forced_reset_lifecycle():
     # Sampling completed and its output is publishable, but the runner waits
     # for the next SchedulerOutput before committing host state.
     assert request_state.output_token_ids == []
-    assert runner_output.sampled_token_ids == [[7]]
+    assert runner_output.sampled_token_ids == [[], [7]]
 
     controller.apply_ready_completed_decode_steps(
         forced_reset_discard_counts={"request": 1}
@@ -1398,7 +1401,7 @@ def test_async_scheduled_final_prefill_uses_forced_reset_lifecycle():
     # The stale prefill frame stays published so AsyncScheduler consumes its
     # discard counter, while runner state remains at the committed prefix.
     assert request_state.output_token_ids == []
-    assert runner_output.sampled_token_ids == [[7]]
+    assert runner_output.sampled_token_ids == [[], [7]]
 
 
 def test_async_scheduled_final_prefill_applies_on_ordinary_next_step():
@@ -1406,9 +1409,7 @@ def test_async_scheduled_final_prefill_applies_on_ordinary_next_step():
     runner = _async_apply_runner(request_state)
     controller = TTAsyncDecodeController(runner)
     runner.async_decode = controller
-    runner_output = SimpleNamespace(
-        req_id_to_index={"request": 0}, sampled_token_ids=[[7]]
-    )
+    runner_output = SimpleNamespace(req_ids=["request"], sampled_token_ids=[[7]])
     TTModelRunner._enqueue_deferred_state_apply(
         runner,
         torch.tensor([[7]], dtype=torch.int32),
@@ -1426,9 +1427,7 @@ def test_step_resolved_during_apply_stays_pending_until_drained():
     request_state = SimpleNamespace(output_token_ids=[])
     runner = _async_apply_runner(request_state)
     controller = TTAsyncDecodeController(runner)
-    runner_output = SimpleNamespace(
-        req_id_to_index={"request": 0}, sampled_token_ids=[[7]]
-    )
+    runner_output = SimpleNamespace(req_ids=["request"], sampled_token_ids=[[7]])
     completed = _completed_step(7, runner_output, request_state)
     # The step's completion goes through the real output path: ensure_finalized
     # runs _get_output_impl, whose enqueue_completed_decode_step is followed by
@@ -1474,7 +1473,7 @@ def test_forced_reset_discard_count_requires_all_stale_frames():
     runner._completed_decode_steps.append(
         _completed_step(
             7,
-            SimpleNamespace(req_id_to_index={"request": 0}, sampled_token_ids=[[7]]),
+            SimpleNamespace(req_ids=["request"], sampled_token_ids=[[7]]),
             request_state,
         )
     )

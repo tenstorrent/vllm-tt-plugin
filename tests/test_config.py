@@ -191,6 +191,12 @@ def test_supports_device_grammar_rejects_non_boolean(invalid):
         tt_config.store_tt_supports_device_grammar(_vllm_config(), invalid)
 
 
+# A connector the plugin does not refuse by name.
+_CONNECTOR = SimpleNamespace(
+    kv_connector="ExampleConnector", kv_connector_extra_config={}
+)
+
+
 @pytest.mark.parametrize(
     ("data_parallel_size", "lane_count"),
     [(2, None), (1, 2)],
@@ -200,18 +206,74 @@ def test_kv_transfer_config_is_refused_with_data_parallelism(
     data_parallel_size, lane_count
 ):
     cfg = _vllm_config(data_parallel_size=data_parallel_size, lane_count=lane_count)
-    cfg.kv_transfer_config = object()
+    cfg.kv_transfer_config = _CONNECTOR
 
     with pytest.raises(ValueError, match="kv-transfer-config"):
-        tt_config.validate_tt_kv_transfer_config(cfg)
+        tt_config.validate_tt_kv_transfer_config(cfg, supports_prefix_caching=True)
 
     # The same parallelism is fine when no connector is configured.
     cfg.kv_transfer_config = None
-    tt_config.validate_tt_kv_transfer_config(cfg)
+    tt_config.validate_tt_kv_transfer_config(cfg, supports_prefix_caching=True)
 
 
 def test_kv_transfer_config_is_accepted_without_data_parallelism():
     cfg = _vllm_config()
-    cfg.kv_transfer_config = object()
+    cfg.kv_transfer_config = _CONNECTOR
 
-    tt_config.validate_tt_kv_transfer_config(cfg)
+    tt_config.validate_tt_kv_transfer_config(cfg, supports_prefix_caching=True)
+
+
+def test_kv_transfer_config_needs_a_model_that_resumes_a_prefill():
+    # A request that loads KV from a connector resumes its prefill after that
+    # KV, as after a prefix-cache hit. A model without prefix caching would
+    # compute on KV or state that never arrived.
+    cfg = _vllm_config()
+    cfg.kv_transfer_config = _CONNECTOR
+
+    with pytest.raises(ValueError, match="supports_prefix_caching"):
+        tt_config.validate_tt_kv_transfer_config(cfg, supports_prefix_caching=False)
+
+    cfg.kv_transfer_config = None
+    tt_config.validate_tt_kv_transfer_config(cfg, supports_prefix_caching=False)
+
+
+@pytest.mark.parametrize("connector", ["NixlConnector", "NixlPushConnector"])
+def test_nixl_connector_needs_the_kv_in_card_dram(connector):
+    # NIXL transfers TT KV in card DRAM; nothing stages it through a CPU
+    # buffer. vLLM's own check would fail only after the model has loaded, with
+    # "tt with cpu kv_buffer is not supported."; the launch check names the
+    # reason first.
+    cfg = _vllm_config()
+    cfg.kv_transfer_config = SimpleNamespace(
+        kv_connector=connector,
+        kv_buffer_device="cpu",
+        kv_connector_extra_config={},
+    )
+
+    with pytest.raises(ValueError, match=f"{connector} .*kv_buffer_device='cpu'"):
+        tt_config.validate_tt_kv_transfer_config(cfg, supports_prefix_caching=True)
+
+    cfg.kv_transfer_config.kv_buffer_device = "tt"
+    tt_config.validate_tt_kv_transfer_config(cfg, supports_prefix_caching=True)
+
+
+@pytest.mark.parametrize(
+    "parts",
+    ["2", 0, -1, True, 2.0],
+    ids=["string", "zero", "negative", "bool", "float"],
+)
+def test_tt_kv_parts_must_be_a_positive_integer(parts):
+    # The value is the other server's chip count. Without this check a bad value
+    # fails only after the model has loaded, deep in the DRAM layout.
+    cfg = _vllm_config()
+    cfg.kv_transfer_config = SimpleNamespace(
+        kv_connector="NixlConnector",
+        kv_buffer_device="tt",
+        kv_connector_extra_config={"tt_kv_parts": parts},
+    )
+
+    with pytest.raises(ValueError, match="tt_kv_parts"):
+        tt_config.validate_tt_kv_transfer_config(cfg, supports_prefix_caching=True)
+
+    cfg.kv_transfer_config.kv_connector_extra_config = {"tt_kv_parts": 2}
+    tt_config.validate_tt_kv_transfer_config(cfg, supports_prefix_caching=True)
