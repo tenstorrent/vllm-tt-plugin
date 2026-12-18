@@ -31,13 +31,15 @@ import torch
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import GrammarOutput
 from vllm.v1.outputs import LogprobsTensors
-from vllm.v1.sample.logits_processor import LogitsProcessors
-from vllm.v1.sample.logits_processor.builtin import MinTokensLogitsProcessor
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
 from vllm_tt_plugin.async_decode import TTAsyncDecodeController
 from vllm_tt_plugin.input_batch import InputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner, _SyncForward
+from vllm_tt_plugin.sample.logits_processor import (
+    LogitsProcessors,
+    MinTokensLogitsProcessor,
+)
 from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_ARGMAX_IDS,
     ACCEPT_MODE_LOGITS,
@@ -45,7 +47,6 @@ from vllm_tt_plugin.spec_decode import (
 )
 from vllm_tt_plugin.structured_output import (
     grammar_mask_stride,
-    spec_grammar_bitmask_for_tt_batch,
 )
 
 from . import sampled_async_harness as async_sampled
@@ -146,12 +147,9 @@ def _with_min_tokens(runner) -> None:
     runner.input_batch = InputBatch(
         max_num_reqs=sync_harness.MAX_NUM_REQS,
         max_model_len=sync_harness.MAX_MODEL_LEN,
-        max_num_batched_tokens=sync_harness.MAX_MODEL_LEN,
         vocab_size=SAMPLED_VOCAB_SIZE,
         block_sizes=[sync_harness.BLOCK_SIZE],
-        logitsprocs=LogitsProcessors(
-            [MinTokensLogitsProcessor(None, torch.device("cpu"), False)]
-        ),
+        logitsprocs=LogitsProcessors([MinTokensLogitsProcessor()]),
     )
 
 
@@ -195,7 +193,7 @@ def _step(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
     )
     output = runner._finish_front_packed_sync(grammar, fwd=fwd)
     committed = {
-        req_id: list(output.sampled_token_ids[output.req_id_to_index[req_id]])
+        req_id: list(output.sampled_token_ids[output.req_ids.index(req_id)])
         for req_id in req_ids
     }
     return committed, _logprobs_by_request(output, committed)
@@ -208,7 +206,7 @@ def _logprobs_by_request(output, committed):
     by_request = {}
     for req_id, tokens in committed.items():
         sliced = output.logprobs.slice_request(
-            output.req_id_to_index[req_id], len(tokens)
+            output.req_ids.index(req_id), len(tokens)
         )
         by_request[req_id] = [
             (
@@ -473,7 +471,7 @@ def test_drafted_commits_report_the_target_s_own_logprobs():
 def test_a_multi_token_bad_word_is_applied_on_an_ordinary_decode():
     """The ordinary host sampler needs the output history to match a word.
 
-    vLLM's bad-words op bans a word's last token only after the rest of it,
+    The bad-words op bans a word's last token only after the rest of it,
     and reads that from the output history it is handed. A decode that hands
     it none bans one-token words only, so a greedy request whose chain holds
     the word ``[a, b]`` would emit it.
@@ -516,69 +514,6 @@ def test_the_published_logprobs_follow_a_length_capped_prefix():
 # region The scheduler's bitmask layout
 
 
-def test_the_bitmask_rows_are_located_per_request_and_per_column():
-    """Each structured request owns a block of ``mask_stride`` rows and fills
-    ``1 + scheduled drafts`` of them."""
-    words = 2
-    bitmask = torch.arange(1, 10, dtype=torch.int32).unsqueeze(1).repeat(1, words)
-    rows_per_request = {"a": 3, "plain": 1, "b": 1, "c": 3}
-    # "plain" is scheduled but not structured, and "c" is structured but not in
-    # this batch. "b" fills one row of its block; rows 5 and 6 are not read.
-    ids = ["a", "b", "c"]
-
-    per_column = spec_grammar_bitmask_for_tt_batch(
-        bitmask=bitmask,
-        structured_output_request_ids=ids,
-        rows_per_request=rows_per_request,
-        row_req_ids=["b", "plain", "a"],
-        batch_length=4,
-        width=4,
-        mask_stride=3,
-    )
-    assert per_column[:, :, 0].tolist() == [
-        [4, -1, -1, -1],
-        [-1, -1, -1, -1],
-        [1, 2, 3, -1],
-        [-1, -1, -1, -1],
-    ]
-
-    first_rows = spec_grammar_bitmask_for_tt_batch(
-        bitmask=bitmask,
-        structured_output_request_ids=ids,
-        rows_per_request=rows_per_request,
-        row_req_ids=["b", "plain", "a"],
-        batch_length=4,
-        width=None,
-        mask_stride=3,
-    )
-    assert first_rows[:, 0].tolist() == [4, -1, 1, -1]
-
-
-@pytest.mark.parametrize(
-    "bitmask_rows, rows_per_request, match",
-    [
-        (7, {"a": 3, "b": 1, "c": 3}, "has 7 rows"),
-        (9, {"a": 3, "b": 1}, "recorded None"),
-        (9, {"a": 4, "b": 1, "c": 3}, "recorded 4"),
-    ],
-    ids=["short", "missing", "overfull"],
-)
-def test_a_bitmask_the_step_cannot_account_for_is_refused(
-    bitmask_rows, rows_per_request, match
-):
-    """A wrong layout shifts the mask of every later request, silently."""
-    with pytest.raises(RuntimeError, match=match):
-        spec_grammar_bitmask_for_tt_batch(
-            bitmask=torch.zeros(bitmask_rows, 1, dtype=torch.int32),
-            structured_output_request_ids=["a", "b", "c"],
-            rows_per_request=rows_per_request,
-            row_req_ids=["a"],
-            batch_length=1,
-            width=None,
-            mask_stride=3,
-        )
-
-
 def test_an_ordinary_decode_on_a_speculating_launch_reads_each_request_s_row_0():
     """An asynchronous launch reserves drafts on every step, plain ones too.
 
@@ -609,8 +544,8 @@ def test_an_ordinary_decode_on_a_speculating_launch_reads_each_request_s_row_0()
     }
     plain_input = replace(model_input, spec_mode=None)
     marks = torch.arange(2 * (DRAFT_LEN + 1), dtype=torch.int32).unsqueeze(1)
-    bitmask = runner._reorder_grammar_bitmask(
-        GrammarOutput(["a", "b"], marks.numpy()), plain_input, lane_total=None
+    bitmask = runner._grammar_bitmask_for_input(
+        GrammarOutput(["a", "b"], marks.numpy()), plain_input
     )
     assert bitmask.shape[0] == plain_input.input_tokens.shape[0]
     assert bitmask[:2, 0].tolist() == [0, DRAFT_LEN + 1]
@@ -641,9 +576,9 @@ def test_a_grammar_output_missing_a_structured_row_is_refused():
     )
 
     with pytest.raises(RuntimeError, match=r"missing TT batch request IDs: \['b'\]"):
-        runner._reorder_grammar_bitmask(only_a, model_input, lane_total=None)
-    tolerated = runner._reorder_grammar_bitmask(
-        only_a, model_input, lane_total=None, require_complete=False
+        runner._grammar_bitmask_for_input(only_a, model_input)
+    tolerated = runner._grammar_bitmask_for_input(
+        only_a, model_input, require_complete=False
     )
     assert bool((tolerated[1] == -1).all())
 
@@ -740,36 +675,54 @@ def test_take_draft_token_ids_hands_back_only_a_verify_s_structured_drafts():
     _finish(model, runner, wrapper, "j", "g")
 
 
-@pytest.mark.parametrize("handoff", [True, False], ids=["deferred", "immediate"])
-def test_an_asynchronous_structured_row_follows_its_grammar(handoff):
+@pytest.mark.parametrize(
+    "narrow, handoff",
+    [(False, True), (False, False), (True, True), (True, False)],
+    ids=["deferred", "immediate", "narrow-deferred", "narrow-immediate"],
+)
+def test_an_asynchronous_structured_row_follows_its_grammar(narrow, handoff):
     """Greedy under the grammar, so the output is exact either way.
 
     Handed over, the bitmask holds a row per drafted column and right drafts
     are accepted. Not handed over, the bitmask was filled from placeholders,
     so the row walks as if it had no drafts and commits one token a step.
+
+    ``narrow``: a launch serving only ``argmax_ids`` with narrow decode never
+    verifies the structured row. Every step it shares with a drafted greedy
+    neighbor is the ordinary decode, which applies its grammar from row 0 of
+    its bitmask, and each row commits one token.
     """
     model, runner = _async_runner()
+    if narrow:
+        runner._spec_accept_modes = (ACCEPT_MODE_ARGMAX_IDS,)
+        runner._spec_supports_narrow_decode = True
     params = SamplingParams(temperature=0.0, structured_outputs=_structured())
-    async_sampled._admit(runner, ("j", 3, params))
+    specs = [("j", 3, params)]
+    if narrow:
+        specs.append(("g", 21, SamplingParams(temperature=0.0)))
+    async_sampled._admit(runner, *specs)
+    rows = [req_id for req_id, _, _ in specs]
     expected = _grammar_chain(runner, "j", 40)
     widths = []
     while len(runner.requests["j"].output_token_ids) < 30:
         done = len(runner.requests["j"].output_token_ids)
-        wrapper, _ = _submit_async(
-            runner,
-            "j",
-            proposals={"j": expected[done : done + DRAFT_LEN]},
-            handoff=handoff,
-        )
-        output = _finish(model, runner, wrapper, "j")
-        widths.append(len(output.sampled_token_ids[output.req_id_to_index["j"]]))
+        proposals = {"j": expected[done : done + DRAFT_LEN]}
+        if narrow:
+            proposals["g"] = async_sampled._drafts(runner, "g")
+        wrapper, _ = _submit_async(runner, *rows, proposals=proposals, handoff=handoff)
+        output = _finish(model, runner, wrapper, *rows)
+        widths.append(len(output.sampled_token_ids[output.req_ids.index("j")]))
 
     assert runner.requests["j"].output_token_ids[:30] == expected[:30]
-    assert set(model.verify_modes) == {ACCEPT_MODE_LOGITS}
-    if handoff:
-        assert max(widths) == DRAFT_LEN + 1
-    else:
+    if narrow:
+        assert model.verify_modes == []
         assert set(widths) == {1}
+    else:
+        assert set(model.verify_modes) == {ACCEPT_MODE_LOGITS}
+        if handoff:
+            assert max(widths) == DRAFT_LEN + 1
+        else:
+            assert set(widths) == {1}
 
 
 def test_an_asynchronous_structured_row_rejects_the_drafts_its_grammar_forbids():
@@ -832,7 +785,7 @@ def test_asynchronous_logprobs_equal_the_synchronous_path_s():
             runner, "s", drafts={"s": async_sampled._drafts(runner, "s")}
         )
         output = _finish(model, runner, wrapper, "s")
-        committed = {"s": output.sampled_token_ids[output.req_id_to_index["s"]]}
+        committed = {"s": output.sampled_token_ids[output.req_ids.index("s")]}
         deferred_logprobs.extend(_logprobs_by_request(output, committed)["s"])
 
     sync_runner = _runner()

@@ -14,10 +14,13 @@ selects the adapter through vLLM's model registry. Registration uses a lazy
 prefix to checkpoint architecture names before resolving the TT adapter.
 The adapter module must be importable in each vLLM process that resolves it.
 
-Registration precedence is `TT_MODEL_CLASS_OVERRIDES`, then `EXTRA_MODELS_DIR`,
-then built-in registrations. Use the README examples for
-[bundle registration](../README.md#registering-models-dynamically-extra_models_dir)
-and [class selection](../README.md#selecting-a-serving-class-tt_model_class_overrides).
+Adapter precedence is `TT_MODEL_CLASS_OVERRIDES`, then `EXTRA_MODELS_DIR`,
+then built-in registrations. Bundles can also register a Transformers
+configuration before checkpoint loading. A bundle config supersedes the
+built-in Kolibri-1 default even when an override selects the adapter.
+Use the examples for
+[bundle registration](MODELS.md#registering-models-dynamically-extra_models_dir)
+and [class selection](MODELS.md#selecting-a-serving-class-tt_model_class_overrides).
 `TT_VLLM_BUILTIN_MODELS=0` disables ordinary built-in registrations;
 DiffusionGemma aliases remain registered.
 
@@ -28,7 +31,8 @@ read `model_capabilities`. See [Model capabilities](MODEL_CAPABILITIES.md) for
 every supported key, default, and validation rule. Operators request supported
 behavior through vLLM arguments and `additional_config["tt"]`.
 
-Sources: `register_tt_models`, `_register_models_from_extra_dir`, and
+Sources: `register_tt_models` and `_register_bundles` in
+[model_registry.py](../src/vllm_tt_plugin/model_registry.py), and
 `TTPlatform.check_and_update_config` in [platform.py](../src/vllm_tt_plugin/platform.py).
 
 ## Construction and mesh ownership
@@ -107,6 +111,9 @@ For per-layer specifications, use names containing `layers.<index>`, such as
 groups, and `MambaSpec` groups next to attention groups.
 `UniformTypeKVCacheSpecs` can carry different per-layer shapes within one
 group. The worker advertises only the vLLM `LBNHC` cache layout.
+Model-specific device and DP support for hybrid attention must be validated
+for the selected adapter and mesh; the interface alone does not establish
+support.
 
 A stage with no token KV cache, such as an audio decoder, uses a `TTWorker`
 subclass that sets `uses_token_kv_cache = False`. That worker sizes no KV pool
@@ -176,7 +183,7 @@ Declaration rules:
 - Mode `none`: a request holds one state block (plus the K speculative blocks described below) per `MambaSpec` group for its whole life, provided `MambaSpec.block_size` is at least `max_model_len`: declare `cache_config.mamba_block_size`, which vLLM resolves to `max_model_len` in mode `none`. With a smaller `block_size`, `MambaManager` allocates one block per `block_size` tokens.
 - Mode `align`: `MambaSpec.block_size` must equal the `block_size` of every attention specification, so that block-table column `p` covers the same tokens in every group, as upstream's `_align_hybrid_block_size` arranges on GPU. A request holds the block of its running state in each `MambaSpec` group, the K speculative blocks described below, and for one step also the block of its previous column; vLLM keeps some blocks for the prefix cache (see [request state](MODEL_LIFECYCLE.md#request-state)).
 - `MambaSpec.num_speculative_blocks` must equal the launch's `speculative_config.num_speculative_tokens` K, and 0 without speculative decoding, as upstream `MambaBase.get_kv_cache_spec` declares it. With K above 0, `MambaManager` gives a request K blocks past its running one in every `MambaSpec` group, and a verify writes the state after each of its `1 + K` query tokens into one of them (see [speculative verification](MODEL_EXECUTION.md#speculative-verification)).
-- Prefill chunks start and end on KV block boundaries for a model that declares `model_capabilities['supports_prefill_resume_inside_kv_block']` False (see [model capabilities](MODEL_CAPABILITIES.md)). The Qwen3.8 adapter declares False: it writes a chunk's attention keys and values only from the start of a KV block, and its attention block (512 or 1024 tokens) can be larger than the default 128-token chunk grid. For such a model `TTScheduler` defaults `additional_config['tt']['prefill_chunk_alignment']` to the attention block size (`mamba_attention_block_size`, the least common multiple of the attention groups' block sizes, or `cache_config.block_size` for a model without `MambaSpec` groups) and raises at startup, with both numbers, for an operator value that is not a positive multiple of it. Every chunk that does not finish its prompt then ends on a block boundary, in both cache modes. The scheduler's existing checks still apply: `max_num_batched_tokens` (and a positive `long_prefill_token_threshold`) must be at least the alignment. A model that declares True, or omits the key, keeps the 128-token default.
+- Prefill chunks start and end on KV block boundaries for a model that declares `model_capabilities['supports_prefill_resume_inside_kv_block']` False (see [model capabilities](MODEL_CAPABILITIES.md)). The Qwen3.8 adapter declares False: it writes a chunk's attention keys and values only from the start of a KV block, and its attention block (512 or 1024 tokens) can be larger than the default 128-token chunk grid. For such a model `TTScheduler` defaults `additional_config['tt']['prefill_chunk_alignment']` to the attention block size (`mamba_attention_block_size`, the least common multiple of the attention groups' block sizes, or `cache_config.block_size` for a model without `MambaSpec` groups) and raises at startup, with both numbers, for an operator value that is not a positive multiple of it. Every chunk that does not finish its prompt then ends on a block boundary, in both cache modes. The scheduler's existing checks still apply: `max_num_batched_tokens` (and a positive `long_prefill_token_threshold`) must be at least the alignment, except when the effective per-step cap is at least `max_model_len` (so every admissible prompt fits in one step and no partial prefill chunk can occur). A model that declares True, or omits the key, keeps the 128-token default unless the model class defines `get_prefill_chunk_alignment(vllm_config)` (see [model prefill grid hook](MODEL_INTERFACE.md#model-prefill-grid-hook)).
 - `MambaSpec.num_prefill_checkpoint_blocks` is 0, or in mode `align` 1 together with a positive `MambaSpec.prefill_checkpoint_alignment`, the same in every `MambaSpec` group. With 1, the model writes [prefill checkpoints](MODEL_EXECUTION.md#prefill-checkpoints) and vLLM can prefill a prompt that fits one step in one chunk; with 0, vLLM ends a chunk at the prompt's last cacheable position instead. vLLM counts the checkpoint block in `MambaSpec.max_memory_usage_bytes`.
 
 Unsupported launches fail at startup. `get_num_available_blocks_tt` runs in `TTWorker.init_device`, before the model loads, and raises `ValueError` for a model with `MambaSpec` layers when:

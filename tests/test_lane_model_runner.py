@@ -36,7 +36,6 @@ def _lane_batch(num_lanes=1, per_lane=5):
         num_lanes=num_lanes,
         per_lane=per_lane,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN * num_lanes * per_lane,
         vocab_size=VOCAB,
         block_sizes=[BLOCK],
     )
@@ -378,10 +377,7 @@ def test_finish_lane_sync_suppresses_intermediate_prefill_output():
         raise AssertionError("intermediate prefill must not emit a sampled token")
 
     runner = SimpleNamespace(
-        _apply_grammar_to_input=lambda model_input,
-        grammar_output,
-        *,
-        lane_total: model_input,
+        _apply_grammar_to_input=lambda model_input, grammar_output: model_input,
         lane_batch=SimpleNamespace(
             extract_output=extract_output,
             req_ids={0: "request"},
@@ -405,7 +401,6 @@ def test_finish_lane_sync_suppresses_intermediate_prefill_output():
         model_input=model_input,
         scheduled_rows=[0],
         is_decode=False,
-        lane_total=1,
     )
 
     assert output.req_ids == ["request"]
@@ -588,7 +583,6 @@ def test_async_lane_decode_uses_batch_extraction():
     )
     context = SubmittedStepContext(
         req_ids=["req-4"],
-        req_id_to_index={"req-4": 0},
         submit_time_ns=123,
         request_states=(None,),
     )

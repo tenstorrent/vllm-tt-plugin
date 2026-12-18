@@ -15,7 +15,6 @@ from vllm.sampling_params import (
 
 from vllm_tt_plugin.config import (
     get_tt_output_tokens_per_step,
-    get_tt_supports_device_grammar,
     store_tt_output_tokens_per_step,
 )
 from vllm_tt_plugin.platform import (
@@ -299,21 +298,6 @@ class ARModel:
     }
 
 
-class ARDeviceGrammarModel(ARModel):
-    model_capabilities = {
-        **ARModel.model_capabilities,
-        "supports_device_grammar": True,
-    }
-
-
-class InvalidDeviceGrammarModel(ARModel):
-    model_capabilities = {
-        **ARModel.model_capabilities,
-        "supports_sample_on_device": False,
-        "supports_device_grammar": True,
-    }
-
-
 class _WeakrefableConfig(SimpleNamespace):
     """SimpleNamespace itself cannot be weak-referenced; VllmConfig can."""
 
@@ -359,23 +343,6 @@ def test_startup_stores_block_capability_and_enforces_contract(monkeypatch):
     assert config.diffusion_config is None
     assert not hasattr(config.model_config.hf_config, "canvas_length")
     assert config.model_config.is_diffusion is False
-
-
-def test_startup_stores_device_grammar_capability(monkeypatch):
-    config = _ar_config()
-    _patch_model_resolution(monkeypatch, ARDeviceGrammarModel)
-
-    TTPlatform.check_and_update_config(config)
-
-    assert get_tt_supports_device_grammar(config)
-
-
-def test_device_grammar_requires_device_sampling_capability(monkeypatch):
-    config = _ar_config()
-    _patch_model_resolution(monkeypatch, InvalidDeviceGrammarModel)
-
-    with pytest.raises(ValueError, match="supports_sample_on_device"):
-        TTPlatform.check_and_update_config(config)
 
 
 def _switch_resolution(monkeypatch, model_class):
@@ -628,6 +595,22 @@ def test_startup_rejects_logits_processors_for_block_models(monkeypatch):
     _patch_model_resolution(monkeypatch)
 
     with pytest.raises(ValueError, match="logits-processors"):
+        TTPlatform.check_and_update_config(config)
+
+
+def test_startup_rejects_installed_entry_point_processors_for_block_models(
+    monkeypatch,
+):
+    """vLLM loads installed ``vllm.logits_processors`` entry points without
+    ``--logits-processors``, and the runner applies them on the host."""
+    from vllm_tt_plugin.sample.logits_processor import custom
+
+    entry_point = SimpleNamespace(name="installed", value="pkg.module:Proc")
+    monkeypatch.setattr(custom, "entry_points", lambda group: [entry_point])
+    config = _config()
+    _patch_model_resolution(monkeypatch)
+
+    with pytest.raises(ValueError, match="pkg.module:Proc"):
         TTPlatform.check_and_update_config(config)
 
 

@@ -2,10 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
 import time
-from contextlib import contextmanager
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -33,10 +30,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
-from vllm.v1.sample.logits_processor import build_logitsprocs
 from vllm.v1.structured_output import StructuredOutputManager
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+from tests.support.platform import LOCAL_MODEL_CONFIG, ResumingStubModel, StubModel
+from tests.support.platform import stub_model_resolution as _stub_model_resolution
 from vllm_tt_plugin.config import (
     resolve_tt_supports_stage_outputs,
     store_tt_adaptive_block_output,
@@ -45,6 +42,8 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.input_batch import InputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner
+from vllm_tt_plugin.request_state import CachedRequestState
+from vllm_tt_plugin.sample.logits_processor import build_logitsprocs
 from vllm_tt_plugin.scheduler import (
     TTScheduler,
     _require_kv_for_every_sequence,
@@ -55,38 +54,6 @@ from vllm_tt_plugin.scheduler import (
 BLOCK_SIZE = 128
 CANVAS = 16
 MAX_MODEL_LEN = 256
-LOCAL_MODEL_CONFIG = Path(__file__).parent / "model_configs" / "qwen2"
-
-
-class _StubModel:
-    """No model_capabilities: the platform hook resolves
-    output_tokens_per_step=1; tests inject the block width afterwards."""
-
-
-@contextmanager
-def _stub_model_resolution():
-    """Resolve the stub instead of tt-metal's TTQwen2ForCausalLM while the
-    platform hook runs inside VllmConfig.__post_init__ (mirrors
-    test_block_request_validation._patch_model_resolution)."""
-    with (
-        # Fresh-process semantics: don't leave this file's configs as the
-        # platform's process-level admission handle across tests.
-        patch("vllm_tt_plugin.platform.TTPlatform._tt_vllm_config", None),
-        patch("vllm_tt_plugin.platform.register_tt_models"),
-        patch(
-            "vllm_tt_plugin.platform._resolve_standard_dp_visible_device_groups",
-            return_value=None,
-        ),
-        patch(
-            "vllm.model_executor.models.registry.ModelRegistry.get_supported_archs",
-            return_value=["TTQwen2ForCausalLM"],
-        ),
-        patch(
-            "vllm.model_executor.model_loader.utils.get_model_architecture",
-            return_value=(_StubModel, None),
-        ),
-    ):
-        yield
 
 
 def _scheduler(
@@ -123,7 +90,8 @@ def _scheduler(
         cache_dtype="auto",
         enable_prefix_caching=False,
     )
-    with _stub_model_resolution():
+    stub = StubModel if kv_transfer_config is None else ResumingStubModel
+    with _stub_model_resolution(stub):
         config = VllmConfig(
             scheduler_config=scheduler_config,
             model_config=model_config,
@@ -227,7 +195,6 @@ def _runner_output(
     req_id = next(iter(scheduler_output.num_scheduled_tokens))
     return ModelRunnerOutput(
         req_ids=[req_id],
-        req_id_to_index={req_id: 0},
         sampled_token_ids=[tokens],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -259,7 +226,6 @@ def test_prefill_fallback_releases_finished_runner_state(async_scheduling):
     runner.input_batch = InputBatch(
         max_num_reqs=2,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=64,
         block_sizes=[BLOCK_SIZE],
     )
@@ -272,7 +238,6 @@ def test_prefill_fallback_releases_finished_runner_state(async_scheduling):
         prefill,
         ModelRunnerOutput(
             req_ids=["A", "B"],
-            req_id_to_index={"A": 0, "B": 1},
             sampled_token_ids=[[2], [2]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -312,7 +277,6 @@ def test_scheduler_records_the_actual_widest_decode_batch():
     req_ids = list(prefill.num_scheduled_tokens)
     output = ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={req_id: index for index, req_id in enumerate(req_ids)},
         sampled_token_ids=[[7], [8]],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -459,7 +423,6 @@ def test_repaired_bypassed_request_keeps_block_step_on_device_sampling(repaired)
     batch = InputBatch(
         max_num_reqs=1,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=64,
         block_sizes=[BLOCK_SIZE],
         logitsprocs=build_logitsprocs(
@@ -467,9 +430,6 @@ def test_repaired_bypassed_request_keeps_block_step_on_device_sampling(repaired)
                 speculative_config=None,
                 scheduler_config=SimpleNamespace(max_num_seqs=1),
             ),
-            torch.device("cpu"),
-            is_pin_memory=False,
-            is_pooling_model=False,
         ),
         disable_logprobs=True,
         output_tokens_per_step=CANVAS,
@@ -494,7 +454,6 @@ def test_repaired_bypassed_request_keeps_block_step_on_device_sampling(repaired)
         tt_data_parallel_size=1,
         input_batch=batch,
         seeded_sampling_policy="auto",
-        model_config=SimpleNamespace(logits_processors=[]),
         supports_device_grammar=False,
         scheduler_config=SimpleNamespace(async_scheduling=False),
         supports_topk_logprobs=False,
@@ -697,7 +656,7 @@ def test_mixed_token_embeds_bypassed_prompt_drops_the_embeds():
     params.update_from_generation_config({}, eos_token_id=2)
     request = Request(
         request_id="mixed-0",
-        prompt_token_ids=[1, 0, 3, 0, 5, 6, 7, 8],
+        prompt_token_ids=[1, 999999, 3, 999999, 5, 6, 7, 8],
         prompt_embeds=torch.zeros(8, 4),
         prompt_is_token_ids=[True, False, True, False, True, True, True, True],
         sampling_params=params,
@@ -709,7 +668,8 @@ def test_mixed_token_embeds_bypassed_prompt_drops_the_embeds():
 
     assert request.prompt_embeds is None
     assert request.prompt_is_token_ids is None
-    assert request.prompt_token_ids == [1, 0, 3, 0, 5, 6, 7, 8]
+    assert list(request.prompt_token_ids) == [1, 0, 3, 0, 5, 6, 7, 8]
+    assert list(request.prefill_token_ids) == [1, 0, 3, 0, 5, 6, 7, 8]
 
 
 def test_embeds_only_bypassed_prompt_is_replaced_with_placeholders():
@@ -965,7 +925,7 @@ def _pause_guarded_engine(scheduler: TTScheduler) -> SimpleNamespace:
     _install_block_output_pause_guard_patch()
     return SimpleNamespace(
         scheduler=scheduler,
-        _finish_pause=lambda clear_cache: None,
+        _finish_pause=lambda clear_cache, reset_connector=True: None,
     )
 
 
@@ -1008,13 +968,23 @@ def test_keep_pause_guard_covers_engine_core_proc():
 
 def test_keep_pause_without_clear_cache_pauses_block_requests():
     scheduler, request, _ = _scheduled()
+    seen: list[tuple[bool, bool]] = []
     engine = _pause_guarded_engine(scheduler)
+    engine._finish_pause = lambda clear_cache, reset_connector=True: seen.append(
+        (clear_cache, reset_connector)
+    )
 
-    assert EngineCore.pause_scheduler(engine, mode="keep", clear_cache=False) is None
+    assert (
+        EngineCore.pause_scheduler(
+            engine, mode="keep", clear_cache=False, reset_connector=False
+        )
+        is None
+    )
 
     assert scheduler.pause_state == PauseState.PAUSED_ALL
     assert scheduler.running == [request]
     assert request.status == RequestStatus.RUNNING
+    assert seen == [(False, False)]
 
 
 def test_deferred_keep_reset_returns_false_without_preempting_block_request():
@@ -1361,7 +1331,6 @@ def test_adaptive_batched_decode_commits_single_tokens():
     assert len(submitted.num_scheduled_tokens) == 2
     anchor_output = ModelRunnerOutput(
         req_ids=["req-a", "req-b"],
-        req_id_to_index={"req-a": 0, "req-b": 1},
         sampled_token_ids=[[5], [6]],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -1376,7 +1345,6 @@ def test_adaptive_batched_decode_commits_single_tokens():
         assert req.num_output_placeholders == 1
     decode_output = ModelRunnerOutput(
         req_ids=["req-a", "req-b"],
-        req_id_to_index={"req-a": 0, "req-b": 1},
         sampled_token_ids=[[7], [9]],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -1413,7 +1381,6 @@ def test_adaptive_batch_prefilled_request_never_blocks():
     assert scheduler._spec_session_owner is None
     anchor_output = ModelRunnerOutput(
         req_ids=["req-a", "req-b"],
-        req_id_to_index={"req-a": 0, "req-b": 1},
         sampled_token_ids=[[5], [2]],  # req-b hits max_tokens=1 and finishes
         logprobs=None,
         prompt_logprobs_dict={},
@@ -1465,7 +1432,6 @@ def test_adaptive_batched_decode_drops_the_session_permanently():
         batched,
         ModelRunnerOutput(
             req_ids=["req-a", "req-b"],
-            req_id_to_index={"req-a": 0, "req-b": 1},
             sampled_token_ids=[[6], [2]],  # req-b stops on EOS
             logprobs=None,
             prompt_logprobs_dict={},
@@ -1811,7 +1777,6 @@ def test_a_block_width_output_on_a_baseline_step_is_refused():
         submitted,
         ModelRunnerOutput(
             req_ids=["req-a", "req-b"],
-            req_id_to_index={"req-a": 0, "req-b": 1},
             sampled_token_ids=[[5], [6]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -1830,7 +1795,6 @@ def test_a_block_width_output_on_a_baseline_step_is_refused():
             submitted,
             ModelRunnerOutput(
                 req_ids=["req-a", "req-b"],
-                req_id_to_index={"req-a": 0, "req-b": 1},
                 sampled_token_ids=[list(range(CANVAS)), [7]],
                 logprobs=None,
                 prompt_logprobs_dict={},

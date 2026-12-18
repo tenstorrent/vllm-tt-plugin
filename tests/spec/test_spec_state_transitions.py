@@ -54,7 +54,6 @@ def _runner() -> SimpleNamespace:
     batch = InputBatch(
         max_num_reqs=MAX_NUM_REQS,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=TARGET_VOCAB_SIZE,
         block_sizes=[BLOCK_SIZE],
     )
@@ -147,9 +146,7 @@ def _new_request(req_id: str, first_token: int) -> NewRequestData:
 def _empty_cached() -> CachedRequestData:
     return CachedRequestData(
         req_ids=[],
-        resumed_req_ids=set(),
         new_token_ids=[],
-        all_token_ids={},
         new_block_ids=[],
         num_computed_tokens=[],
         num_output_tokens=[],
@@ -160,9 +157,7 @@ def _cached_for(runner, req_ids) -> CachedRequestData:
     """Running requests; a running request carries no new blocks here."""
     return CachedRequestData(
         req_ids=list(req_ids),
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in req_ids],
-        all_token_ids={},
         new_block_ids=[None for _ in req_ids],
         num_computed_tokens=[
             int(runner.requests[req_id].num_computed_tokens) for req_id in req_ids
@@ -222,7 +217,7 @@ def _decode_step(runner, *req_ids, drafts=None):
         runner.input_batch.num_computed_tokens_cpu[row] = runner.input_batch.num_tokens[
             row
         ]
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
     submission = TTAsyncDecodeController(runner).submit_decode(
         model_input, read_from_device=True
     )
@@ -372,7 +367,7 @@ def test_a_resumed_request_speculates_from_a_reset_count():
     resumed = _scheduler_output(new=[record], scheduled=["a"])
     runner._update_states(resumed)
     # A prefill step: what the scheduler schedules for a resumed request.
-    TTModelRunner._prepare_model_inputs(runner, resumed, None)
+    TTModelRunner._prepare_model_inputs(runner, resumed)
 
     assert "a" not in runner._req_accepted_counts
 

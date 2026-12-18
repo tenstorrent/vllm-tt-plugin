@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine.core import CheckpointState, EngineCore
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.request import RequestStatus
 
@@ -72,7 +72,6 @@ def _runner(max_num_reqs: int) -> TTModelRunner:
     runner.input_batch = InputBatch(
         max_num_reqs=max_num_reqs,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=64,
         block_sizes=[BLOCK_SIZE],
     )
@@ -202,10 +201,10 @@ def _engine(scheduler, log: list) -> SimpleNamespace:
     scheduler.update_from_output = update_from_output
     queue_size = scheduler.vllm_config.max_concurrent_batches
 
-    def finish_pause(clear_cache: bool) -> None:
+    def finish_pause(clear_cache: bool, reset_connector: bool = True) -> None:
         # EngineCore._reset_caches, which a pause with clear_cache runs.
         if clear_cache and not scheduler.reset_prefix_cache(
-            reset_running_requests=True, reset_connector=True
+            reset_running_requests=True, reset_connector=reset_connector
         ):
             raise RuntimeError("reset_prefix_cache refused")
 
@@ -221,6 +220,10 @@ def _engine(scheduler, log: list) -> SimpleNamespace:
         is_pooling_model=False,
         check_for_draft_tokens=False,
         _should_throttle_prefills=lambda: False,
+        _wait_for_output=lambda future: future.result(),
+        _checkpoint_state=CheckpointState.RUNNING,
+        _kv_cache_reclaimable=False,
+        _set_kv_cache_reclaimable=lambda reclaimable: None,
         log_error_detail=lambda scheduler_output: nullcontext(),
         capture_iteration_details=lambda scheduler_output: nullcontext(),
         _process_aborts_queue=lambda: None,

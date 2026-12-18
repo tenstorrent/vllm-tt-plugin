@@ -55,6 +55,10 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.mamba_state import check_mamba_launch
+from vllm_tt_plugin.model_registry import (
+    cli_requests_test_models,
+    register_tt_models,
+)
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.platform import (
     _STANDARD_DP_VISIBLE_GROUPS_KEY,
@@ -62,8 +66,6 @@ from vllm_tt_plugin.platform import (
     TTPlatform,
     _load_standard_dp_visible_groups,
     _min_block_output_max_model_len,
-    _should_pre_register_tt_test_models_from_cli,
-    register_tt_models,
 )
 from vllm_tt_plugin.scheduler import (
     PrefixHitConfirmer,
@@ -85,7 +87,7 @@ logger = init_tt_logger(__name__)
 # possible. `WorkerWrapperBase.init_worker` imports the worker class module
 # before initializing multimodal caches; without this, early architecture
 # inspection may fail for TT-prefixed architectures.
-register_tt_models(register_test_models=_should_pre_register_tt_test_models_from_cli())
+register_tt_models(register_test_models=cli_requests_test_models())
 
 
 def _bind_visible_devices_env(vllm_config: VllmConfig) -> None:
@@ -475,6 +477,10 @@ class TTWorker(WorkerBase):
     def _build_default_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """Single-layer spec used by the legacy non-hybrid path. Downstream
         sizing is overridden via ``cache_config.num_gpu_blocks_override``.
+
+        With a KV connector the same spec is listed once per attention layer,
+        because a connector transfers and names each layer's KV separately.
+        Equal specs still form one KV cache group with one block table.
         """
         model_config = self.model_config
         parallel_config = self.parallel_config
@@ -508,7 +514,12 @@ class TTWorker(WorkerBase):
                 dtype=dtype,
                 sliding_window=sliding_window,
             )
-        return {"foo": attn_spec}
+        if self.vllm_config.kv_transfer_config is None:
+            return {"foo": attn_spec}
+        num_layers = model_config.get_num_layers_by_block_type(
+            parallel_config, "attention"
+        )
+        return {f"model.layers.{i}.self_attn": attn_spec for i in range(num_layers)}
 
     def determine_available_memory(self) -> int:
         """

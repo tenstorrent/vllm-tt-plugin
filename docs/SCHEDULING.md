@@ -244,7 +244,7 @@ start the prompt in its middle, and a chunk end before the end of the last item
 would leave an item, or part of it, to a later step. So for such a model, and
 only for it:
 
-- `TTScheduler.add_request` sets `skip_reading_prefix_cache` on a request
+- `TTScheduler.add_request` sets `prefix_cache_hit_limit = 0` on a request
   with multimodal items, so it never reads the prefix cache. (vLLM's
   `strip_covered_mm_data` would also drop the pixels of an item a hit
   covers.) vLLM still caches its blocks. Their hashes carry the item
@@ -923,8 +923,7 @@ step.
 For single-execute models, `--data_parallel_size N` is transparently folded
 into `N` in-process lanes. This covers models that declare
 `folds_dp_into_lanes`, such as the Galaxy generators selected with
-`TT_LLAMA_TEXT_VER=llama3_70b_galaxy` or
-`TT_QWEN3_TEXT_VER=qwen3_32b_galaxy`, and GPT-OSS selected by its model
+`TT_MODEL_CLASS_OVERRIDES`, and GPT-OSS selected by its model
 architecture. The user-provided `--max_num_seqs M` remains the capacity per
 lane, so the engine's global capacity becomes `N * M`.
 
@@ -991,8 +990,15 @@ state. From the scheduling perspective, this is equivalent to running `N`
 independent TT servers behind vLLM's DP request routing.
 
 On a single host, the plugin discovers TT device groups at startup and assigns
-one group to each rank through `TT_VISIBLE_DEVICES`. Request routing binds each
-request to one rank; requests do not migrate between ranks.
+one group to each rank through `TT_VISIBLE_DEVICES`. Discovery splits only the
+chips that the server's own `TT_VISIBLE_DEVICES` selects. On PCIe-only hosts,
+each group uses host-wide integer ids when `TT_VISIBLE_DEVICES` is unset or
+lists only integers, and full PCI addresses when it lists any PCI address or
+mixed entry. On hosts with ethernet-attached chips (such as N300/T3K),
+discovery binds one whole card per rank and always names each card by its full
+PCI address. Two DP servers on disjoint chip lists of one host therefore do not
+share chips. Request routing binds each request to one rank; requests do not
+migrate between ranks.
 
 Each rank is a separate tt-metal process, so the worker also separates their
 diagnostics before the first device open, using tt-metal's own variables

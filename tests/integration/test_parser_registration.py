@@ -26,12 +26,11 @@ def parser_registries(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_general_entrypoint_registers_parsers(monkeypatch: pytest.MonkeyPatch) -> None:
     """General plugin activation connects parser setup without model construction."""
-    from vllm_tt_plugin import model_registry
 
     def skip_models() -> None:
         """Leaves model registration outside this parser integration check."""
 
-    monkeypatch.setattr(model_registry, "register_tt_models_from_plugin", skip_models)
+    monkeypatch.setattr(entrypoints, "_activate_models", skip_models)
 
     entrypoints.register()
 
