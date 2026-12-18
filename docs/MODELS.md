@@ -1,29 +1,51 @@
 # Supported models
 
-The model families the plugin registers and how to register or select other
-serving classes.
+The plugin registers model adapters with vLLM at startup. Each adapter
+implements model execution on Tenstorrent hardware. If a built-in adapter
+already serves your checkpoint, no extra registration is needed.
 
-The plugin registers TT-prefixed model architectures backed by tt-metal model
-implementations. Current families:
+vLLM reads `architectures` from the checkpoint's `config.json`. The plugin
+adds `TT` to any unprefixed name when looking up the adapter. For example,
+it looks up `Qwen3ForCausalLM` as `TTQwen3ForCausalLM`.
 
-- Llama 3.1 / 3.2 / 3.3 text models (`TTLlamaForCausalLM`)
-- Llama 3.2 vision models (`TTMllamaForConditionalGeneration`)
-- Qwen 2.5 and Qwen 3 text models (`TTQwen2ForCausalLM`, `TTQwen3ForCausalLM`)
-- Qwen 3.5 text models on Blackhole (`TTQwen3_5ForConditionalGeneration`)
-- Qwen 2.5-VL and Qwen 3-VL vision-language models
-- Mistral and Mistral 3 multimodal models
-- Gemma 3 multimodal models
-- Gemma 4 text-only models (`TTGemma4ForCausalLM`,
-  `TTGemma4ForConditionalGeneration`,
-  `TTGemma4UnifiedForConditionalGeneration`)
-- DiffusionGemma block-output models (`TTDiffusionGemmaForBlockDiffusion`,
-  `TTDiffusionGemmaForCausalLM`)
-- DeepSeek V3 (`TTDeepseekV3ForCausalLM`)
-- Hy4-preview and text-only Hy4 on Blackhole Galaxy (`TTHYV4ForCausalLM`; registers the `HYV4ForCausalLM` text architecture used by Hy4-preview on tt-metal branch `hy4-preview/dev` and text-only Hy4 launches on `hy4/dev`; multimodal `HYV4VLForConditionalGeneration` is not yet registered; requires `--block-size 8192`, `HY4_VLLM_POOL_FRAMES`, and `HY4_VLLM_MODEL_ARGS`, with `"key_slots": "frame"` for direct-DRAM NIXL transfer)
-- GPT-OSS 20B / 120B (`TTGptOssForCausalLM`)
+The plugin registers TT architectures in descending order of priority.
 
-Model availability, supported device shapes, max sequence limits, and required
-environment variables are documented in the corresponding tt-metal model demos.
+1. [Class overrides](#selecting-a-serving-class-tt_model_class_overrides)
+   (`TT_MODEL_CLASS_OVERRIDES`) replace existing registrations.
+2. [Model bundles](#registering-models-dynamically-extra_models_dir)
+   (`EXTRA_MODELS_DIR`) skip TT names that already have an adapter.
+   Bundles can also supply Transformers configurations.
+3. [Built-in registrations](#built-in-registrations) supply defaults for any
+   remaining TT names.
+
+## Built-in registrations
+
+The [model registry](../src/vllm_tt_plugin/model_registry.py) stores lazy
+imports. Check your tt-metal revision for the adapter, supported checkpoints,
+device mesh, sequence limits and launch settings before serving.
+
+| Family | Model | TT architecture | Serving notes |
+|---|---|---|---|
+| **Z.ai GLM** | GLM-5.3-Flash | `TTGlm5NextForConditionalGeneration`, `TTGlm5NextForCausalLM` | Stack adapter on Blackhole Galaxy |
+| **Google Gemma** | Gemma 4 | `TTGemma4ForCausalLM`, `TTGemma4ForConditionalGeneration`, `TTGemma4UnifiedForConditionalGeneration` | Text-only default. See [speculative adapters](SPECULATIVE_DECODING.md). |
+| | DiffusionGemma | `TTDiffusionGemmaForBlockDiffusion`, `TTDiffusionGemmaForCausalLM` | [Block output](diffusion-gemma.md). These aliases remain active with built-ins disabled. |
+| | Gemma 3 | `TTGemma3ForConditionalGeneration` | Multimodal |
+| **Alibaba Qwen** | Qwen3.8, 3.6 and 3.5 dense | `TTQwen3_5ForConditionalGeneration` | Blackhole Qwen36 adapter |
+| | Qwen 2.5-VL and Qwen 3-VL | `TTQwen2_5_VLForConditionalGeneration`, `TTQwen3VLForConditionalGeneration` | Vision-language |
+| | Qwen 2.5 and Qwen 3 | `TTQwen2ForCausalLM`, `TTQwen3ForCausalLM` | Text |
+| | Qwen3-ForcedAligner-0.6B | `TTQwen3ASRForcedAlignerForTokenClassification` | Word timestamps via token classification. Use `--runner pooling` with a tt-metal revision containing the [forced aligner adapter](https://github.com/tenstorrent/tt-metal/blob/98cca6bacf549778d671fd5c6915ec7449a1c072/models/demos/audio/qwen3_asr/tt/generator_vllm.py). |
+| **Hy4** | Hy4-preview and Hy4 | `TTHYV4ForCausalLM` | Text on Blackhole Galaxy. See launch requirements below. |
+| **Aleph Alpha Kolibri** | Kolibri-1 | `TTKolibri1ForCausalLM` | Also registers `Kolibri1ForCausalLM` and the `kolibri1` config. See [output parsers](SERVING.md#model-output-parsers). |
+| **OpenAI GPT-OSS** | GPT-OSS 20B / 120B | `TTGptOssForCausalLM` | Text |
+| **DeepSeek** | DeepSeek V3 | `TTDeepseekV3ForCausalLM` | Text |
+| **Meta Llama** | Llama 3.3 / 3.2 / 3.1 | `TTLlamaForCausalLM` | Text |
+| | Llama 3.2 Vision | `TTMllamaForConditionalGeneration` | Multimodal |
+| **Mistral** | Mistral and Mistral 3 | `TTMistralForCausalLM`, `TTMistral3ForConditionalGeneration` | Text and multimodal, respectively |
+
+For Hy4-preview use tt-metal branch `hy4-preview/dev`. For text-only Hy4 use
+`hy4/dev`. Both require `--block-size 8192`, `HY4_VLLM_POOL_FRAMES` and
+`HY4_VLLM_MODEL_ARGS`. Set `"key_slots": "frame"` for direct-DRAM NIXL
+transfer. The multimodal `HYV4VLForConditionalGeneration` has no built-in entry.
 
 ## Registering models dynamically (`EXTRA_MODELS_DIR`)
 
@@ -51,9 +73,39 @@ This lets a distribution tool (e.g. `tt-kernel`) deliver a ready-to-serve model 
 source edit to the plugin. The built-in map above stays enabled by default; set
 `TT_VLLM_BUILTIN_MODELS=0` to disable ordinary built-ins.
 
-For example, with tt-metal on `PYTHONPATH`, put this in
-`$EXTRA_MODELS_DIR/kolibri/vllm_metadata.json` to supply both the checkpoint
-configuration and the TT adapter for Kolibri-1.
+### Bundles shipped with tt-metal
+
+Set `TT_METAL_HOME` to your tt-metal checkout and include it on `PYTHONPATH`.
+Point `EXTRA_MODELS_DIR` at the **parent** of the bundle folders. The plugin
+scans immediate children only. For the QuietBox 2 adapters, use
+
+```bash
+export EXTRA_MODELS_DIR="$TT_METAL_HOME/models/demos"
+```
+
+| Bundle folder | Registered TT architecture |
+|---|---|
+| `gemma4_26b_a4b_qb2` | `TTGemma4A4BForCausalLM` |
+| `gemma4_31b_qb2` | `TTGemma4QB2ForCausalLM` |
+| `granite42_30b_qb2` | `TTGraniteForCausalLM` |
+| `k2_horizon_7b_qb2` | `TTK2HorizonForCausalLM` |
+| `muse_glimmer_30b_qb2` | `TTMuseGlimmerForConditionalGeneration` |
+| `qwen38_27b_qb2` | `TTQwen38ForCausalLM` |
+
+If the checkpoint would select a different adapter, specify the bundle's
+architecture at launch. For example, the Gemma 4 31B QuietBox 2 recipe uses
+`--hf-overrides '{"architectures":["TTGemma4QB2ForCausalLM"]}'`.
+Check each bundle's README for its launch arguments.
+
+PaddleOCR-VL 1.6 on P150 ships under a separate parent directory.
+Set `EXTRA_MODELS_DIR="$TT_METAL_HOME/models/demos/blackhole/paddleocr_vl/vllm_bundle"`
+to register `TTPaddleOCRVLForConditionalGeneration`.
+
+### Custom bundle metadata
+
+Kolibri-1 already has a built-in registration. To supply its configuration
+and adapter with built-ins disabled, save this example as
+`$EXTRA_MODELS_DIR/kolibri/vllm_metadata.json`.
 
 ```json
 {
@@ -81,27 +133,34 @@ Both extra fields are optional.
 
 ## Selecting a serving class (`TT_MODEL_CLASS_OVERRIDES`)
 
-A checkpoint whose architecture already has a serving class can be pointed at a
-DIFFERENT one for a single launch, without editing the plugin or building a
-bundle. This is how one Gemma 4 checkpoint serves as a plain baseline, as an
-MTP speculative model, or as a dFlash speculative model.
+Choose the override based on what you want to change for this launch.
+
+| Goal | Option | Gemma 4 example |
+|---|---|---|
+| Select a different architecture | `--hf-overrides` updates the loaded Hugging Face configuration for this model. | Set `architectures` to `["TTGemma4QB2ForCausalLM"]` to select the [QuietBox 2 bundle](#bundles-shipped-with-tt-metal). |
+| Change the class behind an architecture | `TT_MODEL_CLASS_OVERRIDES` updates the process-wide registry. | Keep `TTGemma4ForCausalLM` and select the dFlash adapter. |
+
+You can combine both options. The architecture selected by `--hf-overrides`
+must have a registered adapter. For a bundled adapter, set `EXTRA_MODELS_DIR`
+so the plugin registers it at startup.
+
+For example, to switch `TTGemma4ForCausalLM` to dFlash, set the class override.
 
 ```bash
-export TT_MODEL_CLASS_OVERRIDES="TTGemma4ForCausalLM=models.demos.gemma4.tt.generator_vllm:Gemma4DFlashForCausalLM"
+export TT_MODEL_CLASS_OVERRIDES="TTGemma4ForCausalLM=models.demos.gemma4.tt.generator_vllm:Gemma4DFlashContractForCausalLM"
 ```
 
+Pair this class with the [custom drafter settings](SPECULATIVE_DECODING.md).
 Comma-separate several entries. Each is `Architecture=module.path:ClassName`.
 
 Four things an operator needs to know:
 
-1. **Use the `TT`-prefixed architecture name.** `TTPlatform.check_and_update_config`
-   rewrites every checkpoint architecture in place with a `TT` prefix before the
-   registry is consulted, so `TTGemma4ForCausalLM` is the name that resolves. A
-   bare name is accepted and normalised, but the prefixed form is what takes
-   effect.
+1. **Choose which names to replace.** A `TT`-prefixed override changes only
+   the adapter the TT platform selects. A bare name replaces both the bare
+   entry vLLM can inspect at startup and the corresponding `TT` entry.
 2. **Name the architecture the checkpoint actually resolves to.** Several aliases
-   can share one serving class -- Gemma 4 has six -- and overriding one alias
-   leaves the rest on the default class. Check the `architectures` field of the
+   can share one serving class. Overriding one architecture leaves other
+   architectures unchanged. Check the `architectures` field of the
    checkpoint's `config.json`.
 3. **Precedence.** Overrides register first and unconditionally, so they outrank
    both `EXTRA_MODELS_DIR` bundles and the built-in map for the whole process.
