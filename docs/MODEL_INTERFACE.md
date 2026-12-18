@@ -340,6 +340,11 @@ A model declaring `supports_spec_device_penalties` also chains penalised rows:
 the step's `output_tokens` lack the predecessor's commit, and the model adds
 that commit to the row's penalty history itself
 ([penalties on the verify](SPEC_DECODE_CONTRACT.md#4l-penalties-on-the-verify-supports_spec_device_penalties)).
+No step chains on an unread verify that holds a row a model declaring
+`supports_spec_device_top_p` draws under its top-p certificate (a sampled row
+with top-k off and `top_p` below 1): reading that verify may draw columns again
+from its logits, so it drains with reason `top_p`
+([top-p on the device](SPEC_DECODE_CONTRACT.md#4m-top-p-with-top-k-off-on-the-device-supports_spec_device_top_p)).
 
 A model that also declares `supports_spec_device_mask` chains the rows a token
 mask certifies (structured output, `allowed_token_ids`, `bad_words`, a pending
@@ -406,6 +411,12 @@ a live row of n + 1) and request J waiting:
    the walk's commit.
 5. The verify after that is built from host state: it does not chain on
    verify n + 1.
+
+No prefill runs behind an unread verify that holds a row a model declaring
+`supports_spec_device_top_p` draws under its top-p certificate: reading that
+verify may draw columns again from its logits, which the prefill could
+overwrite (`model_input.spec_verify_holds_top_p_rows`,
+[top-p on the device](SPEC_DECODE_CONTRACT.md#4m-top-p-with-top-k-off-on-the-device-supports_spec_device_top_p)).
 
 The model must:
 

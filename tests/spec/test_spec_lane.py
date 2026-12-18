@@ -528,6 +528,40 @@ def test_a_lane_narrow_decode_with_logprobs_samples_on_the_host() -> None:
     assert len(output.logprobs.logprob_token_ids[0]) == 1 + 5
 
 
+def test_a_lane_narrow_decode_with_a_top_p_row_samples_on_the_host() -> None:
+    """A verify of a model declaring ``supports_spec_device_top_p`` draws a
+    sampled row with top-k off and ``top_p`` below 1 under its top-p
+    certificate, so ``check_perform_device_sampling(spec_verify=True)`` keeps
+    the row on the device. A lane step with nothing to verify is the ordinary
+    narrow decode, whose device sampler is bounded by ``max_device_top_k``:
+    the builder decides again without the verify, and the row samples on the
+    host."""
+    model = make_fake_spec_model(supports_narrow_decode=True)()
+    model.model_capabilities = {
+        **model.model_capabilities,
+        "supports_spec_device_top_p": True,
+    }
+    runner = _lane_runner(model)
+    # Only a verify keeps a top-p row on the device.
+    runner.check_perform_device_sampling = lambda spec_verify=False, **_: spec_verify
+    _place(runner, "a", 0, params=SamplingParams(temperature=0.8, top_p=0.9, seed=3))
+    built = []
+    build = runner.lane_batch._build_decode_input
+
+    def capture(*args):
+        """``_build_decode_input``, recording the input it builds."""
+        built.append(build(*args))
+        return built[-1]
+
+    runner.lane_batch._build_decode_input = capture
+
+    _lane_step(runner, "a")
+
+    assert model.verify_calls == []
+    assert built[-1].spec_mode is None
+    assert built[-1].perform_device_sampling is False
+
+
 def test_the_draft_cap_follows_the_live_rows_of_the_whole_lane_batch():
     """``k_by_rows`` reads the folded live count, which is what one launch verifies."""
     model = FakeSpecModel()

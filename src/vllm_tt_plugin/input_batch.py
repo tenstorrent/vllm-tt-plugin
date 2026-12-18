@@ -32,6 +32,7 @@ from vllm_tt_plugin.sample.logits_processor import (
     MoveDirectionality,
 )
 from vllm_tt_plugin.sample.metadata import SamplingMetadata
+from vllm_tt_plugin.spec_admission import SUPPORTS_SPEC_DEVICE_TOP_P
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_LOGITS
 from vllm_tt_plugin.structured_output import (
     check_decode_structured_rows,
@@ -1648,13 +1649,18 @@ class TTLaneInputBatch(InputBatch):
             live_rows=scheduled_rows,
             device_sampled=device_sampled,
         )
+        model = getattr(runner, "model", None)
+        capabilities = getattr(model, "model_capabilities", None) or {}
         if (
             spec.spec_mode is None
             and device_sampled
-            and lane_batch.max_num_logprobs_for_rows(occupied) is not None
+            and (
+                lane_batch.max_num_logprobs_for_rows(occupied) is not None
+                or capabilities.get(SUPPORTS_SPEC_DEVICE_TOP_P, False) is True
+            )
         ):
-            # An ordinary decode returns the device sampler's logprobs, not a
-            # verify's payload, so its own rules decide.
+            # An ordinary decode returns the device sampler's logprobs and
+            # draws, not a verify's, so its own rules decide.
             device_sampled = runner._decode_device_sampled(
                 scheduler_output, occupied, verify=False
             )
