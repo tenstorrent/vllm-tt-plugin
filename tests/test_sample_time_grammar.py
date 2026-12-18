@@ -1296,3 +1296,40 @@ def test_finish_lane_sync_consumes_device_grammar_before_slot_extraction():
     assert seen["submission"] is submission
     assert seen["bitmask"] is bitmask
     assert output.tolist() == [[11], [12]]
+
+
+# --------------------------------------------------------------------------
+# reconcile_async_grammar_rows: host-sampled async submissions (opt-in)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_host_sampled_async_retired_rows_follow_the_capability(declared, async_scheduling):
+    seen = {}
+
+    def reorder(grammar_output, model_input, *, lane_total, require_complete=True):
+        seen["require_complete"] = require_complete
+        return None
+
+    runner = SimpleNamespace(
+        _reorder_grammar_bitmask=reorder,
+        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
+        model=SimpleNamespace(
+            model_capabilities={"reconcile_async_grammar_rows": declared}
+        ),
+    )
+    model_input = _model_input(
+        input_tokens=torch.zeros((2, 1), dtype=torch.int32),
+        row_req_ids=["req-live", "req-retired"],
+        structured_output_req_ids=frozenset({"req-live", "req-retired"}),
+    )
+
+    result = TTModelRunner._apply_grammar_to_input(
+        runner, model_input, _live_grammar(), lane_total=None
+    )
+
+    reconciled = declared and async_scheduling
+    assert seen["require_complete"] is not reconciled
+    expected = {"req-live"} if reconciled else {"req-live", "req-retired"}
+    assert result.structured_output_req_ids == frozenset(expected)
