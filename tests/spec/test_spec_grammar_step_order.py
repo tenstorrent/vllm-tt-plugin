@@ -6,7 +6,7 @@ A chained verify n + 1 is submitted at ``execute_model(n + 1)``, before the
 runner reads verify n, and samples under its grammar bitmask at
 ``sample_tokens(n + 1)``. That bitmask must already follow verify n's commit:
 column 0 of a structured row is the grammar after the tokens n committed.
-vLLM 0.33 gives that order under asynchronous scheduling:
+vLLM 0.34 gives that order under asynchronous scheduling:
 
 1. ``AsyncScheduler._update_after_schedule`` marks a step that schedules a
    decoding structured request whose previous output is still in flight
@@ -161,6 +161,8 @@ def test_the_async_scheduler_marks_a_step_whose_structured_output_is_in_flight(
         scheduler.requests = {"r": req}
         scheduler.num_sampled_tokens_per_step = 1
         scheduler.use_v2_model_runner = False
+        scheduler.current_step = 0
+        scheduler.decode_stagger = 1
         output = SchedulerOutput.make_empty()
         output.num_scheduled_tokens = {"r": 1}
         output.scheduled_spec_decode_tokens = {}

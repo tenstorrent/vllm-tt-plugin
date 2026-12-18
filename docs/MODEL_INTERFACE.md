@@ -22,7 +22,8 @@ adapter must provide.
 The setup, execution, and lifecycle pages describe the common interface.
 The capability, reload, and speculative references define their respective
 extensions. [Scheduling](SCHEDULING.md) explains plugin orchestration;
-the [README](../README.md) provides installation and launch instructions.
+[Installation](INSTALLATION.md) and [Serving](SERVING.md) provide installation
+and launch instructions.
 
 ## Ownership and call order
 
@@ -43,6 +44,197 @@ storage, device execution, and any model-specific state.
 6. In front-packed execution, `TTModelRunner` reports request-state moves and
    releases to optional model hooks. `TTWorker.shutdown` releases persistent
    captures before mesh close.
+
+## KV connectors
+
+KV connector support on TT is experimental. `--kv-transfer-config` is
+supported without data parallelism, for a model that declares
+`supports_prefix_caching`: a request that loads KV from a connector resumes its
+prefill after that KV, as after a prefix-cache hit, and a model without that
+resume would compute on KV or state that never arrived. With a connector,
+`TTModelRunner.initialize_kv_cache` calls the worker-side connector's
+`register_kv_caches` once, after the model adapter allocates KV storage, with
+the KV's DRAM regions (see [KV in DRAM banks](#kv-in-dram-banks)).
+
+### NixlConnector
+
+`NixlConnector` (pull mode) moves KV directly between the DRAM of two servers'
+cards: an RDMA network card reads and writes the cards' memory, and no KV
+passes through host memory. It needs NIXL's Tenstorrent build, tt-kmd 2.10.0
+or newer, a tt-metal with `ttnn._ttnn.operations.experimental.DramBankDmabuf`, and an
+RDMA network card; there is no TCP fallback. It runs only with
+`"kv_buffer_device": "tt"` (the default on TT); any other buffer device is
+refused at launch:
+
+```bash
+# prefill server
+--kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_producer", "kv_buffer_device": "tt"}'
+# decode server
+--kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_consumer", "kv_buffer_device": "tt"}'
+```
+
+A server with fewer chips than the other sets `"tt_kv_parts"` in
+`kv_connector_extra_config` to the other server's shard count per KV part,
+which is its chip count when heads are split one shard per chip (the default
+layout); the launch refuses a value that is not a positive integer. The config
+hook makes the NIXL worker tensor-parallel rank 0 of 1, creates its UCX backend
+with `dmabuf_memory=true`, and lets it register the DRAM regions: each DRAM
+bank once, through a dma-buf that ttnn exports, and one strided descriptor per
+region. While a server runs, the driver refuses to reset its cards.
+
+`NixlPushConnector` (push mode: the prefill server writes the decode server's
+cards) takes the same configuration under its own name, and gets the same
+launch check and worker setup. The decode server learns of a request before
+its prefill has ended (vLLM's push proxy sends a request to both servers at
+once), so on TT the prefill server also sends the KV chunk by chunk: after
+each engine step of a chunked prefill it writes the blocks that step completed,
+while the card computes the next chunk, and the write at the end of the
+prefill carries only the blocks still unsent. This needs one KV cache group
+and either a block size that divides `prefill_chunk_alignment` or a
+`prefill_chunk_alignment` that divides `block_size` (for example 4,096-token
+prefill chunks filling 8,192-token frames across two steps, emitting each
+completed frame on the second step and leaving the final frame for the
+completion-carrying write); a launch without them logs why and sends each
+request's KV in one write at the end, as upstream does. NIXL times a write
+until its end is polled, and a chunk write is polled when the prefill ends, so
+`vllm:nixl_xfer_time_seconds` reads too high for chunk writes.
+
+Restrictions: both servers must use the same KV block size, the same region
+names, identical per-region `block_lens`, and identical physical DRAM bank
+striping (`interleaved` page size or `nd_round_robin_1d` shard size), or the
+handshake refuses the peer before any descriptor is prepared (vLLM would cut a
+larger block into contiguous byte ranges, which do not hold whole token blocks
+in TT's tiled layout; a layer count difference such as 78 vs 79 MLA layers
+changes `block_lens`; different bank striping units place different pages at
+the same bank offset). By default (`enforce_handshake_compat=True`), upstream
+`_nixl_handshake` catches layout and striping mismatches first via
+`compat_hash` (which includes a digest of `region_names`, `block_lens`, and
+bank striping logged at registration); `add_remote_agent` enforces the same
+checks as the second guard when `enforce_handshake_compat` is false. The
+registration supports attention and MLA (`MLAAttentionSpec`), and refuses Mamba
+state, pipeline parallelism, and kernel blocks smaller than vLLM's block. Data
+parallelism is refused at launch. The DRAM layout refuses the cases listed
+under "KV in DRAM banks" below.
+
+### Packed multi-layer logical KV spec
+
+A model that keeps all layers packed into frame-major pool tensors (for example
+Hy4's packed MLA latent pool and packed DSA index-key pool) may declare a single
+logical KV layer in `get_kv_cache_spec` (such as `"model.hy4.kv_pool"` with
+`MLAAttentionSpec(block_size=8192, ...)`) and return all packed tensors under
+that layer name from `get_kv_transfer_layout`:
+
+```python
+def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+    return {
+        "model.hy4.kv_pool": [
+            (latent_pool, latent_frame_bytes_per_chip, shards),
+            (index_pool, index_frame_bytes_per_chip, shards),
+        ]
+    }
+```
+
+Upstream NIXL pairs repeated regions of one logical layer in list order. The
+compatibility hash (and `add_remote_agent` when `enforce_handshake_compat` is
+false) enforces exact `region_names`, per-region `block_lens`, and bank
+striping equality across peers.
+
+### External KV load notification
+
+A model that maintains a local scratch or workbench copy of KV blocks may
+define an optional `note_kv_blocks_loaded(self, block_ids)` method. Whenever a
+KV connector starts loading blocks into local card DRAM (`reqs_to_recv` in pull
+mode or `push_registrations` in push mode, including connector-only steps with
+no model forward), `TTModelRunner` calls `note_kv_blocks_loaded(block_ids)`
+with the overwritten local block IDs flattened across KV cache groups (and
+recursing into `MultiKVConnectorMetadata.metadata` when present). For any
+unrecognized connector metadata type, `TTModelRunner` passes `None` on every
+engine step (including steps with no loads) so the model can conservatively
+invalidate its cached workbench state.
+
+### Model prefill grid hook
+
+A model whose multi-token prefill continuations must start on a fixed token
+grid larger than the default 128-token alignment (for example Hy4's 4,096-token
+prefill grid) may define an optional classmethod
+`get_prefill_chunk_alignment(cls, vllm_config) -> int`. When present,
+`TTPlatform.check_and_update_config` records that grid under an internal
+`_tt_*` key (outside the user `tt` namespace), `get_tt_prefill_chunk_alignment`
+defaults `tt.prefill_chunk_alignment` to it when unset, and with chunked
+prefill enabled startup refuses explicit alignments that are not positive
+multiples of it as well as effective step caps below the resolved alignment
+(except when the effective per-step cap is at least `max_model_len`, where
+every admissible prompt finishes in one step). `NixlPushConnector` chunked push
+also supports sub-block model grids when `prefill_chunk_alignment` divides
+`block_size` (such as 4,096-token chunks with 8,192-token blocks), pushing each
+completed frame as soon as its final sub-chunk finishes and leaving the final
+frame for the completion write.
+
+### KV transfer layout
+
+A connector that moves KV between servers needs to know where each layer's KV
+is on the chips. The model's KV transfer layout says it: per layer name in
+`kv_cache_config`, the paged device tensors (parts) that hold a block of that
+layer, the bytes of one block of a part on one chip, and which chips hold which
+shard of it. Block `b` of a part is bytes `[b * block_bytes, (b + 1) *
+block_bytes)` of each chip's buffer. A shard held by several chips is the same
+bytes on each of them, so a transfer reads it from the first and writes it to
+all of them. A transferred block of a layer is its parts' blocks in order, each
+part shard after shard.
+
+A model declares its layout with an optional method:
+
+```python
+def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+    # layer name -> [(device tensor, block_bytes, shards), ...]
+    # shards: per shard, the mesh device indices (row-major) holding it
+    return {
+        "model.layers.0.self_attn": [(k0, k_bytes, [[0], [1]]), (v0, v_bytes, [[0], [1]])],
+        ...
+    }
+```
+
+It must describe every layer name in `kv_cache_config` and may use any part
+structure: K and V, one MLA latent, heads split or copied over any mesh shape.
+A layer that aliases another layer's physical KV buffer (for example a KV-shared
+sink layer) may declare an empty sequence `()` so connectors transfer the shared
+buffer once under its source layer; at least one layer must declare a non-empty
+part.
+Without the method, the plugin derives the layout of a `[k, v]` pair per
+attention layer (`kv_caches` in layer-index order, layer
+`model.layers.<idx>...` is entry `idx`, and no two layer names share an entry), each cache
+`[num_blocks, heads, block_size, head_size]` per chip, with `num_blocks` from
+`kv_cache_config` and `block_size` and `head_size` from the layer's spec, in
+TILE layout of bfloat16, float32, bfloat8_b or bfloat4_b, with the heads either
+split evenly over the chips or copied to every chip. A split is taken to put
+heads `[i * heads, (i + 1) * heads)` on chip `i` in row-major mesh order: the
+cache does not record which heads a chip holds, so a model that splits them in
+another order needs the method. `default_kv_layout` refuses anything else;
+such a model needs the method.
+
+A model class without a `get_kv_cache_spec` hook gets one layer name per
+attention layer, `model.layers.<idx>.self_attn`, all with the default spec.
+
+#### KV in DRAM banks
+
+NIXL's Tenstorrent build moves KV between the DRAM of two servers' cards,
+through a dma-buf of each DRAM bank. `kv_dram_layout` (`kv/dram.py`) turns the
+KV transfer layout into the byte ranges to move for `NixlConnector`, each named
+by its card (N of `/dev/tenstorrent/N`), DRAM bank and offset in the bank. ttnn
+deals the pages of a DRAM interleaved tensor, or the ND shards of a DRAM
+`NdShardSpec` (`ROUND_ROBIN_1D`) tensor across all 8 DRAM banks, round-robin
+over a chip's 8 DRAM banks, so when a part's block is a multiple of 8 pages (or
+8 ND shards) on a chip, block `b` is one byte range in each bank. Per layer
+name, the result lists one region per bank for each shard of each part, in that
+order, and every bank that holds one. It refuses a tensor that is neither DRAM
+interleaved nor DRAM `NdShardSpec` (`ROUND_ROBIN_1D` over all 8 banks), a shard
+copied to several chips (a pull reads one remote range into one local range), a
+chip that does not use all 8 banks (P100a and Bin6 Galaxy chips use 7), a chip
+that is not a PCIe card of the host, and blocks that are not whole pages (or
+whole ND shards) in each bank or do not fit a bank. A server with fewer chips
+than the other server of a transfer passes `parts` (`"tt_kv_parts"`) equal to
+the other's shard count: with `parts=2`, a 1-chip server lists each range as
+the two halves that the chips of a 2-chip server hold.
 
 ## Minimum implementation
 
@@ -166,7 +358,13 @@ device-sampled step whose rows carry a grammar, `allowed_token_ids`,
 | `sample_deferred_decode(payload, sampling_params=..., grammar_bitmask=..., num_valid_drafts=...)` | `sample_tokens` | Validates, then draws every column of a row the mask `int32 [rows, 1+K, ceil(V/32)]` constrains from the masked target (a greedy row: the masked argmax), and returns the unread `VerifyOutput` that `decode_forward(..., read_from_device=False)` returns for a verify. `num_valid_drafts` is at most the submitted counts. |
 
 `read_decode_output` and `process_decode_output_host` then read the
-`VerifyOutput` as for any verify. The mask, the rows it covers and the
+`VerifyOutput` as for any verify. The plan must offer `argmax_ids`; on a
+plan that also offers `fused_sample`, a masked step is this unchained
+`argmax_ids` verify, which the host walks, and the next step's
+`accepted_counts` come from that walk. A masked verify may also follow a
+`fused_sample` verify that committed past its drafts, with `accepted_counts`
+from that commit (up to `1 + K`), so a model offering both modes accepts
+that order. The mask, the rows it covers and the
 runner's routing are in
 [SPEC_DECODE_CONTRACT.md, section 4j](SPEC_DECODE_CONTRACT.md#4j-token-masked-verifies-supports_spec_device_mask).
 Source: [spec_token_mask.py](../src/vllm_tt_plugin/spec_token_mask.py).

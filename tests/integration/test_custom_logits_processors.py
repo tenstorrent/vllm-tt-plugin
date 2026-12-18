@@ -570,7 +570,7 @@ def test_front_packed_processors_skip_an_intermediate_prefill_chunk():
         scheduled={"a": 2, "b": PROMPT_LEN},
     )
     runner._update_states(output)
-    model_input = runner._prepare_model_inputs(output, None)
+    model_input = runner._prepare_model_inputs(output)
 
     runner._get_output_tokens(
         torch.zeros(2, 1, VOCAB_SIZE),

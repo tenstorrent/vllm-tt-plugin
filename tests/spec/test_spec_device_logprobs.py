@@ -11,6 +11,7 @@ behavior (certified rows chain, the payload reaches vLLM) is covered by the
 pin each decision and the payload layout on their own.
 """
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,7 @@ import torch
 from vllm.sampling_params import SamplingParams
 
 from vllm_tt_plugin.async_decode import _verify_output_tensor
+from vllm_tt_plugin.input_batch import InputBatch
 from vllm_tt_plugin.model_input import spec_verify_num_logprobs
 from vllm_tt_plugin.model_runner import SpecWalk, TTModelRunner
 from vllm_tt_plugin.spec_admission import validate_spec_device_logprobs
@@ -222,6 +224,9 @@ def _sampling_runner(declared: bool, asked: list[int]) -> TTModelRunner:
             has_active_logitsprocs=lambda: False,
         ),
     )
+    runner.input_batch.max_num_logprobs_for_rows = partial(
+        InputBatch.max_num_logprobs_for_rows, runner.input_batch
+    )
     return runner
 
 
@@ -229,11 +234,12 @@ def _sampling_runner(declared: bool, asked: list[int]) -> TTModelRunner:
 def test_a_verify_step_samples_on_the_device_only_where_the_payload_serves(declared):
     """Row 1 asks for 3 logprobs, which this one-device launch's device sampler
     cannot return. A step that may be a verify stays on the device when the
-    model returns the payload; a step without that row does not change
-    route either way; without the declaration nothing changes."""
+    model returns the payload; a step without that row stays on the device
+    either way; without the declaration nothing changes."""
     runner = _sampling_runner(declared, [-2, 3])
     decide = runner.check_perform_device_sampling
     assert decide(True, False, sampling_rows=[0, 1], spec_verify=True) is declared
     assert decide(True, False, sampling_rows=[0, 1]) is False
-    # The asking row is not scheduled: the batch-wide rule still decides.
-    assert decide(True, False, sampling_rows=[0], spec_verify=True) is declared
+    # The asking row is not scheduled, so its logprobs do not decide
+    # (InputBatch.max_num_logprobs_for_rows).
+    assert decide(True, False, sampling_rows=[0], spec_verify=True) is True

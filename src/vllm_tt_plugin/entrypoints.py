@@ -46,11 +46,12 @@ def _activate_models() -> None:
         import ttnn  # noqa: F401
     except Exception:
         return
-    from vllm_tt_plugin import model_registry
+    from vllm_tt_plugin import model_registry, spec_admission
     from vllm_tt_plugin import platform as tt_platform
 
     model_registry.register_tt_models(
         register_test_models=model_registry.cli_requests_test_models()
     )
+    spec_admission.register_tt_speculative_methods()
     tt_platform._install_diffusion_gemma_architecture_patch()
     tt_platform._install_torch_accelerator_cleanup_patch()

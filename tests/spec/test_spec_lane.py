@@ -222,9 +222,7 @@ def _lane_step(
     scheduler_output.total_num_scheduled_tokens = len(ordered)
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=list(ordered),
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in ordered],
-        all_token_ids={},
         new_block_ids=[None for _ in ordered],
         num_computed_tokens=[int(batch.num_tokens[row]) for row in rows],
         num_output_tokens=[
@@ -253,7 +251,7 @@ def _lane_step(
 def _by_request(output) -> dict[str, list[int]]:
     return {
         req_id: list(output.sampled_token_ids[index])
-        for req_id, index in output.req_id_to_index.items()
+        for index, req_id in enumerate(output.req_ids)
     }
 
 
