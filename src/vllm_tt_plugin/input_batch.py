@@ -36,6 +36,7 @@ from vllm_tt_plugin.spec_decode import ACCEPT_MODE_LOGITS
 from vllm_tt_plugin.structured_output import (
     check_decode_structured_rows,
     get_scheduled_structured_req_ids,
+    uses_structured_output,
 )
 
 if TYPE_CHECKING:
@@ -139,6 +140,12 @@ class TTCachedRequestState(CachedRequestState):
     # the cached state (``build_cached_request_state`` takes it from the held
     # state), so a resumed prefill sees it again, and dropped on finish or abort.
     stage_inputs: Any = None
+    # vLLM's ``Request.use_structured_output``: vLLM holds a grammar for the
+    # request. vLLM keeps the grammar for the request's whole life, also when a
+    # streaming-input continuation replaces the sampling params with ones that
+    # set no ``structured_outputs``, so the value is kept across rebuilds and
+    # dropped only with the request (finish or abort).
+    use_structured_output: bool = False
 
 
 def _decode_stage_inputs(payload: Any) -> dict | None:
@@ -186,7 +193,9 @@ def build_cached_request_state(
     would repeat the draws already made. A streaming-input continuation that
     brings a different seed gets a generator seeded from it, because
     ``InputBatch.add_request`` gives the device path that new seed, as vLLM's V2
-    runner does for its own sampler.
+    runner does for its own sampler. A held request that is structured
+    (``uses_structured_output``) stays structured, because vLLM keeps its
+    grammar whatever the continuation's sampling params set.
     """
     assert new_req_data.sampling_params is not None, (
         "Pooling is not supported for TT yet"
@@ -236,6 +245,10 @@ def build_cached_request_state(
         lora_request=new_req_data.lora_request,
         prompt_embeds=new_req_data.prompt_embeds,
         stage_inputs=stage_inputs,
+        use_structured_output=(
+            sampling_params.structured_outputs is not None
+            or (held is not None and uses_structured_output(held))
+        ),
     )
 
 

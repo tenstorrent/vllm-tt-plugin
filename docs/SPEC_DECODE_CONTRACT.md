@@ -1408,10 +1408,16 @@ that depends on them: the acceptance the next chained verify reads, and the
 drafter. The model must keep every row it draws at submission drawing at
 sample time, and the valid drafts the chain program counted. `plan_chain`
 stops draining `"grammar"` for such rows, and `"sampling"` for the other three
-controls; a row whose mask can allow no token still drains, and so does a step
-with a grammar that only vLLM tracks (`has_unseen_grammar`): the runner hands
-vLLM no drafts for that grammar, so vLLM would cut the row's drafts at sample
-time below the count the chain program fixed. `execute_model` waits for no
+controls; a row whose mask can allow no token still drains. vLLM keeps a
+request's grammar when a streaming-input continuation replaces its sampling
+params with ones that set no `structured_outputs`, and so does the runner:
+`TTCachedRequestState.use_structured_output` stays set until the request
+leaves, and `structured_output.uses_structured_output` makes such a request a
+structured row for every rule above, its drafts handed to the scheduler
+included. A step where vLLM marks a structured token pending and no scheduled
+request is structured for the runner (`has_unseen_grammar`) drains: the runner
+would hand vLLM no drafts for that grammar, so vLLM would cut the row's drafts
+at sample time below the count the chain program fixed. `execute_model` waits for no
 pending step before such a submission. Without either capability `plan_chain`
 drains such a step as before.
 

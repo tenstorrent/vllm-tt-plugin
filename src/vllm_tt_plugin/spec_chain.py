@@ -56,6 +56,7 @@ from vllm_tt_plugin.spec_token_mask import chains_token_masks
 from vllm_tt_plugin.structured_output import (
     get_scheduled_structured_req_ids,
     has_unseen_grammar,
+    uses_structured_output,
 )
 
 if TYPE_CHECKING:
@@ -172,9 +173,10 @@ def plan_chain(
                     req_id, device_sampled=True, masked=bool(masked)
                 )
             ):
-                params = runner.requests[req_id].sampling_params
                 return None, (
-                    "grammar" if params.structured_outputs is not None else "sampling"
+                    "grammar"
+                    if uses_structured_output(runner.requests[req_id])
+                    else "sampling"
                 )
         length = int(batch.num_tokens[batch.req_id_to_index[req_id]])
         if length + 2 * (1 + num_drafts) > max_model_len:

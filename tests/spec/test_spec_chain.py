@@ -11,15 +11,17 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from functools import partial
 from threading import Lock
 from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.sampling_params import SamplingParams
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
 from vllm_tt_plugin.async_decode import AsyncTTSpecDecodeOutput
+from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.spec_admission import (
     SUPPORTS_CHAINED_SPEC_VERIFY,
     SUPPORTS_SPEC_DEVICE_MASK,
@@ -197,3 +199,84 @@ def test_a_grammar_only_vllm_tracks_drains_the_chain(
     _, reason = plan_chain(runner, scheduler_output)
 
     assert (reason == "grammar") is pending, reason
+
+
+def test_a_kept_grammar_beside_a_visible_one_drains_the_chain() -> None:
+    """A request vLLM keeps a grammar for is a structured row also when a
+    streaming-input continuation replaced its sampling params with ones that
+    set no ``structured_outputs`` (``use_structured_output``), and a request
+    in the step whose grammar the runner sees does not hide it. Its allowlist
+    beside the grammar can allow no token (``mask_may_allow_nothing``), so the
+    step drains for ``grammar`` instead of chaining a token-masked verify whose
+    mask vLLM's grammar can empty."""
+    rows = ["visible", "hidden"]
+    length = 100
+    predecessor = AsyncTTSpecDecodeOutput.__new__(AsyncTTSpecDecodeOutput)
+    predecessor._model_input = SimpleNamespace(
+        spec_mode=ACCEPT_MODE_ARGMAX_IDS,
+        live_rows=None,
+        row_req_ids=rows,
+        perform_device_sampling=True,
+    )
+    runner = SimpleNamespace(
+        async_decode_scheduling=True,
+        _num_speculative_tokens=K,
+        _spec_drafts_from_model=True,
+        model=SimpleNamespace(
+            model_capabilities={
+                SUPPORTS_CHAINED_SPEC_VERIFY: True,
+                SUPPORTS_SPEC_DEVICE_MASK: True,
+                "spec_ids_are_sampled": True,
+            }
+        ),
+        _spec_accept_modes=(ACCEPT_MODE_ARGMAX_IDS,),
+        sample_on_device_mode="decode_only",
+        _is_lane_mode=False,
+        _steady_decode_lock=Lock(),
+        _pending_async_steps=deque([predecessor]),
+        _completed_decode_steps=deque(),
+        requests={
+            "visible": SimpleNamespace(
+                sampling_params=SamplingParams(
+                    temperature=0,
+                    structured_outputs=StructuredOutputsParams(regex="[a-z]+"),
+                ),
+                output_token_ids=[],
+            ),
+            "hidden": SimpleNamespace(
+                sampling_params=SamplingParams(temperature=0, allowed_token_ids=[10]),
+                output_token_ids=[],
+                use_structured_output=True,
+            ),
+        },
+        input_batch=SimpleNamespace(
+            req_ids=rows,
+            num_reqs=2,
+            req_id_to_index={"visible": 0, "hidden": 1},
+            num_tokens=[length, length],
+        ),
+        vocab_size=64,
+        model_config=SimpleNamespace(max_model_len=256),
+        _decode_device_sampled=lambda *_: False,
+        _decode_mask_sampled=lambda *_: True,
+    )
+    runner._request_is_argmax_certifiable = partial(
+        TTModelRunner._request_is_argmax_certifiable, runner
+    )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = dict.fromkeys(rows, 1 + K)
+    scheduler_output.scheduled_spec_decode_tokens = {
+        req_id: [PLACEHOLDER_TOKEN_ID] * K for req_id in rows
+    }
+    scheduler_output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=rows,
+        new_token_ids=[[], []],
+        new_block_ids=[None, None],
+        num_computed_tokens=[length + K, length + K],
+        num_output_tokens=[1, 1],
+    )
+    scheduler_output.pending_structured_output_tokens = True
+
+    _, reason = plan_chain(runner, scheduler_output)
+
+    assert reason == "grammar"

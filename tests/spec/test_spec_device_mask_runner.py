@@ -41,7 +41,10 @@ from vllm_tt_plugin.spec_decode import (
     VerifyOutput,
 )
 from vllm_tt_plugin.spec_token_mask import mask_words
-from vllm_tt_plugin.structured_output import grammar_mask_stride
+from vllm_tt_plugin.structured_output import (
+    get_scheduled_structured_req_ids,
+    grammar_mask_stride,
+)
 
 from . import sampled_sync_harness as sync_harness
 from .sampled_reference import _pack
@@ -710,3 +713,44 @@ def test_a_grammar_only_vllm_tracks_keeps_the_step_off_the_mask(unseen: bool) ->
     sampled = TTModelRunner._decode_mask_sampled(runner, scheduler_output, [0])
 
     assert sampled is not unseen
+
+
+def test_a_grammar_kept_across_a_streaming_continuation_stays_structured() -> None:
+    """vLLM keeps a request's grammar when a streaming-input continuation
+    replaces its sampling params with ones that set no ``structured_outputs``,
+    and sends its mask row beside the one of a request whose grammar the
+    runner sees. The runner keeps such a request structured until it finishes:
+    its allowlist beside the grammar can allow no token
+    (``mask_may_allow_nothing``), so it is not certifiable under the mask, and
+    its drafts go to vLLM with the visible request's (``_structured_drafts``)."""
+    runner = _runner(MaskedTarget())
+    _schedule_new(runner, "hidden", _params("structured", temperature=0.0))
+    _schedule_new(
+        runner, "hidden", SamplingParams(temperature=0.0, allowed_token_ids=[10])
+    )
+    _schedule_new(runner, "visible", _params("structured", temperature=0.0))
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {"visible": 4, "hidden": 4}
+    scheduler_output.pending_structured_output_tokens = True
+
+    assert get_scheduled_structured_req_ids(runner.requests, scheduler_output) == {
+        "visible",
+        "hidden",
+    }
+    assert not runner._request_is_argmax_certifiable(
+        "hidden", device_sampled=True, masked=True
+    )
+    drafts = runner._structured_drafts(
+        ["visible", "hidden"],
+        torch.tensor([[1, 2, 3], [4, 5, 6]]),
+        torch.tensor([3, 3]),
+    )
+    assert drafts == {"visible": [1, 2, 3], "hidden": [4, 5, 6]}
+
+    finished = SchedulerOutput.make_empty()
+    finished.finished_req_ids = {"hidden"}
+    runner._update_states(finished)
+    _schedule_new(runner, "hidden", SamplingParams(temperature=0.0))
+    assert get_scheduled_structured_req_ids(runner.requests, scheduler_output) == {
+        "visible"
+    }
