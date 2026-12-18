@@ -195,14 +195,12 @@ def _prepare(
     scheduler_output.total_num_scheduled_tokens = sum(s for _, s, _ in rows)
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=[r for r, *_ in rows],
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in rows],
-        all_token_ids={},
         new_block_ids=[None for _ in rows],
         num_computed_tokens=[c for _, _, c in rows],
         num_output_tokens=[OUTPUT_LEN for _ in rows],
     )
-    return TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    return TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
 
 def _decode(

@@ -9,14 +9,23 @@ scheduler, the runner and a device model end to end.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
+from threading import Lock
+from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_tt_plugin.spec_admission import validate_chained_spec_verify
-from vllm_tt_plugin.spec_chain import chained_rows, fill_chained_input
-from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID
+from vllm_tt_plugin.async_decode import AsyncTTSpecDecodeOutput
+from vllm_tt_plugin.spec_admission import (
+    SUPPORTS_CHAINED_SPEC_VERIFY,
+    validate_chained_spec_verify,
+)
+from vllm_tt_plugin.spec_chain import chained_rows, fill_chained_input, plan_chain
+from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS, PLACEHOLDER_TOKEN_ID
 
 K = 3
 
@@ -136,3 +145,37 @@ def test_the_predecessor_commit_fills_each_row_from_its_own_count():
         fill_chained_input(
             successor, predecessor, committed, counts, proposal, None, 57
         )
+
+
+@pytest.mark.parametrize("pending", [True, False], ids=["pending", "no-grammar"])
+def test_a_grammar_only_vllm_tracks_drains_the_chain(pending: bool) -> None:
+    """A pending grammar token the runner cannot see stops the chain.
+
+    vLLM can keep a request's grammar after a streaming continuation replaces
+    its sampling parameters with plain ones. The chained verify would then be
+    built before the mask exists, so ``plan_chain`` must drain for it as it
+    does for a grammar it can see.
+    """
+    predecessor = AsyncTTSpecDecodeOutput.__new__(AsyncTTSpecDecodeOutput)
+    predecessor._model_input = SimpleNamespace(
+        spec_mode=ACCEPT_MODE_ARGMAX_IDS, live_rows=None, row_req_ids=["a"]
+    )
+    runner = SimpleNamespace(
+        async_decode_scheduling=True,
+        _num_speculative_tokens=K,
+        _spec_drafts_from_model=True,
+        model=SimpleNamespace(model_capabilities={SUPPORTS_CHAINED_SPEC_VERIFY: True}),
+        _steady_decode_lock=Lock(),
+        _pending_async_steps=deque([predecessor]),
+        _completed_decode_steps=deque(),
+        requests={"a": SimpleNamespace(sampling_params=SamplingParams(temperature=0))},
+        input_batch=SimpleNamespace(req_ids=["a"], num_reqs=1),
+        model_config=SimpleNamespace(max_model_len=256),
+    )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {"a": 1 + K}
+    scheduler_output.pending_structured_output_tokens = pending
+
+    _, reason = plan_chain(runner, scheduler_output)
+
+    assert (reason == "grammar") is pending, reason

@@ -144,9 +144,7 @@ def step(
     output.scheduled_new_reqs = list(new)
     output.scheduled_cached_reqs = CachedRequestData(
         req_ids=[],
-        resumed_req_ids=set(),
         new_token_ids=[],
-        all_token_ids={},
         new_block_ids=[],
         num_computed_tokens=[],
         num_output_tokens=[],

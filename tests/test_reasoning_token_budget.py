@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace as NS
 
 import pytest
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 
 from tests.tt import test_host_only_params as host
 from tests.tt import test_structured_output_dp1 as structured
@@ -13,16 +14,17 @@ from tests.tt.conftest import reasoning_token_budget
 
 
 @pytest.mark.parametrize(
-    "sender,base_cap,valid_content",
+    "kind,base_cap,valid_content",
     [
-        (structured._send_choice_request, 8, "red"),
-        (structured._send_regex_request, 16, "LANE-0"),
-        (structured._send_json_request, 64, '{"status":"ok","lane":0}'),
-        (structured._send_plain_request, 16, "A short sentence."),
+        (structured.REQUEST_KINDS[0], 8, "red"),
+        (structured.REQUEST_KINDS[1], 16, "LANE-0"),
+        (structured.REQUEST_KINDS[2], 64, '{"status":"ok","lane":0}'),
+        (structured.REQUEST_KINDS[3], 16, "A short sentence."),
     ],
+    ids=["choice", "regex", "json", "plain"],
 )
 def test_reasoning_allowance_reaches_final_without_weakening_assertions(
-    sender, base_cap, valid_content
+    kind, base_cap, valid_content
 ):
     requests = []
     allowance = 512
@@ -35,8 +37,10 @@ def test_reasoning_allowance_reaches_final_without_weakening_assertions(
 
     client = NS(chat=NS(completions=NS(create=create)))
     with pytest.raises(AssertionError):
-        asyncio.run(sender(client, "reference", 0))
-    asyncio.run(sender(client, "reference", 0, allowance))
+        asyncio.run(structured.request_checked_answer(client, "reference", kind, 0))
+    asyncio.run(
+        structured.request_checked_answer(client, "reference", kind, 0, allowance)
+    )
     before, after = requests
     assert before["max_completion_tokens"] == base_cap
     assert after["max_completion_tokens"] == base_cap + allowance
@@ -46,7 +50,9 @@ def test_reasoning_allowance_reaches_final_without_weakening_assertions(
 
     content = ""
     with pytest.raises((AssertionError, ValueError)):
-        asyncio.run(sender(client, "reference", 0, allowance))
+        asyncio.run(
+            structured.request_checked_answer(client, "reference", kind, 0, allowance)
+        )
 
 
 def test_bad_word_allowance_preserves_masks_seeds_and_output_assertion(monkeypatch):
@@ -108,3 +114,53 @@ def test_mixed_batch_forwards_budget_to_every_request(batch_size):
         server, "reference", batch_size, 512
     )
     assert len(requests) == min(batch_size, 32)
+    host_only = {"logprobs", "logit_bias"}
+    assert all(r["temperature"] == 0 and not host_only & r.keys() for r in requests)
+
+
+@pytest.mark.parametrize(
+    "kind,valid_content",
+    [
+        (structured.REQUEST_KINDS[0], "red"),
+        (structured.REQUEST_KINDS[1], "LANE-0"),
+        (structured.REQUEST_KINDS[2], '{"status":"ok","lane":0}'),
+        (structured.REQUEST_KINDS[3], "A short sentence."),
+    ],
+    ids=["choice", "regex", "json", "plain"],
+)
+def test_requests_keep_neutral_penalties_under_server_defaults(
+    kind: structured.RequestKind, valid_content: str
+) -> None:
+    """Explicit neutral penalties override non-neutral server defaults.
+
+    vLLM fills an omitted penalty from the server defaults, which a model's
+    generation config or ``--override-generation-config`` can set. On a model
+    without device penalties, a penalty moves every step to host sampling.
+    """
+    requests = []
+
+    async def create(**kwargs):
+        """Record the request and return a valid answer."""
+        requests.append(kwargs)
+        return NS(choices=[NS(message=NS(content=valid_content))])
+
+    client = NS(chat=NS(completions=NS(create=create)))
+    asyncio.run(structured.request_checked_answer(client, "reference", kind, 0))
+    [sent] = requests
+    body = {k: v for k, v in sent.items() if k != "extra_body"}
+    body.update(sent.get("extra_body", {}))
+
+    params = ChatCompletionRequest(**body).to_sampling_params(
+        max_tokens=sent["max_completion_tokens"],
+        default_sampling_params={
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.5,
+            "repetition_penalty": 1.1,
+        },
+    )
+
+    assert params.temperature == 0
+    assert params.presence_penalty == 0.0
+    assert params.frequency_penalty == 0.0
+    assert params.repetition_penalty == 1.0
+    assert (params.structured_outputs is None) == (kind.structured_outputs is None)

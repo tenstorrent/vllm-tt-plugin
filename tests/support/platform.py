@@ -23,12 +23,28 @@ class StubModel:
     """
 
 
+class ResumingStubModel(StubModel):
+    """A ``StubModel`` that declares prefix caching.
+
+    A launch with a KV connector needs it: the decode server resumes a prefill
+    from the KV that another server sent.
+    """
+
+    model_capabilities = {"supports_prefix_caching": True}
+
+
 @contextmanager
-def stub_model_resolution() -> Iterator[None]:
-    """Resolve ``StubModel`` in place of tt-metal's ``TTQwen2ForCausalLM``.
+def stub_model_resolution(model: type = StubModel) -> Iterator[None]:
+    """Resolve ``model`` in place of tt-metal's ``TTQwen2ForCausalLM``.
 
     Also hides the platform's process-level config handle, so a config built
     inside the context does not become the admission handle of later tests.
+
+    Parameters
+    ----------
+    model
+        Model class the platform hook resolves; a subclass of ``StubModel``
+        that declares ``model_capabilities`` tests a capability-gated path.
     """
     with (
         patch("vllm_tt_plugin.platform.TTPlatform._tt_vllm_config", None),
@@ -43,7 +59,7 @@ def stub_model_resolution() -> Iterator[None]:
         ),
         patch(
             "vllm.model_executor.model_loader.utils.get_model_architecture",
-            return_value=(StubModel, None),
+            return_value=(model, None),
         ),
     ):
         yield
