@@ -89,6 +89,7 @@ def _model_input() -> SimpleNamespace:
         max_num_logprobs=[None],
         allowed_token_ids_mask_list=[None],
         bad_words_token_ids_list=[None],
+        logprob_token_ids_list=[{}],
         logitsprocs_list=[None],
         generators_list=[{}],
     )
@@ -121,7 +122,6 @@ def _lane_batch(per_lane: int = SLOT_ROWS) -> TTLaneInputBatch:
         num_lanes=1,
         per_lane=per_lane,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN * per_lane,
         vocab_size=VOCAB,
         block_sizes=[BLOCK],
     )

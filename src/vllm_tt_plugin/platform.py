@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import copy
 import gc
+import hashlib
 import json
 import multiprocessing
 import os
@@ -10,21 +12,25 @@ import weakref
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import torch
 from vllm.platforms.interface import Platform, PlatformEnum
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 
 from vllm_tt_plugin.config import (
+    NIXL_CONNECTORS,
     TT_WORKER_CLS,
     get_tt_config,
     get_tt_data_parallel_size,
     get_tt_decode_interleave_config,
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
+    get_tt_prefill_chunk_alignment,
     get_tt_seeded_sampling_policy,
+    get_tt_spec_device_mask,
     get_tt_spec_plan,
+    get_tt_supports_multimodal_prefill_resume,
     is_tt_adaptive_block_output_model,
     is_tt_block_output_model,
     require_tt_output_tokens_per_step,
@@ -34,12 +40,17 @@ from vllm_tt_plugin.config import (
     store_tt_adaptive_block_output,
     store_tt_block_kv_extent_tokens,
     store_tt_lane_count,
+    store_tt_model_prefill_chunk_alignment,
     store_tt_output_tokens_per_step,
+    store_tt_prefill_over_pending_spec,
+    store_tt_spec_device_mask,
     store_tt_spec_plan,
     store_tt_supports_device_grammar,
     tt_requests_cannot_resume,
     uses_tt_lane_coordinator,
+    validate_and_store_tt_supports_multimodal_prefill_resume,
     validate_and_store_tt_supports_prefill_next_token_ids,
+    validate_and_store_tt_supports_prefill_resume_inside_kv_block,
     validate_and_store_tt_supports_stage_inputs,
     validate_tt_kv_transfer_config,
     validate_tt_lane_config,
@@ -47,11 +58,21 @@ from vllm_tt_plugin.config import (
     validate_tt_scheduler_config,
 )
 from vllm_tt_plugin.logger import init_tt_logger
+from vllm_tt_plugin.model_registry import (
+    DIFFUSION_GEMMA_TT_ARCHITECTURES,
+    VTTModelRegistryError,
+    cli_requests_test_models,
+    register_tt_models,
+)
 from vllm_tt_plugin.spec_admission import (
-    MODEL_OWNED_DRAFT_METHOD,
+    register_tt_speculative_methods,
     resolve_speculative_plan,
+    validate_chained_spec_verify,
+    validate_prefill_over_pending_spec,
+    validate_spec_device_mask,
 )
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_FUSED_SAMPLE, ACCEPT_MODE_LOGITS
+from vllm_tt_plugin.spec_token_mask import spec_masks_offered
 from vllm_tt_plugin.utils.dp_discovery import (
     StandardDPAssignmentT,
     run_standard_dp_visible_device_group_discovery,
@@ -67,6 +88,8 @@ if TYPE_CHECKING:
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
     from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
     FlexibleArgumentParser = object
 
@@ -89,16 +112,6 @@ _STANDARD_DP_VISIBLE_GROUPS_KEY = "_tt_standard_dp_visible_groups"
 # (_aligned_prefill_len and _round_down_to_tile), so admission and the adapter
 # must agree on this hardware-fixed value.
 _TT_TOKEN_TILE_SIZE = 32
-# The comparison ``_install_tt_async_spec_method_patch`` acts through, and how
-# many times ``VllmConfig.__post_init__`` makes it: once, in the V1 model
-# runner check whose result both an explicitly requested asynchronous
-# scheduling and the automatic selection read.
-_ASYNC_SPEC_GATE_COMPARISON = "not in get_args(EagleModelTypes)"
-_ASYNC_SPEC_GATE_COMPARISONS = 1
-_DIFFUSION_GEMMA_TT_ARCHITECTURES = {
-    "DiffusionGemmaForBlockDiffusion": "TTDiffusionGemmaForBlockDiffusion",
-    "DiffusionGemmaForCausalLM": "TTDiffusionGemmaForCausalLM",
-}
 
 
 def _aligned_block_output_remaining(
@@ -159,20 +172,6 @@ def _min_block_output_max_model_len(output_tokens_per_step: int) -> int:
         // _TT_TOKEN_TILE_SIZE
         * _TT_TOKEN_TILE_SIZE
     )
-
-
-# vLLM reads this on every access until ``enable_envs_cache()``, so writing it
-# from the platform hooks still reaches the engine core and every worker.
-_V2_MODEL_RUNNER_ENV = "VLLM_USE_V2_MODEL_RUNNER"
-
-# TT model versions backed by the single-execute Galaxy generator
-# (models.demos.llama3_70b_galaxy.tt.generator:Generator). For these,
-# --data_parallel_size folds into single-process TT lanes. Maps the selecting
-# env var to the version value that routes through that generator.
-_GALAXY_GENERATOR_VERSIONS = {
-    "TT_LLAMA_TEXT_VER": "llama3_70b_galaxy",
-    "TT_QWEN3_TEXT_VER": "qwen3_32b_galaxy",
-}
 
 
 def _disable_chunked_prefill(vllm_config: "VllmConfig", reason: str) -> None:
@@ -269,6 +268,23 @@ def _apply_chunked_prefill_policy(
     output_tokens_per_step = (
         model_capabilities.get("output_tokens_per_step", 1) if model_capabilities else 1
     )
+    chunked_mm = (model_capabilities or {}).get(
+        "supports_chunked_multimodal_input", False
+    )
+    if not isinstance(chunked_mm, bool):
+        raise ValueError(
+            f"{model_desc} must declare "
+            "model_capabilities['supports_chunked_multimodal_input'] as a "
+            f"boolean, got {chunked_mm!r}"
+        )
+    if chunked_mm and not (model_capabilities or {}).get(
+        "supports_multimodal_prefill_resume", True
+    ):
+        raise ValueError(
+            f"{model_desc} declares supports_chunked_multimodal_input but not "
+            "supports_multimodal_prefill_resume: a chunk cut inside an item "
+            "continues inside it"
+        )
     if (
         not supports_chunked_prefill
         or not scheduler_config.enable_chunked_prefill
@@ -281,10 +297,17 @@ def _apply_chunked_prefill_policy(
         return
 
     # A chunk boundary inside a multimodal item would split its embeddings from
-    # their positions. Only meaningful while prefill can be split, and vLLM
-    # rejects the flag outright when one item exceeds the token budget, so it
-    # stays off for every model that does not reach here.
-    scheduler_config.disable_chunked_mm_input = True
+    # their positions, unless the model declares
+    # ``supports_chunked_multimodal_input``: it takes each item's rows inside the
+    # scheduled range (the runner forwards every item with its placeholder range
+    # on every chunk), so vLLM may cut an item, and an item longer than one step
+    # (a long video) can be scheduled at all. Such a model keeps the incoming
+    # value: an operator's --disable-chunked-mm-input still keeps every item
+    # whole. Only meaningful while prefill can be split, and vLLM rejects the flag
+    # outright when one item exceeds the token budget, so it stays off for every
+    # model that does not reach here.
+    if not chunked_mm:
+        scheduler_config.disable_chunked_mm_input = True
 
     # The only signal from outside the process that chunked prefill is active and
     # at what budget: the scheduler config is absent from /metrics and an
@@ -297,6 +320,45 @@ def _apply_chunked_prefill_policy(
         scheduler_config.max_num_batched_tokens,
         scheduler_config.long_prefill_token_threshold,
     )
+
+
+def _apply_model_prefill_chunk_alignment(
+    vllm_config: "VllmConfig",
+    model_class: type,
+) -> None:
+    """Record and validate a model's required prefill grid at startup.
+
+    A model class may define ``get_prefill_chunk_alignment(vllm_config) -> int``
+    when multi-token prefill continuations require a grid larger than the
+    plugin's 128-token default (for example Hy4's 4,096-token grid). The grid
+    is stored under an internal top-level key (outside the user ``tt``
+    namespace) so ``get_tt_prefill_chunk_alignment`` uses it as the default and
+    divisor. With chunked prefill enabled, invalid explicit alignments and step
+    caps below the resolved alignment fail here before serving.
+    """
+    hook = getattr(model_class, "get_prefill_chunk_alignment", None)
+    if not callable(hook):
+        return
+    required_grid = hook(vllm_config)
+    if (
+        isinstance(required_grid, bool)
+        or not isinstance(required_grid, int)
+        or required_grid <= 0
+    ):
+        raise ValueError(
+            f"{model_class.__name__}.get_prefill_chunk_alignment() must return "
+            f"a positive integer, got {required_grid!r}."
+        )
+    store_tt_model_prefill_chunk_alignment(vllm_config, required_grid)
+    if vllm_config.scheduler_config.enable_chunked_prefill:
+        align = get_tt_prefill_chunk_alignment(vllm_config)
+        from vllm_tt_plugin.scheduler import _validate_prefill_chunk_alignment
+
+        model_config = getattr(vllm_config, "model_config", None)
+        max_model_len = getattr(model_config, "max_model_len", None)
+        _validate_prefill_chunk_alignment(
+            align, vllm_config.scheduler_config, max_model_len=max_model_len
+        )
 
 
 def _renormalize_mamba_cache_config(vllm_config: "VllmConfig") -> None:
@@ -326,16 +388,37 @@ def _renormalize_mamba_cache_config(vllm_config: "VllmConfig") -> None:
     )
 
 
-def _galaxy_generator_version() -> str | None:
-    """Return the active Galaxy-generator model version, or None.
+def _declares_mamba_spec(vllm_config: "VllmConfig", model_class: type) -> bool:
+    """Whether the model class declares ``MambaSpec`` layers.
 
-    Both ``llama3_70b_galaxy`` (Llama3 70B) and ``qwen3_32b_galaxy`` (Qwen3-32B)
-    are served by ``models.demos.llama3_70b_galaxy.tt.generator:Generator``.
+    The model class's ``get_kv_cache_spec`` runs only for an architecture for
+    which vLLM resolved a Mamba cache config (``cache_config.mamba_block_size``).
     """
-    for env_var, version in _GALAXY_GENERATOR_VERSIONS.items():
-        if os.getenv(env_var) == version:
-            return version
-    return None
+    from vllm_tt_plugin.mamba_state import declares_mamba_spec
+
+    if getattr(vllm_config.cache_config, "mamba_block_size", None) is None:
+        return False
+    return declares_mamba_spec(model_class, vllm_config)
+
+
+def _allow_chunked_mm_input_in_mamba_align(vllm_config: "VllmConfig") -> None:
+    """Clear ``disable_chunked_mm_input`` for a ``MambaSpec`` model in mode align.
+
+    ``VllmConfig.validate_block_size`` rejects ``disable_chunked_mm_input`` in
+    ``mamba_cache_mode`` "align", because vLLM's roll-back to the start of a
+    multimodal item would undo its block-aligned split.
+    ``_apply_chunked_prefill_policy`` sets the flag for every model with
+    chunked prefill that does not declare ``supports_chunked_multimodal_input``
+    True. For a model that declares
+    ``supports_multimodal_prefill_resume`` False,
+    ``TTScheduler._multimodal_prefill_grant`` keeps every multimodal item of a
+    request in its first prefill chunk instead; a model that declares True
+    must continue a prefill that starts or ends inside a multimodal item. Must
+    run after prefix caching is resolved: turning prefix caching off resets the
+    mode to "none".
+    """
+    if getattr(vllm_config.cache_config, "mamba_cache_mode", None) == "align":
+        vllm_config.scheduler_config.disable_chunked_mm_input = False
 
 
 def _uses_explicit_tt_mpi_launch(vllm_config: "VllmConfig") -> bool:
@@ -521,27 +604,29 @@ def _resolve_standard_dp_visible_device_groups(
     return payload
 
 
-# GPT-OSS is served by the tt_transformers generator, which drives data
+# GPT-OSS is served by the ttt_compat generator, which drives data
 # parallelism inside a single process -- either user-row sharding on multi-row
 # meshes or one Generator over per-DP submeshes. Multi-process DP is therefore
-# unnecessary: --data_parallel_size folds into in-process TT lanes, the same as
-# the Galaxy generators.
+# unnecessary: --data_parallel_size folds into in-process TT lanes, as for the
+# models that declare ``folds_dp_into_lanes``.
 _GPT_OSS_ARCH = "GptOssForCausalLM"
 
 
-def _model_folds_dp_into_lanes(model_class) -> bool:
+def _model_folds_dp_into_lanes(model_class: type | None) -> bool:
     """Whether the model's ``--data_parallel_size`` folds into in-process lanes.
 
-    True for the Galaxy generators and for GPT-OSS, both of which drive data
-    parallelism within a single process. Other models keep standard
-    multi-process DP.
+    Parameters
+    ----------
+    model_class
+        The resolved TT model class, or ``None`` when no class is known.
+
+    Returns
+    -------
+    bool
+        True for a class declaring ``model_capabilities["folds_dp_into_lanes"]``
+        and for GPT-OSS, which drive data parallelism within a single process.
+        False keeps standard multi-process DP.
     """
-    if _galaxy_generator_version() is not None:
-        return True
-    # A model class declares the fold itself through
-    # ``model_capabilities["folds_dp_into_lanes"]`` (e.g. gemma4's Galaxy
-    # one-instance lanes), so an env-gated rail opts in without a plugin
-    # change per model.
     if _model_capability_flag(model_class, "folds_dp_into_lanes"):
         return True
     return getattr(model_class, "__name__", None) == _GPT_OSS_ARCH
@@ -652,91 +737,6 @@ def _convert_dp_to_lanes(vllm_config: "VllmConfig", model_class=None) -> None:
     )
 
 
-def _register_kolibri1_hf_config() -> None:
-    """Make ``model_type: kolibri1`` loadable by ``AutoConfig``.
-
-    Aleph-Alpha/Kolibri-1 ships only a vLLM plugin upstream; Transformers has
-    no config class for it. A plain ``PretrainedConfig`` is enough: every
-    field the TT adapter reads (layer_types, sliding_window, head counts,
-    max_position_embeddings) comes verbatim from the checkpoint's config.json.
-    """
-    from transformers import AutoConfig, PretrainedConfig
-
-    class Kolibri1Config(PretrainedConfig):
-        model_type = "kolibri1"
-
-    AutoConfig.register("kolibri1", Kolibri1Config, exist_ok=True)
-
-
-def _register_model_if_missing(ModelRegistry, model_arch: str, model_path: str) -> None:
-    """Register `model_arch` only if not already registered.
-
-    This keeps TT model registration idempotent across multiple call sites
-    (e.g. APIServer pre-register, TT worker import, and platform config hook).
-    """
-    if model_arch not in ModelRegistry.get_supported_archs():
-        ModelRegistry.register_model(model_arch, model_path)
-
-
-def _register_model_over_upstream(
-    ModelRegistry, model_arch: str, model_path: str
-) -> None:
-    """Register `model_arch` in place of vLLM's own entry for it.
-
-    An entry from ``TT_MODEL_CLASS_OVERRIDES`` or ``EXTRA_MODELS_DIR`` is
-    registered earlier and stays, as `_register_model_if_missing` keeps it.
-    """
-    entry = ModelRegistry.models.get(model_arch)
-    if entry is None or getattr(entry, "module_name", "").startswith("vllm."):
-        ModelRegistry.register_model(model_arch, model_path)
-
-
-def _tt_model_class_overrides() -> dict[str, str]:
-    """Parse ``TT_MODEL_CLASS_OVERRIDES`` into an {architecture: target} map.
-
-    Format: comma-separated ``Arch=module.path:Class`` entries, e.g.::
-
-        TT_MODEL_CLASS_OVERRIDES = \
-            "TTGemma4ForCausalLM=models.demos.gemma4.tt:Gemma4MTPForCausalLM"
-
-    Generic serving-class selection for ANY architecture. Architecture names are
-    normalised to the ``TT``-prefixed form, which is the name vLLM actually
-    resolves: ``check_and_update_config`` rewrites every checkpoint architecture
-    in place with a ``TT`` prefix before registry lookup, so an override keyed on
-    the bare name would never be consulted. Either form may be written here.
-
-    Two caveats an operator needs. The override must name the architecture the
-    CHECKPOINT resolves to: several aliases can share one target (the built-in
-    map registers six names for Gemma4 alone), and overriding one alias leaves
-    the others on the default class. And the override is registered
-    UNCONDITIONALLY, ahead of bundles and built-ins, so it is authoritative for
-    the process -- registering it if-missing silently discarded every override
-    naming an architecture upstream vLLM already ships, which is most of them
-    (vllm-tt-plugin#118.3).
-
-    Model-specific selection envs are deliberately not added per model type --
-    behaviour keyed on model identity is against this repo's gating contract.
-    """
-    raw = os.getenv("TT_MODEL_CLASS_OVERRIDES", "").strip()
-    if not raw:
-        return {}
-    overrides: dict[str, str] = {}
-    for entry in raw.split(","):
-        entry = entry.strip()
-        if not entry:
-            continue
-        arch, sep, target = entry.partition("=")
-        arch = arch.strip()
-        target = target.strip()
-        if not sep or not arch or ":" not in target:
-            raise ValueError(
-                f"TT_MODEL_CLASS_OVERRIDES entry {entry!r} is not of the form "
-                "'Architecture=module.path:ClassName'"
-            )
-        overrides[arch] = target
-    return overrides
-
-
 def _install_api_lifespan_gc_patch() -> None:
     """Collect the frozen API startup graph after upstream lifespan cleanup."""
     from vllm.entrypoints.launchers.utils import server_utils
@@ -815,6 +815,499 @@ def _install_tt_kv_engine_id_sync_patch() -> None:
     kv_transfer_state._sync_engine_id_across_tp = patched_sync_engine_id
 
 
+def _install_tt_nixl_single_rank_patch() -> None:
+    """Tell the NIXL connector worker that it is rank 0 of 1.
+
+    The worker reads its tensor-parallel rank and world size through
+    ``get_tp_group()``, which TT never creates (see
+    ``_install_tt_kv_engine_id_sync_patch``). TT pins tensor parallelism to 1,
+    so the answers are fixed.
+
+    Raises
+    ------
+    RuntimeError
+        When vLLM's NIXL ``base_worker`` no longer imports the two functions.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+
+    for name in (
+        "get_tensor_model_parallel_rank",
+        "get_tensor_model_parallel_world_size",
+    ):
+        if not hasattr(base_worker, name):
+            raise RuntimeError(
+                f"vLLM's NIXL base_worker no longer imports {name}; update "
+                "_install_tt_nixl_single_rank_patch for this vLLM version."
+            )
+    base_worker.get_tensor_model_parallel_rank = lambda: 0
+    base_worker.get_tensor_model_parallel_world_size = lambda: 1
+
+
+def _install_tt_nixl_dmabuf_backend_patch() -> None:
+    """Create the NIXL connector worker's UCX backend for dma-buf memory.
+
+    The worker registers TT KV through dma-bufs of the card's DRAM banks (see
+    ``_install_tt_nixl_dram_registration_patch``). Only a network card can read
+    and write that memory, not the CPU, and NIXL's UCX backend lets UCX copy
+    with the CPU unless it is created with ``dmabuf_memory=true``.
+
+    The worker leaves the backend to its NIXL agent, whose config carries a
+    thread count and no other backend parameter. The patched ``NixlWrapper``
+    takes UCX out of that config and creates the backend on the new agent, as
+    the worker itself does for vLLM's sleep mode.
+
+    Raises
+    ------
+    RuntimeError
+        When vLLM's NIXL ``base_worker`` no longer has ``NixlWrapper``.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+
+    if not hasattr(base_worker, "NixlWrapper"):
+        raise RuntimeError(
+            "vLLM's NIXL base_worker no longer has NixlWrapper; update "
+            "_install_tt_nixl_dmabuf_backend_patch for this vLLM version."
+        )
+    upstream = base_worker.NixlWrapper
+    # None without NIXL installed, which the worker reports.
+    if upstream is None or hasattr(upstream, "upstream"):
+        return
+
+    def nixl_wrapper(name: str, config):
+        """A NIXL agent whose UCX backend takes dma-buf memory.
+
+        ``config`` is the worker's ``nixl_agent_config``. Without UCX in its
+        backends, as in sleep mode, the agent is upstream's.
+        """
+        if "UCX" not in config.backends:
+            return upstream(name, config)
+        config.backends = [b for b in config.backends if b != "UCX"]
+        agent = upstream(name, config)
+        agent.create_backend(
+            "UCX",
+            {"num_threads": str(config.num_threads), "dmabuf_memory": "true"},
+        )
+        return agent
+
+    nixl_wrapper.upstream = upstream
+    base_worker.NixlWrapper = nixl_wrapper
+
+
+def _install_tt_nixl_chunked_push_patch() -> None:
+    """Make ``NixlPushConnector`` send KV after each prefill chunk.
+
+    Upstream's push connector writes a request's KV to the decode server in
+    one transfer when the prefill ends. The classes in
+    ``vllm_tt_plugin.kv.push`` extend its scheduler and its worker to send the
+    blocks each engine step fills, so the transfer overlaps the prefill.
+    ``NixlPushConnector`` builds its scheduler and worker from two names in its
+    module, which this points at those classes.
+
+    Raises
+    ------
+    RuntimeError
+        When vLLM's NIXL ``connector`` module no longer has the two names.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
+
+    from vllm_tt_plugin.kv.push import ChunkedPushScheduler, ChunkedPushWorker
+
+    for name in ("NixlPushConnectorScheduler", "NixlPushConnectorWorker"):
+        if not hasattr(connector, name):
+            raise RuntimeError(
+                f"vLLM's NIXL connector module no longer has {name}; update "
+                "_install_tt_nixl_chunked_push_patch for this vLLM version."
+            )
+    connector.NixlPushConnectorScheduler = ChunkedPushScheduler
+    connector.NixlPushConnectorWorker = ChunkedPushWorker
+
+
+def _dram_bank_dmabuf_class() -> type:
+    """tt-metal's ``DramBankDmabuf``, which exports one DRAM bank as a dma-buf.
+
+    ttnn keeps the class private, under ``ttnn._ttnn``, while its API may
+    still change.
+
+    Raises
+    ------
+    RuntimeError
+        When this tt-metal build has no ``DramBankDmabuf``.
+    """
+    import ttnn
+
+    try:
+        return ttnn._ttnn.operations.experimental.DramBankDmabuf
+    except AttributeError:
+        raise RuntimeError(
+            "KV in TT card DRAM needs a tt-metal build with "
+            "ttnn._ttnn.operations.experimental.DramBankDmabuf, which exports a "
+            "DRAM bank as a dma-buf; this tt-metal has none."
+        ) from None
+
+
+def _install_tt_nixl_dram_registration_patch() -> None:
+    """Let the NIXL connector worker register KV that is in card DRAM.
+
+    The worker's ``register_kv_caches`` reads each layer's address, size and
+    block stride from a torch tensor and makes it one NIXL region. TT's KV is
+    in ttnn tensors, and a layer is several DRAM regions (see
+    ``vllm_tt_plugin.kv.dram.kv_dram_layout``). Given a ``KVDramLayout``
+    instead of tensors, the patched method records its regions the way the
+    upstream method records a tensor's, and registers its DRAM banks.
+    Everything after registration, the handshake and the transfers, is
+    upstream's and works from those records.
+
+    NIXL names memory by an address in the process, and card DRAM has none. For
+    each bank, tt-metal's ``DramBankDmabuf`` exports a dma-buf, a file
+    descriptor a network card can register, and reserves an address that names
+    byte 0 of the bank. The address range cannot be accessed: it only names
+    the bank. The patched method registers each bank with NIXL at that
+    address, with a note that carries the dma-buf, and records each region at
+    its offset past its bank's address. The worker owns the
+    ``DramBankDmabuf`` objects in ``tt_dram_banks``; the patched ``shutdown``
+    closes them, which closes the dma-bufs and releases the address ranges,
+    after upstream has deregistered the memory.
+
+    The patched ``add_remote_agent`` refuses a peer whose ``block_size``,
+    ``region_names``, per-region ``block_lens``, or ``attn_backend_name``
+    (which carries the physical DRAM bank striping digest) differs before
+    upstream builds any descriptor for it. Upstream pairs a larger block with
+    smaller ones by cutting it into contiguous byte ranges; a TT block is pages
+    or ND shards dealt over the DRAM banks, so mismatched sizes or striping
+    would copy wrong bytes.
+
+    Raises
+    ------
+    RuntimeError
+        When vLLM's NIXL ``base_worker`` no longer has a name the patched
+        methods use.
+    """
+    import msgspec
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+
+    from vllm_tt_plugin.kv.dram import KVDramLayout, card_by_device
+
+    worker_cls = base_worker.NixlBaseConnectorWorker
+    upstream = worker_cls.register_kv_caches
+    if hasattr(upstream, "upstream"):
+        return
+    for name in (
+        "TransferTopology",
+        "compute_nixl_compatibility_hash",
+        "NixlAgentMetadata",
+        "NixlHandshakePayload",
+        "_region_sort_key",
+    ):
+        if not hasattr(base_worker, name):
+            raise RuntimeError(
+                f"vLLM's NIXL base_worker no longer has {name}; update "
+                "_install_tt_nixl_dram_registration_patch for this vLLM version."
+            )
+    for name in ("add_remote_agent", "shutdown"):
+        if not hasattr(worker_cls, name):
+            raise RuntimeError(
+                f"vLLM's NIXL connector worker no longer has {name}; update "
+                "_install_tt_nixl_dram_registration_patch for this vLLM version."
+            )
+
+    def register_kv_caches(self, kv_caches) -> None:
+        """Register a ``KVDramLayout``; hand anything else to upstream.
+
+        Raises
+        ------
+        NotImplementedError
+            For a worker with a CPU buffer, Mamba state, pipeline
+            parallelism, or kernel blocks smaller than vLLM's.
+        """
+        if not isinstance(kv_caches, KVDramLayout):
+            return upstream(self, kv_caches)
+        layout = kv_caches
+        if (
+            self.use_host_buffer
+            or self._has_mamba
+            or self.pp_size != 1
+            or self._physical_blocks_per_logical_kv_block != 1
+        ):
+            raise NotImplementedError(
+                "KV in TT card DRAM is transferred directly only with "
+                '"kv_buffer_device": "tt", for attention layers, without '
+                "pipeline parallelism."
+            )
+        dram_bank_dmabuf = _dram_bank_dmabuf_class()
+
+        # By (card, bank ID): the bank's exported dma-buf.
+        devices = {card: device for device, card in card_by_device().items()}
+        mesh_by_card = layout.mesh_by_card or {}
+        missing_cards = sorted(
+            {card for _, _, card in layout.banks if card not in mesh_by_card}
+        )
+        if missing_cards:
+            raise ValueError(
+                "KVDramLayout.mesh_by_card is missing open mesh devices for "
+                f"cards {missing_cards}."
+            )
+        self.tt_dram_banks = {
+            (card, addr >> 32): dram_bank_dmabuf(
+                mesh_by_card[card], devices[card], addr >> 32
+            )
+            for addr, _, card in layout.banks
+        }
+        num_blocks = self.kv_cache_config.num_blocks
+        self.transfer_topo = base_worker.TransferTopology(
+            tp_rank=self.transfer_tp_rank,
+            tp_size=self.transfer_tp_size,
+            block_size=self.block_size,
+            engine_id=self.engine_id,
+            is_mla=self.use_mla,
+            total_num_kv_heads=(
+                1 if self.use_mla else self.model_config.get_total_num_kv_heads()
+            ),
+            attn_backends=self.attn_backends,
+            dcp_size=self.dcp_size,
+            tensor_shape=None,
+            is_mamba=False,
+        )
+        self.compat_hash = base_worker.compute_nixl_compatibility_hash(
+            self.vllm_config, self.backend_name, transfer_mode=self._TRANSFER_MODE
+        )
+
+        # One record per region, in the order both servers list them.
+        base_addresses: list[int] = []
+        region_stripes: list[tuple[Any, ...]] = []
+        region_group_block_sizes: list[int] = []
+        self._ssm_region_indices = []
+        self._ple_block_len = None
+        self._ple_region_index = None
+        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        transfer_groups = self.kv_cache_config.transfer_groups
+        stripes_by_layer = layout.region_stripes or {}
+        for name in sorted(layout.regions, key=base_worker._region_sort_key):
+            layer_regions = layout.regions[name]
+            layer_stripes = stripes_by_layer.get(name)
+            if layer_stripes is None or len(layer_stripes) != len(layer_regions):
+                raise ValueError(
+                    f"KVDramLayout.region_stripes for layer {name!r} is missing "
+                    "or does not match its regions."
+                )
+            group_id = group_by_layer[name]
+            group_block_size = int(transfer_groups[group_id].kv_cache_spec.block_size)
+            for region, stripe in zip(layer_regions, layer_stripes):
+                bank = self.tt_dram_banks[region.card, region.addr >> 32]
+                base_addresses.append(bank.address + (region.addr & 0xFFFFFFFF))
+                self.block_len_per_layer.append(region.block_bytes)
+                self.block_stride_per_layer.append(region.block_stride)
+                self.region_group_ids.append(group_id)
+                self.region_names.append(name)
+                self.region_num_blocks.append(num_blocks)
+                self._region_is_mla.append(self.use_mla)
+                region_stripes.append(stripe)
+                region_group_block_sizes.append(group_block_size)
+        if not base_addresses:
+            raise ValueError("KVDramLayout declares no DRAM regions to register.")
+        self.tt_region_stripes = region_stripes
+        self.tt_region_group_block_sizes = region_group_block_sizes
+        dram_layout_digest = hashlib.sha256(
+            json.dumps(
+                [
+                    self.region_names,
+                    self.block_len_per_layer,
+                    region_stripes,
+                    region_group_block_sizes,
+                ],
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()[:16]
+        self.compat_hash = hashlib.sha256(
+            f"{self.compat_hash}:tt_dram:{dram_layout_digest}".encode()
+        ).hexdigest()
+        self.tt_dram_backend_name = f"{self.backend_name}:tt_dram:{dram_layout_digest}"
+        logger.info(
+            "Registered TT card DRAM KV for NIXL: digest=%s regions=%d "
+            "layers=%d block_lens=%s group_block_sizes=%s stripes=%s",
+            dram_layout_digest,
+            len(self.region_names),
+            len(layout.regions),
+            sorted(set(self.block_len_per_layer)),
+            sorted(set(region_group_block_sizes)),
+            sorted(set(region_stripes), key=repr),
+        )
+        # Each address names its card's bank, so one device ID serves all.
+        self.device_id = 0
+        # Descriptor IDs are listed per cache group, in region order.
+        self._group_region_indices = [
+            [r for r, g in enumerate(self.region_group_ids) if g == group] or None
+            for group in range(len(self.kv_cache_config.transfer_groups))
+        ]
+        self._head_sharded_draft_regions = self._get_head_sharded_draft_regions()
+        self.kv_caches_base_addr[self.engine_id][self.tp_rank] = base_addresses
+        self.num_regions = len(base_addresses)
+        self.region_mem_types = [self.nixl_memory_type] * self.num_regions
+        self._mixed_mem_types = False
+        # A region holds one layer's K or V; handshakes pair regions by layer.
+        self._set_region_layers([[name] for name in self.region_names])
+        self._packed_member_layouts = {}
+        self.num_descs = sum(self.region_num_blocks)
+        self._skip_dram_xfer = False
+
+        # A bank is registered once, whole: a card has one dma-buf per bank.
+        descs = self.nixl_wrapper.get_reg_descs(
+            [
+                (
+                    bank.address,
+                    bank.size,
+                    self.device_id,
+                    f"dmabuf_fd={bank.fd},offset=0",
+                )
+                for bank in self.tt_dram_banks.values()
+            ],
+            self.nixl_memory_type,
+        )
+        self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+        self._registered_descs.append(descs)
+
+        self.device_kv_caches = {}
+        self.dst_num_blocks[self.engine_id] = self.num_blocks
+        self.dst_region_num_blocks[self.engine_id] = self.region_num_blocks
+        self.dst_region_group_ids[self.engine_id] = self.region_group_ids
+        self.dst_region_mem_types[self.engine_id] = self.region_mem_types
+
+        self.src_xfer_handles_by_block_size[self.block_size], self.src_blocks_data = (
+            self.register_local_xfer_handler(self.block_size)
+        )
+        agent_metadata = base_worker.NixlAgentMetadata(
+            engine_id=self.engine_id,
+            agent_metadata=self.nixl_wrapper.get_agent_metadata(),
+            device_id=self.device_id,
+            kv_caches_base_addr=base_addresses,
+            num_blocks=self.num_blocks,
+            block_lens=self.block_len_per_layer,
+            block_strides=self.block_stride_per_layer,
+            kv_cache_layout=self.kv_cache_layout,
+            block_size=self.block_size,
+            ssm_sizes=self._mamba_ssm_size,
+            ple_block_len=None,
+            attn_backend_name=self.tt_dram_backend_name,
+            physical_blocks_per_logical_kv_block=1,
+            region_num_blocks=self.region_num_blocks,
+            region_group_ids=self.region_group_ids,
+            region_names=self.region_names,
+            region_mem_types=self.region_mem_types,
+            dcp_size=self.dcp_size,
+            pcp_size=self.pcp_size,
+            region_members=self.region_members,
+            layer_group_ids={
+                name: group_by_layer[name] for name in self._regions_by_layer
+            },
+            packed_member_layouts={},
+        )
+        self.xfer_handshake_metadata = base_worker.NixlHandshakePayload(
+            compatibility_hash=self.compat_hash,
+            agent_metadata_bytes=msgspec.msgpack.Encoder().encode(agent_metadata),
+        )
+
+    register_kv_caches.upstream = upstream
+    worker_cls.register_kv_caches = register_kv_caches
+
+    upstream_add = worker_cls.add_remote_agent
+
+    def add_remote_agent(self, nixl_agent_meta, *args, **kwargs):
+        # With default ``enforce_handshake_compat=True``, upstream's
+        # ``_nixl_handshake`` compares ``self.compat_hash`` (which mixes
+        # ``dram_layout_digest``) before reaching here. The checks below serve
+        # as the second guard when ``enforce_handshake_compat=False`` or when
+        # ``add_remote_agent`` is invoked directly.
+        if hasattr(self, "tt_dram_banks"):
+            if nixl_agent_meta.block_size != self.block_size:
+                raise NotImplementedError(
+                    "KV in TT card DRAM needs the same block size on both servers: "
+                    f"local block size {self.block_size}, block size "
+                    f"{nixl_agent_meta.block_size} on engine "
+                    f"{nixl_agent_meta.engine_id}."
+                )
+            remote_names = nixl_agent_meta.region_names
+            if remote_names != self.region_names:
+                name_mismatch = (
+                    next(
+                        (
+                            (i, local_name, remote_name)
+                            for i, (local_name, remote_name) in enumerate(
+                                zip(self.region_names, remote_names)
+                            )
+                            if local_name != remote_name
+                        ),
+                        None,
+                    )
+                    if remote_names is not None
+                    else None
+                )
+                detail = (
+                    f"first mismatch at region {name_mismatch[0]}: "
+                    f"local {name_mismatch[1]!r} vs remote {name_mismatch[2]!r}"
+                    if name_mismatch is not None
+                    else (
+                        f"local has {len(self.region_names)} regions vs "
+                        f"remote {None if remote_names is None else len(remote_names)}"
+                    )
+                )
+                raise ValueError(
+                    "KV in TT card DRAM needs identical region_names on both "
+                    f"servers (engine {nixl_agent_meta.engine_id}): {detail}."
+                )
+            remote_lens = nixl_agent_meta.block_lens
+            if remote_lens != self.block_len_per_layer:
+                mismatch = next(
+                    (
+                        (i, self.region_names[i], local_len, remote_len)
+                        for i, (local_len, remote_len) in enumerate(
+                            zip(self.block_len_per_layer, remote_lens)
+                        )
+                        if local_len != remote_len
+                    ),
+                    None,
+                )
+                detail = (
+                    f"first mismatch at region {mismatch[0]} ({mismatch[1]!r}): "
+                    f"local {mismatch[2]} bytes vs remote {mismatch[3]} bytes"
+                    if mismatch is not None
+                    else (
+                        f"local has {len(self.block_len_per_layer)} regions vs "
+                        f"remote {len(remote_lens)}"
+                    )
+                )
+                raise ValueError(
+                    "KV in TT card DRAM needs identical per-region block_lens on "
+                    f"both servers (engine {nixl_agent_meta.engine_id}): {detail}."
+                )
+            if nixl_agent_meta.attn_backend_name != self.tt_dram_backend_name:
+                raise ValueError(
+                    "KV in TT card DRAM needs identical physical bank striping "
+                    "and per-group logical block sizes on both servers "
+                    f"(engine {nixl_agent_meta.engine_id}): "
+                    f"local {self.tt_dram_backend_name!r} vs remote "
+                    f"{nixl_agent_meta.attn_backend_name!r}."
+                )
+            nixl_agent_meta = copy.copy(nixl_agent_meta)
+            nixl_agent_meta.attn_backend_name = self.backend_name
+        return upstream_add(self, nixl_agent_meta, *args, **kwargs)
+
+    add_remote_agent.upstream = upstream_add
+    worker_cls.add_remote_agent = add_remote_agent
+
+    upstream_shutdown = worker_cls.shutdown
+
+    def shutdown(self) -> None:
+        """Shut down as upstream does, then release the banks' dma-bufs."""
+        upstream_shutdown(self)
+        if not hasattr(self, "tt_dram_banks"):
+            return
+        for bank in self.tt_dram_banks.values():
+            bank.close()
+        del self.tt_dram_banks
+
+    shutdown.upstream = upstream_shutdown
+    worker_cls.shutdown = shutdown
+
+
 def _install_diffusion_gemma_architecture_patch() -> None:
     """Resolve DiffusionGemma through its TT architecture before config hooks.
 
@@ -836,43 +1329,13 @@ def _install_diffusion_gemma_architecture_patch() -> None:
         architectures = getattr(hf_config, "architectures", None)
         if architectures:
             hf_config.architectures = [
-                _DIFFUSION_GEMMA_TT_ARCHITECTURES.get(arch, arch)
+                DIFFUSION_GEMMA_TT_ARCHITECTURES.get(arch, arch)
                 for arch in architectures
             ]
         return hf_config
 
     get_config_with_tt_diffusion_gemma._tt_diffusion_gemma_architecture_patch = True
     model_config_module.get_config = get_config_with_tt_diffusion_gemma
-
-
-def _should_pre_register_tt_test_models_from_cli() -> bool:
-    """Return True iff CLI TT config enables TT test models.
-
-    `TTPlatform.pre_register_and_update()` runs before `VllmConfig` is
-    constructed, but ModelConfig may inspect architectures early.
-    """
-    argv = list(sys.argv[1:])
-
-    def _parse_namespaced_config(raw: str) -> dict | None:
-        try:
-            parsed = json.loads(raw)
-        except Exception:
-            return None
-        return parsed if isinstance(parsed, dict) else None
-
-    cfg = None
-    for i, arg in enumerate(argv):
-        if "=" in arg:
-            flag, value = arg.split("=", 1)
-            if flag.replace("_", "-") == "--additional-config":
-                cfg = _parse_namespaced_config(value) or cfg
-        elif arg.replace("_", "-") == "--additional-config" and i + 1 < len(argv):
-            cfg = _parse_namespaced_config(argv[i + 1]) or cfg
-
-    tt_config = cfg.get("tt", {}) if cfg else {}
-    return bool(
-        isinstance(tt_config, dict) and tt_config.get("register_test_models") is True
-    )
 
 
 def _install_tt_harmony_truncation_patch() -> None:
@@ -974,155 +1437,33 @@ def _install_tt_xgrammar_json_separators_patch() -> None:
     backend_xgrammar.XgrammarBackend.__post_init__ = xgrammar_post_init_tt
 
 
-def _install_tt_async_spec_method_patch() -> None:
-    """Let the TT model-owned drafter through upstream's async-scheduling gate.
+def _refuse_unimplemented_v2_features(vllm_config: "VllmConfig") -> None:
+    """Refuse engine options that vLLM accepts and ``TTModelRunner`` lacks.
 
-    ``VllmConfig.__post_init__`` decides asynchronous scheduling against the
-    speculative method name, and it decides before ``check_and_update_config``
-    runs: under the V1 model runner, an explicit ``--async-scheduling`` raises
-    for any method outside EAGLE/MTP/draft_model/NGram GPU/DSpark/DFlash, and
-    the default path rewrites the setting to False for the same set. TT uses
-    the ``custom_class`` extension category for its model-owned drafter. The
-    ordinary platform validation hook runs too late to admit that category
-    through the upstream check.
-
-    That check reads one module-level name, ``EagleModelTypes``, which
-    ``vllm.config.vllm`` imports and uses nowhere else. Rebinding that name to
-    a widened ``Literal`` changes exactly that condition, in that module,
-    and leaves every other consumer of the type alone: each imports it into its
-    own namespace. Everything else upstream checks stays in force, including
-    the executor's support, ``disable_padded_drafter_batch``, and the
-    configuration that follows from the resolved setting, and
-    ``--no-async-scheduling`` still disables.
-
-    Installed only in a process that can serve TT models: from the TT platform
-    hooks, and from the general-plugin entry point once ttnn imports. Whether a
-    given model may serve the pairing is still the plugin's own admission
-    decision.
-
-    TODO: remove this once vLLM admits a proposer-owning platform through a
-    hook of its own.
+    ``--enable-trace-replay``, ``--return-sampling-mask``, watermarking
+    (``--watermark-config``), and HiSparse attention
+    (``attention_config.hisparse_config``) are not implemented by
+    ``TTModelRunner``, so refuse them at config time rather than ignoring them.
     """
-    import vllm.config.vllm as vllm_config_module
-
-    if hasattr(vllm_config_module, "_tt_original_eagle_model_types"):
-        return
-    if hasattr(vllm_config_module, "_tt_async_spec_gate_problem"):
-        return
-
-    problem = _async_spec_gate_shape_problem(vllm_config_module)
-    if problem is not None:
-        # This runs in every TT process, including launches that never
-        # speculate, so an unrecognized gate must not fail them. Unpatched,
-        # upstream refuses an explicit --async-scheduling for the model-owned
-        # drafter and otherwise serves it synchronously;
-        # _warn_unpatched_async_spec_gate tells that launch why.
-        vllm_config_module._tt_async_spec_gate_problem = problem
-        return
-    original = vllm_config_module.EagleModelTypes
-    vllm_config_module._tt_original_eagle_model_types = original
-    vllm_config_module.EagleModelTypes = Literal[
-        tuple(get_args(original)) + (MODEL_OWNED_DRAFT_METHOD,)
+    model_config = vllm_config.model_config
+    options = [
+        ("--watermark-config", vllm_config.watermark_config is not None),
+        (
+            "attention_config.hisparse_config",
+            vllm_config.attention_config.hisparse_config is not None,
+        ),
     ]
-
-
-def _async_spec_gate_shape_problem(vllm_config_module: Any) -> str | None:
-    """Why the gate no longer looks like the one documented, or None.
-
-    The rebind has no effect when upstream inlines the method list, renames it,
-    or routes the decision through a helper: the name still exists and still
-    holds ``custom_class`` while asynchronous scheduling stays disabled for the
-    model-owned drafter. The source is checked for the comparison the patch
-    acts through, so that case is reported instead of passing as patched.
-    """
-    import inspect
-
-    try:
-        source = inspect.getsource(vllm_config_module.VllmConfig.__post_init__)
-    except (OSError, TypeError) as error:  # pragma: no cover - source ships
-        return (
-            "TT cannot verify vLLM's asynchronous-scheduling gate because "
-            f"VllmConfig.__post_init__ has no readable source: {error}. The TT "
-            "patch admitting the model-owned drafter is not applied, so it "
-            "serves without asynchronous scheduling"
-        )
-    comparisons = source.count(_ASYNC_SPEC_GATE_COMPARISON)
-    if comparisons != _ASYNC_SPEC_GATE_COMPARISONS:
-        return (
-            "TT expects vLLM's asynchronous-scheduling gate to test the "
-            "speculative method with "
-            f"{_ASYNC_SPEC_GATE_COMPARISON!r} exactly "
-            f"{_ASYNC_SPEC_GATE_COMPARISONS} times in "
-            f"VllmConfig.__post_init__, and found {comparisons}. This vLLM has "
-            "restructured that decision, so the TT patch admitting the "
-            "model-owned drafter is not applied and it serves without "
-            "asynchronous scheduling. Pin the supported vLLM version, or "
-            "update _install_tt_async_spec_method_patch to the new structure"
-        )
-    return None
-
-
-def _warn_unpatched_async_spec_gate(vllm_config: Any) -> None:
-    """Tell a model-owned drafter launch why it runs without async scheduling."""
-    import vllm.config.vllm as vllm_config_module
-
-    problem = getattr(vllm_config_module, "_tt_async_spec_gate_problem", None)
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    method = getattr(speculative_config, "method", None)
-    if problem is not None and method == MODEL_OWNED_DRAFT_METHOD:
-        logger.warning_once(problem)
-
-
-def _uninstall_tt_async_spec_method_patch() -> None:
-    """Restore the upstream gate, for tests that assert the unpatched one."""
-    import vllm.config.vllm as vllm_config_module
-
-    if hasattr(vllm_config_module, "_tt_async_spec_gate_problem"):
-        del vllm_config_module._tt_async_spec_gate_problem
-    original = getattr(vllm_config_module, "_tt_original_eagle_model_types", None)
-    if original is None:
-        return
-    vllm_config_module.EagleModelTypes = original
-    del vllm_config_module._tt_original_eagle_model_types
-
-
-def _pin_v1_model_runner() -> None:
-    """Keep the engine on vLLM's V1 model runner.
-
-    ``VllmConfig.use_v2_model_runner`` defaults on for every architecture when
-    Triton is present and no requested feature is refused under V2.
-    The TT runner reads the V2 scheduler output, where a request resumed after
-    preemption arrives in ``scheduled_new_reqs`` with its history in
-    ``NewRequestData.prefill_token_ids``. Known V2 differences the TT backend
-    does not handle yet:
-
-    - ``InputProcessor`` loads custom logits processors with the V2 loader
-      (``vllm.v1.worker.gpu.sample.logits_processor``), which rejects a class
-      without the V2 interface, while ``TTModelRunner`` builds its processors
-      with the V1 ``build_logitsprocs``.
-    - ``VllmConfig`` refuses the ``ngram`` speculative method under V2, and TT
-      n-gram drafting uses the V1 ``NgramProposer``.
-
-    Upstream only spares TT today because ``HAS_TRITON`` is false on a TT host,
-    which flips when an NVIDIA driver is present or ``CUDA_VISIBLE_DEVICES`` is
-    set to the empty string. Pin the variable rather than rely on that. Two
-    options select V2 whatever the variable says: ``--watermark-config``, and
-    ``attention_config.hisparse_config``, which raises when the variable is 0.
-
-    Refuse an explicit opt-in instead of honoring it: the TT backend has not
-    been validated on the V2 path, so a clear failure is more useful than an
-    unvalidated run.
-    """
-    requested = os.environ.get(_V2_MODEL_RUNNER_ENV)
-    if requested is not None and requested != "0":
+    if model_config is not None:
+        options += [
+            ("--enable-trace-replay", model_config.enable_trace_replay),
+            ("--return-sampling-mask", model_config.return_sampling_mask),
+        ]
+    refused = [option for option, enabled in options if enabled]
+    if refused:
         raise ValueError(
-            f"{_V2_MODEL_RUNNER_ENV}={requested!r} selects vLLM's V2 model "
-            "runner. The TT backend does not implement all of the V2 "
-            "model-runner contract yet: custom logits processors are loaded "
-            "for V2 but run as V1, and n-gram drafting needs V1. Unset "
-            f"{_V2_MODEL_RUNNER_ENV} or set it to 0."
+            f"{', '.join(refused)} not supported on TT: TTModelRunner does not "
+            "implement it"
         )
-    os.environ[_V2_MODEL_RUNNER_ENV] = "0"
 
 
 def _neutralize_model_owned_sampling(params) -> list[str]:
@@ -1381,7 +1722,9 @@ def _install_block_output_pause_guard_patch() -> None:
     engine_core._tt_original_pause_scheduler = originals[engine_core.EngineCore]
 
     def _wrap(original):
-        def pause_scheduler_tt(self, mode="abort", clear_cache=True):
+        def pause_scheduler_tt(
+            self, mode="abort", clear_cache=True, reset_connector=True
+        ):
             scheduler = self.scheduler
             require_tt_output_tokens_per_step(scheduler.vllm_config)
             if (
@@ -1396,390 +1739,12 @@ def _install_block_output_pause_guard_patch() -> None:
                     "and resumed (block output or stage outputs). Retry with "
                     "clear_cache=False or mode='abort'."
                 )
-            return original(self, mode, clear_cache)
+            return original(self, mode, clear_cache, reset_connector=reset_connector)
 
         return pause_scheduler_tt
 
     for cls, original in originals.items():
         cls.pause_scheduler = _wrap(original)
-
-
-def _iter_extra_model_bundles():
-    """Yield ``(folder, arch, main_class)`` for each bundle under ``EXTRA_MODELS_DIR``.
-
-    ``EXTRA_MODELS_DIR`` is a directory of self-contained per-model bundle
-    folders. Each folder holds a ``vllm_metadata.json`` (``arch`` = HF
-    architecture name, ``main_class`` = ``"module:Class"`` implementing the vLLM
-    generator adapter) plus the adapter class and its dependencies. Any
-    distribution tool (e.g. tt-kernel) can drop a bundle folder here and have it
-    registered with no source edit to this plugin. Malformed / incomplete folders
-    are skipped with a warning.
-    """
-    base = os.getenv("EXTRA_MODELS_DIR")
-    if not base:
-        return
-
-    if not os.path.isdir(base):
-        logger.warning("EXTRA_MODELS_DIR=%s is not a directory; ignoring.", base)
-        return
-
-    for name in sorted(os.listdir(base)):
-        folder = os.path.join(base, name)
-        if not os.path.isdir(folder):
-            continue
-
-        meta_path = os.path.join(folder, "vllm_metadata.json")
-        if not os.path.isfile(meta_path):
-            continue
-        try:
-            with open(meta_path) as fh:
-                data = json.load(fh)
-        except (OSError, ValueError) as exc:
-            logger.warning(
-                "Skipping %s: cannot read vllm_metadata.json (%s)", folder, exc
-            )
-            continue
-
-        arch = data.get("arch")
-        main_class = data.get("main_class")
-        if not arch or not main_class:
-            logger.warning(
-                "Skipping %s: vllm_metadata.json needs 'arch' and 'main_class'.",
-                folder,
-            )
-            continue
-
-        yield folder, arch, main_class
-
-
-def _register_models_from_extra_dir(ModelRegistry) -> int:
-    """Register every model found under ``EXTRA_MODELS_DIR``; return the count.
-
-    Registration is lazy (a ``"module:Class"`` string resolved by vLLM later), so
-    a bundle folder that carries its own adapter module must stay importable when
-    that resolution happens. We ``append`` the folder to ``sys.path`` (never
-    ``insert(0)``, so an installed package of the same name always wins and
-    nothing is shadowed); built-in adapters given as a full dotted path resolve
-    normally and need no path entry. The arch is registered under the plugin's
-    ``TT``-prefixed convention (mirroring ``check_and_update_config``).
-    """
-    count = 0
-
-    for folder, arch, main_class in _iter_extra_model_bundles():
-        if folder not in sys.path:
-            sys.path.append(folder)
-
-        tt_arch = arch if arch.startswith("TT") else "TT" + arch
-        _register_model_if_missing(ModelRegistry, tt_arch, main_class)
-
-        logger.info(
-            "Registered TT model %s -> %s (from EXTRA_MODELS_DIR/%s)",
-            tt_arch,
-            main_class,
-            os.path.basename(folder),
-        )
-
-        count += 1
-
-    return count
-
-
-def _builtin_models_enabled() -> bool:
-    """Whether to register the built-in (hard-coded) TT model map.
-
-    Defaults to enabled for backward compatibility. Set
-    ``TT_VLLM_BUILTIN_MODELS=0`` to rely solely on ``EXTRA_MODELS_DIR`` (the
-    intended end-state once all models ship as bundles). Any of 0/false/no/off
-    disables it.
-    """
-    val = os.getenv("TT_VLLM_BUILTIN_MODELS")
-    if val is None:
-        return True
-    return val.strip().lower() not in ("0", "false", "no", "off")
-
-
-def register_tt_models(register_test_models=False) -> None:
-    from vllm.model_executor.models.registry import ModelRegistry
-
-    # Operator overrides register FIRST: an explicit per-launch
-    # TT_MODEL_CLASS_OVERRIDES entry is the most specific intent and wins over
-    # bundles and built-ins via the if-missing precedence below.
-    for _arch, _target in _tt_model_class_overrides().items():
-        # UNCONDITIONAL: ModelRegistry already holds every architecture upstream
-        # vLLM ships (362 in vLLM 0.26.0), so if-missing would discard the
-        # override with no diagnostic. Upstream permits re-registration. The
-        # TT-prefixed form is the one vLLM resolves (see the parser docstring);
-        # register the bare form too so nothing depends on which one ran first.
-        _tt_arch = _arch if _arch.startswith("TT") else "TT" + _arch
-        for _name in dict.fromkeys((_tt_arch, _arch)):
-            ModelRegistry.register_model(_name, _target)
-        logger.info("Applied TT_MODEL_CLASS_OVERRIDES: %s -> %s", _tt_arch, _target)
-
-    # Dynamic hook: register any bundles dropped under EXTRA_MODELS_DIR. Runs
-    # before the built-ins so a distributed bundle can supply a model without
-    # touching this file.
-    _register_models_from_extra_dir(ModelRegistry)
-
-    # DiffusionGemma aliases register regardless of the builtin-map switch:
-    # they are the counterpart of the always-installed checkpoint-architecture
-    # rewrite, and skipping them would turn a bundles-only launch into an
-    # unactionable "TTDiffusionGemmaForBlockDiffusion is not supported" error
-    # naming an architecture the operator never configured. if-missing keeps
-    # an EXTRA_MODELS_DIR bundle registered above authoritative.
-    _diffusion_gemma_target = (
-        "models.experimental.diffusion_gemma.tt.generator_vllm:"
-        "DiffusionGemmaForCausalLM"
-    )
-    for arch in (
-        "DiffusionGemmaForCausalLM",
-        *_DIFFUSION_GEMMA_TT_ARCHITECTURES.values(),
-    ):
-        _register_model_if_missing(ModelRegistry, arch, _diffusion_gemma_target)
-
-    # Built-in map. Kept for compatibility; disable with TT_VLLM_BUILTIN_MODELS=0.
-    if not _builtin_models_enabled():
-        if register_test_models:
-            register_tt_test_models()
-        return
-
-    llama_text_version = os.getenv("TT_LLAMA_TEXT_VER", "tt_transformers")
-    if llama_text_version == "tt_transformers":
-        path_llama_text = "models.tt_transformers.tt.generator_vllm:LlamaForCausalLM"
-    elif llama_text_version == "llama3_70b_galaxy":
-        path_llama_text = (
-            "models.demos.llama3_70b_galaxy.tt.generator_vllm:LlamaForCausalLM"
-        )
-    elif llama_text_version == "llama2_70b":
-        path_llama_text = (
-            "models.demos.t3000.llama2_70b.tt.generator_vllm:TtLlamaForCausalLM"
-        )
-    elif llama_text_version == "llama31_8b_qb2":
-        path_llama_text = (
-            "models.demos.llama31_8b_qb2.tt.generator_vllm:LlamaForCausalLM"
-        )
-    else:
-        raise ValueError(
-            f"Unsupported TT Llama version: {llama_text_version}, "
-            "pick one of [tt_transformers, llama3_70b_galaxy, "
-            "llama2_70b, llama31_8b_qb2]"
-        )
-
-    # Llama3.1/3.2 - Text
-    _register_model_if_missing(ModelRegistry, "TTLlamaForCausalLM", path_llama_text)
-
-    # Llama3.2 - Vision
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTMllamaForConditionalGeneration",
-        "models.tt_transformers.tt.generator_vllm:MllamaForConditionalGeneration",
-    )
-
-    # Qwen2.5 - Text
-    path_qwen_text = "models.tt_transformers.tt.generator_vllm:QwenForCausalLM"
-    _register_model_if_missing(ModelRegistry, "TTQwen2ForCausalLM", path_qwen_text)
-
-    # Qwen3 - Text
-    qwen3_text_version = os.getenv("TT_QWEN3_TEXT_VER", "tt_transformers")
-    if qwen3_text_version == "tt_transformers":
-        path_qwen3_text = "models.tt_transformers.tt.generator_vllm:QwenForCausalLM"
-    elif qwen3_text_version == "qwen3_32b_galaxy":
-        path_qwen3_text = (
-            "models.demos.llama3_70b_galaxy.tt.generator_vllm:QwenForCausalLM"
-        )
-    else:
-        raise ValueError(
-            f"Unsupported TT Qwen3 version: {qwen3_text_version}, "
-            "pick one of [tt_transformers, qwen3_32b_galaxy]"
-        )
-
-    _register_model_if_missing(ModelRegistry, "TTQwen3ForCausalLM", path_qwen3_text)
-
-    # Qwen3.5 - Text
-    qwen35_text_version = os.getenv("TT_QWEN35_TEXT_VER", "qwen36_blackhole")
-    if qwen35_text_version == "qwen36_blackhole":
-        path_qwen35_text = (
-            "models.demos.blackhole.qwen36.tt.qwen36_vllm:Qwen36ForCausalLM"
-        )
-    else:
-        raise ValueError(
-            f"Unsupported TT Qwen3.5 version: {qwen35_text_version}, "
-            "pick one of [qwen36_blackhole]"
-        )
-
-    _register_model_if_missing(
-        ModelRegistry, "TTQwen3_5ForConditionalGeneration", path_qwen35_text
-    )
-
-    # Qwen2.5 - Vision
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTQwen2_5_VLForConditionalGeneration",
-        "models.demos.qwen25_vl.tt.generator_vllm:Qwen2_5_VLForConditionalGeneration",
-    )
-
-    # Qwen3 - Vision
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTQwen3VLForConditionalGeneration",
-        "models.demos.qwen3_vl.tt.generator_vllm:Qwen3VLForConditionalGeneration",
-    )
-
-    # Qwen3-ForcedAligner - word timestamps (pooling, token_classify)
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTQwen3ASRForcedAlignerForTokenClassification",
-        "models.demos.audio.qwen3_asr.tt.generator_vllm:"
-        "Qwen3ASRForcedAlignerForTokenClassification",
-    )
-
-    # Mistral - Text only
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTMistralForCausalLM",
-        "models.tt_transformers.tt.generator_vllm:MistralForCausalLM",
-    )
-
-    # Mistral 3 - Multimodal (Vision + Text)
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTMistral3ForConditionalGeneration",
-        "models.tt_transformers.tt.generator_vllm:Mistral3ForConditionalGeneration",
-    )
-
-    # Gemma3
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTGemma3ForConditionalGeneration",
-        "models.tt_transformers.tt.generator_vllm:Gemma3ForConditionalGeneration",
-    )
-
-    # Gemma4 — text-only TT bridge.
-    #
-    # Gemma4 isn't in vLLM's upstream registry, so without an entry here
-    # the upstream architecture resolver falls back to
-    # ``TransformersMultiModalForCausalLM`` (because ``hf_config !=
-    # hf_text_config`` for Gemma4's nested config — see
-    # ``ModelConfig._get_transformers_backend_cls``) and crashes on the
-    # ``_processor_factory`` assertion in the multimodal registry. The
-    # plugin's later ``TT``-prefix logic runs after that resolution, so
-    # it can't help.
-    #
-    # We register the plain HF arch names directly so upstream resolution
-    # finds our class. Since ``Gemma4ForCausalLM`` (the TT class) does not
-    # use ``SupportsMultiModal``, vLLM's ``_model_info.supports_multimodal``
-    # is False, ``multimodal_config`` is not populated, and the request
-    # path stays text-only — which matches what the TT model implements.
-    # The ``TT``-prefixed aliases satisfy the plugin's later validation
-    # in ``check_and_update_config`` so no override is needed.
-    #
-    # The 12B checkpoint is the "unified" multimodal variant: its config
-    # declares ``architectures: ['Gemma4UnifiedForConditionalGeneration']``
-    # with ``model_type: gemma4_unified`` and nested text/vision/audio
-    # configs. Without the unified arch registered, the same nested-config
-    # fallback resolves it to ``TransformersMultiModalForCausalLM``. We map
-    # the unified arch (and its ``TT`` alias) to the same text-only TT class
-    # so text-only inference runs on the unified checkpoint.
-    _gemma4_target = "models.demos.gemma4.tt.generator_vllm:Gemma4ForCausalLM"
-    for arch in (
-        "Gemma4ForCausalLM",
-        "Gemma4ForConditionalGeneration",
-        "Gemma4UnifiedForConditionalGeneration",
-        "TTGemma4ForCausalLM",
-        "TTGemma4ForConditionalGeneration",
-        "TTGemma4UnifiedForConditionalGeneration",
-    ):
-        _register_model_if_missing(ModelRegistry, arch, _gemma4_target)
-
-    # Kolibri-1 (Aleph Alpha) model-local autoport, TP4 on Blackhole QB2.
-    # The checkpoint's ``model_type: kolibri1`` has no Transformers config
-    # class and no auto_map, so vLLM's config load fails before any
-    # architecture lookup unless the type is registered in every process
-    # (general plugins run in all of them). Upstream resolves the HF name
-    # before the TT platform prefixes it, so both spellings are registered.
-    # vLLM maps the bare name to its Transformers backend.
-    _register_kolibri1_hf_config()
-    _kolibri1_target = (
-        "models.autoports.aleph_alpha_kolibri_1_bf16.tt.generator_vllm:"
-        "KolibriForCausalLM"
-    )
-    _register_model_over_upstream(
-        ModelRegistry, "Kolibri1ForCausalLM", _kolibri1_target
-    )
-    _register_model_if_missing(ModelRegistry, "TTKolibri1ForCausalLM", _kolibri1_target)
-
-    # GLM-5.3-Flash (tt-metal models/demos/glm53_flash): the persistent-stack
-    # adapter over the 32 chips of a Blackhole Galaxy. The checkpoint's
-    # architecture is Glm5NextForConditionalGeneration (transformers >= 5.16,
-    # model_type glm5_next). vLLM registers the bare Glm5Next names itself and
-    # resolves the checkpoint's before the platform prefixes it, so the
-    # TT-prefixed names are the ones that select the tt-metal adapter.
-    _glm53_target = (
-        "models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM"
-    )
-    for arch in ("TTGlm5NextForConditionalGeneration", "TTGlm5NextForCausalLM"):
-        _register_model_if_missing(ModelRegistry, arch, _glm53_target)
-
-    # DiffusionGemma registers above the builtin-map switch: one complete
-    # 256-token canvas per model step. Upstream owns the bare
-    # DiffusionGemmaForBlockDiffusion registration; the plugin registers the
-    # TT aliases plus the bare DiffusionGemmaForCausalLM name (which exists
-    # nowhere upstream), and the early HF-config patch maps both supported
-    # checkpoint names to the TT aliases before ModelConfig inspects the
-    # registry.
-
-    # DeepseekV3
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTDeepseekV3ForCausalLM",
-        "models.demos.deepseek_v3.tt.generator_vllm:DeepseekV3ForCausalLM",
-    )
-
-    # GPT-OSS
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTGptOssForCausalLM",
-        "models.tt_transformers.tt.generator_vllm:GptOssForCausalLM",
-    )
-
-    # Optionally register test models if explicitly enabled
-    if register_test_models:
-        register_tt_test_models()
-
-
-def register_tt_test_models():
-    """Register non-production TT models which are only used for testing."""
-    from vllm.model_executor.models.registry import ModelRegistry
-
-    # Fake model for testing multi-process inference on T3000
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTDummyT3000MultiProcessModel",
-        "models.vllm_test_utils.t3000_multiproc_test.test_model:DummyT3000MultiProcessModel",
-    )
-
-    # Fake model which does nothing, for measuring vLLM host overheads
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTDummyNoOpModel",
-        "models.vllm_test_utils.no_op_test.test_model:DummyNoOpModel",
-    )
-
-    # The same, implementing the speculative-decoding contract: the only way to
-    # exercise the plugin's speculative path against a real engine, scheduler
-    # and worker, and the instrument for measuring what a speculative step
-    # costs on the host with no device work under it.
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTDummySpecDecodeModel",
-        "models.vllm_test_utils.spec_test.test_model:DummySpecDecodeModel",
-    )
-
-    # Fake model for testing multi-host inference on dual Galaxy
-    _register_model_if_missing(
-        ModelRegistry,
-        "TTDummyDualGlxModel",
-        "models.vllm_test_utils.dual_glx_ccl_test.test_model:DummyDualGlxModel",
-    )
 
 
 class TTPlatform(Platform):
@@ -1837,6 +1802,34 @@ class TTPlatform(Platform):
         return True
 
     @classmethod
+    def get_attn_backend_cls(
+        cls,
+        selected_backend: "AttentionBackendEnum | None",
+        attn_selector_config: "AttentionSelectorConfig",
+        num_heads: int | None = None,
+    ) -> str:
+        """Name ``TTAttentionBackend``, whatever backend vLLM selected.
+
+        TT runs no vLLM attention, but code outside the forward pass, such as
+        ``NixlConnector``, still asks for a backend class.
+        """
+        return "vllm_tt_plugin.attention_backend.TTAttentionBackend"
+
+    @classmethod
+    def get_nixl_supported_devices(cls) -> dict[str, tuple[str, ...]]:
+        """Let NIXL run on TT only with ``"kv_buffer_device": "tt"``.
+
+        NIXL's Tenstorrent build transfers the KV in card DRAM directly; no KV
+        is staged through a CPU buffer.
+        """
+        return {"tt": ("tt",)}
+
+    @classmethod
+    def get_nixl_memory_type(cls) -> str:
+        """What NIXL's Tenstorrent build calls card memory: ``"VRAM"``."""
+        return "VRAM"
+
+    @classmethod
     def pre_register_and_update(
         cls, parser: FlexibleArgumentParser | None = None
     ) -> None:
@@ -1845,17 +1838,11 @@ class TTPlatform(Platform):
         # this process, so TT models must be registered before that (including
         # test models when the CLI override requests them).
         super().pre_register_and_update(parser)
-        _pin_v1_model_runner()
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
-        # Before ``EngineArgs.create_engine_config`` builds the VllmConfig,
-        # which is where upstream decides asynchronous scheduling against the
-        # speculative method name. This hook is that call's first statement.
-        _install_tt_async_spec_method_patch()
-        register_tt_models(
-            register_test_models=_should_pre_register_tt_test_models_from_cli()
-        )
+        register_tt_models(register_test_models=cli_requests_test_models())
+        register_tt_speculative_methods()
         # Usually a no-op: the general-plugins entry point installs this in
         # every process. But VLLM_PLUGINS filters entry points independently
         # by name, so `VLLM_PLUGINS=tt` keeps the platform while dropping
@@ -1879,7 +1866,9 @@ class TTPlatform(Platform):
 
     @classmethod
     def set_device(cls, device) -> None:
-        if device is None:
+        # NixlConnector passes its NIXL device ID before a handshake, for
+        # platforms whose threads each need a device context. TT has none.
+        if device is None or isinstance(device, int):
             return
 
         import ttnn
@@ -1925,18 +1914,11 @@ class TTPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
-        # Before any read of ``vllm_config.use_v2_model_runner``, which
-        # ``VllmConfig.__post_init__`` performs immediately after this hook.
-        _pin_v1_model_runner()
+        _refuse_unimplemented_v2_features(vllm_config)
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
-        # Too late to change this config's asynchronous setting, which upstream
-        # resolved before calling this hook. Installed anyway, for a process
-        # that reaches configuration without the CLI path: a second engine, or
-        # a direct VllmConfig construction, then finds the gate patched.
-        _install_tt_async_spec_method_patch()
-        _warn_unpatched_async_spec_gate(vllm_config)
+        register_tt_speculative_methods()
         # A config without a model starts no engine (vLLM builds one as a default
         # and in tests), so there is nothing to resolve, and it must not take the
         # process's admission state from an engine that has a model.
@@ -2092,11 +2074,11 @@ class TTPlatform(Platform):
                 "seeded_sampling_policy='host' requires single-token sampling "
                 "and cannot be combined with speculative decoding."
             )
-        register_test_models = False
-        if tt_config and "register_test_models" in tt_config:
-            register_test_models = tt_config["register_test_models"]
-            assert register_test_models in [True, False], (
-                f"Invalid option register_test_models: {register_test_models}"
+        register_test_models = tt_config.get("register_test_models", False)
+        if not isinstance(register_test_models, bool):
+            raise VTTModelRegistryError(
+                "tt.register_test_models must be true or false, got "
+                f"{register_test_models!r}"
             )
         register_tt_models(register_test_models)
 
@@ -2131,7 +2113,7 @@ class TTPlatform(Platform):
             tt_archs = sorted(
                 [arch for arch in supported_archs if arch.startswith("TT")]
             )
-            raise ValueError(
+            raise VTTModelRegistryError(
                 f"No TT model architecture is registered for "
                 f"model: '{vllm_config.model_config.model}'. "
                 f"Available TT architectures: {tt_archs}"
@@ -2181,10 +2163,18 @@ class TTPlatform(Platform):
             model_class, "model_capabilities", None
         )
 
+        declares_mamba_spec = _declares_mamba_spec(vllm_config, model_class)
+        validate_and_store_tt_supports_multimodal_prefill_resume(
+            vllm_config, model_capabilities, model_class
+        )
         # Rewrites scheduler_config; nothing between here and the closing
         # ``verify_max_model_len`` reads the fields it touches.
         _apply_chunked_prefill_policy(vllm_config, model_capabilities, model_class)
         _validate_and_log_decode_interleave_policy(vllm_config)
+        validate_and_store_tt_supports_prefill_resume_inside_kv_block(
+            vllm_config, model_capabilities, model_class
+        )
+        _apply_model_prefill_chunk_alignment(vllm_config, model_class)
         output_tokens_per_step = cls._resolve_output_tokens_per_step(model_class)
         if output_tokens_per_step > 1 and seeded_sampling_policy == "host":
             raise ValueError(
@@ -2297,6 +2287,37 @@ class TTPlatform(Platform):
                 "declares model_capabilities['spec_ids_are_sampled']=True "
                 "without model_capabilities['supports_sample_on_device']=True"
             )
+        # Read at sampling time to keep unbounded rows on device; a truthy
+        # non-boolean such as "false" would enable that route by mistake.
+        supports_full_vocab = (
+            model_capabilities.get("supports_device_full_vocab_sampling", False)
+            if model_capabilities
+            else False
+        )
+        if not isinstance(supports_full_vocab, bool):
+            raise ValueError(
+                f"Model {model_class.__module__}.{model_class.__name__} "
+                "must declare "
+                "model_capabilities['supports_device_full_vocab_sampling'] "
+                f"as a boolean, got {supports_full_vocab!r}"
+            )
+        if supports_full_vocab and not supports_sample_on_device:
+            raise ValueError(
+                f"Model {model_class.__module__}.{model_class.__name__} "
+                "declares "
+                "model_capabilities['supports_device_full_vocab_sampling']=True "
+                "without model_capabilities['supports_sample_on_device']=True"
+            )
+        if supports_full_vocab and model_capabilities.get("max_device_top_k") is None:
+            logger.warning(
+                "Model %s.%s declares supports_device_full_vocab_sampling=True "
+                "without max_device_top_k. The plugin routes rows by top_k only "
+                "for models that declare that bound, so this declaration has no "
+                "effect; a model whose bounded sampler takes at most 32 "
+                "candidates should declare max_device_top_k=32.",
+                model_class.__module__,
+                model_class.__name__,
+            )
         if is_block_output_model and supports_device_grammar:
             raise ValueError(
                 f"Model {model_class.__module__}.{model_class.__name__} "
@@ -2357,6 +2378,8 @@ class TTPlatform(Platform):
             "Automatic prefix caching is %s",
             "enabled" if vllm_config.cache_config.enable_prefix_caching else "disabled",
         )
+        if declares_mamba_spec:
+            _allow_chunked_mm_input_in_mamba_align(vllm_config)
 
         if is_block_output_model:
             required_lifecycle_hooks = (
@@ -2491,10 +2514,16 @@ class TTPlatform(Platform):
                     "Rust frontend bypasses the TT request validation; unset "
                     "VLLM_USE_RUST_FRONTEND"
                 )
-            if model_config.logits_processors:
+            from vllm_tt_plugin.sample.logits_processor.custom import (
+                custom_logitsproc_names,
+            )
+
+            if names := custom_logitsproc_names(model_config.logits_processors or ()):
                 raise ValueError(
-                    "Block-output models do not support --logits-processors "
-                    "because output is sampled inside the model"
+                    "Block-output models do not support custom logits "
+                    "processors because output is sampled inside the model; "
+                    "loaded from --logits-processors or installed "
+                    f"vllm.logits_processors entry points: {names}"
                 )
             if (
                 vllm_config.scheduler_config.async_scheduling
@@ -2542,6 +2571,12 @@ class TTPlatform(Platform):
         _install_tt_dp_prefix_cache_routing_patch()
         if vllm_config.kv_transfer_config is not None:
             _install_tt_kv_engine_id_sync_patch()
+            if vllm_config.kv_transfer_config.kv_connector in NIXL_CONNECTORS:
+                _install_tt_nixl_single_rank_patch()
+                _install_tt_nixl_dmabuf_backend_patch()
+                _install_tt_nixl_dram_registration_patch()
+            if vllm_config.kv_transfer_config.kv_connector == "NixlPushConnector":
+                _install_tt_nixl_chunked_push_patch()
         if is_block_output_model:
             _install_block_output_streaming_input_patch()
 
@@ -2590,6 +2625,18 @@ class TTPlatform(Platform):
                 model_class.__module__,
             )
             vllm_config.scheduler_config.async_scheduling = False
+
+        validate_chained_spec_verify(model_capabilities, model_class.__name__)
+        store_tt_spec_device_mask(
+            vllm_config,
+            validate_spec_device_mask(model_capabilities, model_class.__name__),
+        )
+        store_tt_prefill_over_pending_spec(
+            vllm_config,
+            validate_prefill_over_pending_spec(
+                model_capabilities, model_class.__name__
+            ),
+        )
 
         # Single-execute models (Galaxy generators, GPT-OSS under user-row
         # sharding) run one shared device execute on the full mesh, so
@@ -2701,7 +2748,9 @@ class TTPlatform(Platform):
                 )
         store_tt_spec_plan(vllm_config, spec_plan)
 
-        validate_tt_kv_transfer_config(vllm_config)
+        validate_tt_kv_transfer_config(
+            vllm_config, supports_prefix_caching=supports_prefix_caching
+        )
         is_lane_mode = uses_tt_lane_coordinator(vllm_config)
         if (
             getattr(model_config, "is_moe", False)
@@ -2859,16 +2908,26 @@ class TTPlatform(Platform):
         A model serving ``logits`` speculates for every request admission lets
         through: the runner rejection-samples each verify row on the host under
         the row's temperature, top-k, top-p, penalties, logprobs, grammar,
-        allowed_token_ids, bad_words and min_tokens. On a model serving only
-        ``argmax_ids``, which certifies greedy decoding only:
+        allowed_token_ids, bad_words and min_tokens. On a plan without
+        ``logits`` (``argmax_ids`` or ``fused_sample`` only):
 
-        - logprobs, structured output, allowed_token_ids, bad_words and
-          min_tokens are refused, because the greedy walk cannot apply them and
-          a verify would answer the request without them, silently;
-        - a sampled or penalized request decodes without speculation when the
-          model declares ``supports_narrow_decode``
+        - logprobs, allowed_token_ids, bad_words and min_tokens are refused,
+          because the greedy walk cannot apply them and a verify would answer
+          the request without them, silently;
+        - except that structured output, allowed_token_ids, bad_words and
+          min_tokens are admitted on a launch whose ``argmax_ids`` verifies
+          can carry a device token mask (the model declares
+          ``supports_spec_device_mask``, the SpecPlan keeps
+          ``supports_narrow_decode``, a ``sample_on_device_mode`` is set, no
+          TT lanes): a step whose verify carries the mask applies them on the
+          device, and any other step runs as the ordinary decode, which
+          applies them on the host;
+        - a sampled or penalized request, or one with structured output on a
+          launch whose verifies cannot carry the mask, decodes without
+          speculation when the SpecPlan keeps ``supports_narrow_decode``
           (``TTModelRunner._publish_draft`` offers it no drafts, and
-          ``_step_verifies`` runs the step as the ordinary decode), and is
+          ``_step_verifies`` runs the step as the ordinary decode, which
+          applies the request's sampling and grammar), and is
           refused when it does not, because then every decode step is a verify
           that commits the target argmax. On a model declaring
           ``spec_ids_are_sampled`` a non-zero temperature alone no longer rules
@@ -2891,17 +2950,40 @@ class TTPlatform(Platform):
         if spec_plan is None:
             return
         serves_logits = ACCEPT_MODE_LOGITS in spec_plan.accept_modes
+        # The launch's verifies can carry a device token mask, by the rule the
+        # engine applies per step (spec_masks_offered, which
+        # spec_masks_on_device also reads), and a step whose verify cannot
+        # carry it runs as the ordinary decode (narrow decode).
+        masks_token_controls = spec_plan.supports_narrow_decode and spec_masks_offered(
+            declared=get_tt_spec_device_mask(vllm_config),
+            accept_modes=spec_plan.accept_modes,
+            sample_on_device_mode=get_tt_config(vllm_config).get(
+                "sample_on_device_mode"
+            ),
+            lane_mode=uses_tt_lane_coordinator(vllm_config),
+        )
 
         unsupported = []
         if params.logit_bias:
             unsupported.append("logit_bias")
+        # Refused in both accept modes: the logits verify walk reads
+        # SpecSamplingInputs, which carries top-N logprobs only.
+        if params.logprob_token_ids is not None:
+            unsupported.append("logprob_token_ids")
         # temperature and the penalties are absent: those requests speculate
         # in logits mode, or decode without speculation. ``sampled`` below
         # covers a launch that has neither.
-        if not serves_logits:
-            if params.logprobs is not None:
-                unsupported.append(f"logprobs={params.logprobs!r}")
-            if getattr(params, "structured_outputs", None) is not None:
+        if not serves_logits and params.logprobs is not None:
+            unsupported.append(f"logprobs={params.logprobs!r}")
+        # The four token controls, which a token-masked verify applies too.
+        # Narrow decode also runs every step of a structured request as the
+        # ordinary decode (TTModelRunner._step_verifies), which applies its
+        # grammar.
+        if not (serves_logits or masks_token_controls):
+            if (
+                params.structured_outputs is not None
+                and not spec_plan.supports_narrow_decode
+            ):
                 unsupported.append("structured_outputs")
             if params.bad_words:
                 unsupported.append("bad_words")
@@ -2937,8 +3019,12 @@ class TTPlatform(Platform):
             )
         if unsupported and not serves_logits:
             reasons.append(
-                "Logprobs, grammars and token filters need a model that "
-                "serves the logits accept mode."
+                "Logprobs need a model that serves the logits accept mode; "
+                "token filters need that, or a model declaring "
+                "supports_spec_device_mask on a launch whose SpecPlan offers "
+                "argmax_ids and keeps supports_narrow_decode, that samples on "
+                "the device and runs no TT lanes; grammars need one of those "
+                "or a SpecPlan that keeps supports_narrow_decode."
             )
         if sampled:
             reasons.append(
@@ -2955,14 +3041,48 @@ class TTPlatform(Platform):
             )
         elif spec_plan.supports_narrow_decode:
             reasons.append(
-                "Sampled requests (temperature, the penalties) ARE served "
-                "here -- they simply decode without speculation."
+                "Sampled requests (temperature, the penalties) and grammars "
+                "ARE served here -- they simply decode without speculation."
             )
         raise VLLMValidationError(
             f"Speculative decoding on {cls.device_name} cannot serve this "
             f"request's {unsupported + sampled}. {' '.join(reasons)} Drop the "
             "controls above, or drop the speculative flags from the server"
         )
+
+    @classmethod
+    def _reject_multimodal_prompt_longer_than_a_step(
+        cls, processed_inputs: "EngineInput"
+    ) -> None:
+        """Reject a multimodal prompt longer than one scheduler step for a
+        model that declares ``supports_multimodal_prefill_resume`` False.
+
+        ``TTScheduler._multimodal_prefill_grant`` prefills a multimodal prompt
+        of such a model in one scheduler step, so a longer prompt could never
+        be scheduled, even when each of its items fits a step.
+        """
+        from vllm.exceptions import VLLMValidationError
+
+        from vllm_tt_plugin.scheduler import multimodal_prefill_limit
+
+        if not processed_inputs.get("mm_placeholders"):
+            return
+        vllm_config = _tt_request_vllm_config.get()
+        if vllm_config is None:
+            vllm_config = cls._resolve_tt_admission_handle()
+        if vllm_config is None or get_tt_supports_multimodal_prefill_resume(
+            vllm_config
+        ):
+            return
+        prompt_len = len(processed_inputs.get("prompt_token_ids") or ())
+        limit, bound = multimodal_prefill_limit(vllm_config)
+        if prompt_len > limit:
+            raise VLLMValidationError(
+                f"This multimodal prompt has {prompt_len} tokens. This model "
+                "prefills a multimodal prompt from position 0 in one scheduler "
+                f"step, which holds at most {limit} prompt tokens ({bound}). "
+                "Send a shorter prompt, or raise that limit at launch."
+            )
 
     @classmethod
     def validate_request(
@@ -2979,11 +3099,20 @@ class TTPlatform(Platform):
         if processed_inputs.get("prompt_embeds") is not None:
             raise VLLMValidationError(f"prompt_embeds are not supported on {dev}")
 
-        if isinstance(params, SamplingParams) and params.prompt_logprobs is not None:
-            raise VLLMValidationError(f"Not yet supporting prompt_logprobs on {dev}")
+        if isinstance(params, SamplingParams):
+            # TTModelRunner implements none of these scoring/replay fields.
+            for name in (
+                "prompt_logprobs",
+                "prompt_logprob_token_ids",
+                "trace_decode_token_ids",
+            ):
+                if getattr(params, name) is not None:
+                    raise VLLMValidationError(f"Not yet supporting {name} on {dev}")
 
         if isinstance(params, SamplingParams):
             cls._reject_unsupported_speculative_request(params)
+
+        cls._reject_multimodal_prompt_longer_than_a_step(processed_inputs)
 
         block_contract = cls._get_block_output_contract()
         if not isinstance(params, SamplingParams) or block_contract is None:

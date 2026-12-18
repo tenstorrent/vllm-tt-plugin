@@ -171,7 +171,6 @@ def _step(scheduler: TTScheduler) -> SchedulerOutput:
         step,
         ModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index={req_id: row for row, req_id in enumerate(req_ids)},
             sampled_token_ids=[
                 [] if scheduler.requests[req_id].is_prefill_chunk else [SAMPLED_TOKEN]
                 for req_id in req_ids

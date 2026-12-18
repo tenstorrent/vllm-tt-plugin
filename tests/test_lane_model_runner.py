@@ -36,7 +36,6 @@ def _lane_batch(num_lanes=1, per_lane=5):
         num_lanes=num_lanes,
         per_lane=per_lane,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN * num_lanes * per_lane,
         vocab_size=VOCAB,
         block_sizes=[BLOCK],
     )
@@ -378,10 +377,7 @@ def test_finish_lane_sync_suppresses_intermediate_prefill_output():
         raise AssertionError("intermediate prefill must not emit a sampled token")
 
     runner = SimpleNamespace(
-        _apply_grammar_to_input=lambda model_input,
-        grammar_output,
-        *,
-        lane_total: model_input,
+        _apply_grammar_to_input=lambda model_input, grammar_output: model_input,
         lane_batch=SimpleNamespace(
             extract_output=extract_output,
             req_ids={0: "request"},
@@ -405,7 +401,6 @@ def test_finish_lane_sync_suppresses_intermediate_prefill_output():
         model_input=model_input,
         scheduled_rows=[0],
         is_decode=False,
-        lane_total=1,
     )
 
     assert output.req_ids == ["request"]
@@ -439,6 +434,7 @@ def test_submit_prefill_forwards_plan_empty_slots_to_model():
         prompt_lens=[1],
         input_positions=torch.zeros((1,), dtype=torch.int32),
         block_tables_per_layer=None,
+        mamba_state=None,
         stage_inputs=None,
         multi_modal_kwargs={},
         perform_device_sampling=False,
@@ -475,6 +471,7 @@ def test_submit_prefill_forwards_next_token_ids_only_when_built():
         prompt_lens=[1],
         input_positions=torch.zeros((1,), dtype=torch.int32),
         block_tables_per_layer=None,
+        mamba_state=None,
         stage_inputs=None,
         multi_modal_kwargs={},
         perform_device_sampling=False,
@@ -532,6 +529,7 @@ def test_submit_decode_forwards_slot_remap_to_model(perform_device_sampling):
         block_tables=torch.zeros((2, 1), dtype=torch.int32),
         input_positions=torch.zeros((2,), dtype=torch.int32),
         block_tables_per_layer=None,
+        mamba_state=None,
         unpadded_batch_size=2,
         tt_sampling_params=_sampling_params(),
         perform_device_sampling=perform_device_sampling,
@@ -585,7 +583,6 @@ def test_async_lane_decode_uses_batch_extraction():
     )
     context = SubmittedStepContext(
         req_ids=["req-4"],
-        req_id_to_index={"req-4": 0},
         submit_time_ns=123,
         request_states=(None,),
     )
