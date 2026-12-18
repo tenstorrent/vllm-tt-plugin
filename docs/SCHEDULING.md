@@ -218,8 +218,11 @@ starves no other request. A TT prefill pass hides the running decodes from the
 base scheduler, but they wait for the whole step, so
 `TTScheduler.get_request_counts` still counts them during that pass. The cap
 therefore holds for a long prompt that arrives beside running decodes and for
-each later chunk of it. It is lifted only when no other request is running or
-waiting.
+each later chunk of it. In single-process lane-DP, every lane runs the one
+prefill step, so `TTLaneCoordinator._schedule_all_lanes` also has each lane's
+prefill pass count the requests that the other lanes hold, running or waiting.
+The cap is lifted only when no other request is running or waiting, on any
+lane.
 
 Two things follow for the TT execution path:
 
