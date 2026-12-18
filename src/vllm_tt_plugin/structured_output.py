@@ -9,6 +9,8 @@ submits, and moves each request's mask row to the TT row that decodes it.
 
 Entry points:
 
+- ``uses_structured_output``: whether vLLM holds a grammar for a cached
+  request.
 - ``get_scheduled_structured_req_ids``: the scheduled structured
   requests; callers use it to choose host or device sampling.
 - ``has_unseen_grammar``: whether vLLM has a grammar for the step that the
@@ -26,6 +28,7 @@ The module does not apply masks or sample.
 from __future__ import annotations
 
 __all__ = (
+    "uses_structured_output",
     "get_scheduled_structured_req_ids",
     "has_unseen_grammar",
     "check_decode_structured_rows",
@@ -44,6 +47,31 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
     from vllm_tt_plugin.request_state import CachedRequestState
+
+
+def uses_structured_output(req_state: object) -> bool:
+    """Return whether vLLM holds a grammar for a cached request.
+
+    True when the request's sampling parameters set ``structured_outputs``, or
+    when its ``TTCachedRequestState.use_structured_output`` is set: vLLM keeps
+    a request's grammar when a streaming-input continuation replaces its
+    sampling parameters with ones that set no ``structured_outputs``, and
+    still sends a mask row for it at sample time.
+
+    Parameters
+    ----------
+    req_state : object
+        A cached request state, or ``None``.
+
+    Returns
+    -------
+    bool
+        Whether the request is structured for vLLM.
+    """
+    if getattr(req_state, "use_structured_output", False):
+        return True
+    params = getattr(req_state, "sampling_params", None)
+    return params is not None and params.structured_outputs is not None
 
 
 def get_scheduled_structured_req_ids(
@@ -66,15 +94,14 @@ def get_scheduled_structured_req_ids(
     Returns
     -------
     frozenset[str]
-        Scheduled IDs whose cached request has ``structured_outputs`` set. IDs
-        missing from ``requests`` are left out.
+        Scheduled IDs whose cached request is structured
+        (``uses_structured_output``). IDs missing from ``requests`` are left
+        out.
     """
     return frozenset(
         req_id
         for req_id in scheduler_output.num_scheduled_tokens
-        if (req := requests.get(req_id)) is not None
-        and req.sampling_params is not None
-        and req.sampling_params.structured_outputs is not None
+        if uses_structured_output(requests.get(req_id))
     )
 
 
@@ -85,11 +112,12 @@ def has_unseen_grammar(
     """Return whether vLLM has a grammar for the step that the runner cannot see.
 
     vLLM sets ``pending_structured_output_tokens`` when a scheduled request
-    with a grammar has a token in flight. A streaming continuation can replace
-    that request's sampling parameters with plain ones while vLLM keeps its
-    grammar, so the runner's cached request has no ``structured_outputs``.
-    vLLM still sends a mask for the request at sample time. Such a step must
-    keep its logits for the host and must not run ahead of that mask.
+    with a grammar has a token in flight. ``uses_structured_output`` finds
+    such a request also after a streaming continuation replaced its sampling
+    parameters with plain ones. A step where vLLM marks a structured token
+    pending and no scheduled cached request is structured has a grammar the
+    runner cannot place; it must keep its logits for the host and must not run
+    ahead of the mask vLLM sends at sample time.
 
     Parameters
     ----------
@@ -102,7 +130,7 @@ def has_unseen_grammar(
     -------
     bool
         True when vLLM marks a structured token pending and no scheduled
-        cached request has ``structured_outputs``.
+        cached request is structured (``uses_structured_output``).
     """
     return bool(
         scheduler_output.pending_structured_output_tokens

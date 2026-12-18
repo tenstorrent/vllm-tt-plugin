@@ -138,6 +138,7 @@ from vllm_tt_plugin.structured_output import (
     has_unseen_grammar,
     reorder_grammar_bitmask,
     unpack_spec_grammar_bitmask,
+    uses_structured_output,
 )
 
 if TYPE_CHECKING:
@@ -1917,9 +1918,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         ) and bool(params.all_stop_token_ids)
         if params.logprobs is not None and not self._spec_payload_serves(req_id):
             return False
+        structured = uses_structured_output(req_state)
         if masked:
             return not mask_may_allow_nothing(
-                structured=params.structured_outputs is not None,
+                structured=structured,
                 allowed_ids=params.allowed_token_ids,
                 bad_words=params.bad_words_token_ids or (),
                 stop_ids=params.all_stop_token_ids or (),
@@ -1927,7 +1929,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 vocab_size=self.vocab_size,
             )
         return not (
-            params.structured_outputs is not None
+            structured
             or bool(params.allowed_token_ids)
             or bool(params.bad_words_token_ids)
             or min_tokens_pending
@@ -2516,7 +2518,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         if params is None:
             return False
         return bool(
-            params.structured_outputs is not None
+            uses_structured_output(req_state)
             or params.allowed_token_ids
             or params.bad_words_token_ids
             or (
@@ -3246,13 +3248,18 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         drafts: torch.Tensor,
         num_valid_drafts: torch.Tensor,
     ) -> dict[str, list[int]]:
-        """The drafts a verify carries for its structured-output rows, by request."""
+        """The drafts a verify carries for its structured-output rows, by request.
+
+        A row is structured when vLLM holds its grammar
+        (``uses_structured_output``): vLLM builds a bitmask row for every such
+        request, and ``_grammar_validated_drafts`` cuts the drafts of one whose
+        drafts were not handed over.
+        """
         structured: dict[str, list[int]] = {}
         for row, req_id in enumerate(row_req_ids):
             req_state = self.requests.get(req_id)
-            params = getattr(req_state, "sampling_params", None)
             valid = int(num_valid_drafts[row])
-            if params is None or params.structured_outputs is None or not valid:
+            if not uses_structured_output(req_state) or not valid:
                 continue
             structured[req_id] = [int(token) for token in drafts[row, :valid]]
         return structured
@@ -3788,7 +3795,15 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 )
             wrapper.kv_connector_output = kv_out
             if chain is not None:
-                self.async_decode.complete_chain(chain, wrapper, scheduler_output)
+                try:
+                    self.async_decode.complete_chain(chain, wrapper, scheduler_output)
+                except Exception:
+                    # A token-masked verify's forward has run, and the model
+                    # holds its payload until sample_deferred_decode, which a
+                    # failed fill never reaches.
+                    if model_input.defer_device_sampling:
+                        self.async_decode.fail_deferred_device_sampling()
+                    raise
             self._pending_samples.append(
                 partial(
                     self._finish_async_decode,
