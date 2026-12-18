@@ -4257,6 +4257,17 @@ class TTModelRunner:
                 # adapter owns and documents its unset-top-k sampling policy;
                 # explicit values above max_device_top_k still use the host.
                 unsupported_k &= (top_k > 0) & (top_k != self.vocab_size)
+            if get_model_capability_flag(
+                self.model, "supports_device_min_p_unset_top_k"
+            ) and get_model_capability_flag(self.model, "supports_device_min_p"):
+                # Unset top-k with an active min_p: the device's top
+                # max_device_top_k candidates + the min_p cut equal vLLM's
+                # min_p distribution whenever at most max_device_top_k tokens
+                # pass min_p (the model reports when that bound could bite).
+                # Unset top-k without min_p keeps the host route.
+                unsupported_k &= ~(
+                    (top_k == self.vocab_size) & (sampling.min_p[rows] > 0)
+                )
             needs_unbounded_or_larger_k = (temperature != 0) & unsupported_k
             if needs_unbounded_or_larger_k.any():
                 return False

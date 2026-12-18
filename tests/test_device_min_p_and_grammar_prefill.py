@@ -160,3 +160,43 @@ def test_deferred_prefill_requires_the_model_hook():
         TTModelRunner._complete_deferred_prefill_sampling(
             runner, _deferred_prefill_forward(torch.full((2, 4), -1, dtype=torch.int32), {"r0"})
         )
+
+
+@pytest.mark.parametrize("cap", [False, True])
+@pytest.mark.parametrize("min_p", [0.0, 0.005])
+@pytest.mark.parametrize("top_k", ["unset", 32, 64])
+def test_unset_top_k_with_min_p_routes_to_device_only_with_capability(cap, min_p, top_k):
+    runner = _runner(
+        {"supports_device_min_p": True, "supports_device_min_p_unset_top_k": cap},
+        [_min_p_proc(1 if min_p else 0)],
+    )
+    runner.vocab_size = 262144
+    sampling = runner.input_batch.sampling
+    sampling.top_k[:] = runner.vocab_size if top_k == "unset" else top_k
+    sampling.min_p[:] = min_p
+    expected = top_k == 32 or (top_k == "unset" and cap and min_p > 0)
+    assert TTModelRunner.check_perform_device_sampling(runner, True, False) is expected
+
+
+def test_unset_top_k_min_p_needs_device_min_p():
+    runner = _runner(
+        {"supports_device_min_p": False, "supports_device_min_p_unset_top_k": True},
+        [_min_p_proc(1)],
+    )
+    runner.vocab_size = 262144
+    runner.input_batch.sampling.top_k[:] = runner.vocab_size
+    runner.input_batch.sampling.min_p[:] = 0.005
+    assert TTModelRunner.check_perform_device_sampling(runner, True, False) is False
+
+
+def test_unset_top_k_min_p_mixed_with_an_unset_row_without_min_p_stays_on_host():
+    runner = _runner(
+        {"supports_device_min_p": True, "supports_device_min_p_unset_top_k": True},
+        [_min_p_proc(1)],
+    )
+    runner.vocab_size = 262144
+    sampling = runner.input_batch.sampling
+    sampling.top_k[:] = runner.vocab_size
+    sampling.min_p[0] = 0.005
+    sampling.min_p[1] = 0.0
+    assert TTModelRunner.check_perform_device_sampling(runner, True, False) is False
