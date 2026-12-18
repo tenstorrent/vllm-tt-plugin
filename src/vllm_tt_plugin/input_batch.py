@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import array
+import os
 from collections.abc import Collection
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -53,6 +55,49 @@ SEED_NONE_SENTINEL = -1
 # Can't use -1 because SamplingParams.logprobs=-1 means "all vocab logprobs".
 # although -1 gets remapped before writing to SamplingInputBatch.num_logprobs
 LOGPROBS_NONE_SENTINEL = -2
+
+# DSV41_HOSTLOOP_PROMPT_NP=1 (default off, same values): ``add_request`` copies the prompt from an int32 array kept on the request's
+# cached state instead of converting the Python list on every add. DSV41_HOSTLOOP_SWITCH=<file>: the file's first byte overrides it ('1'
+# on, else off; the env value while the file is missing), as the model's DSV41_HOSTLOOP_* levers read it, for an in-boot served A/B.
+_PROMPT_NP = os.environ.get("DSV41_HOSTLOOP_PROMPT_NP", "0") == "1"
+
+
+def _prompt_np_on() -> bool:
+    sw = os.environ.get("DSV41_HOSTLOOP_SWITCH")
+    if sw:
+        try:
+            with open(sw, "rb") as f:
+                return f.read(1) == b"1"
+        except OSError:
+            pass
+    return _PROMPT_NP
+
+
+def prompt_array(request: "CachedRequestState") -> np.ndarray | None:
+    """The prompt as int32, built once per cached state.
+
+    A request leaves the persistent batch whenever a step does not schedule it
+    (a prefill-only step hides every decoding request) and is added back on
+    its next step, so the same prompt (often 10^5 tokens and more) is copied
+    in again and again; converting the list costs ~20 ns per token, copying an
+    array ~0.1 ns. The array is checked against the list it was built from
+    (same object, same length): the prompt of a cached state is never edited
+    in place. None when the list does not convert to int32 exactly (the
+    caller then assigns the list, as before).
+    """
+    ids = request.prompt_token_ids
+    cached = getattr(request, "_tt_prompt_np", None)
+    if cached is not None and cached[0] is ids and len(cached[1]) == len(ids):
+        return cached[1]
+    try:
+        arr = np.frombuffer(array.array("i", ids), dtype=np.int32)
+    except (TypeError, OverflowError, ValueError):
+        return None
+    try:
+        request._tt_prompt_np = (ids, arr)
+    except AttributeError:
+        pass
+    return arr
 
 
 @dataclass
@@ -364,7 +409,10 @@ class InputBatch:
         assert prompt_token_ids is not None, "prompt_embeds are not supported for TT"
         num_prompt_tokens = len(prompt_token_ids)
         self.num_prompt_tokens[req_index] = num_prompt_tokens
-        self.token_ids_cpu[req_index, :num_prompt_tokens] = prompt_token_ids
+        prompt_np = prompt_array(request) if _prompt_np_on() else None
+        self.token_ids_cpu[req_index, :num_prompt_tokens] = (
+            prompt_token_ids if prompt_np is None else prompt_np
+        )
         start_idx = num_prompt_tokens
         end_idx = start_idx + len(request.output_token_ids)
         self.token_ids_cpu[req_index, start_idx:end_idx] = request.output_token_ids
