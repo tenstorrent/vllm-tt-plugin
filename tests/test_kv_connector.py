@@ -1232,14 +1232,10 @@ class TestNixlConnectorOnTT:
         prefill = build("kv_producer")
         decode = build("kv_consumer")
         bad_peer = build("kv_producer")
-        none_p = build("kv_producer", mamba_mode="none", max_model_len=4096)
-        none_d = build("kv_consumer", mamba_mode="none", max_model_len=8192)
         try:
             prefill.register_kv_caches(make_layout(0))
             decode.register_kv_caches(make_layout(1))
             bad_peer.register_kv_caches(make_layout(2, mamba_heads=2))
-            none_p.register_kv_caches(make_layout(0))
-            none_d.register_kv_caches(make_layout(1))
 
             d_worker = decode.connector_worker
             assert d_worker._has_mamba is False
@@ -1247,7 +1243,8 @@ class TestNixlConnectorOnTT:
             assert len(d_worker.tt_dram_banks) == BANKS
             assert set(d_worker.region_group_ids) == {0, 1}
 
-            agent_name = d_worker.add_remote_agent(_handshake_metadata(prefill))
+            align_meta = _handshake_metadata(prefill)
+            agent_name = d_worker.add_remote_agent(align_meta)
             assert len(d_worker.nixl_wrapper.prepared[agent_name][0]) == 4 * BANKS
 
             # Prefix-cache trimming on FA suffix + 1-block Mamba running state.
@@ -1263,9 +1260,18 @@ class TestNixlConnectorOnTT:
             # Mismatched Mamba block_lens is refused before preparing descriptors.
             with pytest.raises(ValueError, match="block_lens"):
                 d_worker.add_remote_agent(_handshake_metadata(bad_peer))
+        finally:
+            prefill.shutdown()
+            decode.shutdown()
+            bad_peer.shutdown()
 
-            # Mode "none" peers with different max_model_len normalize MambaSpec
-            # group_block_size to 0 and handshake cleanly, while refusing "align".
+        # Mode "none" peers with different max_model_len normalize MambaSpec
+        # group_block_size to 0 and handshake cleanly, while refusing "align".
+        none_p = build("kv_producer", mamba_mode="none", max_model_len=4096)
+        none_d = build("kv_consumer", mamba_mode="none", max_model_len=8192)
+        try:
+            none_p.register_kv_caches(make_layout(0))
+            none_d.register_kv_caches(make_layout(1))
             none_agent = none_d.connector_worker.add_remote_agent(
                 _handshake_metadata(none_p)
             )
@@ -1273,12 +1279,9 @@ class TestNixlConnectorOnTT:
                 len(none_d.connector_worker.nixl_wrapper.prepared[none_agent][0])
                 == 4 * BANKS
             )
-            with pytest.raises(ValueError, match="group_block_sizes"):
-                none_d.connector_worker.add_remote_agent(_handshake_metadata(prefill))
+            with pytest.raises(ValueError, match="per-group logical block sizes"):
+                none_d.connector_worker.add_remote_agent(align_meta)
         finally:
-            prefill.shutdown()
-            decode.shutdown()
-            bad_peer.shutdown()
             none_p.shutdown()
             none_d.shutdown()
 
@@ -1427,6 +1430,8 @@ class TestNixlConnectorOnTT:
                 KVCacheGroupSpec(["model.layers.3.self_attn"], attn_spec),
                 KVCacheGroupSpec(["model.layers.0.linear_attn"], mamba_spec),
             ],
+            hash_block_size=BLOCK_SIZE,
+            cache_hit_alignment_tokens=BLOCK_SIZE,
         )
         groups = mamba_cache_groups(kv_cfg, vllm_config)
         assert groups is not None
