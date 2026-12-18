@@ -852,9 +852,10 @@ real drafts while B's row carries its own committed token in column 0 and
 `PLACEHOLDER_TOKEN_ID` with position -1 in columns 1..K. B joining does not
 turn A's existing drafts into an ordinary decode. The adapter must serve that
 mixed block and must respect per-row `num_valid_drafts`. If B has a non-zero
-temperature or a penalty (a temperature alone on a host-sampled step, or on a
-model not declaring `spec_ids_are_sampled`), rule 2 of section 4d applies
-instead: the step is an ordinary decode, A's five drafts are dropped, and an
+temperature or a penalty (a temperature only on a host-sampled step or on a
+model not declaring `spec_ids_are_sampled`, and a penalty only on a
+host-sampled step or on a model not declaring
+`supports_spec_device_penalties`), rule 2 of section 4d applies instead: the step is an ordinary decode, A's five drafts are dropped, and an
 unresolved commit of A's reaches that call as `accepted_counts`.
 
 **Declining the next proposal is always available.** In that same step the
@@ -1283,8 +1284,9 @@ sampled request is built over it.
 **Precedence over `logits`.** On a model serving both accept modes, a
 device-sampled step verifies in `argmax_ids` where section 4h chose `logits`
 for a sampled row before; the host `logits` walk remains the mode for the
-controls the device draws do not carry (penalties, logprobs the verify does
-not return under section 4k, grammars, token filters) and for host-sampled
+controls the device draws do not carry (penalties on a model without
+`supports_spec_device_penalties` (section 4l), logprobs the verify does not
+return under section 4k, grammars, token filters) and for host-sampled
 steps.
 
 **Chained verifies.** On a model that also declares
@@ -1692,7 +1694,9 @@ checks report the offending values. On a model that does not serve `logits`, a
 non-zero temperature or a penalty is admitted without draft publication on a
 launch with narrow decode, and refused per request on a launch without it
 (section 4d; a model declaring `spec_ids_are_sampled` publishes drafts for a
-sampled request on a device-sampled step, section 4d rule 2). Structured
+sampled request on a device-sampled step, section 4d rule 2, and one also
+declaring `supports_spec_device_penalties` for a penalised request, section
+4l). Structured
 output follows the same narrow-decode rule. Logprobs, `bad_words`,
 `allowed_token_ids` and `min_tokens` are refused, except the last three where
 the verifies can carry a device token mask, which also speculates structured

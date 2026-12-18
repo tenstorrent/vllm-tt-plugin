@@ -1772,8 +1772,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         verifies can carry one (``spec_masks_on_device``): the step that
         verifies it is a token-masked ``argmax_ids`` verify, which samples on
         the device, and that step decides again over its own rows
-        (``_decode_mask_sampled``). A request the mask cannot certify
-        (logprobs, a penalty, ``mask_may_allow_nothing``) publishes nothing.
+        (``_decode_mask_sampled``). A request the mask cannot certify publishes
+        nothing: logprobs the verify's payload does not serve
+        (``_spec_payload_serves``), a penalty on a model without
+        ``supports_spec_device_penalties``, or ``mask_may_allow_nothing``.
         """
         masked = spec_masks_on_device(self) and self._needs_token_mask(req_id)
         if tokens and self._request_is_speculable(
