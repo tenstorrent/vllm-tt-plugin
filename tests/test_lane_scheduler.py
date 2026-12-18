@@ -71,6 +71,8 @@ class FakeLane:
         self.requests: dict[str, SimpleNamespace] = {}
         self._mode = TTSchedulingMode.DEFAULT
         self.scheduled_modes: list[TTSchedulingMode] = []
+        self.peer_lane_requests = 0
+        self.scheduled_peer_lane_requests: list[int] = []
         self.update_calls: list[SchedulerOutput] = []
         self._eco: dict[int, EngineCoreOutputs] = {}
         self._owned = {r.request_id: r for r in owns}
@@ -79,12 +81,16 @@ class FakeLane:
     def set_forced_mode(self, mode):
         self._mode = mode
 
+    def set_peer_lane_requests(self, count):
+        self.peer_lane_requests = count
+
     def reset_prefix_cache(self, reset_running_requests=False, reset_connector=False):
         self.reset_calls.append((reset_running_requests, reset_connector))
         return True
 
     def schedule(self):
         self.scheduled_modes.append(self._mode)
+        self.scheduled_peer_lane_requests.append(self.peer_lane_requests)
         finished = self._pending_finished
         self._pending_finished = set()
         out = SchedulerOutput.make_empty()
@@ -259,6 +265,24 @@ def test_schedule_records_the_step_phase_for_the_interleave_policy():
     assert not coordinator._decode_interleave.wants_decode_step(
         has_pending_prefill=True, has_running_decode=True
     )
+
+
+def test_each_prefill_pass_counts_the_requests_of_the_other_lanes():
+    # Every lane runs the one prefill step, so each lane's prefill pass counts
+    # the requests the other lanes hold. FakeLane schedules no prefill tokens,
+    # so the step falls back to a decode pass, which counts none; neither does
+    # the time between steps, when lane routing reads the counts.
+    lanes = [FakeLane(running=3), FakeLane(waiting=1), FakeLane(waiting=1, running=1)]
+    coordinator = _make_coordinator(lanes)
+
+    coordinator.schedule()
+
+    assert [lane.scheduled_peer_lane_requests for lane in lanes] == [
+        [3, 0],
+        [5, 0],
+        [4, 0],
+    ]
+    assert [lane.peer_lane_requests for lane in lanes] == [0, 0, 0]
 
 
 def test_idle_step_propagates_finished_req_ids():

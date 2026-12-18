@@ -8,10 +8,13 @@ requests, and lifts the cap when ``get_request_counts`` reports one request
 only. ``TTScheduler._schedule_prefill_only`` runs that base pass with the
 running decodes removed from ``running``. The decodes still wait for the whole
 prefill step, so they must still count as requests the prefill can starve.
+In single-process lane-DP, every lane of a ``TTLaneCoordinator`` runs the one
+prefill step, so the requests of the other lanes count as well.
 
-These tests drive a real ``TTScheduler`` over a real ``KVCacheManager`` in the
-order of the synchronous ``EngineCore.step``: schedule a step, then commit the
-output the TT model runner gives for it.
+These tests drive a real ``TTScheduler``, or a real ``TTLaneCoordinator`` of
+them, over a real ``KVCacheManager`` in the order of the synchronous
+``EngineCore.step``: schedule a step, then commit the output the TT model
+runner gives for it.
 """
 
 from collections.abc import Iterator
@@ -39,6 +42,8 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
+from vllm_tt_plugin.config import store_tt_lane_count
+from vllm_tt_plugin.lane_scheduler import TTLaneCoordinator
 from vllm_tt_plugin.scheduler import TTScheduler
 
 BLOCK_SIZE = 16
@@ -89,8 +94,9 @@ def _stub_model_resolution() -> Iterator[None]:
         yield
 
 
-def _scheduler() -> TTScheduler:
-    """A real synchronous ``TTScheduler`` with chunked prefill and the threshold."""
+def _config() -> tuple[VllmConfig, KVCacheConfig]:
+    """A synchronous launch with chunked prefill and the threshold, and the KV
+    cache of one scheduler."""
     model_config = ModelConfig(
         model=str(LOCAL_MODEL_CONFIG),
         dtype="float16",
@@ -139,12 +145,32 @@ def _scheduler() -> TTScheduler:
             )
         ],
     )
+    return config, kv_cache_config
+
+
+def _scheduler() -> TTScheduler:
+    """A real synchronous ``TTScheduler`` with chunked prefill and the threshold."""
+    config, kv_cache_config = _config()
     return TTScheduler(
         vllm_config=config,
         kv_cache_config=kv_cache_config,
         block_size=BLOCK_SIZE,
         log_stats=True,
         structured_output_manager=StructuredOutputManager(config),
+    )
+
+
+def _coordinator(num_lanes: int) -> TTLaneCoordinator:
+    """A real ``TTLaneCoordinator`` of ``num_lanes`` lanes that share
+    ``MAX_NUM_SEQS`` running slots."""
+    config, kv_cache_config = _config()
+    store_tt_lane_count(config, num_lanes)
+    return TTLaneCoordinator(
+        config,
+        kv_cache_config,
+        StructuredOutputManager(config),
+        BLOCK_SIZE,
+        log_stats=True,
     )
 
 
@@ -159,7 +185,7 @@ def _request(request_id: str, prompt_len: int) -> Request:
     )
 
 
-def _step(scheduler: TTScheduler) -> SchedulerOutput:
+def _step(scheduler: TTScheduler | TTLaneCoordinator) -> SchedulerOutput:
     """Schedule one step and commit it as the TT model runner reports it.
 
     A request whose scheduled tokens complete its prompt samples
@@ -167,12 +193,17 @@ def _step(scheduler: TTScheduler) -> SchedulerOutput:
     """
     step = scheduler.schedule()
     req_ids = list(step.num_scheduled_tokens)
+    requests = {
+        req_id: request
+        for lane in getattr(scheduler, "lanes", [scheduler])
+        for req_id, request in lane.requests.items()
+    }
     scheduler.update_from_output(
         step,
         ModelRunnerOutput(
             req_ids=req_ids,
             sampled_token_ids=[
-                [] if scheduler.requests[req_id].is_prefill_chunk else [SAMPLED_TOKEN]
+                [] if requests[req_id].is_prefill_chunk else [SAMPLED_TOKEN]
                 for req_id in req_ids
             ],
             logprobs=None,
@@ -234,3 +265,32 @@ def test_a_lone_long_prompt_keeps_the_whole_budget():
     chunks = [_step(scheduler).num_scheduled_tokens for _ in range(2)]
 
     assert chunks == [{"long": BUDGET}, {"long": LONE_PROMPT - BUDGET}]
+
+
+def test_a_long_prompt_on_an_empty_lane_beside_another_lanes_decode_is_capped():
+    # Lane routing sends the prompt to the empty lane, but the decode on the
+    # other lane waits for the same prefill step.
+    coordinator = _coordinator(2)
+    coordinator.add_request(_request("decode", SHORT_PROMPT))
+    _step(coordinator)
+    assert set(_step(coordinator).num_scheduled_tokens) == {"decode"}
+    coordinator.add_request(_request("long", LONG_PROMPT))
+    assert "long" in coordinator.lanes[1].requests
+
+    step = _step(coordinator)
+
+    assert step.num_scheduled_tokens == {"long": THRESHOLD}
+    # The other lanes count only during a prefill pass.
+    assert [lane.get_request_counts() for lane in coordinator.lanes] == [
+        (1, 0),
+        (1, 0),
+    ]
+
+
+def test_a_lone_long_prompt_on_a_lane_keeps_the_whole_budget():
+    # No lane holds another request, so the lane coordinator lifts the cap
+    # as a single scheduler does.
+    coordinator = _coordinator(2)
+    coordinator.add_request(_request("long", LONE_PROMPT))
+
+    assert _step(coordinator).num_scheduled_tokens == {"long": BUDGET}

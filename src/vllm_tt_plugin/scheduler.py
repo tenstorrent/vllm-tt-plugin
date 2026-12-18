@@ -547,6 +547,10 @@ class TTScheduler(AsyncScheduler):
         # Running decodes _schedule_prefill_only removes from ``running`` for
         # its base pass, and 0 outside it; see get_request_counts.
         self._num_hidden_decodes = 0
+        # Requests on the other lanes of a TTLaneCoordinator while it runs this
+        # lane's prefill pass of their shared step, and 0 outside it; see
+        # get_request_counts.
+        self._num_peer_lane_requests = 0
         # Read only in DEFAULT mode. A lane coordinator sets a forced mode
         # before every one of its lanes' schedule() calls and owns the one
         # policy instance for the whole step, so this one stays dormant there.
@@ -778,6 +782,12 @@ class TTScheduler(AsyncScheduler):
 
     def set_forced_mode(self, mode: TTSchedulingMode) -> None:
         self._forced_mode = mode
+
+    def set_peer_lane_requests(self, count: int) -> None:
+        """Set the requests that the other lanes of a ``TTLaneCoordinator``
+        hold, running or waiting, for this lane's next prefill pass; 0 clears
+        it. ``get_request_counts`` counts them as running."""
+        self._num_peer_lane_requests = count
 
     # Host-only sampling controls and their neutral values: any of these
     # forces the step onto host sampling (check_perform_device_sampling),
@@ -2022,7 +2032,8 @@ class TTScheduler(AsyncScheduler):
         self._spec_session_owner = owner
 
     def get_request_counts(self) -> tuple[int, int]:
-        """Count the running and waiting requests, hidden decodes included.
+        """Count the running and waiting requests, hidden decodes and other
+        lanes' requests included.
 
         Returns
         -------
@@ -2030,8 +2041,10 @@ class TTScheduler(AsyncScheduler):
             ``(num_running_reqs, num_waiting_reqs)`` as vLLM's
             ``Scheduler.get_request_counts`` counts the queues, plus, in the
             running count, the decodes ``_schedule_prefill_only`` removes from
-            ``running`` for its base pass. Outside that pass no decode is
-            hidden and the counts are vLLM's.
+            ``running`` for its base pass and, on a lane of a
+            ``TTLaneCoordinator``, the requests its other lanes hold during
+            this lane's prefill pass (``set_peer_lane_requests``). Outside a
+            prefill pass both are 0 and the counts are vLLM's.
 
         Notes
         -----
@@ -2042,14 +2055,17 @@ class TTScheduler(AsyncScheduler):
         decode hidden from a prefill pass waits for the whole step. Without
         them, a long prompt that arrives beside running decodes, and the only
         continuing partial prefill, count as one request and take the whole
-        token budget in one step. The same sum sets the fair share at which
+        token budget in one step. All lanes of a ``TTLaneCoordinator`` run one
+        step together, so a long prefill on one lane makes the requests of the
+        other lanes wait as well. The same sum sets the fair share at which
         ``long_prefill_token_threshold_adaptive`` floors the cap.
 
         ``TTLaneCoordinator`` lane routing and ``make_stats`` call this between
-        scheduling passes, when no decode is hidden.
+        scheduling passes, when neither count applies.
         """
         num_running, num_waiting = super().get_request_counts()
-        return num_running + self._num_hidden_decodes, num_waiting
+        hidden = self._num_hidden_decodes + self._num_peer_lane_requests
+        return num_running + hidden, num_waiting
 
     def make_stats(self, *args, **kwargs) -> SchedulerStats | None:
         """None on a lane: TTLaneCoordinator.make_stats makes the step's one
