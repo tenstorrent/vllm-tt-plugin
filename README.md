@@ -1,187 +1,132 @@
-# vLLM TT Plugin
+# `vllm-tt-plugin` – Tenstorrent Backend Plugin for vLLM
 
-Tenstorrent backend plugin for vLLM.
+`vllm-tt-plugin` enables offline inference and OpenAI-compatible serving of large language and
+multimodal models on Tenstorrent hardware using vLLM.
 
-`vllm-tt-plugin` integrates Tenstorrent hardware into vLLM using the standard
-plugin mechanism. Install it alongside vLLM and, when `ttnn` is importable
-([see TT-Metal](https://github.com/tenstorrent/tt-metal/tree/main)),
-TT hardware is automatically available as a vLLM platform.
+The plugin integrates through vLLM's standard plugin mechanism, without requiring changes to
+vLLM core. Once installed, vLLM automatically discovers the Tenstorrent platform when
+[`ttnn`](https://docs.tenstorrent.com/tt-metal/latest/ttnn/index.html) is available.
 
-The plugin is self-contained: model registration, platform detection, request
-validation, scheduling, worker execution, model loading, async decode, single-
-process standard and multi-lane execution, data-parallel execution all live
-here. Nothing TT-specific needs to touch vLLM core.
-
-For model authors, the [model-plugin interface](docs/MODEL_INTERFACE.md)
-documents registration, construction, KV storage, execution, and lifecycle,
-and links to the capability, speculative-decode, and input-reload contracts.
-
-## Package Layout
-
-```text
-.
-+-- src/vllm_tt_plugin/
-|   +-- entrypoints.py       # vLLM plugin entry points
-|   +-- exceptions.py        # Shared plugin exception categories
-|   +-- platform.py          # TTPlatform and config validation
-|   +-- model_registry.py    # TT model architecture registration
-|   +-- worker.py            # TT worker implementation
-|   +-- model_runner.py      # TT model execution bridge
-|   +-- scheduler.py         # TT scheduling policy
-|   +-- lane_scheduler.py    # Single-process multi-lane (lane-DP) coordinator
-|   +-- launcher.py          # retained tt-run / MPI launcher (not hooked by vLLM 0.34.0)
-|   +-- loader.py            # TT model loader
-|   +-- input_batch.py       # TT input-batch representation
-|   +-- async_decode.py      # Decode overlap helpers
-|   +-- config.py            # TT plugin config access
-|   +-- spec_admission.py    # Speculative configuration and model-plan validation
-|   +-- spec_decode.py       # Candidate/verification types and greedy acceptance
-|   +-- spec_accept.py       # Host sampled acceptance for the logits accept mode
-|   +-- sample/              # Host sampler, its ops, and host logits processors
-|   +-- parsers/             # Model-output adapters and lazy parser registration
-|   +-- utils/               # Common helpers such as device discovery tools for DP
-+-- docs/                    # Operator guides and model contracts; see docs/README.md
-+-- examples/                # Offline and OpenAI-server examples
-+-- tests/                   # Unit, integration, and legacy host tests; tests/tt for device tests
-```
-
-## Requirements
-
-If testing a specific model, check the
-[TT-Metal LLMs table](https://github.com/tenstorrent/tt-metal?tab=readme-ov-file#llms)
-for the appropriate tt-metal and vLLM commits.
-
-The plugin requires Python `>=3.11,<3.14`; vLLM 0.34.0 requires 3.11 or newer.
-tt-metal's Ubuntu 24.04 environment (Python 3.12) qualifies. The Ubuntu 22.04
-default `python3` (3.10) does not: on Python 3.10, use the `compat/vllm-0.31.0`
-tag (vLLM 0.31.0) as described below.
-
-The installation script builds vLLM `0.34.0` from source with
-`VLLM_TARGET_DEVICE=empty`.
-
-To install against older supported vLLM versions `X.Y.Z` instead (e.g., `0.25.1`),
-check out the `compat/vllm-X.Y.Z` tag (e.g., `compat/vllm-0.25.1`), the last plugin state
-that targets it, and follow the same steps. Nothing is maintained on top of that tag for now.
-Pair it with the tt-metal commit the LLMs table lists for it.
+[Install](#installation) · [Serve](#example-qwen3-06b-on-one-blackhole-p150) · [Test](#testing) · [Contribute](#contributing) · [Models](docs/MODELS.md) · [Docs](docs/README.md)
 
 ## Installation
 
-Install tt-metal, activate its environment, and from this repository's root
-source the install script, which installs vLLM and the plugin without
-replacing tt-metal's `torch`. The plugin is detected automatically when
-`ttnn` is importable. [Installation](docs/INSTALLATION.md) covers dependency
-ownership, partial reinstalls, and how to verify plugin discovery.
+[Install tt-metal](https://github.com/tenstorrent/tt-metal/blob/main/INSTALLING.md) and activate its Python 3.11–3.13 environment first.
+From the plugin repository root, run
 
 ```bash
 source docs/install-vllm-tt.sh
 ```
 
-## Hugging Face Access
+The script builds vLLM `0.34.0` from source with `VLLM_TARGET_DEVICE=empty`
+and installs `vllm-tt-plugin` while keeping tt-metal's `torch`. vLLM discovers
+the TT platform automatically when [`ttnn`](https://docs.tenstorrent.com/tt-metal/latest/ttnn/index.html)
+is importable. See the
+[installation guide](docs/INSTALLATION.md) for dependency ownership,
+partial reinstalls and [plugin discovery](docs/INSTALLATION.md#verify-plugin-discovery).
 
-To run Meta Llama 3.1 or 3.2 models, request access on Hugging Face:
-
-- [Llama 3.1](https://huggingface.co/meta-llama/Llama-3.1-70B)
-- [Llama 3.2](https://huggingface.co/meta-llama/Llama-3.2-1B)
-- [Llama 3.2 Vision](https://huggingface.co/meta-llama/Llama-3.2-11B-Vision-Instruct)
-
-After access is approved, create an access token in Hugging Face settings and
-log in from Python:
-
-```python
-from huggingface_hub import login
-
-login()
-```
-
-## Preparing TT-Metal Models
-
-For the target model, follow any setup instructions in the corresponding
-tt-metal demo. For Llama 3.1, Llama 3.2, and Qwen 2.5 models, follow the
-[ttt_compat demo instructions](https://github.com/tenstorrent/tt-metal/tree/main/models/ttt_compat)
-for weights and environment variables.
+For an older vLLM release, check out the matching `compat/vllm-X.Y.Z` tag
+before installing. These tags are unmaintained snapshots.
 
 ## Serving
 
-Set `MESH_DEVICE` to the target mesh and start the OpenAI-compatible server;
-`examples/offline_inference_tt.py` runs the same models offline.
-[Serving](docs/SERVING.md) lists per-model and per-mesh commands, vision
-requests, single-process Galaxy lanes, model-output parsers, and benchmarking.
+Use `vllm serve` to run a model on Tenstorrent hardware through an
+OpenAI-compatible API.
+
+- [Supported models](docs/MODELS.md) lists adapters, bundles and class overrides.
+- [Configuration](docs/CONFIGURATION.md) explains TT options under `--additional-config`.
+- [Serving guide](docs/SERVING.md) covers launch commands, requests and benchmarks.
+
+### Example: Qwen3-0.6B on one Blackhole P150
+
+Start the server in the activated tt-metal environment.
 
 ```bash
-MESH_DEVICE=T3K python examples/server_example_tt.py
+export HF_MODEL=Qwen/Qwen3-0.6B
+MESH_DEVICE=P150 vllm serve "$HF_MODEL" --max-num-seqs 8
 ```
 
-## Configuration
+Once the server is ready, send a completion request from another terminal.
 
-TT options go in vLLM's `--additional-config` under the `tt` key, for example
-`--additional-config '{"tt": {"sample_on_device_mode": "all"}}'`.
-[Configuration](docs/CONFIGURATION.md) lists the common options and covers device
-sampling and its default top-k, structured outputs, custom logits processors,
-fabric, chunked prefill, and how `--max-model-len` relates to KV cache capacity.
+```bash
+curl http://localhost:8000/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen3-0.6B",
+    "prompt": "The capital of France is",
+    "max_tokens": 12,
+    "temperature": 0
+  }'
 
-## Supported Models
-
-The plugin registers `TT`-prefixed architectures for Llama, Qwen, Mistral,
-Gemma, DiffusionGemma, DeepSeek V3, and GPT-OSS models backed by tt-metal.
-[Supported models](docs/MODELS.md) lists the families and explains how to add
-models with `EXTRA_MODELS_DIR`, select a serving class with
-`TT_MODEL_CLASS_OVERRIDES`, and serve experimental tt-transformers models.
-
-## Speculative Decoding
-
-Speculative decoding runs with vLLM's `ngram` drafter or a model-owned
-`custom_class` drafter, on a tt-metal adapter that declares support.
-[Speculative decoding](docs/SPECULATIVE_DECODING.md) covers accept modes,
-model selection, launch settings, and request limits.
-
-## Architecture
-
-`TTPlatform` validates the configuration and selects TT's worker and scheduler.
-Each TT step is prefill-only or decode-only, and data parallelism runs either
-as in-process lanes or as standard multi-process ranks.
-[Runtime architecture](docs/ARCHITECTURE.md) explains the execution model.
-
-## Operational Constraints
-
-`TTPlatform` rejects or adjusts unsupported feature combinations early, giving a
-clear error before anything reaches the device:
-
-- Tensor parallel and pipeline parallel execution are provided by the models
-  internal implementation, not exposed at the vLLM level.
-- Speculative decoding has adapter and request limits; see
-  [Speculative decoding](docs/SPECULATIVE_DECODING.md).
-- LoRA is not currently supported.
-- Chunked prefill is gated on the model's declared capability; see
-  [Configuration](docs/CONFIGURATION.md#chunked-prefill).
-- Where chunked prefill is active, multimodal inputs are never split across a
-  chunk boundary.
-- Prompt logprobs are rejected at request validation time.
-- Prefix caching is enabled only for models that declare TT support for it.
-- Async decode overlap is enabled only for models that declare the capability.
-- Multi-host MPI data parallelism is not supported.
-
-These are TT runtime characteristics, not vLLM plugin API limitations.
+# Sample response from the P150 (selected fields)
+# {"choices":[{"text":" Paris. The capital of France is also the capital of the","finish_reason":"length"}]}
+```
 
 ## Testing
 
-The [testing guide](tests/README.md) covers host-only setup, the unit,
-integration, stubbed-host, real-TTNN, doctest, and device commands, and the
-device-test options for reasoning models and GPT-OSS recall.
-
-Host tests need no Tenstorrent hardware:
+**Host tests** run without Tenstorrent hardware.
 
 ```bash
 PYTHONPATH=tests/host-stubs "$VIRTUAL_ENV/bin/python" -m pytest tests/ --ignore=tests/tt
 ```
 
-Device tests under `tests/tt` drive a running server. Start a vLLM server with
-a TT model, use the prepared tt-metal environment without host stubs, then run:
+**Device tests** run against a live server. With the [example server](#serving)
+running, open a second terminal and use the same model and batch size.
 
 ```bash
-"$VIRTUAL_ENV/bin/python" -m pytest tests/tt -v \
+"$VIRTUAL_ENV/bin/python" -m pytest tests/tt -v -rs \
   --tt-server-url=http://localhost:8000 \
-  --tt-model-name=meta-llama/Llama-3.1-8B-Instruct
+  --tt-model-name=Qwen/Qwen3-0.6B --tt-max-num-seqs=8
 ```
+
+See the testing guide for [host setup](tests/README.md#host-only-setup),
+[other test commands](tests/README.md#run-tests) and
+[device options](tests/README.md#device-test-options).
+
+## Architecture
+
+[`TTPlatform`](docs/ARCHITECTURE.md) validates the configuration and selects
+the TT worker and scheduler. The table highlights common features.
+See [Model capabilities](docs/MODEL_CAPABILITIES.md) for additional features
+and adapter-specific restrictions.
+
+| Feature | How it works |
+|---|---|
+| [Scheduling](docs/SCHEDULING.md) | Each step runs either prefill or decode. Supporting adapters can overlap decode submission with host scheduling. |
+| [Parallel execution](docs/ARCHITECTURE.md) | Data parallelism uses in-process lanes or separate worker processes. The model manages tensor and pipeline parallelism internally. |
+| [Chunked prefill](docs/CONFIGURATION.md#chunked-prefill) | Supporting adapters process long prompts across multiple steps. Whether a multimodal item can span chunks depends on the adapter and configuration. |
+| [Prefix caching](docs/MODEL_CAPABILITIES.md) | Adapters that declare support can reuse cached KV blocks for shared prompt prefixes. |
+| [Sampling](docs/CONFIGURATION.md#structured-output-sampling) | The runner selects device or host sampling based on adapter capabilities and request settings, including structured output constraints. |
+| [Speculative decoding](docs/SPECULATIVE_DECODING.md) | Supporting adapters verify draft tokens from the host `ngram` proposer or the model's `custom_class` drafter. |
+
+<details>
+<summary><strong>Package layout by responsibility</strong></summary>
+
+| Responsibility | Modules in [`src/vllm_tt_plugin/`](src/vllm_tt_plugin/) |
+|---|---|
+| Plugin discovery and registration | [`entrypoints.py`](src/vllm_tt_plugin/entrypoints.py), [`model_registry.py`](src/vllm_tt_plugin/model_registry.py) |
+| Platform and configuration | [`platform.py`](src/vllm_tt_plugin/platform.py), [`config.py`](src/vllm_tt_plugin/config.py) |
+| Model loading and execution | [`loader.py`](src/vllm_tt_plugin/loader.py), [`worker.py`](src/vllm_tt_plugin/worker.py), [`model_runner.py`](src/vllm_tt_plugin/model_runner.py) |
+| Scheduling and data parallelism | [`scheduler.py`](src/vllm_tt_plugin/scheduler.py), [`lane_scheduler.py`](src/vllm_tt_plugin/lane_scheduler.py), [`prefix_routing.py`](src/vllm_tt_plugin/prefix_routing.py), [`utils/`](src/vllm_tt_plugin/utils/) |
+| Request and batch state | [`request_state.py`](src/vllm_tt_plugin/request_state.py), [`input_batch.py`](src/vllm_tt_plugin/input_batch.py), [`model_input.py`](src/vllm_tt_plugin/model_input.py) |
+| KV cache and transfer | [`kv/`](src/vllm_tt_plugin/kv/), [`block_table.py`](src/vllm_tt_plugin/block_table.py), [`mamba_checkpoints.py`](src/vllm_tt_plugin/mamba_checkpoints.py), [`mamba_state.py`](src/vllm_tt_plugin/mamba_state.py), [`attention_backend.py`](src/vllm_tt_plugin/attention_backend.py) |
+| Async decode | [`async_decode.py`](src/vllm_tt_plugin/async_decode.py) |
+| Sampling and structured outputs | [`sample/`](src/vllm_tt_plugin/sample/), [`host_sampler.py`](src/vllm_tt_plugin/host_sampler.py), [`structured_output.py`](src/vllm_tt_plugin/structured_output.py), [`logprobs.py`](src/vllm_tt_plugin/logprobs.py) |
+| Speculative decoding | [`spec_admission.py`](src/vllm_tt_plugin/spec_admission.py), [`spec_decode.py`](src/vllm_tt_plugin/spec_decode.py), [`ngram_proposer.py`](src/vllm_tt_plugin/ngram_proposer.py), [`spec_accept.py`](src/vllm_tt_plugin/spec_accept.py), [`spec_chain.py`](src/vllm_tt_plugin/spec_chain.py), [`spec_token_mask.py`](src/vllm_tt_plugin/spec_token_mask.py) |
+| Pooling and pipeline outputs | [`pooling.py`](src/vllm_tt_plugin/pooling.py), [`stage_outputs.py`](src/vllm_tt_plugin/stage_outputs.py) |
+| Output parsers | [`parsers/`](src/vllm_tt_plugin/parsers/) |
+| Logging and exceptions | [`logger.py`](src/vllm_tt_plugin/logger.py), [`exceptions.py`](src/vllm_tt_plugin/exceptions.py) |
+| Legacy tt-run / MPI launcher | [`launcher.py`](src/vllm_tt_plugin/launcher.py) (vLLM 0.34.0 does not invoke this launcher) |
+
+</details>
+
+### Operational Constraints
+
+- The TT backend does not support LoRA or multi-host MPI data parallelism.
+- Request validation rejects prompt logprobs.
+
+For other limits, see [Configuration](docs/CONFIGURATION.md) and the request
+checks in [`TTPlatform.validate_request`](src/vllm_tt_plugin/platform.py).
 
 ## Documentation
 
@@ -190,10 +135,14 @@ its audience.
 
 ## Contributing
 
-Contributions are welcome! Bug reports and feature requests should be filed via
-[GitHub Issues](https://github.com/tenstorrent/vllm-tt-plugin/issues). Bug
-fixes and new functionality are submitted via pull requests. Pull requests are
-reviewed weekly. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+**Building a model adapter?** Start with the [model-plugin interface](docs/MODEL_INTERFACE.md)
+for registration, KV storage, execution and lifecycle. Its [reading guide](docs/MODEL_INTERFACE.md#reading-guide)
+links to the capability, speculative decoding and decode input reload contracts.
+
+Ask questions in [Discussions](https://github.com/tenstorrent/vllm-tt-plugin/discussions).
+For bugs and planned changes, [find or open an issue](https://github.com/tenstorrent/vllm-tt-plugin/issues)
+and link it in your pull request. See the [contributing guide](CONTRIBUTING.md)
+for setup, testing and review requirements. Follow [AGENTS.md](AGENTS.md) for AI-assisted contributions.
 
 ## License
 
