@@ -107,6 +107,24 @@ specification named `"foo"` when `get_kv_cache_spec` is absent or returns `None`
 For per-layer specifications, use names containing `layers.<index>`, such as
 `model.layers.5.self_attn`, and cover every attention-layer index.
 
+Build each per-layer specification with the functions in
+[kv_cache_layers.py](../src/vllm_tt_plugin/kv_cache_layers.py), and treat the
+result as opaque. A function returns the vLLM class that the pinned vLLM
+release plans KV cache groups from, and that class differs between vLLM
+releases. An adapter that uses the functions imports no vLLM KV cache class.
+
+| Function | Declares | vLLM class at the pinned release |
+|---|---|---|
+| `full_attention_layer` | A layer whose requests keep the keys and values of every token | `FullAttentionSpec` |
+| `sliding_window_layer` | A layer whose requests keep only the newest `sliding_window` tokens | `SlidingWindowSpec` |
+| `mamba_layer` | A recurrent layer; see [Recurrent state](#recurrent-state-mambaspec) | `MambaSpec` |
+
+`layer_block_size` returns the tokens per block of a declared layer.
+`layer_page_size_bytes` returns the bytes vLLM accounts per block for a
+declared layer, for an adapter that pads the pages of its other layers to that
+size. A specification kind without a function, such as `MLAAttentionSpec`, is
+the vLLM class itself.
+
 `TTModelRunner` accepts `AttentionSpec` groups, `UniformTypeKVCacheSpecs`
 groups, and `MambaSpec` groups next to attention groups.
 `UniformTypeKVCacheSpecs` can carry different per-layer shapes within one
@@ -179,7 +197,7 @@ Declaration rules:
 
 - `MambaSpec.shapes` and `MambaSpec.dtypes` describe the state of one layer on one device, convolution history included. The plugin passes them to the adapter unchanged.
 - vLLM requires one page size, in bytes per block per layer, across all groups. `unify_kv_cache_spec_page_size` pads a smaller `MambaSpec` page to the largest page. For a smaller attention page, it multiplies the attention `block_size` when the attention page divides the largest page, and pads the attention page otherwise. vLLM's `Platform.update_block_size_for_backend` returns before `_align_hybrid_block_size` on TT, because a TT model registers no vLLM attention layer for `_find_non_ssm_backends` to find, so the adapter chooses the attention `block_size` itself. Choose one that TT paged attention supports and whose page is at least the recurrent state, so that vLLM pads the `MambaSpec` page and keeps the attention `block_size`.
-- `MambaSpec.mamba_cache_mode` must equal the resolved `cache_config.mamba_cache_mode`, and the plugin supports modes `none` and `align`. vLLM's `MambaModelConfig` selects `none` when prefix caching is off and `align` when it is on. The platform turns prefix caching off for a model that does not declare `supports_prefix_caching`, so a model serves mode `align` only with that existing capability.
+- `MambaSpec.mamba_cache_mode` must equal the resolved `cache_config.mamba_cache_mode`, and the plugin supports modes `none` and `align`. `mamba_layer` takes `prefix_caching` in place of a mode: `True` declares `align` and `False` declares `none`. vLLM's `MambaModelConfig` selects `none` when prefix caching is off and `align` when it is on. The platform turns prefix caching off for a model that does not declare `supports_prefix_caching`, so a model serves mode `align` only with that existing capability.
 - Mode `none`: a request holds one state block (plus the K speculative blocks described below) per `MambaSpec` group for its whole life, provided `MambaSpec.block_size` is at least `max_model_len`: declare `cache_config.mamba_block_size`, which vLLM resolves to `max_model_len` in mode `none`. With a smaller `block_size`, `MambaManager` allocates one block per `block_size` tokens.
 - Mode `align`: `MambaSpec.block_size` must equal the `block_size` of every attention specification, so that block-table column `p` covers the same tokens in every group, as upstream's `_align_hybrid_block_size` arranges on GPU. A request holds the block of its running state in each `MambaSpec` group, the K speculative blocks described below, and for one step also the block of its previous column; vLLM keeps some blocks for the prefix cache (see [request state](MODEL_LIFECYCLE.md#request-state)).
 - `MambaSpec.num_speculative_blocks` must equal the launch's `speculative_config.num_speculative_tokens` K, and 0 without speculative decoding, as upstream `MambaBase.get_kv_cache_spec` declares it. With K above 0, `MambaManager` gives a request K blocks past its running one in every `MambaSpec` group, and a verify writes the state after each of its `1 + K` query tokens into one of them (see [speculative verification](MODEL_EXECUTION.md#speculative-verification)).
