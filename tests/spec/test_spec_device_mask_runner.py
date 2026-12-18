@@ -680,3 +680,33 @@ def test_the_capability_is_a_bool_that_needs_device_draws(capabilities, error):
 
 
 # endregion
+
+
+@pytest.mark.parametrize("unseen", [False, True], ids=["visible", "unseen-grammar"])
+def test_a_grammar_only_vllm_tracks_keeps_the_step_off_the_mask(unseen: bool) -> None:
+    """``_decode_mask_sampled`` leaves a step with a grammar that only vLLM
+    tracks to the host, as ``_decode_device_sampled`` does: the runner cannot
+    send vLLM that grammar's drafts, so a masked verify of the step would carry
+    drafts vLLM cuts at sample time."""
+    runner = SimpleNamespace(
+        _num_speculative_tokens=3,
+        model=SimpleNamespace(model_capabilities={"supports_spec_device_mask": True}),
+        _spec_accept_modes=(ACCEPT_MODE_ARGMAX_IDS,),
+        sample_on_device_mode="decode_only",
+        _is_lane_mode=False,
+        requests={
+            "a": SimpleNamespace(
+                sampling_params=SamplingParams(temperature=0, allowed_token_ids=[10])
+            )
+        },
+        input_batch=SimpleNamespace(req_ids=["a"]),
+        _needs_token_mask=lambda req_id: True,
+        check_perform_device_sampling=lambda **kw: True,
+    )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {"a": 4}
+    scheduler_output.pending_structured_output_tokens = unseen
+
+    sampled = TTModelRunner._decode_mask_sampled(runner, scheduler_output, [0])
+
+    assert sampled is not unseen
