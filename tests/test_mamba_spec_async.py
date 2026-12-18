@@ -1613,3 +1613,38 @@ def test_without_chained_masks_a_token_masked_row_drains_the_chain():
     assert h.device.masked_verifies == 0
     assert not any("ga" in record.rows for record in h.device.records)
     assert h.device.chained > 0
+
+
+@pytest.mark.parametrize("deferred", [True, False], ids=["token-masked", "unmasked"])
+def test_a_failed_chain_completion_poisons_only_a_deferred_verify(
+    deferred: bool,
+) -> None:
+    """``complete_chain`` reads, commits and proposes the predecessor after
+    the chained verify's forward was submitted. A token-masked verify leaves
+    the model an unsampled payload, so a failure there poisons the runner; a
+    verify that sampled in its forward leaves none."""
+    h = _AsyncHarness(
+        SAMPLED_BLOCKS,
+        mode="none",
+        asynchronous=True,
+        chained=True,
+        sampled_ids=True,
+        token_masks=deferred,
+    )
+    if deferred:
+        _masked_scenario(h)
+    else:
+        _sampled_scenario(h, unseeded=False)
+    controller = h.runner.async_decode
+    complete = controller.complete_chain
+
+    def complete_chain(chain, wrapper, scheduler_output):
+        """``complete_chain``, failing on the verify kind under test."""
+        if wrapper.model_input.defer_device_sampling is deferred:
+            raise RuntimeError("the chain fill failed")
+        return complete(chain, wrapper, scheduler_output)
+
+    controller.complete_chain = complete_chain
+    with pytest.raises(RuntimeError, match="the chain fill failed"):
+        h.run()
+    assert getattr(h.runner, "_device_grammar_poisoned", False) is deferred

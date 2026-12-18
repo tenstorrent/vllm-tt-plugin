@@ -3716,7 +3716,15 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 )
             wrapper.kv_connector_output = kv_out
             if chain is not None:
-                self.async_decode.complete_chain(chain, wrapper, scheduler_output)
+                try:
+                    self.async_decode.complete_chain(chain, wrapper, scheduler_output)
+                except Exception:
+                    # A token-masked verify's forward has run, and the model
+                    # holds its payload until sample_deferred_decode, which a
+                    # failed fill never reaches.
+                    if model_input.defer_device_sampling:
+                        self.async_decode.fail_deferred_device_sampling()
+                    raise
             self._pending_samples.append(
                 partial(
                     self._finish_async_decode,

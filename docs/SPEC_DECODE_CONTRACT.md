@@ -1367,7 +1367,10 @@ runner's own grammar reorder and mask composition included, is terminal: the
 runner poisons itself as for device grammar
 (`TTAsyncDecodeController.complete_deferred_spec_sampling`, and
 `TTModelRunner._finish_async_decode` or `_finish_front_packed_sync` around the
-composition).
+composition). On a chained token-masked verify (below) the predecessor's read,
+commit and proposal and the fill of the static mask
+(`TTAsyncDecodeController.complete_chain`) also run after the forward, and
+`TTModelRunner.execute_model` poisons the runner when they raise.
 
 **The mask.** `spec_token_mask.step_static_token_mask` builds every control
 but the grammar at build time, because the controls read the committed output
