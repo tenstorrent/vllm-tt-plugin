@@ -53,7 +53,10 @@ from vllm_tt_plugin.spec_admission import (
 )
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS, PLACEHOLDER_TOKEN_ID
 from vllm_tt_plugin.spec_token_mask import chains_token_masks
-from vllm_tt_plugin.structured_output import get_scheduled_structured_req_ids
+from vllm_tt_plugin.structured_output import (
+    get_scheduled_structured_req_ids,
+    has_unseen_grammar,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -114,6 +117,11 @@ def plan_chain(
     structured = scheduler_output.pending_structured_output_tokens or bool(
         get_scheduled_structured_req_ids(runner.requests, scheduler_output)
     )
+    # A grammar only vLLM tracks gets no drafts from the runner to validate
+    # (``_structured_drafts`` reads the runner's request), so vLLM cuts the
+    # row's drafts at sample time below the count a chain program fixed.
+    if has_unseen_grammar(runner.requests, scheduler_output):
+        return None, "grammar"
     # A model chaining token-masked verifies takes a structured row's mask at
     # sample_tokens, after vLLM applied this step's predecessor; the row must
     # still be certifiable under the mask below.

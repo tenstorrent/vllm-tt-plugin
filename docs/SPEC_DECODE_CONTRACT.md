@@ -1408,8 +1408,20 @@ that depends on them: the acceptance the next chained verify reads, and the
 drafter. The model must keep every row it draws at submission drawing at
 sample time, and the valid drafts the chain program counted. `plan_chain`
 stops draining `"grammar"` for such rows, and `"sampling"` for the other three
-controls; a row whose mask can allow no token still drains. Without either
-capability `plan_chain` drains such a step as before.
+controls; a row whose mask can allow no token still drains, and so does a step
+with a grammar that only vLLM tracks (`has_unseen_grammar`): the runner hands
+vLLM no drafts for that grammar, so vLLM would cut the row's drafts at sample
+time below the count the chain program fixed. `execute_model` waits for no
+pending step before such a submission. Without either capability `plan_chain`
+drains such a step as before.
+
+The two declarations together promise the combined call: `decode_forward`
+with both `spec_predecessor` and `defer_device_sampling=True`, then
+`sample_deferred_decode` on its payload. A model that declares both but
+refuses that call fails the first chained token-masked verify, so a model
+release that adds `supports_spec_device_mask` to a model that already chains
+must also implement chained deferred sampling, or this plugin version must
+not run with it.
 
 **On a plan offering `fused_sample`.** A masked step is an unchained
 `argmax_ids` verify like any other: the host walks its ids and commits at most

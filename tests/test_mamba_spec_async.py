@@ -219,6 +219,10 @@ class _LedgerDevice:
         self.mask: torch.Tensor | None = None
         self.masked_verifies = 0
         self.chained_masked = 0
+        # Chained token-masked verifies submitted, and those whose predecessor
+        # the host had already read: chaining means submitting before that read.
+        self.chained_masked_submits = 0
+        self.chained_masked_after_read = 0
 
     def allocate_kv_cache_per_layer(self, per_layer_specs):
         return ["kv"]
@@ -331,6 +335,15 @@ class _LedgerDevice:
             # A token-masked verify: it runs when sample_deferred_decode
             # brings its mask, over the rows it was submitted with.
             self.last_kind = "verify"
+            if kwargs.get("spec_predecessor") is not None:
+                unread = [
+                    step
+                    for step in self.h.runner._pending_async_steps
+                    if isinstance(getattr(step, "verify_output", None), VerifyOutput)
+                    and not step.is_resolved()
+                ]
+                self.chained_masked_submits += 1
+                self.chained_masked_after_read += not unread
             return SimpleNamespace(
                 live=live,
                 tokens=tokens.clone(),
@@ -1584,6 +1597,8 @@ def test_token_masked_rows_chain_to_their_unchained_output(mode):
     assert reference.device.masked_verifies and not reference.device.chained_masked
     assert h.device.chained_masked > 0
     assert controller._token_masked_verify_submissions == h.device.masked_verifies
+    assert h.device.chained_masked_submits > 0
+    assert h.device.chained_masked_after_read == 0, "a chained verify waits for no read"
 
 
 def test_without_chained_masks_a_token_masked_row_drains_the_chain():
