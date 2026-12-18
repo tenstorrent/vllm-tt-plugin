@@ -78,6 +78,10 @@ _PREFILL_OVER_PENDING_SPEC_KEY = "_tt_prefill_over_pending_spec"
 # Platform-derived from the model's ``supports_spec_device_mask``, for
 # ``TTPlatform.validate_request``, which has no model to ask.
 _SPEC_DEVICE_MASK_KEY = "_tt_spec_device_mask"
+# Platform-derived from the model's ``decode_returns_ids_only``,
+# ``spec_mask_every_step``, ``spec_ids_carry_penalties`` and the sampler
+# capabilities admission reads with them, for ``TTPlatform.validate_request``.
+_DECODE_ADMISSION_KEY = "_tt_decode_admission"
 _SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY = "_tt_supports_prefill_next_token_ids"
 _MODEL_PREFILL_CHUNK_ALIGNMENT_KEY = "_tt_model_prefill_chunk_alignment"
 
@@ -353,6 +357,24 @@ def get_tt_spec_device_mask(vllm_config: "VllmConfig") -> bool:
     """Return the model's validated ``supports_spec_device_mask``."""
     additional = getattr(vllm_config, "additional_config", None) or {}
     return additional.get(_SPEC_DEVICE_MASK_KEY, False) is True
+
+
+def get_tt_decode_admission(vllm_config: "VllmConfig") -> dict[str, Any]:
+    """Return the model capabilities request admission reads beside the plan
+    (``store_tt_decode_admission``); empty when none were stored."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return dict(additional.get(_DECODE_ADMISSION_KEY) or {})
+
+
+def store_tt_decode_admission(
+    vllm_config: "VllmConfig", capabilities: dict[str, Any]
+) -> None:
+    """Store the validated capabilities ``get_tt_decode_admission`` returns."""
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_DECODE_ADMISSION_KEY] = dict(capabilities)
 
 
 def store_tt_spec_device_mask(vllm_config: "VllmConfig", supported: bool) -> None:

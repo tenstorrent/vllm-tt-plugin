@@ -23,6 +23,7 @@ from vllm_tt_plugin.config import (
     TT_WORKER_CLS,
     get_tt_config,
     get_tt_data_parallel_size,
+    get_tt_decode_admission,
     get_tt_decode_interleave_config,
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
@@ -39,6 +40,7 @@ from vllm_tt_plugin.config import (
     store_tt_adaptive_block_max_prompt_tokens,
     store_tt_adaptive_block_output,
     store_tt_block_kv_extent_tokens,
+    store_tt_decode_admission,
     store_tt_lane_count,
     store_tt_model_prefill_chunk_alignment,
     store_tt_output_tokens_per_step,
@@ -65,11 +67,15 @@ from vllm_tt_plugin.model_registry import (
     register_tt_models,
 )
 from vllm_tt_plugin.spec_admission import (
+    DECODE_RETURNS_IDS_ONLY,
+    SPEC_IDS_CARRY_PENALTIES,
+    SPEC_MASK_EVERY_STEP,
     register_tt_speculative_methods,
     resolve_speculative_plan,
     validate_chained_spec_verify,
     validate_prefill_over_pending_spec,
     validate_spec_device_mask,
+    validate_spec_step_capabilities,
 )
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_FUSED_SAMPLE, ACCEPT_MODE_LOGITS
 from vllm_tt_plugin.spec_token_mask import spec_masks_offered
@@ -2730,6 +2736,14 @@ class TTPlatform(Platform):
                     spec_plan.effective_k
                 )
         store_tt_spec_plan(vllm_config, spec_plan)
+        cls._validate_and_store_decode_admission(
+            vllm_config,
+            model_class,
+            model_capabilities,
+            spec_plan,
+            sample_on_device_mode,
+            seeded_sampling_policy,
+        )
 
         validate_tt_kv_transfer_config(
             vllm_config, supports_prefix_caching=supports_prefix_caching
@@ -2885,6 +2899,187 @@ class TTPlatform(Platform):
         )
 
     @classmethod
+    def _validate_and_store_decode_admission(
+        cls,
+        vllm_config: "VllmConfig",
+        model_class: type,
+        model_capabilities: dict | None,
+        spec_plan,
+        sample_on_device_mode: str | None,
+        seeded_sampling_policy: str,
+    ) -> None:
+        """Validate ``spec_ids_carry_penalties``, ``spec_mask_every_step`` and
+        ``decode_returns_ids_only``, refuse a launch on which a model that
+        returns only ids would be sent a host-sampled decode by construction,
+        and store what ``_reject_ids_only_decode_request`` reads per request.
+        """
+        capabilities = model_capabilities or {}
+        values = validate_spec_step_capabilities(capabilities, model_class.__name__)
+        if values[DECODE_RETURNS_IDS_ONLY]:
+            name = f"{model_class.__module__}.{model_class.__name__}"
+            if sample_on_device_mode not in ("decode_only", "all"):
+                raise ValueError(
+                    f"Model {name} declares {DECODE_RETURNS_IDS_ONLY}: its "
+                    "decode returns token ids, never logits, so every decode "
+                    "step must sample on the device. Launch with "
+                    "sample_on_device_mode 'decode_only' or 'all', got "
+                    f"{sample_on_device_mode!r}"
+                )
+            if seeded_sampling_policy == "host":
+                raise ValueError(
+                    f"Model {name} declares {DECODE_RETURNS_IDS_ONLY}, and "
+                    "seeded_sampling_policy='host' samples seeded requests on "
+                    "the host, from logits it cannot return"
+                )
+            if spec_plan is not None and ACCEPT_MODE_LOGITS in spec_plan.accept_modes:
+                raise ValueError(
+                    f"Model {name} declares {DECODE_RETURNS_IDS_ONLY}, but its "
+                    f"SpecPlan offers the {ACCEPT_MODE_LOGITS!r} accept mode, "
+                    "whose verify returns logits"
+                )
+        store_tt_decode_admission(
+            vllm_config,
+            {
+                **values,
+                "max_device_top_k": capabilities.get("max_device_top_k"),
+                "supports_device_full_vocab_sampling": (
+                    capabilities.get("supports_device_full_vocab_sampling") is True
+                ),
+                "supports_device_penalties": bool(
+                    capabilities.get("supports_device_penalties", True)
+                ),
+            },
+        )
+
+    @classmethod
+    def _launch_masks_token_controls(cls, vllm_config: "VllmConfig", spec_plan) -> bool:
+        """Whether this launch's verifies can carry a device token mask, by the
+        rule the engine applies per step (``spec_masks_offered``, which
+        ``spec_masks_on_device`` also reads), with narrow decode so a step
+        whose verify cannot carry it runs as the ordinary decode."""
+        return bool(
+            spec_plan is not None
+            and spec_plan.supports_narrow_decode
+            and spec_masks_offered(
+                declared=get_tt_spec_device_mask(vllm_config),
+                accept_modes=spec_plan.accept_modes,
+                sample_on_device_mode=get_tt_config(vllm_config).get(
+                    "sample_on_device_mode"
+                ),
+                lane_mode=uses_tt_lane_coordinator(vllm_config),
+            )
+        )
+
+    @classmethod
+    def _reject_ids_only_decode_request(cls, params) -> None:
+        """Refuse a request whose decode a ``decode_returns_ids_only`` model
+        could only serve by host sampling.
+
+        Such a model answers every decode call with token ids, so a step the
+        runner would sample on the host (from ``[rows, vocab]`` logits) has no
+        output to sample, and the engine would stop with a shape error for the
+        whole batch. A control that keeps a step on the host is refused here,
+        per request, instead:
+
+        - logprobs and ``logprob_token_ids``, ``logit_bias``, and ``min_p``
+          on a launch that does not speculate (a speculating launch builds no
+          min_p processor);
+        - a ``top_k`` the device sampler cannot serve with a non-zero
+          temperature (``max_device_top_k``, unless the model declares
+          ``supports_device_full_vocab_sampling``);
+        - the penalties on a model without ``supports_device_penalties``;
+        - structured output, ``allowed_token_ids``, ``bad_words`` and
+          ``min_tokens`` unless every step with such a row is a token-masked
+          verify (``spec_mask_every_step`` on a launch whose verifies carry the
+          mask). There, a combination whose mask may allow no token
+          (``spec_token_mask.mask_may_allow_nothing``: a grammar with any
+          other of the four, an allowlist with ``bad_words`` or
+          ``min_tokens``) is refused, and so are the penalties unless the
+          model declares ``spec_ids_carry_penalties``: a row neither can
+          certify would turn a step it shares with a masked row into a
+          host-sampled ordinary decode.
+        """
+        from vllm.exceptions import VLLMValidationError
+        from vllm.sampling_params import SamplingType
+
+        vllm_config = _tt_request_vllm_config.get()
+        if vllm_config is None:
+            vllm_config = cls._resolve_tt_admission_handle()
+        if vllm_config is None:
+            return
+        caps = get_tt_decode_admission(vllm_config)
+        if not caps.get(DECODE_RETURNS_IDS_ONLY):
+            return
+        spec_plan = get_tt_spec_plan(vllm_config)
+        masks_every_step = bool(
+            caps.get(SPEC_MASK_EVERY_STEP)
+        ) and cls._launch_masks_token_controls(vllm_config, spec_plan)
+
+        refused = []
+        if params.logprobs is not None:
+            refused.append(f"logprobs={params.logprobs!r}")
+        if params.logprob_token_ids is not None:
+            refused.append("logprob_token_ids")
+        if params.logit_bias:
+            refused.append("logit_bias")
+        if spec_plan is None and params.min_p:
+            refused.append(f"min_p={params.min_p!r}")
+        max_top_k = caps.get("max_device_top_k")
+        if (
+            max_top_k is not None
+            and params.sampling_type != SamplingType.GREEDY
+            and (params.top_k < 1 or params.top_k > max_top_k)
+            and not caps.get("supports_device_full_vocab_sampling")
+        ):
+            refused.append(
+                f"top_k={params.top_k!r} (the device sampler takes 1..{max_top_k})"
+            )
+        penalties = [
+            f"{name}={getattr(params, name)!r}"
+            for name, neutral in (
+                ("presence_penalty", 0.0),
+                ("frequency_penalty", 0.0),
+                ("repetition_penalty", 1.0),
+            )
+            if getattr(params, name) != neutral
+        ]
+        # Host-sampled without device penalties; and beside a masked row, a
+        # penalty the draws do not carry makes the shared step an ordinary
+        # decode, which this model cannot serve.
+        penalties_on_host = not caps.get("supports_device_penalties", True) or (
+            masks_every_step and not caps.get(SPEC_IDS_CARRY_PENALTIES)
+        )
+        if penalties and penalties_on_host:
+            refused.extend(penalties)
+        structured = params.structured_outputs is not None
+        statics = [
+            name
+            for name, present in (
+                ("allowed_token_ids", bool(params.allowed_token_ids)),
+                ("bad_words", bool(params.bad_words)),
+                (f"min_tokens={params.min_tokens!r}", bool(params.min_tokens)),
+            )
+            if present
+        ]
+        if not masks_every_step:
+            if structured:
+                refused.append("structured_outputs")
+            refused.extend(statics)
+        elif structured and statics:
+            refused.extend(["structured_outputs", *statics])
+        elif params.allowed_token_ids and (params.bad_words or params.min_tokens):
+            refused.extend(statics)
+        if not refused:
+            return
+        raise VLLMValidationError(
+            f"This launch's model returns decode token ids only "
+            f"({DECODE_RETURNS_IDS_ONLY}), so every decode step must sample "
+            "on the device, and this request's "
+            f"{refused} would make a step sample on the host. Drop those "
+            "controls, or serve them on a model that returns decode logits."
+        )
+
+    @classmethod
     def _reject_unsupported_speculative_request(cls, params) -> None:
         """Refuse a request this launch cannot serve faithfully at all.
 
@@ -2933,18 +3128,9 @@ class TTPlatform(Platform):
         if spec_plan is None:
             return
         serves_logits = ACCEPT_MODE_LOGITS in spec_plan.accept_modes
-        # The launch's verifies can carry a device token mask, by the rule the
-        # engine applies per step (spec_masks_offered, which
-        # spec_masks_on_device also reads), and a step whose verify cannot
-        # carry it runs as the ordinary decode (narrow decode).
-        masks_token_controls = spec_plan.supports_narrow_decode and spec_masks_offered(
-            declared=get_tt_spec_device_mask(vllm_config),
-            accept_modes=spec_plan.accept_modes,
-            sample_on_device_mode=get_tt_config(vllm_config).get(
-                "sample_on_device_mode"
-            ),
-            lane_mode=uses_tt_lane_coordinator(vllm_config),
-        )
+        # The launch's verifies can carry a device token mask, and a step whose
+        # verify cannot carry it runs as the ordinary decode (narrow decode).
+        masks_token_controls = cls._launch_masks_token_controls(vllm_config, spec_plan)
 
         unsupported = []
         if params.logit_bias:
@@ -3094,6 +3280,7 @@ class TTPlatform(Platform):
 
         if isinstance(params, SamplingParams):
             cls._reject_unsupported_speculative_request(params)
+            cls._reject_ids_only_decode_request(params)
 
         cls._reject_multimodal_prompt_longer_than_a_step(processed_inputs)
 

@@ -32,6 +32,7 @@ from vllm_tt_plugin.sample.logits_processor import (
     MoveDirectionality,
 )
 from vllm_tt_plugin.sample.metadata import SamplingMetadata
+from vllm_tt_plugin.spec_admission import refuse_host_sampled_decode
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_LOGITS
 from vllm_tt_plugin.structured_output import (
     check_decode_structured_rows,
@@ -1643,6 +1644,9 @@ class TTLaneInputBatch(InputBatch):
             # The host walk samples from the logits this verify returns, so
             # the model must not sample on device.
             perform_device_sampling = False
+        if not perform_device_sampling:
+            # A model declaring ``decode_returns_ids_only`` cannot answer it.
+            refuse_host_sampled_decode(runner, row_req_ids, spec.spec_mode)
 
         # The prompt/output token tensors feed device-side penalties and the
         # host walk of a ``logits`` verify. The ordinary host path rebuilds

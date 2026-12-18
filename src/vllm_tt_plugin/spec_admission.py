@@ -16,11 +16,12 @@ implement, is documented in ``docs/SPEC_DECODE_CONTRACT.md``.
 """
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, get_args
 
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.spec_decode import (
+    ACCEPT_MODE_LOGITS,
     DRAFTER_STATE_PAGED,
     HIDDEN_HANDOFF_ROUNDTRIP,
     HIDDEN_HANDOFFS,
@@ -413,6 +414,111 @@ def validate_spec_device_mask(
     return value
 
 
+SPEC_IDS_CARRY_PENALTIES = "spec_ids_carry_penalties"
+SPEC_MASK_EVERY_STEP = "spec_mask_every_step"
+DECODE_RETURNS_IDS_ONLY = "decode_returns_ids_only"
+
+
+def _bool_capability(
+    model_capabilities: Mapping[str, Any] | None, key: str, model_name: str
+) -> bool:
+    value = (model_capabilities or {}).get(key, False)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"TT model {model_name} declares {key}={value!r}; the capability is a bool"
+        )
+    return value
+
+
+def validate_spec_step_capabilities(
+    model_capabilities: Mapping[str, Any] | None, model_name: str
+) -> dict[str, bool]:
+    """Return the model's ``spec_ids_carry_penalties``, ``spec_mask_every_step``
+    and ``decode_returns_ids_only``; raise for a declaration the plugin cannot
+    honor.
+
+    - ``spec_ids_carry_penalties`` needs ``spec_ids_are_sampled``: the
+      penalties are carried by the device draws of a device-sampled verify.
+    - ``spec_mask_every_step`` needs ``supports_spec_device_mask``: every step
+      with a row a token mask constrains is sent as a token-masked verify.
+    - ``decode_returns_ids_only`` needs ``supports_sample_on_device``: a model
+      that never returns decode logits can serve only device-sampled steps.
+    """
+    capabilities = model_capabilities or {}
+    values = {
+        key: _bool_capability(capabilities, key, model_name)
+        for key in (
+            SPEC_IDS_CARRY_PENALTIES,
+            SPEC_MASK_EVERY_STEP,
+            DECODE_RETURNS_IDS_ONLY,
+        )
+    }
+    for key, needs in (
+        (SPEC_IDS_CARRY_PENALTIES, "spec_ids_are_sampled"),
+        (SPEC_MASK_EVERY_STEP, SUPPORTS_SPEC_DEVICE_MASK),
+        (DECODE_RETURNS_IDS_ONLY, "supports_sample_on_device"),
+    ):
+        if values[key] and capabilities.get(needs) is not True:
+            raise ValueError(f"TT model {model_name} declares {key} without {needs}")
+    return values
+
+
+def refuse_host_sampled_decode(
+    runner: Any, row_req_ids: Sequence[str], spec_mode: str | None
+) -> None:
+    """Raise before a host-sampled decode step reaches a model that declares
+    ``decode_returns_ids_only``.
+
+    Such a model answers every decode call with token ids and never with the
+    ``[rows, vocab]`` logits the host sampler reads, so the step would fail
+    later in ``TTModelRunner._check_host_logits`` with a shape error naming no
+    request. An id-mode verify (``spec_mode`` ``argmax_ids`` or
+    ``fused_sample``) reads ids either way. ``TTPlatform.validate_request``
+    refuses the request controls that keep a step on the host for such a
+    model, so reaching this means a control admission could not see (custom
+    logits processors, a grammar only vLLM tracks); the message names the rows
+    and the host-only controls they carry.
+    """
+    model = getattr(runner, "model", None)
+    capabilities = getattr(model, "model_capabilities", None) or {}
+    if not capabilities.get(DECODE_RETURNS_IDS_ONLY, False):
+        return
+    if spec_mode is not None and spec_mode != ACCEPT_MODE_LOGITS:
+        return
+    requests = getattr(runner, "requests", None) or {}
+    controls: dict[str, list[str]] = {}
+    for req_id in row_req_ids:
+        params = getattr(requests.get(req_id), "sampling_params", None)
+        if params is None:
+            continue
+        found = [
+            name
+            for name, present in (
+                ("logprobs", params.logprobs is not None),
+                ("structured_outputs", params.structured_outputs is not None),
+                ("allowed_token_ids", bool(params.allowed_token_ids)),
+                ("bad_words", bool(params.bad_words_token_ids)),
+                ("min_tokens", bool(params.min_tokens)),
+                ("logit_bias", bool(params.logit_bias)),
+                ("min_p", bool(params.min_p)),
+                ("seed", params.seed is not None),
+                ("top_k", params.top_k not in (0, -1)),
+            )
+            if present
+        ]
+        if found:
+            controls[req_id] = found
+    raise RuntimeError(
+        f"TT model {type(model).__name__} declares {DECODE_RETURNS_IDS_ONLY} "
+        "and cannot return decode logits, but this decode step over "
+        f"{list(row_req_ids)} would be sampled on the host "
+        f"(spec_mode={spec_mode!r}). Host-only controls on its rows: "
+        f"{controls or 'none found'}. Request admission refuses the controls "
+        "it can see for such a model; serve these on a model that returns "
+        "decode logits."
+    )
+
+
 SUPPORTS_PREFILL_OVER_PENDING_SPEC = "supports_prefill_over_pending_spec"
 
 
@@ -441,14 +547,19 @@ def validate_prefill_over_pending_spec(
 
 
 __all__ = [
+    "DECODE_RETURNS_IDS_ONLY",
+    "SPEC_IDS_CARRY_PENALTIES",
+    "SPEC_MASK_EVERY_STEP",
     "SUPPORTS_CHAINED_SPEC_VERIFY",
     "SUPPORTS_PREFILL_OVER_PENDING_SPEC",
     "SUPPORTS_SPEC_DEVICE_MASK",
     "method_requirements",
+    "refuse_host_sampled_decode",
     "register_tt_speculative_methods",
     "resolve_speculative_method",
     "resolve_speculative_plan",
     "validate_chained_spec_verify",
     "validate_prefill_over_pending_spec",
     "validate_spec_device_mask",
+    "validate_spec_step_capabilities",
 ]
