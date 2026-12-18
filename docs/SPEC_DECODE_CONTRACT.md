@@ -124,8 +124,9 @@ launches without `speculative_config`.
 | `spec_requirements` | `[]` | What the drafter can serve: `device_propose`, `hidden_feed`, `drafter_scores`, `paged_drafter_cache`. |
 | `spec_hidden_handoff` | `[]` | How the target hidden state reaches a device drafter: `on_device`, `roundtrip`. Required when `speculative_config.method` needs `hidden_feed`. |
 | `output_tokens_per_step` | `1` | Must stay `1`. A value above 1 selects the block-output rail, which cannot be combined with speculation. |
-| `spec_ids_are_sampled` | `False` | On a device-sampled step an `argmax_ids` verify returns the device sampler's draws: for a drafted row one draw per candidate column under the row's own temperature, top-k, top-p and seed, for an undrafted row the plain decode's own draw. The id walk is then exact rejection sampling against the drafts, so a sampled request is speculable on such a step (a penalised one stays plain: the draws carry no penalty history). On a model that serves both modes the device draws take precedence over the host `logits` walk on a device-sampled step: `_spec_mode_for_step` picks `argmax_ids` where it picked `logits` before (section 4d, rule 2). Greedy rows stay the target argmax; a host-sampled step certifies nothing it did not before. |
+| `spec_ids_are_sampled` | `False` | On a device-sampled step an `argmax_ids` verify returns the device sampler's draws: for a drafted row one draw per candidate column under the row's own temperature, top-k, top-p and seed, for an undrafted row the plain decode's own draw. The id walk is then exact rejection sampling against the drafts, so a sampled request is speculable on such a step (a penalised one stays plain unless the model also declares `supports_spec_device_penalties`: the draws carry no penalty history otherwise). On a model that serves both modes the device draws take precedence over the host `logits` walk on a device-sampled step: `_spec_mode_for_step` picks `argmax_ids` where it picked `logits` before (section 4d, rule 2). Greedy rows stay the target argmax; a host-sampled step certifies nothing it did not before. |
 | `supports_spec_device_mask` | `False` | An `argmax_ids` verify of a device-sampled step may defer its sampling to `sample_tokens` and draw every column of a row from the target masked by a packed token mask: the grammar bitmask with `allowed_token_ids`, `bad_words` and a pending `min_tokens`. Such rows are then certifiable by the id walk, on a plan offering `argmax_ids` (also beside `fused_sample`). Section 4j. |
+| `supports_spec_device_penalties` | `False` | Requires `spec_ids_are_sampled`. On a device-sampled step the model applies a row's presence, frequency and repetition penalties to every column it answers, drawn or greedy, scoring column `t` after the row's committed output and its first `t` drafts, so a penalised request is speculable on such a step and its verify stays `argmax_ids` (section 4l). |
 | `supports_async_decode` | `False` | Ordinary decode supports split submission/readback and the applicable decode reload contract. The platform disables async scheduling when this capability is absent. |
 | `supports_async_spec_decode` | `False` | Verification output and any hidden handle remain valid through deferred readback and proposal: see section 4c. Required when speculation is configured and async scheduling remains enabled after the ordinary capability check. |
 | `supports_spec_device_logprobs` | `False` | An `argmax_ids` verify sent `spec_num_logprobs` returns a `SpecLogprobs` payload with its ids, so a request with `logprobs` 0 to 20 stays on `argmax_ids` verifies and chains: see section 4k. |
@@ -651,11 +652,13 @@ order, and the first one that holds decides.
    not serve `logits`; on a model that does, every admitted request is
    speculable (section 4h). An id-mode verify (`argmax_ids` or `fused_sample`)
    answers such a row with the target's own pick, which ignores its
-   penalties and grammar, and its temperature unless the model declares
+   penalties (unless the model declares `supports_spec_device_penalties`)
+   and grammar, and its temperature unless the model declares
    `spec_ids_are_sampled`. The step is an ordinary decode instead, whatever
    the other rows carry. On a model declaring `spec_ids_are_sampled` a
    request whose only such control is its temperature (a penalty keeps it
-   plain) is speculable on a step that samples on the device
+   plain, unless the model also declares `supports_spec_device_penalties`:
+   section 4l) is speculable on a step that samples on the device
    (`TTModelRunner._decode_device_sampled`, read before the block is built):
    that model's `argmax_ids` verify of such a step returns the device
    sampler's draws, which the id walk accepts as exact rejection sampling, and
@@ -849,9 +852,10 @@ real drafts while B's row carries its own committed token in column 0 and
 `PLACEHOLDER_TOKEN_ID` with position -1 in columns 1..K. B joining does not
 turn A's existing drafts into an ordinary decode. The adapter must serve that
 mixed block and must respect per-row `num_valid_drafts`. If B has a non-zero
-temperature or a penalty (a temperature alone on a host-sampled step, or on a
-model not declaring `spec_ids_are_sampled`), rule 2 of section 4d applies
-instead: the step is an ordinary decode, A's five drafts are dropped, and an
+temperature or a penalty (a temperature only on a host-sampled step or on a
+model not declaring `spec_ids_are_sampled`, and a penalty only on a
+host-sampled step or on a model not declaring
+`supports_spec_device_penalties`), rule 2 of section 4d applies instead: the step is an ordinary decode, A's five drafts are dropped, and an
 unresolved commit of A's reaches that call as `accepted_counts`.
 
 **Declining the next proposal is always available.** In that same step the
@@ -1069,7 +1073,8 @@ reached yet. The mode is per step, and that row would otherwise commit the
 target argmax even with no draft of its own. Padding rows do not decide the
 mode. On a model declaring `spec_ids_are_sampled`, a non-zero temperature
 no longer rules a row out on a device-sampled step (section 4d, rule 2; a
-penalty still does): the `argmax_ids` answer carries the device sampler's draws for it.
+penalty still does, unless the model declares `supports_spec_device_penalties`:
+section 4l): the `argmax_ids` answer carries the device sampler's draws for it.
 On a model declaring `supports_spec_device_mask`, structured output,
 `allowed_token_ids`, `bad_words` and a pending `min_tokens` no longer rule a
 row out on a device-sampled step either: the verify carries a token mask, and
@@ -1258,7 +1263,8 @@ with `supports_sample_on_device`.
 **Boundaries.** Only the temperature rule is lifted. A request with a
 presence, frequency or repetition penalty stays plain (the draws carry no
 penalty history, and `TTModelRunner._request_is_argmax_certifiable` keeps the
-penalty sets out). The token controls of section 4d are unchanged: on a plan
+penalty sets out), unless the model also declares
+`supports_spec_device_penalties` (section 4l). The token controls of section 4d are unchanged: on a plan
 without the `logits` accept mode, logprobs, structured output (on a launch
 without narrow decode), `allowed_token_ids`, `bad_words` and a nonzero
 `min_tokens` are still refused per request, and `logit_bias` on every
@@ -1278,8 +1284,9 @@ sampled request is built over it.
 **Precedence over `logits`.** On a model serving both accept modes, a
 device-sampled step verifies in `argmax_ids` where section 4h chose `logits`
 for a sampled row before; the host `logits` walk remains the mode for the
-controls the device draws do not carry (penalties, logprobs the verify does
-not return under section 4k, grammars, token filters) and for host-sampled
+controls the device draws do not carry (penalties on a model without
+`supports_spec_device_penalties` (section 4l), logprobs the verify does not
+return under section 4k, grammars, token filters) and for host-sampled
 steps.
 
 **Chained verifies.** On a model that also declares
@@ -1329,7 +1336,8 @@ plan that offers `fused_sample`: a `fused_sample` verify accepts inside the
 forward, before `sample_tokens` brings the mask. A row stays uncertifiable,
 and the step verifies in `logits` mode (on a plan without `logits`, runs as
 the ordinary decode: section 4d, rule 2), when it
-asks for logprobs, carries a penalty, or its mask can allow no token at some
+asks for logprobs (section 4k), carries a penalty on a model without
+`supports_spec_device_penalties` (section 4l), or its mask can allow no token at some
 column (`spec_token_mask.mask_may_allow_nothing`, at the worst case: every bad
 word fires; a structured row with any other control; an allowlist that the
 bad words and a pending `min_tokens` empty). An ordinary decode never carries
@@ -1511,6 +1519,68 @@ logprobs, `n` the largest `logprobs` of the step's live rows, through
 published prefixes as for a `logits` verify. A verify sent
 `spec_num_logprobs` that returns no payload raises.
 
+## 4l. Penalties on the verify: `supports_spec_device_penalties`
+
+**The promise.** A model declaring `supports_spec_device_penalties` (which
+requires `spec_ids_are_sampled`; the platform rejects it otherwise, and a value
+that is not a boolean) applies presence, frequency and repetition penalties
+whenever it answers a device-sampled decode step. For row `u` and column `t`
+it scores the token after column `t` as vLLM's `apply_penalties` does, over the
+history the host walk of section 4h uses: the request's committed output plus
+the row's first `t` drafts, with the prompt for the repetition penalty. A
+drawn row draws from the penalized distribution; a greedy row (or one with
+`top_k` 1) answers the argmax of its penalized logits. An undrafted row and an
+ordinary decode answer column 0 the same way.
+
+**What the runner does with it.** `TTModelRunner._decode_device_sampled` keeps
+a decode step with a penalty on the device on a speculating launch, although
+the model may declare `supports_device_penalties` False, which keeps governing
+the prefill's first token (and an ordinary decode with a penalised row that
+asks for logprobs, below). `TTModelRunner._request_is_argmax_certifiable` then
+certifies a penalised request on such a step, so it is speculable, its verify
+asks for `argmax_ids` instead of `logits`, and `spec_chain.plan_chain` chains it
+instead of draining with reason `sampling`.
+
+**What the model receives.** The step's `sampling_params` carry each row's
+penalties, and `prompt_tokens` and `output_tokens` carry each row's prompt and
+committed output (`-1` padded), as on any device-sampled step with a penalty.
+On a chained verify `output_tokens` lacks the predecessor's commit, which the
+runner has not read yet; the model counts that commit itself, from the count it
+continues the row from. The model keeps a request's penalty history across
+the request's commits, its chained verifies and `slot_remap` row moves. The
+history belongs to the request, not to the slot: `release_request(slot)` ends
+the released request's history, and a prefill into a slot starts the
+prefilled request's history from its own prompt and output, so the first
+penalised draw of a request that reuses a slot never counts the tokens of the
+request that held the slot before. An adapter without `release_request` must
+still drop the old history at the new prefill.
+
+**With a token mask.** On a model that also declares
+`supports_spec_device_mask`, a penalised row with structured output or a token
+filter is certifiable on a token-masked verify (section 4j). The model applies
+the penalties after the mask, as vLLM applies them after the grammar bitmask
+and the token filters: a masked token stays ruled out, a drawn row draws from
+the masked penalized distribution, and a greedy row (or one with `top_k` 1)
+does not draw under the mask but answers the argmax of its masked penalized
+logits. On an unchained token-masked verify `prompt_tokens` and
+`output_tokens` come with `decode_forward` and the penalties with
+`sampling_params` at `sample_deferred_decode`; on a chained one all of them
+come with `decode_forward`, and the model counts the predecessor's commit
+before its chain program builds the rows.
+
+**Boundaries.** A penalised row that asks for logprobs keeps the `logits`
+verify: the payload of section 4k would describe the penalized logits, while
+vLLM's raw logprobs precede the penalties, and a penalised draw need not be
+among the raw logits' candidates (`_spec_payload_serves`). For the same reason
+an ordinary decode (section 4d) with such a row, for example the draftless
+first decode after a prefill on a plan with `supports_narrow_decode`, does not
+keep its penalties on the device: `_decode_device_sampled` decides it without
+the capability, so the step samples on the host unless the model declares
+`supports_device_penalties`. The capability thus never sends a model a
+device-sampled step whose row carries both a penalty and logprobs. Admission is
+unchanged: on a launch whose plan keeps no `supports_narrow_decode` and serves
+no `logits`, a penalised request is still refused per request.
+
 ## 5. One request, from prefill to release
 
 The sequence below follows a single request A on a launch that declares
@@ -1624,7 +1694,9 @@ checks report the offending values. On a model that does not serve `logits`, a
 non-zero temperature or a penalty is admitted without draft publication on a
 launch with narrow decode, and refused per request on a launch without it
 (section 4d; a model declaring `spec_ids_are_sampled` publishes drafts for a
-sampled request on a device-sampled step, section 4d rule 2). Structured
+sampled request on a device-sampled step, section 4d rule 2, and one also
+declaring `supports_spec_device_penalties` for a penalised request, section
+4l). Structured
 output follows the same narrow-decode rule. Logprobs, `bad_words`,
 `allowed_token_ids` and `min_tokens` are refused, except the last three where
 the verifies can carry a device token mask, which also speculates structured
