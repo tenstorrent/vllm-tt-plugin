@@ -1533,7 +1533,8 @@ ordinary decode answer column 0 the same way.
 **What the runner does with it.** `TTModelRunner._decode_device_sampled` keeps
 a decode step with a penalty on the device on a speculating launch, although
 the model may declare `supports_device_penalties` False, which keeps governing
-the prefill's first token. `TTModelRunner._request_is_argmax_certifiable` then
+the prefill's first token (and an ordinary decode with a penalised row that
+asks for logprobs, below). `TTModelRunner._request_is_argmax_certifiable` then
 certifies a penalised request on such a step, so it is speculable, its verify
 asks for `argmax_ids` instead of `logits`, and `spec_chain.plan_chain` chains it
 instead of draining with reason `sampling`.
@@ -1568,7 +1569,13 @@ before its chain program builds the rows.
 **Boundaries.** A penalised row that asks for logprobs keeps the `logits`
 verify: the payload of section 4k would describe the penalized logits, while
 vLLM's raw logprobs precede the penalties, and a penalised draw need not be
-among the raw logits' candidates (`_spec_payload_serves`). Admission is
+among the raw logits' candidates (`_spec_payload_serves`). For the same reason
+an ordinary decode (section 4d) with such a row, for example the draftless
+first decode after a prefill on a plan with `supports_narrow_decode`, does not
+keep its penalties on the device: `_decode_device_sampled` decides it without
+the capability, so the step samples on the host unless the model declares
+`supports_device_penalties`. The capability thus never sends a model a
+device-sampled step whose row carries both a penalty and logprobs. Admission is
 unchanged: on a launch whose plan keeps no `supports_narrow_decode` and serves
 no `logits`, a penalised request is still refused per request.
 

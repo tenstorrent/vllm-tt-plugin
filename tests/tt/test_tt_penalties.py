@@ -346,13 +346,14 @@ class TestPenalisedSpeculation:
     launch.
 
     The twin's logprobs keep it off the ``argmax_ids`` verify: it speculates in
-    ``logits`` mode and the runner applies vLLM's penalties on the host. The
-    request itself does the same, unless the model declares
-    ``supports_spec_device_penalties``, in which case its verifies stay
-    ``argmax_ids`` and the device applies the penalties (float32, with the
-    argmax of the penalized logits for a greedy row). Either way the two must
-    commit the same tokens; the verifies group the positions differently, so a
-    near tie may part them after a shared prefix.
+    ``logits`` mode, its ordinary decodes sample on the host as well (on a
+    model declaring ``supports_device_penalties`` False), and the runner
+    applies vLLM's penalties on the host. The request itself does the same,
+    unless the model declares ``supports_spec_device_penalties``, in which
+    case its verifies stay ``argmax_ids`` and the device applies the penalties
+    (float32, with the argmax of the penalized logits for a greedy row). Either
+    way the two must commit the same tokens; the verifies group the positions
+    differently, so a near tie may part them after a shared prefix.
     """
 
     @pytest.mark.parametrize(

@@ -2481,7 +2481,11 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         speculating launch whose model declares
         ``supports_spec_device_penalties`` a penalty keeps the step on the
         device: the model applies it to every column it picks, on a verify and
-        on the ordinary decode alike.
+        on the ordinary decode alike. An ordinary decode (``verify`` False)
+        with a row that carries both a penalty and logprobs is the exception:
+        it would return the device sampler's logprobs of the penalised logits,
+        where vLLM's raw logprobs precede the penalties, so it samples on the
+        host, as such a row's verify does (``_spec_payload_serves``).
 
         ``verify`` says the step may be an ``argmax_ids`` verify, which is
         decided after this value: its logprobs rows are answered by the
@@ -2499,6 +2503,18 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         spec_penalties = bool(getattr(self, "_num_speculative_tokens", 0)) and (
             spec_device_penalties(self.model)
         )
+        if spec_penalties and not verify:
+            batch = self.input_batch
+            rows_params = [
+                getattr(self.requests.get(batch.req_ids[row]), "sampling_params", None)
+                for row in req_indices
+            ]
+            spec_penalties = not any(
+                params is not None
+                and params.logprobs is not None
+                and _has_penalty(params)
+                for params in rows_params
+            )
         return bool(
             self.check_perform_device_sampling(
                 is_decode=True,
