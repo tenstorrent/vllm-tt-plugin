@@ -25,8 +25,10 @@ from vllm_tt_plugin.config import (
     get_tt_data_parallel_size,
     get_tt_decode_interleave_config,
     get_tt_max_batch_size,
+    get_tt_max_concurrent_partial_prefills,
     get_tt_output_tokens_per_step,
     get_tt_prefill_chunk_alignment,
+    get_tt_prefill_chunk_cap_table,
     get_tt_seeded_sampling_policy,
     get_tt_spec_device_mask,
     get_tt_spec_plan,
@@ -249,6 +251,59 @@ def _validate_and_log_decode_interleave_policy(vllm_config: "VllmConfig") -> Non
         prefill_steps,
         decode_steps,
     )
+
+
+def _validate_long_prompt_scheduling(vllm_config: "VllmConfig") -> None:
+    """Refuse a long-prompt scheduling key that this launch cannot honor.
+
+    ``max_concurrent_partial_prefills`` limits partial prefills and
+    ``prefill_chunk_cap_table`` splits prompts into chunks, so both need the
+    chunked prefill that ``_apply_chunked_prefill_policy`` keeps only for a
+    model that declares ``supports_chunked_prefill``. Reading the keys here
+    also rejects a malformed value before the model loads; ``TTScheduler``
+    logs the active rules and checks the caps against the chunk alignment.
+
+    ``max_concurrent_partial_prefills`` is also refused beside a KV connector.
+    vLLM queues a request that may load KV asynchronously in
+    ``async_kv_waiting``, and a request whose remote KV has arrived in
+    ``kv_holding_waiting``. ``TTScheduler`` selects the requests it holds
+    back only from ``running`` and ``waiting``, so these requests would
+    bypass the limit. ``--kv-offloading-size`` counts as a connector: vLLM
+    turns it into a ``kv_transfer_config`` after this hook runs.
+    """
+    limit = get_tt_max_concurrent_partial_prefills(vllm_config)
+    keys = [
+        name
+        for name, value in (
+            ("max_concurrent_partial_prefills", limit),
+            ("prefill_chunk_cap_table", get_tt_prefill_chunk_cap_table(vllm_config)),
+        )
+        if value
+    ]
+    if keys and not vllm_config.scheduler_config.enable_chunked_prefill:
+        raise ValueError(
+            f"additional_config['tt'] keys {keys} need chunked prefill, which is "
+            "off for this launch. Enable chunked prefill for a model that "
+            "declares model_capabilities['supports_chunked_prefill'], or remove "
+            "the keys."
+        )
+    if not limit:
+        return
+    kv_transfer_config = vllm_config.kv_transfer_config
+    kv_offloading_size = vllm_config.cache_config.kv_offloading_size
+    if kv_transfer_config is not None or kv_offloading_size is not None:
+        connector = (
+            "--kv-transfer-config with "
+            f"kv_connector={kv_transfer_config.kv_connector!r}"
+            if kv_transfer_config is not None
+            else f"--kv-offloading-size={kv_offloading_size}"
+        )
+        raise ValueError(
+            f"additional_config['tt']['max_concurrent_partial_prefills']={limit} "
+            f"cannot be combined with a KV connector ({connector}): requests "
+            "that load KV through a connector wait in queues the limit does not "
+            "see and would bypass it. Remove the key or the KV connector."
+        )
 
 
 def _apply_chunked_prefill_policy(
@@ -2171,6 +2226,7 @@ class TTPlatform(Platform):
         # ``verify_max_model_len`` reads the fields it touches.
         _apply_chunked_prefill_policy(vllm_config, model_capabilities, model_class)
         _validate_and_log_decode_interleave_policy(vllm_config)
+        _validate_long_prompt_scheduling(vllm_config)
         validate_and_store_tt_supports_prefill_resume_inside_kv_block(
             vllm_config, model_capabilities, model_class
         )

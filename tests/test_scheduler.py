@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+from itertools import count
 from types import SimpleNamespace
 
 import pytest
@@ -21,10 +22,14 @@ from vllm_tt_plugin.scheduler import (
     TTSchedulingMode,
 )
 
+_running_ids = count()
+
 
 def _running(is_prefill_chunk=False):
     """A stand-in for a running request, seen only through the fields TT reads."""
-    return SimpleNamespace(is_prefill_chunk=is_prefill_chunk)
+    return SimpleNamespace(
+        request_id=f"running-{next(_running_ids)}", is_prefill_chunk=is_prefill_chunk
+    )
 
 
 def _scheduler(

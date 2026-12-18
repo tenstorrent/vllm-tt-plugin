@@ -532,11 +532,26 @@ class TTLaneCoordinator(SchedulerInterface):
         whole engine step, and any lane left in ``forced_mode`` is harmless
         because it is overwritten before it is next read. The reset after each
         call simply keeps lanes in a tidy ``DEFAULT`` state between steps.
+
+        A prefill step makes the requests of every lane wait for it, so each
+        lane's prefill pass counts the requests the other lanes hold, as
+        counted before any lane schedules (``set_peer_lane_requests``). A lane
+        then keeps ``long_prefill_token_threshold`` on its only prompt while
+        another lane holds a request. The count is cleared even when a lane's
+        ``schedule()`` raises, because lane routing reads
+        ``get_request_counts`` between steps.
         """
+        lane_requests = [sum(sched.get_request_counts()) for sched in self.lanes]
+        total_requests = sum(lane_requests)
         lane_outputs: list[SchedulerOutput] = []
-        for sched in self.lanes:
+        for sched, own_requests in zip(self.lanes, lane_requests, strict=True):
             sched.set_forced_mode(forced_mode)
-            lane_outputs.append(sched.schedule())
+            if forced_mode == TTSchedulingMode.PREFILL_ONLY:
+                sched.set_peer_lane_requests(total_requests - own_requests)
+            try:
+                lane_outputs.append(sched.schedule())
+            finally:
+                sched.set_peer_lane_requests(0)
             sched.set_forced_mode(TTSchedulingMode.DEFAULT)
         return lane_outputs
 
