@@ -1456,6 +1456,64 @@ def _install_tt_harmony_json_header_patch() -> None:
     harmony._adjust_output_format = adjust_output_format_tt
 
 
+
+def _install_tt_sync_cached_grammar_patch() -> None:
+    """Compile a structured-output grammar synchronously when its key was compiled before.
+
+    vLLM compiles every request's grammar on a thread pool; the request waits in
+    WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR until the scheduler sees the future
+    done, and a future that completes after the scheduler's check holds the
+    request back a whole step. Requests that arrive together then reach prefill
+    in two batches (a step apart): the later ones lose a step of TTFT, and
+    identical requests stop running in lockstep. A key (the structured output
+    key and the stop ids) already compiled once is in xgrammar's compiler cache,
+    so its compile is cheap: do it inline in ``grammar_init``, and the request is
+    ready at its first schedule. New keys still compile on the pool (a long
+    compile never blocks the engine loop).
+    """
+    try:
+        from vllm.v1.structured_output import StructuredOutputManager
+    except ImportError:
+        return
+    if hasattr(StructuredOutputManager, "_tt_original_grammar_init"):
+        return
+    from concurrent.futures import Future
+
+    original = StructuredOutputManager.grammar_init
+    StructuredOutputManager._tt_original_grammar_init = original
+
+    def grammar_init_tt(self, request):
+        sor = request.structured_output_request
+        if sor is None or not getattr(self, "_use_async_grammar_compilation", False):
+            return original(self, request)
+        try:
+            sp = request.sampling_params
+            stops = tuple(sorted(sp.all_stop_token_ids)) if sp is not None and sp.all_stop_token_ids else ()
+            key = (sor.structured_output_key, stops)
+            hash(key)
+        except Exception:
+            return original(self, request)
+        seen = self.__dict__.setdefault("_tt_compiled_keys", set())
+        if key in seen:
+            self._use_async_grammar_compilation = False
+            try:
+                return original(self, request)
+            finally:
+                self._use_async_grammar_compilation = True
+        original(self, request)
+        g = getattr(sor, "_grammar", None)
+        if isinstance(g, Future):
+
+            def done(f, key=key, seen=seen):
+                if f.exception() is None:
+                    seen.add(key)
+
+            g.add_done_callback(done)
+        elif g is not None and not isinstance(g, Exception):
+            seen.add(key)
+
+    StructuredOutputManager.grammar_init = grammar_init_tt
+
 # What upstream's xgrammar backend passes for ``disable_any_whitespace``, and
 # what TT passes instead.
 _XGRAMMAR_COMPACT_JSON_SEPARATORS = (",", ":")
@@ -1914,6 +1972,7 @@ class TTPlatform(Platform):
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
         _install_tt_harmony_json_header_patch()
+        _install_tt_sync_cached_grammar_patch()
         register_tt_models(register_test_models=cli_requests_test_models())
         register_tt_speculative_methods()
         # Usually a no-op: the general-plugins entry point installs this in
@@ -1992,6 +2051,7 @@ class TTPlatform(Platform):
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
         _install_tt_harmony_json_header_patch()
+        _install_tt_sync_cached_grammar_patch()
         register_tt_speculative_methods()
         # A config without a model starts no engine (vLLM builds one as a default
         # and in tests), so there is nothing to resolve, and it must not take the
