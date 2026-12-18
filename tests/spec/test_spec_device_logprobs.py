@@ -18,7 +18,7 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 
-from vllm_tt_plugin.async_decode import _verify_output_tensor
+from vllm_tt_plugin.async_decode import TTAsyncDecodeController, _verify_output_tensor
 from vllm_tt_plugin.input_batch import InputBatch
 from vllm_tt_plugin.model_input import spec_verify_num_logprobs
 from vllm_tt_plugin.model_runner import SpecWalk, TTModelRunner
@@ -183,6 +183,40 @@ def test_a_host_answer_unwraps_to_the_pair_a_deferred_read_returns():
     )
     pair = _verify_output_tensor(answer, "M", ACCEPT_MODE_ARGMAX_IDS)
     assert pair[0] is ids and pair[1] is payload
+
+
+def _verify_submission(tt_out: object) -> SimpleNamespace:
+    """A read, device-sampled verify of a two-slot lane block: slot 0 is
+    scheduled and asks for no logprobs, slot 1 is occupied but unscheduled and
+    asks for some (``enable_log_probs``), so the verify was sent no
+    ``spec_num_logprobs``."""
+    return SimpleNamespace(
+        tt_out=tt_out,
+        deferred_device_sampling=False,
+        readback_rows=None,
+        read_events=None,
+        perform_device_sampling=True,
+        verify_output=object(),
+        sampling_params=SimpleNamespace(enable_log_probs=torch.tensor([False, True])),
+    )
+
+
+def test_a_verify_answer_never_takes_the_device_sampler_logprobs() -> None:
+    """``finalize_decode`` unpacks a verify's ``(ids, SpecLogprobs)`` pair and
+    keeps bare ids as they are. A slot that asks for logprobs does not make a
+    verify's answer the device sampler's ``(ids, logprobs)`` pair."""
+    controller = TTAsyncDecodeController(SimpleNamespace(model=SimpleNamespace()))
+    ids = torch.zeros(2, 4, dtype=torch.int32)
+
+    finalized = controller.finalize_decode(_verify_submission(ids))
+    assert finalized.tt_out is ids and finalized.tt_log_probs is None
+
+    payload = _payload(2, 4)
+    finalized = controller.finalize_decode(_verify_submission((ids, payload)))
+    assert finalized.tt_out is ids and finalized.tt_log_probs is payload
+
+    with pytest.raises(ValueError, match="length 3"):
+        controller.finalize_decode(_verify_submission((ids, payload, None)))
 
 
 def _sampling_runner(declared: bool, asked: list[int]) -> TTModelRunner:

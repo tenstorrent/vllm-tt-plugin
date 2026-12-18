@@ -14,13 +14,21 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import SchedulerOutput
 
+from vllm_tt_plugin.input_batch import InputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner
+from vllm_tt_plugin.request_state import CachedRequestState
+from vllm_tt_plugin.sample.logits_processor import (
+    LogitsProcessors,
+    MinTokensLogitsProcessor,
+)
 from vllm_tt_plugin.spec_admission import (
     spec_device_penalties,
     validate_spec_device_penalties,
 )
+from vllm_tt_plugin.spec_decode import ACCEPT_MODE_ARGMAX_IDS, ACCEPT_MODE_LOGITS
 
 PENALISED = "penalised"
 
@@ -120,7 +128,7 @@ def test_a_decode_step_with_a_penalty_samples_on_the_device_when_the_verify_appl
         capabilities, num_speculative_tokens=num_speculative_tokens
     )
     decided = TTModelRunner._decode_device_sampled(
-        runner, SchedulerOutput.make_empty(), None, [0]
+        runner, SchedulerOutput.make_empty(), None, verify=True
     )
     assert decided is expected
     prefill = runner.check_perform_device_sampling(
@@ -135,14 +143,16 @@ def _certifying_runner(capabilities, req_ids):
         input_batch=SimpleNamespace(
             random_reqs={"sampled_penalised"},
             presence_penalties_reqs={PENALISED, "sampled_penalised"},
-            frequency_penalties_reqs=set(),
+            frequency_penalties_reqs={"frequency"},
             repetition_penalties_reqs={"repeat"},
         ),
         requests={},
     )
 
 
-@pytest.mark.parametrize("req_id", [PENALISED, "sampled_penalised", "repeat"])
+@pytest.mark.parametrize(
+    "req_id", [PENALISED, "sampled_penalised", "frequency", "repeat"]
+)
 def test_a_penalised_request_is_certifiable_on_a_declaring_models_device_step(
     req_id,
 ):
@@ -158,3 +168,124 @@ def test_a_penalised_request_is_certifiable_on_a_declaring_models_device_step(
         {**MTP_CAPABILITIES, "supports_spec_device_penalties": False}, [req_id]
     )
     assert certify(runner, req_id, device_sampled=True) is False
+
+
+PENALTIES = {
+    "presence": {"presence_penalty": 0.5},
+    "frequency": {"frequency_penalty": 0.5},
+    "repetition": {"repetition_penalty": 1.3},
+}
+
+
+def _batch_runner(
+    capabilities: dict, params: dict[str, SamplingParams]
+) -> SimpleNamespace:
+    """A runner over a real ``InputBatch`` holding ``params`` by request, on an
+    eight-device launch whose device sampler returns ``logprobs=0``, with
+    token-masked ``argmax_ids`` verifies offered."""
+    batch = InputBatch(
+        max_num_reqs=4,
+        max_model_len=64,
+        vocab_size=32,
+        block_sizes=[16],
+        logitsprocs=LogitsProcessors([MinTokensLogitsProcessor()]),
+    )
+    runner = SimpleNamespace(
+        sample_on_device_mode="decode_only",
+        seeded_sampling_policy="auto",
+        num_devices=8,
+        tt_data_parallel_size=1,
+        supports_topk_logprobs=False,
+        supports_device_grammar=False,
+        vocab_size=32,
+        _num_speculative_tokens=3,
+        _spec_accept_modes=(ACCEPT_MODE_ARGMAX_IDS, ACCEPT_MODE_LOGITS),
+        _is_lane_mode=False,
+        model=SimpleNamespace(model_capabilities=capabilities),
+        model_config=SimpleNamespace(
+            logits_processors=[], logprobs_mode="raw_logprobs"
+        ),
+        input_batch=batch,
+        requests={},
+    )
+    for name in (
+        "check_perform_device_sampling",
+        "_decode_device_sampled",
+        "_decode_mask_sampled",
+        "_needs_token_mask",
+        "_spec_verify_serves_logprobs",
+        "_spec_payload_serves",
+        "_spec_serves_logprobs",
+        "_declares_spec_device_logprobs",
+    ):
+        setattr(runner, name, getattr(TTModelRunner, name).__get__(runner))
+    for req_id, request_params in params.items():
+        request = CachedRequestState(
+            req_id=req_id,
+            prompt_token_ids=[1, 2, 3],
+            mm_features=None,
+            sampling_params=request_params,
+            generator=None,
+            block_ids=([0],),
+            num_computed_tokens=3,
+            output_token_ids=[],
+        )
+        runner.requests[req_id] = request
+        batch.add_request(request)
+    batch.refresh_logitsprocs()
+    return runner
+
+
+@pytest.mark.parametrize("penalty", PENALTIES)
+@pytest.mark.parametrize("logprobs", [None, 0], ids=["no-logprobs", "logprobs"])
+@pytest.mark.parametrize("verify", [True, False], ids=["verify", "ordinary-decode"])
+def test_an_ordinary_decode_samples_a_penalised_logprobs_row_on_the_host(
+    penalty: str, logprobs: int | None, verify: bool
+) -> None:
+    """An ordinary decode returns the device sampler's logprobs, which would
+    follow the penalties the model applies, while vLLM's raw logprobs precede
+    them. So an ordinary decode with a row that carries a penalty and asks for
+    logprobs samples on the host; the row's verify keeps the ``logits`` mode
+    (``_spec_payload_serves``), and a penalised row without logprobs stays on
+    the device either way."""
+    runner = _batch_runner(
+        MTP_CAPABILITIES,
+        {"r": SamplingParams(temperature=0.0, logprobs=logprobs, **PENALTIES[penalty])},
+    )
+
+    decided = runner._decode_device_sampled(
+        SchedulerOutput.make_empty(), [0], verify=verify
+    )
+
+    assert decided is (verify or logprobs is None)
+
+
+@pytest.mark.parametrize("penalty", [*PENALTIES, None])
+def test_a_penalised_row_keeps_a_token_masked_verify_but_not_the_payload(
+    penalty: str | None,
+) -> None:
+    """With ``supports_spec_device_mask`` declared beside
+    ``supports_spec_device_penalties``, a penalised allowlisted row keeps its
+    token-masked verify on the device (``_decode_mask_sampled``) for each
+    penalty kind; without the penalty declaration the model cannot apply the
+    penalty there. The verify's ``SpecLogprobs`` payload never answers a
+    penalised row (``_spec_payload_serves``)."""
+    sampling = PENALTIES[penalty] if penalty else {}
+    params = {
+        "masked": SamplingParams(temperature=0.0, allowed_token_ids=[2], **sampling),
+        "asking": SamplingParams(temperature=0.0, logprobs=0, **sampling),
+    }
+    declared = {
+        **MTP_CAPABILITIES,
+        "supports_spec_device_mask": True,
+        "supports_spec_device_logprobs": True,
+    }
+    runner = _batch_runner(declared, params)
+    scheduler_output = SchedulerOutput.make_empty()
+
+    assert runner._decode_mask_sampled(scheduler_output, [0]) is True
+    assert runner._spec_payload_serves("asking") is (penalty is None)
+    runner = _batch_runner(
+        {**declared, "supports_spec_device_penalties": False}, params
+    )
+    assert runner._decode_mask_sampled(scheduler_output, [0]) is (penalty is None)

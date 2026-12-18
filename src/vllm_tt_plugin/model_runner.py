@@ -140,6 +140,7 @@ from vllm_tt_plugin.structured_output import (
     has_unseen_grammar,
     reorder_grammar_bitmask,
     unpack_spec_grammar_bitmask,
+    uses_structured_output,
 )
 
 if TYPE_CHECKING:
@@ -1778,8 +1779,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         verifies can carry one (``spec_masks_on_device``): the step that
         verifies it is a token-masked ``argmax_ids`` verify, which samples on
         the device, and that step decides again over its own rows
-        (``_decode_mask_sampled``). A request the mask cannot certify
-        (logprobs, a penalty, ``mask_may_allow_nothing``) publishes nothing.
+        (``_decode_mask_sampled``). A request the mask cannot certify publishes
+        nothing: logprobs the verify's payload does not serve
+        (``_spec_payload_serves``), a penalty on a model without
+        ``supports_spec_device_penalties``, or ``mask_may_allow_nothing``.
         """
         masked = spec_masks_on_device(self) and self._needs_token_mask(req_id)
         if tokens and self._request_is_speculable(
@@ -1944,9 +1947,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         ) and bool(params.all_stop_token_ids)
         if params.logprobs is not None and not self._spec_payload_serves(req_id):
             return False
+        structured = uses_structured_output(req_state)
         if masked:
             return not mask_may_allow_nothing(
-                structured=params.structured_outputs is not None,
+                structured=structured,
                 allowed_ids=params.allowed_token_ids,
                 bad_words=params.bad_words_token_ids or (),
                 stop_ids=params.all_stop_token_ids or (),
@@ -1954,7 +1958,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 vocab_size=self.vocab_size,
             )
         return not (
-            params.structured_outputs is not None
+            structured
             or bool(params.allowed_token_ids)
             or bool(params.bad_words_token_ids)
             or min_tokens_pending
@@ -2473,7 +2477,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         self,
         scheduler_output: SchedulerOutput,
         req_indices: list[int],
-        verify: bool = True,
+        verify: bool = False,
     ) -> bool:
         """Whether a decode step samples on the device unless it becomes a
         ``logits`` verify.
@@ -2486,13 +2490,18 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         speculating launch whose model declares
         ``supports_spec_device_penalties`` a penalty keeps the step on the
         device: the model applies it to every column it picks, on a verify and
-        on the ordinary decode alike.
+        on the ordinary decode alike. An ordinary decode (``verify`` False)
+        with a row that carries both a penalty and logprobs is the exception:
+        it would return the device sampler's logprobs of the penalised logits,
+        where vLLM's raw logprobs precede the penalties, so it samples on the
+        host, as such a row's verify does (``_spec_payload_serves``).
 
         ``verify`` says the step may be an ``argmax_ids`` verify, which is
         decided after this value: its logprobs rows are answered by the
         verify's payload rather than by the device sampler
-        (``check_perform_device_sampling(spec_verify=True)``). A step built as
-        an ordinary decode decides again with ``verify=False``.
+        (``check_perform_device_sampling(spec_verify=True)``). Only a caller
+        that builds the step's verify passes it; a step built as an ordinary
+        decode then decides again without it.
         """
         if has_unseen_grammar(self.requests, scheduler_output):
             return False
@@ -2503,6 +2512,18 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         spec_penalties = bool(getattr(self, "_num_speculative_tokens", 0)) and (
             spec_device_penalties(self.model)
         )
+        if spec_penalties and not verify:
+            batch = self.input_batch
+            rows_params = [
+                getattr(self.requests.get(batch.req_ids[row]), "sampling_params", None)
+                for row in req_indices
+            ]
+            spec_penalties = not any(
+                params is not None
+                and params.logprobs is not None
+                and _has_penalty(params)
+                for params in rows_params
+            )
         return bool(
             self.check_perform_device_sampling(
                 is_decode=True,
@@ -2556,7 +2577,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         if params is None:
             return False
         return bool(
-            params.structured_outputs is not None
+            uses_structured_output(req_state)
             or params.allowed_token_ids
             or params.bad_words_token_ids
             or (
@@ -2951,7 +2972,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             # the block: on a model declaring ``spec_ids_are_sampled`` that is
             # what lets the id walk certify a sampled request, and the
             # submission below applies its own overrides on top of it.
-            device_sampled = self._decode_device_sampled(scheduler_output, req_indices)
+            device_sampled = self._decode_device_sampled(
+                scheduler_output, req_indices, verify=True
+            )
             # The live rows alone; the padding below widens with the block.
             spec = self._spec_decode_rows(
                 scheduler_output,
@@ -3289,13 +3312,18 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         drafts: torch.Tensor,
         num_valid_drafts: torch.Tensor,
     ) -> dict[str, list[int]]:
-        """The drafts a verify carries for its structured-output rows, by request."""
+        """The drafts a verify carries for its structured-output rows, by request.
+
+        A row is structured when vLLM holds its grammar
+        (``uses_structured_output``): vLLM builds a bitmask row for every such
+        request, and ``_grammar_validated_drafts`` cuts the drafts of one whose
+        drafts were not handed over.
+        """
         structured: dict[str, list[int]] = {}
         for row, req_id in enumerate(row_req_ids):
             req_state = self.requests.get(req_id)
-            params = getattr(req_state, "sampling_params", None)
             valid = int(num_valid_drafts[row])
-            if params is None or params.structured_outputs is None or not valid:
+            if not uses_structured_output(req_state) or not valid:
                 continue
             structured[req_id] = [int(token) for token in drafts[row, :valid]]
         return structured
@@ -3831,7 +3859,15 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                 )
             wrapper.kv_connector_output = kv_out
             if chain is not None:
-                self.async_decode.complete_chain(chain, wrapper, scheduler_output)
+                try:
+                    self.async_decode.complete_chain(chain, wrapper, scheduler_output)
+                except Exception:
+                    # A token-masked verify's forward has run, and the model
+                    # holds its payload until sample_deferred_decode, which a
+                    # failed fill never reaches.
+                    if model_input.defer_device_sampling:
+                        self.async_decode.fail_deferred_device_sampling()
+                    raise
             self._pending_samples.append(
                 partial(
                     self._finish_async_decode,

@@ -853,9 +853,10 @@ real drafts while B's row carries its own committed token in column 0 and
 `PLACEHOLDER_TOKEN_ID` with position -1 in columns 1..K. B joining does not
 turn A's existing drafts into an ordinary decode. The adapter must serve that
 mixed block and must respect per-row `num_valid_drafts`. If B has a non-zero
-temperature or a penalty (a temperature alone on a host-sampled step, or on a
-model not declaring `spec_ids_are_sampled`), rule 2 of section 4d applies
-instead: the step is an ordinary decode, A's five drafts are dropped, and an
+temperature or a penalty (a temperature only on a host-sampled step or on a
+model not declaring `spec_ids_are_sampled`, and a penalty only on a
+host-sampled step or on a model not declaring
+`supports_spec_device_penalties`), rule 2 of section 4d applies instead: the step is an ordinary decode, A's five drafts are dropped, and an
 unresolved commit of A's reaches that call as `accepted_counts`.
 
 **Declining the next proposal is always available.** In that same step the
@@ -1284,8 +1285,9 @@ sampled request is built over it.
 **Precedence over `logits`.** On a model serving both accept modes, a
 device-sampled step verifies in `argmax_ids` where section 4h chose `logits`
 for a sampled row before; the host `logits` walk remains the mode for the
-controls the device draws do not carry (penalties, logprobs the verify does
-not return under section 4k, grammars, token filters) and for host-sampled
+controls the device draws do not carry (penalties on a model without
+`supports_spec_device_penalties` (section 4l), logprobs the verify does not
+return under section 4k, grammars, token filters) and for host-sampled
 steps.
 
 **Chained verifies.** On a model that also declares
@@ -1377,7 +1379,10 @@ runner's own grammar reorder and mask composition included, is terminal: the
 runner poisons itself as for device grammar
 (`TTAsyncDecodeController.complete_deferred_spec_sampling`, and
 `TTModelRunner._finish_async_decode` or `_finish_front_packed_sync` around the
-composition).
+composition). On a chained token-masked verify (below) the predecessor's read,
+commit and proposal and the fill of the static mask
+(`TTAsyncDecodeController.complete_chain`) also run after the forward, and
+`TTModelRunner.execute_model` poisons the runner when they raise.
 
 **The mask.** `spec_token_mask.step_static_token_mask` builds every control
 but the grammar at build time, because the controls read the committed output
@@ -1418,10 +1423,16 @@ that depends on them: the acceptance the next chained verify reads, and the
 drafter. The model must keep every row it draws at submission drawing at
 sample time, and the valid drafts the chain program counted. `plan_chain`
 stops draining `"grammar"` for such rows, and `"sampling"` for the other three
-controls; a row whose mask can allow no token still drains, and so does a step
-with a grammar that only vLLM tracks (`has_unseen_grammar`): the runner hands
-vLLM no drafts for that grammar, so vLLM would cut the row's drafts at sample
-time below the count the chain program fixed. `execute_model` waits for no
+controls; a row whose mask can allow no token still drains. vLLM keeps a
+request's grammar when a streaming-input continuation replaces its sampling
+params with ones that set no `structured_outputs`, and so does the runner:
+`TTCachedRequestState.use_structured_output` stays set until the request
+leaves, and `structured_output.uses_structured_output` makes such a request a
+structured row for every rule above, its drafts handed to the scheduler
+included. A step where vLLM marks a structured token pending and no scheduled
+request is structured for the runner (`has_unseen_grammar`) drains: the runner
+would hand vLLM no drafts for that grammar, so vLLM would cut the row's drafts
+at sample time below the count the chain program fixed. `execute_model` waits for no
 pending step before such a submission. Without either capability `plan_chain`
 drains such a step as before.
 
@@ -1497,7 +1508,7 @@ describe the device sampler's own logprobs. For a step that may be an
 `argmax_ids` verify, whose logprobs come from the payload, they do not apply
 when the payload serves every logprobs row of the step
 (`spec_verify=True`); a step that is then built as an ordinary decode
-(section 4d) decides again with them.
+(section 4d), front-packed or on TT lanes, decides again with them.
 
 **The walk.** The id walk commits `argmax_ids[row, t]` at every committed
 column `t`, so the payload covers every committed token for any accepted
@@ -1525,7 +1536,8 @@ ordinary decode answer column 0 the same way.
 **What the runner does with it.** `TTModelRunner._decode_device_sampled` keeps
 a decode step with a penalty on the device on a speculating launch, although
 the model may declare `supports_device_penalties` False, which keeps governing
-the prefill's first token. `TTModelRunner._request_is_argmax_certifiable` then
+the prefill's first token (and an ordinary decode with a penalised row that
+asks for logprobs, below). `TTModelRunner._request_is_argmax_certifiable` then
 certifies a penalised request on such a step, so it is speculable, its verify
 asks for `argmax_ids` instead of `logits`, and `spec_chain.plan_chain` chains it
 instead of draining with reason `sampling`.
@@ -1560,7 +1572,13 @@ before its chain program builds the rows.
 **Boundaries.** A penalised row that asks for logprobs keeps the `logits`
 verify: the payload of section 4k would describe the penalized logits, while
 vLLM's raw logprobs precede the penalties, and a penalised draw need not be
-among the raw logits' candidates (`_spec_payload_serves`). Admission is
+among the raw logits' candidates (`_spec_payload_serves`). For the same reason
+an ordinary decode (section 4d) with such a row, for example the draftless
+first decode after a prefill on a plan with `supports_narrow_decode`, does not
+keep its penalties on the device: `_decode_device_sampled` decides it without
+the capability, so the step samples on the host unless the model declares
+`supports_device_penalties`. The capability thus never sends a model a
+device-sampled step whose row carries both a penalty and logprobs. Admission is
 unchanged: on a launch whose plan keeps no `supports_narrow_decode` and serves
 no `logits`, a penalised request is still refused per request.
 
@@ -1730,7 +1748,9 @@ checks report the offending values. On a model that does not serve `logits`, a
 non-zero temperature or a penalty is admitted without draft publication on a
 launch with narrow decode, and refused per request on a launch without it
 (section 4d; a model declaring `spec_ids_are_sampled` publishes drafts for a
-sampled request on a device-sampled step, section 4d rule 2). Structured
+sampled request on a device-sampled step, section 4d rule 2, and one also
+declaring `supports_spec_device_penalties` for a penalised request, section
+4l). Structured
 output follows the same narrow-decode rule. Logprobs, `bad_words`,
 `allowed_token_ids` and `min_tokens` are refused, except the last three where
 the verifies can carry a device token mask, which also speculates structured

@@ -144,7 +144,8 @@ expect on such an adapter:
   and keep requests within the device sampler's limits (the
   [default top-k](CONFIGURATION.md#default-top-k-for-device-sampling)); a step any row
   of which samples on the host withholds the drafts and runs as before;
-- a presence, frequency or repetition penalty keeps a request plain;
+- a presence, frequency or repetition penalty keeps a request plain, unless
+  the adapter also declares `supports_spec_device_penalties` (below);
   logprobs, `bad_words`, `allowed_token_ids` and `min_tokens` are refused on
   a speculative launch, and structured output unless the plan keeps
   `supports_narrow_decode` (see below);
@@ -184,6 +185,27 @@ that offers `fused_sample`. Without `logits`, such a launch admits
 those four when its plan keeps `supports_narrow_decode`, a
 `sample_on_device_mode` is set and it runs no TT lanes; a step that cannot
 carry the mask runs as the ordinary decode (section 4j of
+[the contract](SPEC_DECODE_CONTRACT.md)).
+
+On an adapter declaring `supports_spec_device_logprobs`, a request that asks
+for `logprobs` from 0 to 20, without `logprob_token_ids` and without a control
+the token mask applies, on a launch with the default `raw_logprobs`
+`logprobs_mode` and a plan that offers no `fused_sample`, does not force the
+`logits` verify: the `argmax_ids` verify returns each committed token's
+logprob, rank and top 20 alternatives with its ids, so such a request
+speculates as a greedy one does (a sampled one on a device-sampled step of an
+adapter declaring `spec_ids_are_sampled`). A step built as the ordinary decode
+returns the device sampler's logprobs instead, under that sampler's own
+limits. Admission does not change: a plan without `logits` still refuses
+logprobs (section 4k of [the contract](SPEC_DECODE_CONTRACT.md)).
+
+On an adapter declaring `supports_spec_device_penalties` (with
+`spec_ids_are_sampled`), a request with a presence, frequency or repetition
+penalty speculates on a step that samples on the device: the adapter applies
+the penalties to every column of its verify, so the `argmax_ids` verify
+certifies the request and chained verifies continue it. A penalised request
+that also asks for logprobs keeps the `logits` verify, and its ordinary decode
+samples on the host. Admission does not change (section 4l of
 [the contract](SPEC_DECODE_CONTRACT.md)).
 
 See [the model contract](SPEC_DECODE_CONTRACT.md) for candidate shapes,
