@@ -4865,8 +4865,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         when the verify's payload serves every logprobs request among the
         rows (``_spec_payload_serves``), the device-logprobs rules, which
         describe the device sampler's own logprobs, do not apply; on a model
-        declaring ``supports_spec_device_top_p`` a sampled row with top-k off
-        and ``top_p`` below 1 does not exceed ``max_device_top_k``.
+        declaring ``supports_spec_device_top_p``, on a launch whose plan offers
+        no ``fused_sample``, a sampled row with top-k off and ``top_p`` below 1
+        does not exceed ``max_device_top_k``.
 
         ``spec_penalties``: a decode step of a speculating launch whose model
         declares ``supports_spec_device_penalties``
@@ -4924,7 +4925,14 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             needs_unbounded_or_larger_k = (temperature != 0) & (
                 (top_k < 1) | (top_k > max_top_k)
             )
-            if spec_verify and _declares(self, SUPPORTS_SPEC_DEVICE_TOP_P):
+            # A fused_sample verify, which a plan offering it asks for in
+            # place of argmax_ids, carries no top-p certificate.
+            if (
+                spec_verify
+                and _declares(self, SUPPORTS_SPEC_DEVICE_TOP_P)
+                and ACCEPT_MODE_FUSED_SAMPLE
+                not in getattr(self, "_spec_accept_modes", ())
+            ):
                 top_k_off = (top_k < 1) | (top_k >= self.vocab_size)
                 needs_unbounded_or_larger_k &= ~(top_k_off & (sampling.top_p[rows] < 1))
             # A model with the exact full-vocabulary device sampler takes

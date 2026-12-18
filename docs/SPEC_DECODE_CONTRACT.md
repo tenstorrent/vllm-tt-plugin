@@ -1593,12 +1593,15 @@ the vocabulary, which `InputBatch` stores as the vocabulary size) and whose
 `top_p` is below 1. Without the capability `check_perform_device_sampling`
 sends a step with such a row to the host, because its top-k exceeds
 `max_device_top_k`; with it, on a step that may be an `argmax_ids` verify
-(`spec_verify=True`), the row does not count against `max_device_top_k`. The
-step stays device-sampled, the row is certifiable by the id walk as any
-device-sampled row (section 4i), and its verify carries it in
-`sampling_params` with its own `top_k` and `top_p`. A step built as an ordinary
-decode (section 4d) decides without the exception and samples such a row on
-the host. A finite `top_k` above `max_device_top_k`, and `top_p == 1` with
+(`spec_verify=True`) of a launch whose plan offers no `fused_sample`, the row
+does not count against `max_device_top_k`. A plan offering `fused_sample` asks
+for it in place of `argmax_ids` (section 4c), and a `fused_sample` verify
+carries no top-p certificate, so such a launch keeps the host route, as
+`_spec_serves_logprobs` does for section 4k. The step stays device-sampled,
+the row is certifiable by the id walk as any device-sampled row (section 4i),
+and its verify carries it in `sampling_params` with its own `top_k` and
+`top_p`. A step built as an ordinary decode (section 4d), front-packed or on
+TT lanes, decides without the exception and samples such a row on the host. A finite `top_k` above `max_device_top_k`, and `top_p == 1` with
 top-k off, keep the host route.
 
 **What the model does.** For every column of such a row the verify's id is a
