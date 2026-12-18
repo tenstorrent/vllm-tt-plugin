@@ -248,7 +248,7 @@ def _samples_on_device(
     batch = runner.input_batch
     return bool(
         runner._decode_device_sampled(
-            scheduler_output, [batch.req_id_to_index[r] for r in rows]
+            scheduler_output, [batch.req_id_to_index[r] for r in rows], verify=True
         )
     )
 

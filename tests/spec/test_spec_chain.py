@@ -257,7 +257,7 @@ def test_a_kept_grammar_beside_a_visible_one_drains_the_chain() -> None:
         ),
         vocab_size=64,
         model_config=SimpleNamespace(max_model_len=256),
-        _decode_device_sampled=lambda *_: False,
+        _decode_device_sampled=lambda *_, **__: False,
         _decode_mask_sampled=lambda *_: True,
     )
     runner._request_is_argmax_certifiable = partial(

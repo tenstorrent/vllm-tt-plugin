@@ -1637,7 +1637,9 @@ class TTLaneInputBatch(InputBatch):
         # front-packed path makes it (``_prepare_model_inputs``): on a model
         # declaring ``spec_ids_are_sampled`` it is what certifies a sampled
         # slot, and the submission below reuses it.
-        device_sampled = runner._decode_device_sampled(scheduler_output, occupied)
+        device_sampled = runner._decode_device_sampled(
+            scheduler_output, occupied, verify=True
+        )
         spec = runner._spec_decode_rows(
             scheduler_output,
             row_req_ids,
@@ -1646,6 +1648,16 @@ class TTLaneInputBatch(InputBatch):
             live_rows=scheduled_rows,
             device_sampled=device_sampled,
         )
+        if (
+            spec.spec_mode is None
+            and device_sampled
+            and lane_batch.max_num_logprobs_for_rows(occupied) is not None
+        ):
+            # An ordinary decode returns the device sampler's logprobs, not a
+            # verify's payload, so its own rules decide.
+            device_sampled = runner._decode_device_sampled(
+                scheduler_output, occupied, verify=False
+            )
         input_tokens, input_positions = spec.input_tokens, spec.input_positions
         # A ``logits`` verify is walked on the host from the step's own copies
         # of the live rows' sampling (``spec_sampling_inputs``), so it is

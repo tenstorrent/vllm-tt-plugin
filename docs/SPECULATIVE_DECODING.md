@@ -186,6 +186,18 @@ those four when its plan keeps `supports_narrow_decode`, a
 carry the mask runs as the ordinary decode (section 4j of
 [the contract](SPEC_DECODE_CONTRACT.md)).
 
+On an adapter declaring `supports_spec_device_logprobs`, a request that asks
+for `logprobs` from 0 to 20, without `logprob_token_ids` and without a control
+the token mask applies, on a launch with the default `raw_logprobs`
+`logprobs_mode` and a plan that offers no `fused_sample`, does not force the
+`logits` verify: the `argmax_ids` verify returns each committed token's
+logprob, rank and top 20 alternatives with its ids, so such a request
+speculates as a greedy one does (a sampled one on a device-sampled step of an
+adapter declaring `spec_ids_are_sampled`). A step built as the ordinary decode
+returns the device sampler's logprobs instead, under that sampler's own
+limits. Admission does not change: a plan without `logits` still refuses
+logprobs (section 4k of [the contract](SPEC_DECODE_CONTRACT.md)).
+
 See [the model contract](SPEC_DECODE_CONTRACT.md) for candidate shapes,
 acceptance, K+1 lookahead reservation and lifecycle hooks. See
 [the capability reference](MODEL_CAPABILITIES.md) for defaults and
