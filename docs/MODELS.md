@@ -6,7 +6,7 @@ already serves your checkpoint, no extra registration is needed.
 
 vLLM reads `architectures` from the checkpoint's `config.json`. The plugin
 adds `TT` to any unprefixed name when looking up the adapter. For example,
-it looks up `CohereForCausalLM` as `TTCohereForCausalLM`.
+it looks up `Qwen3ForCausalLM` as `TTQwen3ForCausalLM`.
 
 The plugin registers TT architectures in descending order of priority.
 
@@ -31,19 +31,16 @@ device mesh, sequence limits and launch settings before serving.
 | | DiffusionGemma | `TTDiffusionGemmaForBlockDiffusion`, `TTDiffusionGemmaForCausalLM` | [Block output](diffusion-gemma.md). These aliases remain active with built-ins disabled. |
 | | Gemma 3 | `TTGemma3ForConditionalGeneration` | Multimodal |
 | **Alibaba Qwen** | Qwen3.8, 3.6 and 3.5 dense | `TTQwen3_5ForConditionalGeneration` | Blackhole Qwen36 adapter |
-| | Qwen3.6-35B-A3B | `TTQwen3_5MoeForConditionalGeneration` | Same adapter, sparse MoE on P150x4 |
 | | Qwen 2.5-VL and Qwen 3-VL | `TTQwen2_5_VLForConditionalGeneration`, `TTQwen3VLForConditionalGeneration` | Vision-language |
 | | Qwen 2.5 and Qwen 3 | `TTQwen2ForCausalLM`, `TTQwen3ForCausalLM` | Text |
 | | Qwen3-ForcedAligner-0.6B | `TTQwen3ASRForcedAlignerForTokenClassification` | Word timestamps via token classification. Use `--runner pooling` with a tt-metal revision containing the [forced aligner adapter](https://github.com/tenstorrent/tt-metal/blob/98cca6bacf549778d671fd5c6915ec7449a1c072/models/demos/audio/qwen3_asr/tt/generator_vllm.py). |
 | **Hy4** | Hy4-preview and Hy4 | `TTHYV4ForCausalLM` | Text on Blackhole Galaxy. See launch requirements below. |
-| **LG AI Research EXAONE** | EXAONE 4.5 33B | `TTExaone4_5_ForConditionalGeneration` | Text decoder only on P150x8. Set `--max-model-len 131072` for the sliding-window prefill limit. |
 | **Aleph Alpha Kolibri** | Kolibri-1 | `TTKolibri1ForCausalLM` | Also registers `Kolibri1ForCausalLM` and the `kolibri1` config. See [output parsers](SERVING.md#model-output-parsers). |
 | **OpenAI GPT-OSS** | GPT-OSS 20B / 120B | `TTGptOssForCausalLM` | Text |
 | **DeepSeek** | DeepSeek V3 | `TTDeepseekV3ForCausalLM` | Text |
 | **Meta Llama** | Llama 3.3 / 3.2 / 3.1 | `TTLlamaForCausalLM` | Text |
 | | Llama 3.2 Vision | `TTMllamaForConditionalGeneration` | Multimodal |
 | **Mistral** | Mistral and Mistral 3 | `TTMistralForCausalLM`, `TTMistral3ForConditionalGeneration` | Text and multimodal, respectively |
-| **Cohere Command** | Command-R 35B | `TTCohereForCausalLM` | Text on Blackhole QuietBox 2 |
 
 For Hy4-preview use tt-metal branch `hy4-preview/dev`. For text-only Hy4 use
 `hy4/dev`. Both require `--block-size 8192`, `HY4_VLLM_POOL_FRAMES` and

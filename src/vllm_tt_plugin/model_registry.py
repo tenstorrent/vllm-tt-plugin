@@ -54,7 +54,6 @@ class _TextVersionSelector(NamedTuple):
 
 _COMPAT_MODULE = "models.ttt_compat.tt.generator_vllm"
 _GALAXY_MODULE = "models.demos.llama3_70b_galaxy.tt.generator_vllm"
-_QWEN36 = "models.demos.blackhole.qwen36.tt.qwen36_vllm:Qwen36ForCausalLM"
 _GEMMA4 = "models.demos.gemma4.tt.generator_vllm:Gemma4ForCausalLM"
 _GLM53 = "models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM"
 _KOLIBRI1 = (
@@ -95,16 +94,13 @@ _TEXT_VERSION_SELECTORS = {
 """Deprecated ``TT_*_TEXT_VER`` selectors by env var name."""
 
 _BUILTIN_MODELS = {
-    "TTCohereForCausalLM": f"{_COMPAT_MODULE}:CohereForCausalLM",
-    "TTExaone4_5_ForConditionalGeneration": (
-        f"{_COMPAT_MODULE}:Exaone4_5_ForConditionalGeneration"
-    ),
     "TTMllamaForConditionalGeneration": (
         f"{_COMPAT_MODULE}:MllamaForConditionalGeneration"
     ),
     "TTQwen2ForCausalLM": f"{_COMPAT_MODULE}:QwenForCausalLM",
-    "TTQwen3_5ForConditionalGeneration": _QWEN36,
-    "TTQwen3_5MoeForConditionalGeneration": _QWEN36,
+    "TTQwen3_5ForConditionalGeneration": (
+        "models.demos.blackhole.qwen36.tt.qwen36_vllm:Qwen36ForCausalLM"
+    ),
     "TTQwen2_5_VLForConditionalGeneration": (
         "models.demos.qwen25_vl.tt.generator_vllm:Qwen2_5_VLForConditionalGeneration"
     ),

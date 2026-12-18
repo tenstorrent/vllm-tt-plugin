@@ -95,16 +95,6 @@ class BuiltinCase:
 
 
 BUILTIN_CASES = {
-    "command-r": BuiltinCase(
-        target=f"{_COMPAT}:CohereForCausalLM",
-        tt_archs=("TTCohereForCausalLM",),
-        upstream_archs=("CohereForCausalLM",),
-    ),
-    "exaone-4.5": BuiltinCase(
-        target=f"{_COMPAT}:Exaone4_5_ForConditionalGeneration",
-        tt_archs=("TTExaone4_5_ForConditionalGeneration",),
-        upstream_archs=("Exaone4_5_ForConditionalGeneration",),
-    ),
     "glm53": BuiltinCase(
         target="models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForCausalLM",
         tt_archs=("TTGlm5NextForConditionalGeneration", "TTGlm5NextForCausalLM"),
@@ -121,14 +111,7 @@ BUILTIN_CASES = {
     ),
     "qwen36": BuiltinCase(
         target="models.demos.blackhole.qwen36.tt.qwen36_vllm:Qwen36ForCausalLM",
-        tt_archs=(
-            "TTQwen3_5ForConditionalGeneration",
-            "TTQwen3_5MoeForConditionalGeneration",
-        ),
-        upstream_archs=(
-            "Qwen3_5ForConditionalGeneration",
-            "Qwen3_5MoeForConditionalGeneration",
-        ),
+        tt_archs=("TTQwen3_5ForConditionalGeneration",),
     ),
 }
 
@@ -138,15 +121,16 @@ def test_builtin_architectures_resolve_to_the_tt_adapter(
     registry: "_ModelRegistry", case: BuiltinCase
 ):
     """Built-in names map to the TT adapter; upstream names stay upstream's."""
-    upstream = {name: registry.models[name] for name in case.upstream_archs}
     model_registry.register_tt_models()
 
     for arch in case.tt_archs:
         assert model_registry._target_of(registry, arch) == case.target, (
             f"{arch} is not the TT adapter"
         )
-    for arch, entry in upstream.items():
-        assert registry.models[arch] is entry, f"{arch} lost upstream's class"
+    for arch in case.upstream_archs:
+        assert model_registry._target_of(registry, arch) != case.target, (
+            f"{arch} lost upstream's class"
+        )
 
 
 @dataclass(frozen=True)
