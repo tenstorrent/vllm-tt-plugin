@@ -139,9 +139,7 @@ def _build(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
     scheduler_output.total_num_scheduled_tokens = len(req_ids)
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=list(req_ids),
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in req_ids],
-        all_token_ids={},
         new_block_ids=[None for _ in req_ids],
         num_computed_tokens=[
             int(runner.input_batch.num_tokens[runner.input_batch.req_id_to_index[r]])
@@ -149,7 +147,7 @@ def _build(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
         ],
         num_output_tokens=[0 for _ in req_ids],
     )
-    return TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    return TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
 
 def _step(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
@@ -170,7 +168,7 @@ def _step(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
     )
     output = runner._finish_front_packed_sync(None, fwd=fwd)
     return {
-        req_id: list(output.sampled_token_ids[output.req_id_to_index[req_id]])
+        req_id: list(output.sampled_token_ids[output.req_ids.index(req_id)])
         for req_id in req_ids
     }
 

@@ -57,7 +57,7 @@ def _new_request(req_id: str, stage_inputs=None):
 def _run_prefill(runner, scheduler_output) -> dict:
     """Apply the step and submit its prefill; return the model's keywords."""
     runner._update_states(scheduler_output)
-    model_input = runner._prepare_model_inputs(scheduler_output, None)
+    model_input = runner._prepare_model_inputs(scheduler_output)
     assert model_input is not None
     runner.submit_prefill(model_input, [model_input.unpadded_batch_size])
     return runner.model.prefills[-1]

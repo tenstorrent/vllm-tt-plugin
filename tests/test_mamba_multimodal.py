@@ -299,8 +299,8 @@ def test_text_requests_reuse_the_text_before_an_image_and_mm_requests_never_read
     assert h.hits == {"t": [3072]}
     for req_id in ("m1", "m2", "m3"):
         assert h.prefill_spans[req_id] == [(0, 3400)]
-        assert h.requests[req_id].skip_reading_prefix_cache
-    assert not h.requests["t"].skip_reading_prefix_cache
+        assert h.requests[req_id].prefix_cache_hit_limit == 0
+    assert h.requests["t"].prefix_cache_hit_limit is None
     assert h.cached_states_checked
 
 
@@ -415,7 +415,7 @@ def test_a_model_that_resumes_multimodal_prefill_chunks_and_reads_the_cache(
     assert h.hits["m2"] == [3072]
     assert h.prefill_spans["m2"] == [(3072, 3400)]
     for req_id in ("m1", "m2"):
-        assert not h.requests[req_id].skip_reading_prefix_cache
+        assert h.requests[req_id].prefix_cache_hit_limit is None
     assert h.cached_states_checked
 
 
@@ -467,7 +467,7 @@ def test_multimodal_requests_of_a_model_without_mamba_spec_are_unchanged():
     scheduler.add_request(request)
     out = scheduler.schedule()
 
-    assert not request.skip_reading_prefix_cache
+    assert request.prefix_cache_hit_limit is None
     assert out.num_scheduled_tokens == {"m": 1000}
 
 
@@ -482,7 +482,7 @@ def test_the_declaration_alone_keeps_a_multimodal_prompt_whole():
     scheduler.add_request(request)
     out = scheduler.schedule()
 
-    assert request.skip_reading_prefix_cache
+    assert request.prefix_cache_hit_limit == 0
     assert out.num_scheduled_tokens == {"m": 3000}
 
     scheduler = _attention_only_scheduler(200, NO_RESUME)

@@ -87,6 +87,8 @@ def _layer_specs(attention_block_size: int = BLOCK_SIZE, **mamba_kwargs) -> dict
 
 
 class _CacheConfig(SimpleNamespace):
+    enable_extensible_kv_cache: bool = False
+
     def get_resolved_kv_cache_layout(self):
         return KVCacheLayout[self.kv_cache_layout]
 
@@ -428,7 +430,8 @@ def test_mamba_page_tables_are_sized_from_groups_and_padded_to_8_columns():
     """The page-table width comes from the group block sizes, rounded to 8.
 
     ``cache_config.block_size`` (64) is no group's block size here; it would
-    give ceil(20000 / 64) = 313 columns.
+    give ceil(20000 / 64) = 313 columns. A one-row table is padded to the
+    warmup shape once per kv_cache_group: the group's layers get one tensor.
     """
     cfg = _vllm_config()
     kv_cache_config = _kv_cache_config(cfg, _layer_specs(), 256)
@@ -441,9 +444,16 @@ def test_mamba_page_tables_are_sized_from_groups_and_padded_to_8_columns():
     per_group = runner.input_batch.block_tables_for_rows(
         [0], runner.max_num_blocks_per_req
     )
+    per_group = [torch.full_like(t, g + 1) for g, t in enumerate(per_group)]
     per_layer = TTModelRunner._block_tables_per_layer(runner, per_group)
     assert len(per_layer) == NUM_LAYERS
     assert {tuple(t.shape) for t in per_layer} == {(MAX_BATCH, 24)}
+    groups = runner._layer_to_group_idx
+    first = {g: per_layer[groups.index(g)] for g in set(groups)}
+    assert all(t is first[g] for t, g in zip(per_layer, groups))
+    assert len({id(t) for t in per_layer}) == len(first)
+    for g, t in first.items():  # the group's own row, zero padding below it
+        assert torch.equal(t[:1], per_group[g]) and not t[1:].any()
 
 
 def test_attention_only_page_table_width_is_unchanged():
@@ -774,9 +784,7 @@ def _step(
     output.scheduled_new_reqs = list(new)
     output.scheduled_cached_reqs = CachedRequestData(
         req_ids=[req_id for req_id, _, _ in cached],
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in cached],
-        all_token_ids={},
         new_block_ids=[block_ids for _, _, block_ids in cached],
         num_computed_tokens=[computed for _, computed, _ in cached],
         num_output_tokens=[0 for _ in cached],
@@ -828,7 +836,6 @@ def test_prefill_and_decode_get_each_rows_state_block_per_group():
             new=[_new_request("a", 1500, blocks_a), _new_request("b", 700, blocks_b)],
             zero=[20, 21, 40],
         ),
-        None,
     )
 
     assert model.calls == [
@@ -859,7 +866,6 @@ def test_prefill_and_decode_get_each_rows_state_block_per_group():
 
     decode = runner.build_model_input(
         _step({"a": 1, "b": 1}, cached=[("a", 1500, None), ("b", 700, None)]),
-        None,
     )
     assert decode.prompt_lens is None
     assert decode.mamba_state.intermediate_prefill_mask is None
@@ -894,12 +900,10 @@ def test_page_table_is_the_attention_groups_table():
             {"a": 1500, "b": 700},
             new=[_new_request("a", 1500, blocks_a), _new_request("b", 700, blocks_b)],
         ),
-        None,
     )
     runner.submit_prefill(prefill, [2])
     decode = runner.build_model_input(
         _step({"a": 1, "b": 1}, cached=[("a", 1500, None), ("b", 700, None)]),
-        None,
     )
     runner.async_decode.submit_decode(decode, read_from_device=True)
 
@@ -933,7 +937,6 @@ def test_mamba_model_refuses_block_copies(mode):
                 zero=[20],
                 copies=[KVCacheBlockCopy(src_block_id=5, dst_block_id=6)],
             ),
-            None,
         )
     assert model.calls == []
 
@@ -960,7 +963,6 @@ def test_align_prefix_hit_reads_the_cached_block_and_writes_the_next_column():
             new=[_new_request("a", 2500, blocks_a, num_computed_tokens=2048)],
             zero=[42],
         ),
-        None,
     )
 
     assert model.calls == [
@@ -975,7 +977,7 @@ def test_align_prefix_hit_reads_the_cached_block_and_writes_the_next_column():
 
     def decode(computed, new_block_ids=None):
         return runner.build_model_input(
-            _step({"a": 1}, cached=[("a", computed, new_block_ids)]), None
+            _step({"a": 1}, cached=[("a", computed, new_block_ids)])
         )
 
     steady = decode(2500)
@@ -1008,7 +1010,7 @@ def test_attention_only_model_without_hooks_is_unchanged():
     runner = _live_runner(cfg, specs, model)
 
     model_input = runner.build_model_input(
-        _step({"a": 100}, new=[_new_request("a", 100, ([5],))], zero=[5]), None
+        _step({"a": 100}, new=[_new_request("a", 100, ([5],))], zero=[5])
     )
     runner.submit_prefill(model_input, [1])
 
@@ -1108,7 +1110,10 @@ def test_each_accepted_count_reads_its_window_column(
         "model.layers.0.linear_attn"
     ]
     upstream = UpstreamAlignRunner(
-        SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]), [0]
+        SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec, layer_names=[])]
+        ),
+        [0],
     )
 
     def step(computed, scheduled, counts):
@@ -1179,17 +1184,33 @@ def test_speculative_blocks_vllm_left_behind_are_not_written():
 
 
 def test_speculative_windows_are_recorded_per_request_and_forgotten():
-    """The runner records each request's window and drops it for finished,
-    preempted and resumed requests, whose next step starts from vLLM's
-    placement. A count above 1 without a recorded window, a count outside
-    ``[1, 1 + K]``, and a recorded request at position 0 fail."""
+    """The runner records each request's window and drops it for finished and
+    preempted requests, whose next step starts from vLLM's placement. A
+    streaming-input continuation arriving in ``scheduled_new_reqs`` without
+    preemption keeps its recorded window so the next step reads its start state
+    from that window and tolerates its held blocks. A count above 1 without a
+    recorded window, a count outside ``[1, 1 + K]``, and a recorded request at
+    position 0 fail."""
     groups = _spec_groups("align", 3)
     table = _table([10, 11, 12, 13, 14])
     groups.step_state([table], ["a"], [1022], [4], num_rows=1)
     assert groups.windows["a"] == (1, 4)
 
+    # A streaming-input continuation reappears in scheduled_new_reqs while
+    # holding its blocks (not finished, not preempted); forget must keep its
+    # window so step_state reads from column 1 (block 11), not column 0.
+    continuation = _step({})
+    continuation.scheduled_new_reqs = [SimpleNamespace(req_id="a")]
+    groups.forget(continuation)
+    assert groups.windows["a"] == (1, 4)
+    continued = groups.step_state([table], ["a"], [1023], [1], num_rows=1)
+    assert continued.groups[0].start_blocks.tolist() == [11]
+
+    # Preemption (even when the request resumes in scheduled_new_reqs in the
+    # same step) drops the window.
     output = _step({})
     output.preempted_req_ids = {"a"}
+    output.scheduled_new_reqs = [SimpleNamespace(req_id="a")]
     groups.forget(output)
     assert groups.windows == {}
     with pytest.raises(RuntimeError, match="has no earlier window"):
