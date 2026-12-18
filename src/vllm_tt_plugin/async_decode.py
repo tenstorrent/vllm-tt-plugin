@@ -13,6 +13,7 @@ import torch
 import ttnn
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
 
+from vllm_tt_plugin.config import get_model_capability_flag
 from vllm_tt_plugin.input_batch import SEED_NONE_SENTINEL
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.model_input import TTCompactedHostLogits
@@ -653,7 +654,11 @@ class TTAsyncDecodeController:
         # bypass the slower path that preserves per-token logprob metadata.
         if max_num_logprobs is not None:
             return False
-        if input_batch.sampling.has_active_logitsprocs():
+        if (
+            input_batch.sampling.has_active_logitsprocs(device_min_p=True)
+            if get_model_capability_flag(runner.model, "supports_device_min_p")
+            else input_batch.sampling.has_active_logitsprocs()
+        ):
             return False
         if runner.model_config.logits_processors:
             return False
@@ -1424,8 +1429,8 @@ class TTAsyncDecodeController:
             sampling_param_dict = {
                 field.name: (
                     getattr(sampling_params, field.name).tolist()
-                    if getattr(sampling_params, field.name) is not None
-                    else None
+                    if isinstance(getattr(sampling_params, field.name), torch.Tensor)
+                    else getattr(sampling_params, field.name)
                 )
                 for field in fields(sampling_params)
             }

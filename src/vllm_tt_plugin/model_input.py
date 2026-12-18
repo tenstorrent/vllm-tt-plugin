@@ -81,6 +81,10 @@ class TTSamplingParams:
     seed: torch.Tensor | list[int | None] | int = 0
     num_logprobs: torch.Tensor | list[int] | int | None = None
     enable_log_probs: torch.Tensor | list[bool] | None = None
+    # vLLM min_p (0.0 = off). Reaches the device only for models declaring
+    # ``supports_device_min_p``; otherwise a non-zero min_p keeps the step on
+    # the host sampler (MinPLogitsProcessor).
+    min_p: torch.Tensor | list[float] | float = 0.0
 
 
 def slice_tt_sampling_params(
@@ -102,6 +106,7 @@ def slice_tt_sampling_params(
         seed=sampling.seed[rows],
         num_logprobs=num_logprobs,
         enable_log_probs=num_logprobs >= 0,
+        min_p=sampling.min_p[rows],
     )
 
 

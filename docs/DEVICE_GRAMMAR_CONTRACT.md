@@ -198,19 +198,35 @@ argmax. Disallowed logits become `-inf`. Padded vocabulary entries beyond
 - **Wrapped samplers:** an adapter that wraps or patches `sampling.sample` must
   forward the `grammar_bitmask` keyword, as the reference PR does for Gemma4.
 
+## 4b. Optional: structured prefill (`supports_device_grammar_prefill`)
+
+A model that also declares `supports_device_grammar_prefill` keeps structured
+prefill on the device (`sample_on_device_mode: all`). When a prefill step's
+final-chunk rows include a structured request, the runner calls
+`prefill_forward(..., defer_device_sampling=True)` without `sampling_params`;
+the model runs the forward, keeps the last-position logits on device and
+returns one opaque payload. At sample time the runner calls
+`sample_deferred_prefill(payload, sampling_params=..., grammar_bitmask=...)`:
+mask row `i` belongs to prefill row `i` (submitted order; non-structured and
+intermediate rows are `-1`), and the model returns host token ids `[rows, 1]`.
+The same rules as for deferred decode apply: one pending payload, validate
+before changing state, logprobs are not supported, an exception poisons the
+runner. Intermediate rows (`prefill_sampling_mask` False) are not sampled.
+
 ## 5. Not covered by this contract
 
 The plugin keeps host sampling for these; an adapter need not handle them on
 device:
 
-- structured prefill;
+- structured prefill, unless the model declares
+  `supports_device_grammar_prefill` (section 4b);
 - logprobs, including `logprobs=0`;
 - row-sharded sampling (`sampling_dp > 1`);
 - speculative decoding: a `logits` verify applies the grammar on the host, and
   a launch whose model serves only `argmax_ids` rejects structured requests at
   admission;
 - block-output models;
-- host-only options (`min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`,
+- host-only options (`min_p` unless `supports_device_min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`,
   `min_tokens`, custom logits processors).
 
 ## 6. Reusing the tt_transformers implementation

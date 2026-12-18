@@ -155,6 +155,31 @@ class _SyncForward:
     spec_hidden: Any | None = None
 
 
+def _host_only_logitsprocs_active(input_batch: Any, model: Any) -> bool:
+    """Active logits processors the device sampler cannot apply (min_p counts
+    unless the model declares ``supports_device_min_p``)."""
+    if get_model_capability_flag(model, "supports_device_min_p"):
+        return input_batch.sampling.has_active_logitsprocs(device_min_p=True)
+    return input_batch.sampling.has_active_logitsprocs()
+
+
+def _device_sampling_param_lists(sampling_params: TTSamplingParams) -> TTSamplingParams:
+    """The device-path form of ``sampling_params``: per-row python lists, seeds
+    ``None`` where the request has none."""
+    sampling_param_dict = {
+        field.name: (
+            getattr(sampling_params, field.name).tolist()
+            if isinstance(getattr(sampling_params, field.name), torch.Tensor)
+            else getattr(sampling_params, field.name)
+        )
+        for field in fields(sampling_params)
+    }
+    sampling_param_dict["seed"] = [
+        None if s == SEED_NONE_SENTINEL else s for s in sampling_param_dict["seed"]
+    ]
+    return TTSamplingParams(**sampling_param_dict)
+
+
 def _has_unresolved_commit(accepted_counts: torch.Tensor, num_rows: int) -> bool:
     """Whether a live row's previous step committed more than one token.
 
@@ -436,6 +461,9 @@ class TTModelRunner:
         self.sample_on_device_mode = getattr(TTPlatform, "sample_on_device_mode", None)
         assert self.sample_on_device_mode in (None, "all", "decode_only")
         self.seeded_sampling_policy = get_tt_seeded_sampling_policy(vllm_config)
+        # Deferred grammar sampling of the final prefill chunk (extension of
+        # DEVICE_GRAMMAR_CONTRACT.md); resolved against the loaded model.
+        self.supports_device_grammar_prefill = False
         if self.supports_device_grammar and self.sample_on_device_mode is None:
             logger.info(
                 "TT device grammar runtime activation is disabled "
@@ -651,6 +679,14 @@ class TTModelRunner:
                     has_sample_api,
                 )
                 self.supports_device_grammar = False
+        self.supports_device_grammar_prefill = bool(
+            self.supports_device_grammar
+            and getattr(self, "sample_on_device_mode", None) == "all"
+            and get_model_capability_flag(self.model, "supports_device_grammar_prefill")
+            and callable(getattr(self.model, "sample_deferred_prefill", None))
+        )
+        if self.supports_device_grammar_prefill:
+            logger.info("TT device grammar prefill sampling enabled")
 
     def _poison_device_grammar(self) -> None:
         """Reject all later runner work after a deferred decode becomes unsafe."""
@@ -1360,6 +1396,7 @@ class TTModelRunner:
             seed=take("seed"),
             num_logprobs=num_logprobs,
             enable_log_probs=num_logprobs >= 0,
+            min_p=take("min_p"),
         )
 
     # --- Per-request device state slots (see ``self._req_state_slot``) ---
@@ -2764,7 +2801,17 @@ class TTModelRunner:
                 expected_structured_output_request_ids=structured_output_req_ids,
             )
 
-        if is_prompt:
+        if is_prompt and getattr(self, "supports_device_grammar_prefill", False):
+            # Only this step's final-chunk rows are sampled, and each structured
+            # one gets its sample-time mask row (deferred below), so grammar
+            # elsewhere in the batch does not concern this prefill.
+            perform_device_sampling = self.check_perform_device_sampling(
+                is_decode=False,
+                has_structured_outputs=bool(structured_output_req_ids),
+                sampling_rows=req_indices,
+                structured_prefill_deferred=True,
+            )
+        elif is_prompt:
             perform_device_sampling = self.check_perform_device_sampling(
                 is_decode=False,
                 has_structured_outputs=has_structured,
@@ -2795,8 +2842,13 @@ class TTModelRunner:
             # model must not sample on device, and the rows' generators have
             # to be the requests' own.
             perform_device_sampling = False
-        defer_device_sampling = (
-            perform_device_sampling and has_scheduled_structured and not is_prompt
+        defer_device_sampling = perform_device_sampling and (
+            (has_scheduled_structured and not is_prompt)
+            or (
+                is_prompt
+                and bool(structured_output_req_ids)
+                and getattr(self, "supports_device_grammar_prefill", False)
+            )
         )
 
         # Populate prompt_tokens and output_tokens if penalties are needed
@@ -3993,6 +4045,7 @@ class TTModelRunner:
         if (
             getattr(fwd.model_input, "defer_device_sampling", False)
             and self.async_decode_scheduling
+            and fwd.is_decode
         ):
             if fwd.decode_submission is None:
                 raise RuntimeError("deferred decode is missing its device submission")
@@ -4145,8 +4198,14 @@ class TTModelRunner:
         has_structured_outputs: bool,
         *,
         sampling_rows: list[int] | None = None,
+        structured_prefill_deferred: bool = False,
     ) -> bool:
         """Return whether this step's rows can be sampled on device.
+
+        ``structured_prefill_deferred``: the caller defers this prefill's
+        sampling until the sample-time grammar mask arrives (model capability
+        ``supports_device_grammar_prefill``), so structured prefill rows may
+        stay on device.
 
         Structured outputs use the device only for decode. Async scheduling
         keeps the single traced logits buffer safe: the engine samples each
@@ -4226,7 +4285,8 @@ class TTModelRunner:
         has_always_host_only_sampling_params = (
             not input_batch.no_allowed_token_ids  # allowed_token_ids set
             or input_batch.sampling.bad_words_token_ids  # bad_words set
-            or input_batch.sampling.has_active_logitsprocs()  # min_p, logit_bias,
+            or _host_only_logitsprocs_active(input_batch, self.model)  # min_p,
+            # logit_bias,
             # min_tokens
             or bool(self.model_config.logits_processors)  # custom logitsprocs
         )
@@ -4235,7 +4295,8 @@ class TTModelRunner:
 
         # Prefill stays on host so its first token is grammar-safe.
         if has_structured_outputs and (
-            not is_decode or not self.supports_device_grammar
+            not self.supports_device_grammar
+            or (not is_decode and not structured_prefill_deferred)
         ):
             return False
 
@@ -4314,21 +4375,13 @@ class TTModelRunner:
         kwargs.update(model_input.multi_modal_kwargs)
         if model_input.stage_inputs is not None:
             kwargs["stage_inputs"] = model_input.stage_inputs
-        if model_input.perform_device_sampling:
-            sampling_params = model_input.tt_sampling_params
-            sampling_param_dict = {
-                field.name: (
-                    getattr(sampling_params, field.name).tolist()
-                    if getattr(sampling_params, field.name) is not None
-                    else None
-                )
-                for field in fields(sampling_params)
-            }
-            sampling_param_dict["seed"] = [
-                None if s == SEED_NONE_SENTINEL else s
-                for s in sampling_param_dict["seed"]
-            ]
-            kwargs["sampling_params"] = TTSamplingParams(**sampling_param_dict)
+        if model_input.perform_device_sampling and model_input.defer_device_sampling:
+            # Sampled later by ``sample_deferred_prefill`` with the mask.
+            kwargs["defer_device_sampling"] = True
+        elif model_input.perform_device_sampling:
+            kwargs["sampling_params"] = _device_sampling_param_lists(
+                model_input.tt_sampling_params
+            )
         # The slots go to the model whenever the build supplied them: a stateful
         # model's ``range(N)`` default clobbers live state, DP=1 included.
         empty_slots = model_input.prefill_empty_slots
@@ -4425,6 +4478,8 @@ class TTModelRunner:
         self, fwd: _SyncForward
     ) -> tuple[list[torch.Tensor], list[LogprobsTensors | None]]:
         """Sample a forward produced by ``_forward_with_model_input``."""
+        if getattr(fwd.model_input, "defer_device_sampling", False) and not fwd.is_decode:
+            fwd = self._complete_deferred_prefill_sampling(fwd)
         if getattr(fwd.model_input, "defer_device_sampling", False):
             if fwd.decode_submission is None:
                 raise RuntimeError("deferred decode is missing its device submission")
@@ -4450,6 +4505,55 @@ class TTModelRunner:
             batch_size_per_dp=fwd.batch_size_per_dp,
             perform_device_sampling=fwd.perform_device_sampling,
             is_decode=fwd.is_decode,
+        )
+
+    def _complete_deferred_prefill_sampling(self, fwd: _SyncForward) -> _SyncForward:
+        """Sample a deferred structured prefill with its sample-time mask.
+
+        Extension of DEVICE_GRAMMAR_CONTRACT.md to the final prefill chunk:
+        ``prefill_forward(..., defer_device_sampling=True)`` returned an opaque
+        payload holding the last-position logits on device; the model applies
+        the mask rows (prefill row order; ``-1`` rows unrestricted) on device
+        and returns host token ids ``[rows, 1]``. A failure poisons the runner
+        (``_finish_front_packed_sync``), as for deferred decode.
+        """
+        model_input = fwd.model_input
+        if len(model_input.grammar_bitmask) != 1:
+            raise ValueError(
+                "deferred prefill grammar expects one merged mask payload, got "
+                f"{len(model_input.grammar_bitmask)}"
+            )
+        grammar_bitmask = model_input.grammar_bitmask[0]
+        if grammar_bitmask is None and model_input.structured_output_req_ids:
+            raise RuntimeError(
+                "structured prefill reached deferred device sampling without a "
+                "sample-time grammar bitmask: "
+                f"{sorted(model_input.structured_output_req_ids)}"
+            )
+        sample_deferred = getattr(self.model, "sample_deferred_prefill", None)
+        if not callable(sample_deferred):
+            raise AttributeError(
+                "TT model declares supports_device_grammar_prefill but does not "
+                "implement sample_deferred_prefill()"
+            )
+        tokens = sample_deferred(
+            fwd.tt_out,
+            sampling_params=_device_sampling_param_lists(fwd.sampling_params),
+            grammar_bitmask=grammar_bitmask,
+        )
+        if not isinstance(tokens, torch.Tensor):
+            raise TypeError(
+                "sample_deferred_prefill must return host token ids, got "
+                f"{type(tokens).__name__}"
+            )
+        logger.debug("TT device grammar prefill sampling active")
+        return replace(
+            fwd,
+            tt_out=tokens,
+            tt_log_probs=None,
+            model_input=replace(
+                model_input, grammar_bitmask=[None], defer_device_sampling=False
+            ),
         )
 
     def _get_output_tokens(
