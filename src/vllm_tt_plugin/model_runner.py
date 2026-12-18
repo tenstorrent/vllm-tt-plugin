@@ -2445,7 +2445,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         self,
         scheduler_output: SchedulerOutput,
         req_indices: list[int],
-        verify: bool = True,
+        verify: bool = False,
     ) -> bool:
         """Whether a decode step samples on the device unless it becomes a
         ``logits`` verify.
@@ -2459,8 +2459,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         ``verify`` says the step may be an ``argmax_ids`` verify, which is
         decided after this value: its logprobs rows are answered by the
         verify's payload rather than by the device sampler
-        (``check_perform_device_sampling(spec_verify=True)``). A step built as
-        an ordinary decode decides again with ``verify=False``.
+        (``check_perform_device_sampling(spec_verify=True)``). Only a caller
+        that builds the step's verify passes it; a step built as an ordinary
+        decode then decides again without it.
         """
         if has_unseen_grammar(self.requests, scheduler_output):
             return False
@@ -2913,7 +2914,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             # the block: on a model declaring ``spec_ids_are_sampled`` that is
             # what lets the id walk certify a sampled request, and the
             # submission below applies its own overrides on top of it.
-            device_sampled = self._decode_device_sampled(scheduler_output, req_indices)
+            device_sampled = self._decode_device_sampled(
+                scheduler_output, req_indices, verify=True
+            )
             # The live rows alone; the padding below widens with the block.
             spec = self._spec_decode_rows(
                 scheduler_output,
