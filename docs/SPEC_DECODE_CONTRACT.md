@@ -272,8 +272,17 @@ and per KV token respectively; `accept_modes` names what the verify call
 returns; `drafter_state` says where the drafter's own state lives;
 `drafter_target_cache_requires` carries what a drafter sharing the target's
 caches needs to stay true of them; `supports_narrow_decode` is the
-second-call-shape promise of section 1a; and `k_by_rows` caps the drafts per
-row by the number of live rows.
+second-call-shape promise of section 1a; `k_by_rows` caps the drafts per
+row by the number of live rows; and `drafter_write_extent_tokens` is how many
+KV positions a model-owned drafter writes past the end of a step's own
+scheduled tokens.
+
+`drafter_write_extent_tokens` is optional, a non-negative integer, 0 by
+default. On a `custom_class` launch the scheduler reserves
+`max(effective_k + 1, drafter_write_extent_tokens)` positions past a step's
+own `1 + d` tokens, so a value at or below `effective_k + 1` changes nothing.
+Section 4f gives the resulting write limit, which `max_model_len` also caps,
+and when the page table carries the addresses.
 
 `k_by_rows` is optional. It is a tuple of `(max_rows, k)` entries in strictly
 ascending `max_rows` order. `SpecPlan.draft_cap(R)` returns the `k` of the
@@ -942,8 +951,8 @@ resolve_speculative_method(speculative_config))`, where
 vLLM for registered custom speculative methods, with
 `speculative_config.method` set to `None`) and falls back to
 `speculative_config.method`. `spec_lookahead_tokens` returns
-`max(num_spec_tokens + 1, drafter_write_extent_tokens)` when a `SpecPlan` was admitted, `num_spec_tokens` is
-positive, and the resolved speculative method is `custom_class`. An
+`max(num_spec_tokens + 1, drafter_write_extent_tokens)` when a `SpecPlan` was
+admitted, `num_spec_tokens` is positive, and the resolved speculative method is `custom_class`. An
 `ngram` launch also carries an admitted plan, but its drafts come from the
 plugin and its target verifies them inside the step's own allocation, so
 `spec_lookahead_tokens` returns zero for `ngram`. `TTScheduler.__init__` uses
@@ -983,20 +992,50 @@ extent. Unchained, it drains each verify before the next step is built, so the
 round can no longer be queued ahead; only a model declaring
 `supports_chained_spec_verify` keeps a verify unread across steps (section 4c).
 
-**A `fused_sample` call that commits past its drafts.** On a `custom_class`
-launch the reservation is `max(effective_k + 1, drafter_write_extent_tokens)`
-positions past the step's own `1 + d` tokens, where `d` is the drafts the
-scheduler scheduled for the row (its `num_valid_drafts`). With column 0 at
-position `p`, the allocation ends at position
-`p + d + max(effective_k + 1, drafter_write_extent_tokens)`. A call that chains device steps writes K/V
-for every chained verify block and for the drafts its last step proposes, and
-every one of those writes must land at or below that position; nothing checks
-it at run time. Committing at most the block's `1 + effective_k` tokens and
-then proposing at most `d` drafts is enough. The GLM-5.3-Flash stack adapter
-with `GLM53_SPEC_STEPS_PER_CALL=M` fits that way: its drafter offers its `K`
-device drafts, so `d = K`, while its `effective_k` is `M (K + 1) - 1`, and its
-chain of at most `M` steps writes through `p + effective_k + K`, one position
-short of the end. It also shortens the chain where the row's page table stops.
+**The write limit.** On a `custom_class` launch the reservation is
+`L = max(effective_k + 1, drafter_write_extent_tokens)` positions past the
+step's own `1 + d` tokens, where `d` is the drafts the scheduler scheduled for
+the row (its `num_valid_drafts`). With column 0 at position `p`,
+`KVCacheManager.allocate_slots` holds slots for
+`min(p + 1 + d + L, max_model_len)` positions, so the last position the
+model may write during the step is
+
+`min(max_model_len - 1, p + d + max(effective_k + 1, drafter_write_extent_tokens))`.
+
+Near the end of the context the `max_model_len` term binds: at `p = 240`,
+`d = 5`, an extent of 16, 64-token blocks and `max_model_len = 256`, the
+uncapped end would be 261, but the request holds four blocks and position 255
+is the last one with an address. The model writes only through the page table
+it receives with the current call. A position whose block is not in that
+table, or whose entry is the null block, has no address, even when the
+scheduler will allocate it for a later step. Nothing checks either bound at run
+time.
+
+**When new addresses arrive.** The runner adds the blocks a step allocates
+(`new_block_ids` in that step's `SchedulerOutput`) to the row's page table
+before that step's call, so a block reaches the model with the first step whose
+limit covers it. Under synchronous scheduling the scheduler builds the next step
+after the current step's output is processed, from the committed position.
+Under asynchronous scheduling it builds step `N + 1` before step `N`'s output
+arrives, from step `N`'s scheduled end `p + 1 + d`, so step `N + 1` can hold
+blocks past step `N`'s limit; the model sees them only with step `N + 1`'s
+call. Work the model issues while running step `N`, including a round it
+queues on device, stays within step `N`'s limit and page table. For example,
+at `p = 50` with five drafts and 64-token blocks, the default `L = 6` ends step
+`N` at position 61, in block 0, and block 1 arrives with step `N + 1`, which is
+scheduled from position 56. An extent of 12 ends step `N` at position 67, so
+block 1 arrives with step `N`.
+
+**A `fused_sample` call that commits past its drafts.** A call that chains
+device steps writes K/V for every chained verify block and for the drafts its
+last step proposes, and every one of those writes must land within the write
+limit above. Committing at most the block's `1 + effective_k` tokens and then
+proposing at most `d` drafts keeps the writes at or below `p + d + L`. The
+GLM-5.3-Flash stack adapter with `GLM53_SPEC_STEPS_PER_CALL=M` fits that way:
+its drafter offers its `K` device drafts, so `d = K`, while its `effective_k`
+is `M (K + 1) - 1`, and its chain of at most `M` steps writes through
+`p + effective_k + K`, one position short of `p + d + L`. It also shortens the
+chain where the row's page table stops, which covers the `max_model_len` cap.
 An `ngram` launch reserves nothing past the step's own `1 + d` tokens, so there
 a `fused_sample` verify may commit at most `1 + d` tokens.
 

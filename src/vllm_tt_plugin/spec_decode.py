@@ -223,9 +223,10 @@ class SpecPlan:
                 "SpecPlan.lanes_per_request must be at least 1, got "
                 f"{self.lanes_per_request}"
             )
-        # The scheduler adds this to an integer lookahead and hands the sum to
-        # KVCacheManager.allocate_slots; a float there crashes the free-block
-        # queue, and True would read as an extent of 1.
+        # spec_lookahead_tokens takes the maximum of this and effective_k + 1,
+        # and the scheduler hands that to KVCacheManager.allocate_slots as
+        # num_lookahead_tokens; a float there crashes the free-block queue,
+        # and True would read as an extent of 1.
         if not _is_int(self.drafter_write_extent_tokens):
             raise ValueError(
                 "SpecPlan.drafter_write_extent_tokens must be an integer, got "

@@ -513,3 +513,59 @@ def test_a_commit_past_the_drafts_under_a_queued_step_is_refused(committed):
         return
     with pytest.raises(RuntimeError, match="already scheduled"):
         scheduler.update_from_output(step_a, output)
+
+
+def test_the_write_limit_stops_at_max_model_len() -> None:
+    """The write limit is ``min(max_model_len - 1, p + d + max(K + 1, extent))``.
+
+    A row at ``p = 240`` with ``d = 5`` drafts and an extent of 16 would reach
+    position ``240 + 5 + 16 = 261``, but ``KVCacheManager.allocate_slots``
+    caps the slots at ``max_model_len`` (256), so the request holds four blocks
+    and position 255 is the last one with an address (section 4f).
+    """
+    computed = 240
+    write_extent = 16
+    scheduler = _scheduler(admitted=True, write_extent=write_extent)
+    request = _prefilled(scheduler, computed)
+    request.spec_token_ids = list(DRAFT_IDS)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 1 + NUM_SPEC_TOKENS}
+    assert computed + NUM_SPEC_TOKENS + write_extent > MAX_MODEL_LEN - 1
+    assert len(_allocated_blocks(scheduler, request)) == MAX_MODEL_LEN // BLOCK_SIZE
+
+
+@pytest.mark.parametrize(
+    ("write_extent", "blocks_after_a", "blocks_after_b"),
+    [(0, 1, 2), (QUEUED_WRITE_EXTENT, 2, 2)],
+)
+def test_async_addresses_past_the_limit_arrive_with_the_next_step(
+    write_extent: int, blocks_after_a: int, blocks_after_b: int
+) -> None:
+    """Under asynchronous scheduling the next step's blocks come with it.
+
+    Step A at ``p = 50`` with five drafts reserves through
+    ``50 + 5 + max(6, extent)``: position 61 (block 0) by default, 67 (block 1)
+    with an extent of 12. Step B is scheduled before A's output, from A's
+    scheduled end at 56, and the default reservation reaches block 1 only
+    then, and B's ``SchedulerOutput`` carries the new block id. A model that
+    writes past A's limit while running A has no address for block 1 in A's
+    page table (section 4f).
+    """
+    computed = 50
+    scheduler = _scheduler(
+        admitted=True, async_budget=MAX_MODEL_LEN, write_extent=write_extent
+    )
+    request = _prefilled(scheduler, computed)
+    request.spec_token_ids = list(DRAFT_IDS)
+    step_a = scheduler.schedule()
+    assert step_a.num_scheduled_tokens == {request.request_id: 1 + NUM_SPEC_TOKENS}
+    assert len(_allocated_blocks(scheduler, request)) == blocks_after_a
+    step_b = scheduler.schedule()
+    assert step_b.scheduled_cached_reqs.num_computed_tokens == [
+        computed + 1 + NUM_SPEC_TOKENS
+    ]
+    assert len(_allocated_blocks(scheduler, request)) == blocks_after_b
+    # the runner learns a block's address from the step that allocated it
+    (new_block_ids,) = step_b.scheduled_cached_reqs.new_block_ids
+    added = len(new_block_ids[0]) if new_block_ids else 0
+    assert added == blocks_after_b - blocks_after_a
