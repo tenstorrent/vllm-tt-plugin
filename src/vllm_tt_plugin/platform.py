@@ -23,6 +23,7 @@ from vllm_tt_plugin.config import (
     TT_WORKER_CLS,
     get_tt_config,
     get_tt_data_parallel_size,
+    get_tt_decode_admission,
     get_tt_decode_interleave_config,
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
@@ -39,6 +40,7 @@ from vllm_tt_plugin.config import (
     store_tt_adaptive_block_max_prompt_tokens,
     store_tt_adaptive_block_output,
     store_tt_block_kv_extent_tokens,
+    store_tt_decode_admission,
     store_tt_lane_count,
     store_tt_model_prefill_chunk_alignment,
     store_tt_output_tokens_per_step,
@@ -65,13 +67,19 @@ from vllm_tt_plugin.model_registry import (
     register_tt_models,
 )
 from vllm_tt_plugin.spec_admission import (
+    DECODE_RETURNS_IDS_ONLY,
     register_tt_speculative_methods,
+    resolve_decode_admission,
     resolve_speculative_plan,
     validate_chained_spec_verify,
     validate_prefill_over_pending_spec,
     validate_spec_device_mask,
 )
-from vllm_tt_plugin.spec_decode import ACCEPT_MODE_FUSED_SAMPLE, ACCEPT_MODE_LOGITS
+from vllm_tt_plugin.spec_decode import (
+    ACCEPT_MODE_FUSED_SAMPLE,
+    ACCEPT_MODE_LOGITS,
+    SpecPlan,
+)
 from vllm_tt_plugin.spec_token_mask import spec_masks_offered
 from vllm_tt_plugin.utils.dp_discovery import (
     StandardDPAssignmentT,
@@ -2730,6 +2738,14 @@ class TTPlatform(Platform):
                     spec_plan.effective_k
                 )
         store_tt_spec_plan(vllm_config, spec_plan)
+        admission = resolve_decode_admission(
+            model_capabilities,
+            f"{model_class.__module__}.{model_class.__name__}",
+            sample_on_device_mode=sample_on_device_mode,
+            seeded_sampling_policy=seeded_sampling_policy,
+            accept_modes=() if spec_plan is None else spec_plan.accept_modes,
+        )
+        store_tt_decode_admission(vllm_config, admission)
 
         validate_tt_kv_transfer_config(
             vllm_config, supports_prefix_caching=supports_prefix_caching
@@ -2885,6 +2901,59 @@ class TTPlatform(Platform):
         )
 
     @classmethod
+    def _launch_masks_token_controls(
+        cls, vllm_config: "VllmConfig", spec_plan: SpecPlan | None
+    ) -> bool:
+        """Whether this launch's verifies can carry a device token mask, by the
+        engine's per-step rule (``spec_masks_offered``) with narrow decode."""
+        return bool(
+            spec_plan is not None
+            and spec_plan.supports_narrow_decode
+            and spec_masks_offered(
+                declared=get_tt_spec_device_mask(vllm_config),
+                accept_modes=spec_plan.accept_modes,
+                sample_on_device_mode=get_tt_config(vllm_config).get(
+                    "sample_on_device_mode"
+                ),
+                lane_mode=uses_tt_lane_coordinator(vllm_config),
+            )
+        )
+
+    @classmethod
+    def _reject_ids_only_decode_request(cls, params: "SamplingParams") -> None:
+        """Refuse what an ids-only model could serve only by host sampling.
+
+        Raises
+        ------
+        VLLMValidationError
+            Naming the controls ``DecodeAdmission.refusals`` returns.
+        """
+        from vllm.exceptions import VLLMValidationError
+
+        vllm_config = _tt_request_vllm_config.get()
+        if vllm_config is None:
+            vllm_config = cls._resolve_tt_admission_handle()
+        if (
+            vllm_config is None
+            or (admission := get_tt_decode_admission(vllm_config)) is None
+        ):
+            return
+        spec_plan = get_tt_spec_plan(vllm_config)
+        refused = admission.refusals(
+            params,
+            speculating=spec_plan is not None,
+            masks_every_step=admission.spec_mask_every_step
+            and cls._launch_masks_token_controls(vllm_config, spec_plan),
+        )
+        if refused:
+            raise VLLMValidationError(
+                f"This launch's model returns decode token ids only "
+                f"({DECODE_RETURNS_IDS_ONLY}), so {refused} would make a decode "
+                "step sample on the host. Drop those controls, or serve them on "
+                "a model that returns decode logits."
+            )
+
+    @classmethod
     def _reject_unsupported_speculative_request(cls, params) -> None:
         """Refuse a request this launch cannot serve faithfully at all.
 
@@ -2933,18 +3002,9 @@ class TTPlatform(Platform):
         if spec_plan is None:
             return
         serves_logits = ACCEPT_MODE_LOGITS in spec_plan.accept_modes
-        # The launch's verifies can carry a device token mask, by the rule the
-        # engine applies per step (spec_masks_offered, which
-        # spec_masks_on_device also reads), and a step whose verify cannot
-        # carry it runs as the ordinary decode (narrow decode).
-        masks_token_controls = spec_plan.supports_narrow_decode and spec_masks_offered(
-            declared=get_tt_spec_device_mask(vllm_config),
-            accept_modes=spec_plan.accept_modes,
-            sample_on_device_mode=get_tt_config(vllm_config).get(
-                "sample_on_device_mode"
-            ),
-            lane_mode=uses_tt_lane_coordinator(vllm_config),
-        )
+        # The launch's verifies can carry a device token mask, and a step whose
+        # verify cannot carry it runs as the ordinary decode (narrow decode).
+        masks_token_controls = cls._launch_masks_token_controls(vllm_config, spec_plan)
 
         unsupported = []
         if params.logit_bias:
@@ -3094,6 +3154,7 @@ class TTPlatform(Platform):
 
         if isinstance(params, SamplingParams):
             cls._reject_unsupported_speculative_request(params)
+            cls._reject_ids_only_decode_request(params)
 
         cls._reject_multimodal_prompt_longer_than_a_step(processed_inputs)
 

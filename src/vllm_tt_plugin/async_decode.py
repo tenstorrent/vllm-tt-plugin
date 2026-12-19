@@ -25,6 +25,7 @@ from vllm_tt_plugin.scheduler import (
     get_tt_forced_reset_discard_counts,
     scheduler_output_has_prefill_work,
 )
+from vllm_tt_plugin.spec_admission import SPEC_MASK_EVERY_STEP
 from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_ARGMAX_IDS,
     ACCEPT_MODE_FUSED_SAMPLE,
@@ -1230,6 +1231,14 @@ class TTAsyncDecodeController:
             # mask, a row with a token control is speculable on a step whose
             # verify carries one (``_decode_mask_sampled``).
             return False
+        if (
+            masked
+            and runner.model.model_capabilities.get(SPEC_MASK_EVERY_STEP, False)
+            and any(runner._needs_token_mask(req_id) for req_id in scheduled)
+        ):
+            # ``spec_mask_every_step``: a step with a row the mask constrains
+            # is a masked verify even without drafts (``_step_verifies``).
+            return True
         drafts = scheduler_output.scheduled_spec_decode_tokens
         for req_id in scheduled:
             offered = drafts.get(req_id) or ()

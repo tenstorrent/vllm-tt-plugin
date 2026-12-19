@@ -5,12 +5,18 @@
 ``VllmConfig.__post_init__`` runs ``TTPlatform.check_and_update_config``, which
 resolves the model's TT class. ``stub_model_resolution`` makes that resolution
 return ``StubModel`` for ``LOCAL_MODEL_CONFIG``, a one-layer Qwen2 config.
+``build_tt_vllm_config`` builds such a config, installing the platform's
+runtime patches as a launch does.
 """
 
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
+
+if TYPE_CHECKING:
+    from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
 
 LOCAL_MODEL_CONFIG = Path(__file__).parent.parent / "model_configs" / "qwen2"
 
@@ -63,3 +69,39 @@ def stub_model_resolution(model: type = StubModel) -> Iterator[None]:
         ),
     ):
         yield
+
+
+def build_tt_vllm_config(
+    scheduler_config: "SchedulerConfig | None" = None,
+    cache_config: "CacheConfig | None" = None,
+    max_model_len: int | None = None,
+) -> "VllmConfig":
+    """Build a ``VllmConfig`` for ``StubModel`` through ``TTPlatform``'s hook,
+    which installs the platform's runtime patches as a launch does; settings
+    left ``None`` take vLLM's defaults (128-token blocks)."""
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        ModelConfig,
+        ParallelConfig,
+        SchedulerConfig,
+        VllmConfig,
+    )
+
+    model_config = ModelConfig(
+        model=str(LOCAL_MODEL_CONFIG), dtype="float16", skip_tokenizer_init=True
+    )
+    if max_model_len is not None:
+        model_config.max_model_len = max_model_len
+    with stub_model_resolution():
+        return VllmConfig(
+            model_config=model_config,
+            scheduler_config=scheduler_config
+            or SchedulerConfig(
+                max_model_len=model_config.max_model_len,
+                is_encoder_decoder=model_config.is_encoder_decoder,
+            ),
+            cache_config=cache_config or CacheConfig(block_size=128),
+            parallel_config=ParallelConfig(),
+            device_config=DeviceConfig(device="cpu"),
+        )

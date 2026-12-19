@@ -18,6 +18,8 @@ area is reorganized.
 | [integration/test_decode_logprobs.py](integration/test_decode_logprobs.py) | Decode controller and runner cooperating on host logprob payloads |
 | [integration/test_logprob_token_ids.py](integration/test_logprob_token_ids.py) | `SamplingParams.logprob_token_ids` through the input batches, host-sampling routing, and `TTHostSampler`, including batches that mix named-id rows with top-N rows |
 | [integration/test_frontend_levers.py](integration/test_frontend_levers.py) | The two API-server TTFT settings installed into vLLM modules: their names pass vLLM's strict environment validation, detokenizer output equal to full priming, Harmony prompt tokens equal to the stock render (real encoding, cold and warm cache), and salted chat and Responses requests kept out of the Harmony cache |
+| [integration/test_spec_ids_only_decode.py](integration/test_spec_ids_only_decode.py) | `spec_ids_carry_penalties`, `spec_mask_every_step` and `decode_returns_ids_only` through request admission and the runner's host-sampling guard |
+| [integration/test_spec_ids_only_engine.py](integration/test_spec_ids_only_engine.py) | The same capabilities through a real `TTScheduler` and `TTModelRunner` in engine step order: penalised and allowlisted requests keep their greedy outputs, and no decode is host-sampled |
 | [support/logprobs.py](support/logprobs.py) | Ranked-payload test data shared by those two modules |
 | [unit/kv/test_layout.py](unit/kv/test_layout.py) | Default and model-declared KV transfer layouts, and the caches the default refuses |
 | [unit/kv/test_dram.py](unit/kv/test_dram.py) | KV in DRAM banks: each region read back from simulated banks, a 1-chip server in parts against a 2-chip server, and the KV that NIXL cannot address |
