@@ -212,7 +212,9 @@ def wrap_tokenizer(wrapped, tokenizer):
             )
             from vllm_tt_plugin import deepseek_v41_encoding_1214 as enc
 
-            token_ids = enc.tokenize_prompt(prompt, self)
+            from vllm_tt_plugin import srv292
+
+            token_ids = (srv292.tokenize_prompt_cached if srv292.tokcache_on() else enc.tokenize_prompt)(prompt, self)
             if kwargs.get("tokenize", True):
                 return token_ids
             return LiteralPrompt(str(prompt), token_ids)
