@@ -9,6 +9,7 @@ return ``StubModel`` for ``LOCAL_MODEL_CONFIG``, a one-layer Qwen2 config.
 runtime patches as a launch does.
 """
 
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 if TYPE_CHECKING:
+    import pytest
     from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
 
 LOCAL_MODEL_CONFIG = Path(__file__).parent.parent / "model_configs" / "qwen2"
@@ -105,3 +107,21 @@ def build_tt_vllm_config(
             parallel_config=ParallelConfig(),
             device_config=DeviceConfig(device="cpu"),
         )
+
+
+@contextmanager
+def capture_platform_log(caplog: "pytest.LogCaptureFixture") -> Iterator[None]:
+    """Route every record of the platform logger to ``caplog`` once, at
+    ``DEBUG``: whether ``vllm.tt`` loggers propagate depends on vLLM."""
+    from vllm_tt_plugin.platform import logger
+
+    level, propagate = logger.level, logger.propagate
+    logger.addHandler(caplog.handler)
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    try:
+        yield
+    finally:
+        logger.removeHandler(caplog.handler)
+        logger.setLevel(level)
+        logger.propagate = propagate

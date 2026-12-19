@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
 import copy
+import dataclasses
 import gc
 import hashlib
 import json
@@ -92,6 +93,10 @@ from vllm_tt_plugin.utils.dp_discovery import (
 # loads this plugin: a module-level ``vllm.config`` import here is a cycle.
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.entrypoints.openai.chat_completion.protocol import (
+        ChatCompletionRequest,
+    )
+    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
     from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
@@ -1375,6 +1380,78 @@ def _install_tt_harmony_truncation_patch() -> None:
         renderer_registry.cached_tokenizer_from_config = cached_tokenizer_from_config_tt
 
 
+def _install_tt_harmony_json_header_patch() -> None:
+    """Let a GPT-OSS JSON response open with the plain final header too.
+
+    vLLM's Harmony tag for a ``json_object`` / ``json_schema`` response format
+    accepts ``<|channel|>final json<|message|>`` and
+    ``<|channel|>final <|constrain|>json<|message|>`` only, but GPT-OSS writes
+    ``<|channel|>final<|message|>`` when its prompt names no format. All three
+    are valid Harmony; upstream accepts the plain one for
+    ``tool_choice="auto"``. The JSON body stays constrained; other formats keep
+    vLLM's tag. A vLLM without the module attributes read here keeps its tag
+    and warns once.
+
+    TODO: remove this once fixed in vLLM core.
+    """
+    import vllm.parser.harmony as harmony
+
+    if hasattr(harmony, "_tt_original_adjust_output_format"):
+        return
+    hooks = ("_assemble_tag", "_FINAL_BEGIN", "_END_TAG", "_JSON_CONSTRAINS")
+    if missing := [name for name in hooks if not hasattr(harmony, name)]:
+        logger.warning_once(
+            "vllm.parser.harmony lacks %s; GPT-OSS JSON response formats keep "
+            "vLLM's tag, which forbids the plain final header",
+            missing,
+        )
+        return
+
+    original = harmony._adjust_output_format
+    harmony._tt_original_adjust_output_format = original
+
+    def adjust_output_format_tt(
+        request: "ChatCompletionRequest | ResponsesRequest",
+    ) -> "ChatCompletionRequest | ResponsesRequest":
+        """Build vLLM's Harmony tag, with the plain final header for JSON."""
+        params = request.extract_structured_outputs()
+        if params is None:
+            return original(request)
+        final_content = harmony.structured_outputs_to_format(params)
+        if not isinstance(final_content, harmony.JSONSchemaFormat):
+            return original(request)
+        content = harmony.OrFormat(
+            elements=[
+                harmony.TagFormat(
+                    begin=harmony._FINAL_BEGIN.format(constrain=constrain),
+                    content=final_content,
+                    end=harmony._END_TAG,
+                )
+                for constrain in [*harmony._JSON_CONSTRAINS, ""]
+            ]
+        )
+        structural_tag = harmony._assemble_tag(
+            allow_analysis=True, allow_commentary=False, content=content
+        )
+        request.structured_outputs = dataclasses.replace(
+            params,
+            json=None,
+            regex=None,
+            choice=None,
+            grammar=None,
+            json_object=None,
+            structural_tag=json.dumps(structural_tag.model_dump()),
+        )
+        if isinstance(request, harmony.ResponsesRequest):
+            request.text = None
+        else:
+            request.response_format = None
+        return request
+
+    harmony._adjust_output_format = adjust_output_format_tt
+    logger.debug("Harmony JSON response formats accept the plain final header")
+
+
 # What upstream's xgrammar backend passes for ``disable_any_whitespace``, and
 # what TT passes instead.
 _XGRAMMAR_COMPACT_JSON_SEPARATORS = (",", ":")
@@ -1832,6 +1909,7 @@ class TTPlatform(Platform):
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
+        _install_tt_harmony_json_header_patch()
         register_tt_models(register_test_models=cli_requests_test_models())
         register_tt_speculative_methods()
         # Usually a no-op: the general-plugins entry point installs this in
@@ -1909,6 +1987,7 @@ class TTPlatform(Platform):
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
+        _install_tt_harmony_json_header_patch()
         register_tt_speculative_methods()
         # A config without a model starts no engine (vLLM builds one as a default
         # and in tests), so there is nothing to resolve, and it must not take the

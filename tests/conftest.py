@@ -23,6 +23,7 @@ _TT_PLATFORM_CONFIG_ATTRS = (
 def reset_tt_platform_class_state():
     # Deferred: importing the platform from conftest runs before vLLM has
     # finished resolving its platform plugins, and that import is circular.
+    import vllm.parser.harmony as harmony
     import vllm.v1.engine.async_llm as async_llm
     import vllm.v1.engine.core as engine_core
     import vllm.v1.engine.core_client as core_client
@@ -50,6 +51,11 @@ def reset_tt_platform_class_state():
     saved_xgrammar_post_init = backend_xgrammar.XgrammarBackend.__post_init__
     saved_original_xgrammar_post_init = backend_xgrammar.__dict__.get(
         "_tt_original_xgrammar_post_init", unset
+    )
+    # The Harmony JSON header patch replaces a module function.
+    saved_adjust_output_format = harmony._adjust_output_format
+    saved_original_adjust_output_format = harmony.__dict__.get(
+        "_tt_original_adjust_output_format", unset
     )
     saved_process_inputs = input_processor.InputProcessor.process_inputs
     saved_original_process_inputs = input_processor.__dict__.get(
@@ -177,6 +183,12 @@ def reset_tt_platform_class_state():
         backend_xgrammar._tt_original_xgrammar_post_init = (
             saved_original_xgrammar_post_init
         )
+
+    harmony._adjust_output_format = saved_adjust_output_format
+    if saved_original_adjust_output_format is unset:
+        harmony.__dict__.pop("_tt_original_adjust_output_format", None)
+    else:
+        harmony._tt_original_adjust_output_format = saved_original_adjust_output_format
 
     input_processor.InputProcessor.process_inputs = saved_process_inputs
     if saved_original_process_inputs is unset:
