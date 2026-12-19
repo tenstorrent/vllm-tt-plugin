@@ -389,8 +389,11 @@ class TTAsyncDecodeController:
         self._ordinary_decode_submissions = 0
         self._verify_submissions = 0
 
-    @staticmethod
-    def _clone_page_tables(model_input: TTModelInput) -> tuple[torch.Tensor, ...]:
+    def _clone_page_tables(self, model_input: TTModelInput) -> tuple[torch.Tensor, ...]:
+        consts = getattr(self.runner, "_srv292_tables", None)
+        if consts is not None and consts.owns(model_input.block_tables_per_group):
+            # (DSV41_SRV292_PREP: the shared zero table never changes)
+            return tuple(model_input.block_tables_per_group)
         return tuple(
             table.detach().clone() for table in model_input.block_tables_per_group
         )

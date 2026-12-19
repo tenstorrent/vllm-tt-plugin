@@ -95,6 +95,7 @@ from vllm_tt_plugin.spec_decode import (
     accept_greedy_drafts,
 )
 from vllm_tt_plugin.stage_outputs import TTStageFrame, set_tt_stage_outputs
+from vllm_tt_plugin import srv292 as SRV292
 from vllm_tt_plugin.specso import CAPABILITY as SPECSO_CAPABILITY
 from vllm_tt_plugin.specso import GrammarMirror, SpecSOMasks, specso_enabled
 from vllm_tt_plugin.structured_output import (
@@ -1316,7 +1317,9 @@ class TTModelRunner:
         Decode inputs are padded to the wire capacity, so the sampling rows must
         be padded to match; the padding rows carry neutral defaults.
         """
-        defaults = sample_params.create_default_tensors()
+        defaults = (
+            SRV292.default_tensors(sample_params) if SRV292.prep_on() else sample_params.create_default_tensors()
+        )
 
         def take(name: str) -> torch.Tensor:
             local = getattr(sample_params, name)[req_indices]
@@ -2279,8 +2282,10 @@ class TTModelRunner:
         # under-wide ones from hybrid kv-cache groups whose native
         # block-table widths differ after upstream page-size unification.
         target_width = self.max_num_blocks_per_req
-        block_tables_per_group = input_batch.block_tables_for_rows(
-            req_indices, target_width
+        # DSV41_SRV292_PREP: a model that never reads the decode page table gets a shared zero table (built below, decode only)
+        pt_const = SRV292.prep_on() and SRV292.page_table_unread(getattr(self, "model", None))
+        block_tables_per_group = (
+            None if pt_const else input_batch.block_tables_for_rows(req_indices, target_width)
         )
 
         # Group-0 view kept on TTModelInput.block_tables for back-compat with
@@ -2289,7 +2294,7 @@ class TTModelRunner:
         # ``page_tables_per_group`` kwarg in submit_prefill / submit_decode; the
         # legacy generator_vllm wrappers strip it on the way through and raise
         # loudly if the list has more than one entry.
-        block_tables = block_tables_per_group[0]
+        block_tables = block_tables_per_group[0] if block_tables_per_group is not None else None
 
         # NOTE: We assume that all sequences in the group are all prompts or
         # all decodes.
@@ -2334,6 +2339,9 @@ class TTModelRunner:
             or bool(cached_reqs.resumed_req_ids)
             or has_chunked_continuation
         )
+        if block_tables_per_group is None and is_prompt:
+            block_tables_per_group = input_batch.block_tables_for_rows(req_indices, target_width)
+            block_tables = block_tables_per_group[0]
         sample_params = input_batch.sampling
         intermediate_prefill_mask: torch.Tensor | None = None
         num_valid_drafts: torch.Tensor | None = None
@@ -2503,25 +2511,37 @@ class TTModelRunner:
                 # are active. Keep ``block_tables`` aliased to the (now padded)
                 # group-0 view, matching the alias set up where
                 # ``block_tables_per_group`` is built.
-                block_tables_per_group = [
-                    torch.cat(
-                        [bt, torch.zeros(batch_pad, bt.shape[1], dtype=bt.dtype)],
-                        dim=0,
-                    )
-                    for bt in block_tables_per_group
-                ]
-                block_tables = block_tables_per_group[0]
+                if block_tables_per_group is not None:
+                    block_tables_per_group = [
+                        torch.cat(
+                            [bt, torch.zeros(batch_pad, bt.shape[1], dtype=bt.dtype)],
+                            dim=0,
+                        )
+                        for bt in block_tables_per_group
+                    ]
+                    block_tables = block_tables_per_group[0]
                 # Sampling parameters are intentionally NOT padded here. The
                 # per-row wire tensors are built below by
                 # ``_sampling_params_for_padded_decode``, which takes this
                 # build's ``req_indices`` rows and right-pads with fresh
                 # defaults. The persistent ``input_batch.sampling`` tail is
                 # never read, so there is nothing to default in place.
+            if block_tables_per_group is None:
+                consts = self.__dict__.setdefault("_srv292_tables", SRV292.ConstTables())
+                block_tables_per_group = consts.get(
+                    int(input_tokens.shape[0]),
+                    target_width,
+                    tuple(bt.get_cpu_tensor().dtype for bt in input_batch.block_table.block_tables),
+                )
+                block_tables = block_tables_per_group[0]
 
         row_req_ids = [input_batch.req_ids[i] for i in req_indices]
 
-        tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
-        if not is_prompt and input_tokens.shape[0] > len(req_indices):
+        padded_decode = not is_prompt and input_tokens.shape[0] > len(req_indices)
+        tt_sampling_params = (
+            None if padded_decode and SRV292.prep_on() else slice_tt_sampling_params(sample_params, req_indices)
+        )
+        if padded_decode:
             # Decode inputs are padded to the rank batch size; pad the sampling
             # params to match, right-filling padding rows with neutral defaults.
             tt_sampling_params = self._sampling_params_for_padded_decode(
