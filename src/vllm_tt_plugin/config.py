@@ -8,6 +8,7 @@ from vllm_tt_plugin.logger import init_tt_logger
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+    from vllm_tt_plugin.spec_admission import DecodeAdmission
     from vllm_tt_plugin.spec_decode import SpecPlan
 
 logger = init_tt_logger(__name__)
@@ -78,6 +79,8 @@ _PREFILL_OVER_PENDING_SPEC_KEY = "_tt_prefill_over_pending_spec"
 # Platform-derived from the model's ``supports_spec_device_mask``, for
 # ``TTPlatform.validate_request``, which has no model to ask.
 _SPEC_DEVICE_MASK_KEY = "_tt_spec_device_mask"
+# Platform-derived ``DecodeAdmission``, for ``TTPlatform.validate_request``.
+_DECODE_ADMISSION_KEY = "_tt_decode_admission"
 _SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY = "_tt_supports_prefill_next_token_ids"
 _MODEL_PREFILL_CHUNK_ALIGNMENT_KEY = "_tt_model_prefill_chunk_alignment"
 
@@ -353,6 +356,31 @@ def get_tt_spec_device_mask(vllm_config: "VllmConfig") -> bool:
     """Return the model's validated ``supports_spec_device_mask``."""
     additional = getattr(vllm_config, "additional_config", None) or {}
     return additional.get(_SPEC_DEVICE_MASK_KEY, False) is True
+
+
+def get_tt_decode_admission(vllm_config: "VllmConfig") -> "DecodeAdmission | None":
+    """Return the stored ``DecodeAdmission``, or ``None`` before the hook ran."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    stored = additional.get(_DECODE_ADMISSION_KEY)
+    if stored is None:
+        return None
+    from vllm_tt_plugin.spec_admission import DecodeAdmission
+
+    return DecodeAdmission(**stored)
+
+
+def store_tt_decode_admission(
+    vllm_config: "VllmConfig", admission: "DecodeAdmission"
+) -> None:
+    """Store ``admission`` as a dictionary, keeping ``additional_config``
+    JSON-encodable for vLLM's config hashing."""
+    from dataclasses import asdict
+
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_DECODE_ADMISSION_KEY] = asdict(admission)
 
 
 def store_tt_spec_device_mask(vllm_config: "VllmConfig", supported: bool) -> None:
