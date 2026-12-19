@@ -11,7 +11,11 @@ conversation renders as its leading system / developer messages together, then
 each later message on its own, then the completion header; each piece (with
 vLLM's legacy tool-call header rewrite, which never crosses a message) is cached
 by the message JSON (LRU, at most 256 MiB of keys and token arrays), so a
-request re-renders only its new messages. A system
+request re-renders only its new messages. The cache is shared by every request
+of the API server process and keeps each cached message's text (in its key)
+until LRU eviction or process exit. A request with a ``cache_salt`` uses the
+stock render and neither reads nor fills the cache, so it shares no rendered
+prefix with requests under another salt or none. A system
 or developer message after the leading ones renders with conversation-wide
 context (for example whether the conversation has function tools), so a request
 with one falls back to the stock render. The result is token-identical to the
@@ -19,13 +23,19 @@ one-shot render; ``TT_HARM_CACHE=2`` checks that on
 every request (renders both, serves the stock one, logs mismatches). Unset or 0
 keeps vLLM's behaviour; ``file:PATH`` reads the mode from a file per request.
 
-The patch replaces ``render_for_completion`` in ``harmony_utils`` and in the
-modules that import it by name (``vllm.renderers.online_renderer`` and
-``vllm.entrypoints.openai.responses.context``).
+The patch replaces ``render_for_completion`` in ``harmony_utils`` and in
+``vllm.renderers.online_renderer``, which imports it by name. It wraps the two
+``OnlineRenderer`` methods that render Harmony prompts for chat and Responses
+requests and see the request's salt; if either is missing, the cache stays off.
+Other importers by name (``vllm.entrypoints.openai.responses.context``) keep
+the stock render, since the patch cannot see their salt.
 """
 
 import array
 import collections
+import contextvars
+import functools
+import importlib
 import logging
 import os
 from collections.abc import Callable, Sequence
@@ -33,12 +43,16 @@ from typing import Any
 
 _ENV = "TT_HARM_CACHE"
 _HU = "vllm.entrypoints.openai.parser.harmony_utils"
-_BY_NAME = (
-    "vllm.renderers.online_renderer",
-    "vllm.entrypoints.openai.responses.context",
-)
+_BY_NAME = ("vllm.renderers.online_renderer",)
+# the renderer methods that see a request's cache_salt
+_RENDERER = ("vllm.renderers.online_renderer", "OnlineRenderer")
+_SALT_METHODS = ("render_responses_harmony_messages", "_make_request_with_harmony")
 _MAX_BYTES = 256 << 20  # key + token bytes kept (LRU)
 _MAX_ENTRIES = 4096
+# True while a renderer method renders a request that has a cache_salt
+_salted: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "tt_harm_cache_salted", default=False
+)
 
 
 def _cost(key: str, tokens: array.array) -> int:
@@ -59,19 +73,117 @@ def _mode(raw: str) -> int:
         return 0
 
 
+def _request_salt(method: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    """The ``cache_salt`` of the request a renderer method renders.
+
+    Parameters
+    ----------
+    method : str
+        One of ``_SALT_METHODS``.
+    args : tuple
+        Positional arguments after ``self``.
+    kwargs : dict
+        Keyword arguments.
+
+    Returns
+    -------
+    Any
+        The salt, or None for an unsalted request.
+    """
+    if method == "render_responses_harmony_messages":
+        return kwargs.get("cache_salt")
+    request = args[0] if args else kwargs.get("request")
+    return getattr(request, "cache_salt", None)
+
+
+def _salt_scope(method: str, fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap a renderer method so renders inside it know whether it is salted.
+
+    Parameters
+    ----------
+    method : str
+        The method's name, one of ``_SALT_METHODS``.
+    fn : callable
+        The stock method.
+
+    Returns
+    -------
+    callable
+        The method, setting ``_salted`` for the duration of the call.
+    """
+
+    @functools.wraps(fn)
+    def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        token = _salted.set(_request_salt(method, args, kwargs) is not None)
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            _salted.reset(token)
+
+    wrapped._tt_harm_cache = True
+    return wrapped
+
+
+def _wrap_renderer() -> str | None:
+    """Wrap the salt-aware ``OnlineRenderer`` methods.
+
+    Returns
+    -------
+    str or None
+        None once both methods are wrapped, else why they cannot be.
+    """
+    module_name, class_name = _RENDERER
+    try:
+        cls = getattr(importlib.import_module(module_name), class_name)
+    except Exception as exc:
+        return f"{module_name}.{class_name} unavailable: {exc}"
+    missing = [m for m in _SALT_METHODS if not callable(getattr(cls, m, None))]
+    if missing:
+        return f"{class_name} has no {', '.join(missing)}"
+    for m in _SALT_METHODS:
+        fn = getattr(cls, m)
+        if not getattr(fn, "_tt_harm_cache", False):
+            setattr(cls, m, _salt_scope(m, fn))
+    return None
+
+
 def apply(logger: logging.Logger | None = None) -> bool:
+    """Install the per-message Harmony render cache when ``TT_HARM_CACHE`` asks.
+
+    Parameters
+    ----------
+    logger : logging.Logger or None, optional
+        Receives the install message, a warning when the cache cannot be
+        installed, and mode-2 verification results.
+
+    Returns
+    -------
+    bool
+        True when the cache is installed (now or earlier), False when the
+        setting is off or the salt-aware renderer methods are missing.
+    """
     raw = os.environ.get(_ENV, "0") or "0"
     if not raw.startswith("file:") and _mode(raw) <= 0:
         return False
-    import importlib
-
     hu = importlib.import_module(_HU)
     if getattr(hu.render_for_completion, "_tt_harm_cache", False):
         return True
+    why = _wrap_renderer()
+    if why is not None:
+        if logger:
+            logger.warning("%s not applied: %s", _ENV, why)
+        return False
     stock = hu.render_for_completion
     cache: collections.OrderedDict[str, array.array] = collections.OrderedDict()
     chars = [0]
-    stats = {"hit": 0, "miss": 0, "stock": 0, "verify_ok": 0, "verify_bad": 0}
+    stats = {
+        "hit": 0,
+        "miss": 0,
+        "stock": 0,
+        "salted": 0,
+        "verify_ok": 0,
+        "verify_bad": 0,
+    }
     preamble = (hu.Role.SYSTEM, hu.Role.DEVELOPER)
 
     def cacheable(messages: Sequence[Any]) -> bool:
@@ -134,6 +246,9 @@ def apply(logger: logging.Logger | None = None) -> bool:
     def render_for_completion(messages: Sequence[Any]) -> list[int]:
         mode = _mode(raw)
         if not mode:
+            return stock(messages)
+        if _salted.get():
+            stats["salted"] += 1
             return stock(messages)
         dropped = hu.auto_drop_analysis_messages(messages)
         if not cacheable(dropped):

@@ -200,7 +200,11 @@ def test_detok_tail_full_priming_for_a_composed_decoder(
 def test_harm_cache_stock_render_for_a_later_system_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A later system message falls back to stock; the LRU counts token bytes."""
+    """A later system message falls back to stock; the LRU counts token bytes.
+
+    The cache also stays off when vLLM lacks the renderer methods that see a
+    request's ``cache_salt``.
+    """
     calls = []
     Role = types.SimpleNamespace(
         SYSTEM="system", DEVELOPER="developer", USER="user", ASSISTANT="assistant"
@@ -238,7 +242,16 @@ def test_harm_cache_stock_render_for_a_later_system_message(
     monkeypatch.setitem(sys.modules, harm_cache._HU, hu)
     for name in harm_cache._BY_NAME:
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    renderer = types.ModuleType(harm_cache._RENDERER[0])
+    monkeypatch.setitem(sys.modules, harm_cache._RENDERER[0], renderer)
     monkeypatch.setenv("TT_HARM_CACHE", "1")
+    # without the salt-aware renderer methods the cache stays off
+    assert harm_cache.apply() is False
+    renderer.OnlineRenderer = type(
+        "OnlineRenderer",
+        (),
+        {m: lambda self, *a, **k: None for m in harm_cache._SALT_METHODS},
+    )
     assert harm_cache.apply() is True
 
     leading = [msg("system", "s"), msg("developer", "d"), msg("user", "u")]
@@ -312,10 +325,21 @@ def _harmony_turns() -> list[list[Any]]:
     return [turn1, turn2, turn3]
 
 
-def test_harm_cache_matches_stock_render_with_real_harmony(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Cached prompt tokens equal vLLM's stock render, cold and warm."""
+def _real_harmony(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    """vLLM's real ``harmony_utils``, with every patch target restored at exit.
+
+    Parameters
+    ----------
+    monkeypatch : pytest.MonkeyPatch
+        Restores the module functions and renderer methods that
+        ``harm_cache.apply`` replaces.
+
+    Returns
+    -------
+    types.ModuleType
+        ``vllm.entrypoints.openai.parser.harmony_utils``. The test skips when
+        the module or the Harmony vocabulary is unavailable.
+    """
     import importlib
 
     hu = pytest.importorskip(harm_cache._HU)
@@ -323,7 +347,6 @@ def test_harm_cache_matches_stock_render_with_real_harmony(
         hu.get_encoding()
     except Exception as exc:  # the Harmony vocabulary needs a download
         pytest.skip(f"Harmony encoding unavailable: {exc}")
-    # restore every module the patch rewrites when the test ends
     for name in (harm_cache._HU, *harm_cache._BY_NAME):
         try:
             mod = importlib.import_module(name)
@@ -331,6 +354,18 @@ def test_harm_cache_matches_stock_render_with_real_harmony(
             continue
         if hasattr(mod, "render_for_completion"):
             monkeypatch.setattr(mod, "render_for_completion", mod.render_for_completion)
+    module_name, class_name = harm_cache._RENDERER
+    renderer = getattr(importlib.import_module(module_name), class_name)
+    for method in harm_cache._SALT_METHODS:
+        monkeypatch.setattr(renderer, method, getattr(renderer, method))
+    return hu
+
+
+def test_harm_cache_matches_stock_render_with_real_harmony(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cached prompt tokens equal vLLM's stock render, cold and warm."""
+    hu = _real_harmony(monkeypatch)
     stock = hu.render_for_completion
     turns = _harmony_turns()
     expected = [stock(list(t)) for t in turns]
@@ -352,3 +387,85 @@ def test_harm_cache_matches_stock_render_with_real_harmony(
     ]
     assert cached(list(late)) == stock(list(late))
     assert cached.stats["stock"] == 1
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_harm_cache_bypassed_for_salted_requests(
+    monkeypatch: pytest.MonkeyPatch, api: str
+) -> None:
+    """A request with ``cache_salt`` neither reads nor fills the shared cache.
+
+    Two distinct salts and a repeat of the first render through vLLM's
+    ``OnlineRenderer`` (chat and Responses). Each keeps its salt and the stock
+    tokens, and the cache stays empty. Unsalted requests still use the cache.
+    """
+    from vllm.entrypoints.openai.chat_completion.protocol import (
+        ChatCompletionRequest,
+    )
+    from vllm.renderers.online_renderer import OnlineRenderer
+
+    hu = _real_harmony(monkeypatch)
+    oh = pytest.importorskip("openai_harmony")
+    stub = types.SimpleNamespace(
+        renderer=None,
+        supports_browsing=False,
+        supports_code_interpreter=False,
+        reasoning_effort_map=None,
+    )
+
+    def render(salt: str | None) -> tuple[list[int], str | None]:
+        """Prompt tokens and engine-input salt of one fixed conversation.
+
+        Parameters
+        ----------
+        salt : str or None
+            The request's ``cache_salt``.
+
+        Returns
+        -------
+        tuple of (list of int, str or None)
+            The rendered prompt token ids and the salt the engine input keeps.
+        """
+        if api == "chat":
+            request = ChatCompletionRequest(
+                model="m",
+                messages=[
+                    {"role": "system", "content": "Answer briefly."},
+                    {"role": "user", "content": "Weather in Paris?"},
+                ],
+                cache_salt=salt,
+            )
+            _, (engine_input,) = OnlineRenderer._make_request_with_harmony(
+                stub, request
+            )
+        else:
+            messages = [
+                oh.Message.from_role_and_content(
+                    oh.Role.SYSTEM, oh.SystemContent.new()
+                ),
+                oh.Message.from_role_and_content(
+                    oh.Role.DEVELOPER,
+                    oh.DeveloperContent.new().with_instructions("Answer briefly."),
+                ),
+                oh.Message.from_role_and_content(oh.Role.USER, "Weather in Paris?"),
+            ]
+            engine_input = OnlineRenderer.render_responses_harmony_messages(
+                stub, messages, cache_salt=salt
+            )
+        return list(engine_input["prompt_token_ids"]), engine_input.get("cache_salt")
+
+    expected, _ = render(None)
+    monkeypatch.setenv("TT_HARM_CACHE", "1")
+    assert harm_cache.apply() is True
+    cached = hu.render_for_completion
+
+    for salt in ("one", "two", "one"):
+        assert render(salt) == (expected, salt)
+    assert cached.stats["hit"] == 0 and cached.stats["miss"] == 0
+    assert cached.cache_bytes() == 0
+    assert cached.stats["salted"] == 3
+
+    for _ in range(2):  # unsalted: cold, then warm
+        assert render(None) == (expected, None)
+    assert cached.stats["miss"] > 0 and cached.stats["hit"] > 0
+    assert cached.stats["salted"] == 3
