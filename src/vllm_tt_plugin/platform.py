@@ -10,6 +10,7 @@ import multiprocessing
 import os
 import sys
 import weakref
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -103,6 +104,7 @@ if TYPE_CHECKING:
     from vllm.utils.argparse_utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
+    from vllm.v1.request import Request
 else:
     FlexibleArgumentParser = object
 
@@ -1452,6 +1454,61 @@ def _install_tt_harmony_json_header_patch() -> None:
     logger.debug("Harmony JSON response formats accept the plain final header")
 
 
+def _install_tt_sync_cached_grammar_patch() -> None:
+    """Compile a structured-output grammar inline when its key compiled before.
+
+    vLLM compiles every grammar on a thread pool, and the scheduler promotes a
+    request only once the future is done, so requests arriving together reach
+    prefill a step apart. A key (structured output key and stop ids) that
+    compiled once is in xgrammar's cache, so it compiles inline here; a new or
+    failed key still compiles on the pool. ``grammar_init`` runs on the engine
+    core's input thread, one request at a time, so toggling
+    ``_use_async_grammar_compilation`` around one call races with nothing.
+    """
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    if hasattr(StructuredOutputManager, "_tt_original_grammar_init"):
+        return
+
+    original = StructuredOutputManager.grammar_init
+    StructuredOutputManager._tt_original_grammar_init = original
+
+    def grammar_init_tt(self: StructuredOutputManager, request: "Request") -> None:
+        """Compile inline for a key compiled before; else call vLLM's method."""
+        structured = request.structured_output_request
+        if structured is None or not self._use_async_grammar_compilation:
+            original(self, request)
+            return
+        params = request.sampling_params
+        stop_token_ids = frozenset(
+            () if params is None else (params.all_stop_token_ids or ())
+        )
+        key = (structured.structured_output_key, stop_token_ids)
+        compiled_keys: set[tuple[object, frozenset[int]]] = self.__dict__.setdefault(
+            "_tt_compiled_keys", set()
+        )
+        if key in compiled_keys:
+            self._use_async_grammar_compilation = False
+            try:
+                original(self, request)
+            finally:
+                self._use_async_grammar_compilation = True
+            return
+        original(self, request)
+        grammar = structured._grammar
+        if isinstance(grammar, Future):
+
+            def remember(future: Future) -> None:
+                """Record the key once its compile on the pool succeeded."""
+                if future.exception() is None:
+                    compiled_keys.add(key)
+
+            grammar.add_done_callback(remember)
+
+    StructuredOutputManager.grammar_init = grammar_init_tt
+    logger.debug("Structured-output grammars seen before compile inline")
+
+
 # What upstream's xgrammar backend passes for ``disable_any_whitespace``, and
 # what TT passes instead.
 _XGRAMMAR_COMPACT_JSON_SEPARATORS = (",", ":")
@@ -1910,6 +1967,7 @@ class TTPlatform(Platform):
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
         _install_tt_harmony_json_header_patch()
+        _install_tt_sync_cached_grammar_patch()
         register_tt_models(register_test_models=cli_requests_test_models())
         register_tt_speculative_methods()
         # Usually a no-op: the general-plugins entry point installs this in
@@ -1988,6 +2046,7 @@ class TTPlatform(Platform):
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
         _install_tt_harmony_json_header_patch()
+        _install_tt_sync_cached_grammar_patch()
         register_tt_speculative_methods()
         # A config without a model starts no engine (vLLM builds one as a default
         # and in tests), so there is nothing to resolve, and it must not take the

@@ -30,7 +30,7 @@ def reset_tt_platform_class_state():
     import vllm.v1.engine.input_processor as input_processor
     from vllm.distributed.kv_transfer import kv_transfer_state
     from vllm.entrypoints.launchers.utils import server_utils
-    from vllm.v1.structured_output import backend_xgrammar
+    from vllm.v1.structured_output import StructuredOutputManager, backend_xgrammar
 
     import vllm_tt_plugin.scheduler as tt_scheduler
     from vllm_tt_plugin.platform import TTPlatform
@@ -52,10 +52,15 @@ def reset_tt_platform_class_state():
     saved_original_xgrammar_post_init = backend_xgrammar.__dict__.get(
         "_tt_original_xgrammar_post_init", unset
     )
-    # The Harmony JSON header patch replaces a module function.
+    # The Harmony JSON header patch replaces a module function, and the
+    # grammar compile patch a method of the structured-output manager.
     saved_adjust_output_format = harmony._adjust_output_format
     saved_original_adjust_output_format = harmony.__dict__.get(
         "_tt_original_adjust_output_format", unset
+    )
+    saved_grammar_init = StructuredOutputManager.__dict__["grammar_init"]
+    saved_original_grammar_init = StructuredOutputManager.__dict__.get(
+        "_tt_original_grammar_init", unset
     )
     saved_process_inputs = input_processor.InputProcessor.process_inputs
     saved_original_process_inputs = input_processor.__dict__.get(
@@ -189,6 +194,12 @@ def reset_tt_platform_class_state():
         harmony.__dict__.pop("_tt_original_adjust_output_format", None)
     else:
         harmony._tt_original_adjust_output_format = saved_original_adjust_output_format
+    StructuredOutputManager.grammar_init = saved_grammar_init
+    if saved_original_grammar_init is unset:
+        if "_tt_original_grammar_init" in StructuredOutputManager.__dict__:
+            delattr(StructuredOutputManager, "_tt_original_grammar_init")
+    else:
+        StructuredOutputManager._tt_original_grammar_init = saved_original_grammar_init
 
     input_processor.InputProcessor.process_inputs = saved_process_inputs
     if saved_original_process_inputs is unset:
