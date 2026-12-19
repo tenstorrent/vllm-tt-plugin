@@ -107,7 +107,7 @@ def _stub_model_resolution():
         yield
 
 
-def _plan(accept_modes: tuple[str, ...]) -> SpecPlan:
+def _plan(accept_modes: tuple[str, ...], write_extent: int = 0) -> SpecPlan:
     return SpecPlan(
         effective_k=NUM_SPEC_TOKENS,
         lanes_per_request=1,
@@ -116,6 +116,7 @@ def _plan(accept_modes: tuple[str, ...]) -> SpecPlan:
         accept_modes=accept_modes,
         drafter_state=DRAFTER_STATE_INTERNAL,
         supports_narrow_decode=False,
+        drafter_write_extent_tokens=write_extent,
     )
 
 
@@ -124,6 +125,7 @@ def _scheduler(
     admitted: bool,
     async_budget: int | None = None,
     accept_modes: tuple[str, ...] = (ACCEPT_MODE_ARGMAX_IDS,),
+    write_extent: int = 0,
 ) -> TTScheduler:
     """A real TTScheduler over a real KVCacheManager.
 
@@ -175,7 +177,7 @@ def _scheduler(
         target_parallel_config=config.parallel_config,
     )
     if admitted:
-        store_tt_spec_plan(config, _plan(accept_modes))
+        store_tt_spec_plan(config, _plan(accept_modes, write_extent))
     if async_budget is not None:
         config.scheduler_config.async_scheduling = True
         config.scheduler_config.enable_chunked_prefill = True
@@ -331,6 +333,99 @@ def test_without_an_admitted_plan_the_crossing_block_is_absent():
     assert _allocated_blocks(scheduler, request) == [1]
 
 
+# --- drafter_write_extent_tokens: a model that queues its next round ahead --
+
+# A round queued before the host collects the current one writes one more
+# anchor plus K drafts past the K + 1 positions: 2K + 2 in all.
+QUEUED_WRITE_EXTENT = 2 * WRITE_EXTENT
+
+
+def test_a_declared_write_extent_sets_the_model_owned_reservation() -> None:
+    """``SpecPlan.drafter_write_extent_tokens`` raises the model-owned
+    reservation past ``K + 1``, and only when a model-owned plan is admitted."""
+    assert (
+        _scheduler(admitted=True, write_extent=QUEUED_WRITE_EXTENT).num_lookahead_tokens
+        == QUEUED_WRITE_EXTENT
+    )
+    # No plan, no model-owned reservation to extend.
+    assert (
+        _scheduler(
+            admitted=False, write_extent=QUEUED_WRITE_EXTENT
+        ).num_lookahead_tokens
+        == 0
+    )
+
+
+@pytest.mark.parametrize("write_extent", [0, 1, WRITE_EXTENT])
+def test_a_write_extent_at_or_below_k_plus_one_keeps_k_plus_one(
+    write_extent: int,
+) -> None:
+    """The reservation never drops below the anchor plus K drafts."""
+    assert (
+        _scheduler(admitted=True, write_extent=write_extent).num_lookahead_tokens
+        == WRITE_EXTENT
+    )
+
+
+def test_a_declared_write_extent_allocates_the_queued_rounds_block() -> None:
+    """c = 50 with K = 5: the step and its proposal reach position 61, inside
+    block 0. A round queued ahead writes up to 6 positions further, into
+    block 1, which only the declared write extent allocates."""
+    computed = 50
+    plain = _scheduler(admitted=True)
+    request = _prefilled(plain, computed)
+    request.spec_token_ids = list(DRAFT_IDS)
+    plain.schedule()
+    assert len(_allocated_blocks(plain, request)) == 1
+
+    extended = _scheduler(admitted=True, write_extent=QUEUED_WRITE_EXTENT)
+    request = _prefilled(extended, computed)
+    request.spec_token_ids = list(DRAFT_IDS)
+    extended.schedule()
+    # 50 computed + 1 sampled + 5 drafts + 12 written = 68 positions.
+    assert len(_allocated_blocks(extended, request)) == _blocks_for(
+        computed + 1 + NUM_SPEC_TOKENS + QUEUED_WRITE_EXTENT
+    )
+    assert len(_allocated_blocks(extended, request)) == 2
+
+
+@pytest.mark.parametrize(("write_extent", "blocks"), [(13, 1), (14, 2)])
+def test_the_write_extent_counts_from_the_scheduled_end(
+    write_extent: int, blocks: int
+) -> None:
+    """A row with no drafts schedules one token at position 50, so its
+    scheduled tokens end at 51. The extent counts from there, not from any
+    position a commit reaches: 51 + 13 = 64 fits block 0, and 51 + 14 = 65
+    needs block 1."""
+    computed = 50
+    scheduler = _scheduler(admitted=True, write_extent=write_extent)
+    request = _prefilled(scheduler, computed)
+    request.spec_token_ids = []
+    scheduler.schedule()
+    assert len(_allocated_blocks(scheduler, request)) == _blocks_for(
+        computed + 1 + write_extent
+    )
+    assert len(_allocated_blocks(scheduler, request)) == blocks
+
+
+def test_a_negative_write_extent_is_refused() -> None:
+    """A negative ``drafter_write_extent_tokens`` raises ``ValueError`` when the
+    plan is built, rather than silently reserving ``K + 1``."""
+    with pytest.raises(ValueError, match="drafter_write_extent_tokens"):
+        _plan((ACCEPT_MODE_ARGMAX_IDS,), write_extent=-1)
+
+
+@pytest.mark.parametrize(
+    "write_extent", [True, 16.0, "16"], ids=["bool", "float", "str"]
+)
+def test_a_non_integer_write_extent_is_refused(write_extent) -> None:
+    """A ``bool``, ``float`` or string ``drafter_write_extent_tokens`` raises
+    ``ValueError`` when the plan is built, rather than reaching
+    ``KVCacheManager.allocate_slots``."""
+    with pytest.raises(ValueError, match="drafter_write_extent_tokens"):
+        _plan((ACCEPT_MODE_ARGMAX_IDS,), write_extent=write_extent)
+
+
 # --- a fused_sample commit past the drafts the step scheduled ---------------
 
 
@@ -418,3 +513,59 @@ def test_a_commit_past_the_drafts_under_a_queued_step_is_refused(committed):
         return
     with pytest.raises(RuntimeError, match="already scheduled"):
         scheduler.update_from_output(step_a, output)
+
+
+def test_the_write_limit_stops_at_max_model_len() -> None:
+    """The write limit is ``min(max_model_len - 1, p + d + max(K + 1, extent))``.
+
+    A row at ``p = 240`` with ``d = 5`` drafts and an extent of 16 would reach
+    position ``240 + 5 + 16 = 261``, but ``KVCacheManager.allocate_slots``
+    caps the slots at ``max_model_len`` (256), so the request holds four blocks
+    and position 255 is the last one with an address (section 4f).
+    """
+    computed = 240
+    write_extent = 16
+    scheduler = _scheduler(admitted=True, write_extent=write_extent)
+    request = _prefilled(scheduler, computed)
+    request.spec_token_ids = list(DRAFT_IDS)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 1 + NUM_SPEC_TOKENS}
+    assert computed + NUM_SPEC_TOKENS + write_extent > MAX_MODEL_LEN - 1
+    assert len(_allocated_blocks(scheduler, request)) == MAX_MODEL_LEN // BLOCK_SIZE
+
+
+@pytest.mark.parametrize(
+    ("write_extent", "blocks_after_a", "blocks_after_b"),
+    [(0, 1, 2), (QUEUED_WRITE_EXTENT, 2, 2)],
+)
+def test_async_addresses_past_the_limit_arrive_with_the_next_step(
+    write_extent: int, blocks_after_a: int, blocks_after_b: int
+) -> None:
+    """Under asynchronous scheduling the next step's blocks come with it.
+
+    Step A at ``p = 50`` with five drafts reserves through
+    ``50 + 5 + max(6, extent)``: position 61 (block 0) by default, 67 (block 1)
+    with an extent of 12. Step B is scheduled before A's output, from A's
+    scheduled end at 56, and the default reservation reaches block 1 only
+    then, and B's ``SchedulerOutput`` carries the new block id. A model that
+    writes past A's limit while running A has no address for block 1 in A's
+    page table (section 4f).
+    """
+    computed = 50
+    scheduler = _scheduler(
+        admitted=True, async_budget=MAX_MODEL_LEN, write_extent=write_extent
+    )
+    request = _prefilled(scheduler, computed)
+    request.spec_token_ids = list(DRAFT_IDS)
+    step_a = scheduler.schedule()
+    assert step_a.num_scheduled_tokens == {request.request_id: 1 + NUM_SPEC_TOKENS}
+    assert len(_allocated_blocks(scheduler, request)) == blocks_after_a
+    step_b = scheduler.schedule()
+    assert step_b.scheduled_cached_reqs.num_computed_tokens == [
+        computed + 1 + NUM_SPEC_TOKENS
+    ]
+    assert len(_allocated_blocks(scheduler, request)) == blocks_after_b
+    # the runner learns a block's address from the step that allocated it
+    (new_block_ids,) = step_b.scheduled_cached_reqs.new_block_ids
+    added = len(new_block_ids[0]) if new_block_ids else 0
+    assert added == blocks_after_b - blocks_after_a
