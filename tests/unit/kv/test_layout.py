@@ -220,10 +220,38 @@ class TestDeclaredLayout:
         with pytest.raises(ValueError, match="unknown layers.*model.layers.99.attn"):
             kv_transfer_layout(Model(), None, _config(["model.layers.0.attn"], 2))
 
+    def test_a_kv_shared_sink_layer_may_declare_empty_parts(self) -> None:
+        """A KV-shared sink layer may return ``()`` so connectors transfer only
+        its source layer."""
+        names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
+        source = _cache(1, 1)
+
+        class Model:
+            def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+                return {
+                    names[0]: [(source, source.block_bytes, [[0]])],
+                    names[1]: (),
+                }
+
+        layout = kv_transfer_layout(Model(), None, _config(names, 2))
+
+        assert layout.block_bytes(names[0]) == source.block_bytes
+        assert layout.layers[names[1]] == ()
+        assert layout.block_bytes(names[1]) == 0
+
+    def test_a_declared_layout_with_all_empty_layers_is_refused(self) -> None:
+        """A layout where every layer declares ``()`` would transfer no KV."""
+
+        class Model:
+            def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+                return {"model.layers.0.attn": ()}
+
+        with pytest.raises(ValueError, match="no part holding any layer"):
+            kv_transfer_layout(Model(), None, _config(["model.layers.0.attn"], 2))
+
     @pytest.mark.parametrize(
         ("parts", "found"),
         [
-            pytest.param([], "no part", id="no_part"),
             pytest.param([(None, 0, [[0]])], "empty part", id="no_bytes"),
             pytest.param([(None, TILE_BYTES, [])], "empty part", id="no_shard"),
             pytest.param([(None, TILE_BYTES, [[]])], "empty part", id="no_device"),
@@ -232,7 +260,7 @@ class TestDeclaredLayout:
     def test_a_declared_layer_without_bytes_to_transfer_is_refused(
         self, parts: list[tuple], found: str
     ) -> None:
-        """A layer or part that describes zero bytes would transfer no KV."""
+        """A part that describes zero bytes or zero shards is refused."""
 
         class Model:
             def get_kv_transfer_layout(self, kv_caches, kv_cache_config):

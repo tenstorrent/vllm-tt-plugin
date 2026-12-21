@@ -267,3 +267,12 @@ def test_init_rejects_a_scheduled_token_limit_below_the_alignment():
     assert s._full_step_prefill_cap() == 64
     with pytest.raises(RuntimeError, match="per-step cap 64"):
         s._mamba_block_aligned_split(_request(1024), 64)
+
+
+def test_init_allows_cap_below_alignment_when_cap_covers_max_model_len():
+    """Short-context launches where cap >= max_model_len have no partial chunk."""
+    cfg = SimpleNamespace(max_num_batched_tokens=2048, long_prefill_token_threshold=0)
+    _validate_prefill_chunk_alignment(4096, cfg, max_model_len=2048)
+    _validate_prefill_chunk_alignment(4096, cfg, max_model_len=1024)
+    with pytest.raises(ValueError, match="max_num_batched_tokens=2048"):
+        _validate_prefill_chunk_alignment(4096, cfg, max_model_len=4096)
