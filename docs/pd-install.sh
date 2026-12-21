@@ -107,7 +107,7 @@ if [ $NIXL = 1 ]; then
     # contrib/tt/build-tt-wheel.sh downloads and patches UCX 1.23.0, hides
     # system absl_*.pc files so meson builds NIXL's bundled Abseil, omits torch
     # from nixl-tt's dependencies, and honors MAKE_JOBS when set.
-    PYTHON=$PYVER WORK=$PD_BUILD_DIR/nixl-build \
+    PYTHON=$PYVER WORK="$SRC/build-tt" \
         bash "$SRC/contrib/tt/build-tt-wheel.sh"
 
     stage "install nixl-tt and the nixl package that loads it"
