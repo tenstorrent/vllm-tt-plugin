@@ -84,12 +84,13 @@ Check the import origin before running:
 "$VIRTUAL_ENV/bin/python" -m pytest tests/ --ignore=tests/tt
 ```
 
-Run the executable examples in the exception, KV layout, logger, logprobs,
-parser, and structured-output modules:
+Run the executable examples in the exception, KV layout, KV cache layer,
+logger, logprobs, parser, and structured-output modules:
 
 ```bash
 PYTHONPATH=tests/host-stubs "$VIRTUAL_ENV/bin/python" -m pytest --doctest-modules \
   src/vllm_tt_plugin/exceptions.py src/vllm_tt_plugin/kv/layout.py \
+  src/vllm_tt_plugin/kv_cache_layers.py \
   src/vllm_tt_plugin/logger.py src/vllm_tt_plugin/logprobs.py \
   src/vllm_tt_plugin/parsers src/vllm_tt_plugin/structured_output.py
 ```
