@@ -75,6 +75,69 @@ def register() -> None:
     if added:
         logger.info("Registered %d vLLM architectures with vLLM-Omni", len(added))
     register_tt_pipelines()
+    register_image_inputs()
+
+
+IMAGE_INPUTS_ENV = "TT_OMNI_IMAGE_INPUTS"
+
+
+def parse_image_inputs(value: str) -> dict[str, int]:
+    """Parse ``TT_OMNI_IMAGE_INPUTS``: comma-separated ``PipelineClass=N``.
+
+    Examples
+    --------
+    >>> parse_image_inputs("Ideogram46Pipeline=10, Foo=1")
+    {'Ideogram46Pipeline': 10, 'Foo': 1}
+    >>> parse_image_inputs("")
+    {}
+    """
+    out = {}
+    for item in (value or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        name, sep, count = item.partition("=")
+        if not sep or not name.strip() or not count.strip().isdigit() or int(count) < 1:
+            raise ValueError(f"{IMAGE_INPUTS_ENV}: expected PipelineClass=N with N >= 1, got {item!r}")
+        out[name.strip()] = int(count)
+    return out
+
+
+def register_image_inputs(table: dict | None = None, env: str | None = None) -> list[str]:
+    """Let image endpoints accept reference images for diffusion pipelines vLLM-Omni has no entry for.
+
+    vLLM-Omni's ``/v1/images/edits`` admits at most one image for a pipeline class
+    missing from its capability table (``vllm_omni.diffusion.model_metadata``),
+    and the API server reads that table without loading the stage's model code.
+    A TT bundle whose pipeline takes several references names its class in
+    ``TT_OMNI_IMAGE_INPUTS`` (``PipelineClass=N``, the diffusers ``_class_name``
+    of the served model); this adds an image-output entry for it. A class
+    vLLM-Omni already describes keeps its own entry.
+
+    Returns
+    -------
+    list[str]
+        The classes added.
+    """
+    import os
+
+    wanted = parse_image_inputs(os.environ.get(IMAGE_INPUTS_ENV, "") if env is None else env)
+    if not wanted:
+        return []
+    from vllm_omni.diffusion import model_metadata as mm
+
+    table = mm._DIFFUSION_MODEL_METADATA if table is None else table
+    added = []
+    for name, count in wanted.items():
+        if name in table:
+            continue
+        table[name] = mm.DiffusionModelMetadata(supports_multimodal_inputs=True,
+                                                max_multimodal_image_inputs=count,
+                                                final_output_type="image")
+        added.append(name)
+    if added:
+        logger.info("Pipelines that take reference images (%s): %s", IMAGE_INPUTS_ENV, ", ".join(added))
+    return added
 
 
 def mirror_model_registry(source: dict, target: dict) -> list[str]:
