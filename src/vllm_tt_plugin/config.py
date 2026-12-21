@@ -45,6 +45,21 @@ def get_tt_config(vllm_config: "VllmConfig") -> dict[str, Any]:
     return dict(additional_config)
 
 
+def get_tt_sample_on_device_mode(
+    vllm_config: "VllmConfig",
+) -> Literal["all", "decode_only"] | None:
+    """Return the engine's sampling mode, or None when the operator omits it."""
+    tt_config = get_tt_config(vllm_config)
+    if "sample_on_device_mode" not in tt_config:
+        return None
+    mode = tt_config["sample_on_device_mode"]
+    if mode not in ("all", "decode_only"):
+        raise ValueError(
+            f"sample_on_device_mode must be 'all' or 'decode_only', got {mode!r}"
+        )
+    return mode
+
+
 def get_tt_seeded_sampling_policy(
     vllm_config: "VllmConfig",
 ) -> Literal["auto", "host"]:

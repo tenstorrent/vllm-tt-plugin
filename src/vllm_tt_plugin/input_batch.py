@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
@@ -280,42 +280,9 @@ def drop_unbounded_top_k_top_p(
     return top_k, top_p
 
 
-# Temperatures tt-metal's exact full-vocabulary sampler takes
-# (``full_vocab.MIN_TEMPERATURE`` / ``MAX_TEMPERATURE``); outside them its
-# FP32 scores could overflow or underflow, so such rows sample on the host.
-FULL_VOCAB_MIN_TEMPERATURE = 2.0**-64
-FULL_VOCAB_MAX_TEMPERATURE = 2.0**64
-
-
-def full_vocab_device_batch(
-    temperature: torch.Tensor,
-    top_k: torch.Tensor,
-    top_p: torch.Tensor,
-    seed: torch.Tensor,
-    vocab_size: int,
-    *,
-    has_logprobs: bool,
-) -> bool:
-    """Whether a model's exact full-vocabulary device sampler takes these rows.
-
-    The full-vocab path of tt-metal's TTSampling (capability
-    ``supports_device_full_vocab_sampling``) samples a batch exactly when every
-    row is greedy (temperature 0, top_k 1 or top_p 0) or has no top-k / top-p filter
-    (top_k normalized to ``vocab_size``, top_p 1) and a temperature from
-    ``FULL_VOCAB_MIN_TEMPERATURE`` to ``FULL_VOCAB_MAX_TEMPERATURE``, no row
-    carries a request seed and no logprobs are requested. Any other batch keeps
-    the device's bounded top-k sampler, so its unbounded rows must go to the
-    host. Mirrors
-    ``batch_route`` in tt-metal ``models/common/sampling/full_vocab.py``.
-    """
-    if has_logprobs or bool((seed != SEED_NONE_SENTINEL).any()):
-        return False
-    greedy = (temperature == 0) | (top_k == 1) | (top_p == 0.0)
-    in_range = (temperature >= FULL_VOCAB_MIN_TEMPERATURE) & (
-        temperature <= FULL_VOCAB_MAX_TEMPERATURE
-    )
-    unbounded = ((top_k < 1) | (top_k >= vocab_size)) & (top_p == 1.0) & in_range
-    return bool((greedy | unbounded).all())
+def _any_selected(active: Collection[int], rows: Sequence[int] | None) -> bool:
+    """Check slot-indexed state, with None selecting every occupied slot."""
+    return bool(active) and (rows is None or any(row in active for row in rows))
 
 
 class SamplingInputBatch:
@@ -378,24 +345,31 @@ class SamplingInputBatch:
         # their full-vocabulary logprobs, not for a top-N.
         self.logprob_token_ids: dict[int, list[int]] = {}
 
-    def has_active_logitsprocs(self, include_min_tokens: bool = True) -> bool:
-        """True if custom logits processors are loaded, or a built-in one has
-        per-request state.
+    def has_active_logitsprocs(
+        self, include_min_tokens: bool = True, *, rows: Sequence[int] | None = None
+    ) -> bool:
+        """Check custom processors globally and built-ins on the submitted rows.
 
-        ``include_min_tokens`` False leaves out ``min_tokens``, which a
-        verify's device token mask applies (``supports_spec_device_mask``).
+        None includes all occupied slots. A masked verify applies min_tokens
+        itself and can exclude that processor from this check.
         """
         if self.logitsprocs.custom is not None:
             return True
         for proc in self.logitsprocs.all:
-            if isinstance(proc, MinPLogitsProcessor) and proc.min_p_count:
+            if (
+                isinstance(proc, MinPLogitsProcessor)
+                and proc.min_p_count
+                and (rows is None or any(proc.min_p_cpu[row] for row in rows))
+            ):
                 return True
-            if isinstance(proc, LogitBiasLogitsProcessor) and proc.biases:
+            if isinstance(proc, LogitBiasLogitsProcessor) and _any_selected(
+                proc.biases, rows
+            ):
                 return True
             if (
                 include_min_tokens
                 and isinstance(proc, MinTokensLogitsProcessor)
-                and proc.min_toks
+                and _any_selected(proc.min_toks, rows)
             ):
                 return True
         return False
@@ -516,6 +490,19 @@ class InputBatch:
             and len(self.repetition_penalties_reqs) == 0
         )
 
+    def has_penalties_for_rows(self, rows: Sequence[int] | None) -> bool:
+        """Check penalties on submitted rows, or all occupants when rows is None."""
+        if self.no_penalties:
+            return False
+        if rows is None:
+            return True
+        penalized = (
+            self.presence_penalties_reqs
+            | self.frequency_penalties_reqs
+            | self.repetition_penalties_reqs
+        )
+        return any(self.req_ids[row] in penalized for row in rows)
+
     def has_prefill_work(
         self, row: int, output_tokens_per_step: int | None = None
     ) -> bool:
@@ -627,14 +614,9 @@ class InputBatch:
             # (consider all tokens)
             top_k = self.vocab_size
         # Workaround for https://github.com/tenstorrent/tt-metal/issues/46827
-        # top_k == 1 means greedy/argmax for this request. The on-device sampler
-        # always builds a fixed top-32 candidate set and its per-user top_k does
-        # NOT collapse that set to a single token before the RNG draw, so with
-        # any top_p < 1.0 a multi-token nucleus survives and the random seed makes
-        # top_k=1 non-deterministic (e.g. Qwen3's generation_config defaults
-        # top_p=0.95). Force top_p to 0 so the nucleus keeps exactly the single
-        # most-probable token (cum_prob > 0 keeps one), i.e. exact argmax and
-        # RNG-independent. Per-request, so mixed-k batches are unaffected.
+        # Some bounded device samplers still draw from a fixed top-32 set
+        # when top_k=1. Encode greedy rows with top_p=0 so those samplers
+        # also keep only the most probable token.
         if top_k == 1:
             top_p = 0.0
         self.sampling.top_p[req_index] = top_p
@@ -862,27 +844,42 @@ class InputBatch:
             return None
         return max_val
 
-    def max_num_logprobs_for_rows(self, rows: Sequence[int]) -> int | None:
-        """Max logprobs over ``rows`` only, or None if none of them need logprobs.
-
-        A forward that samples only some of the resident rows reads its
-        logprobs from those rows: an occupied slot the step did not schedule (a
-        request partway through its prefill while the lane decodes, or a
-        decoding request beside a lane prefill) produces no token, so its
-        logprobs request must neither reach a verify, whose ``argmax_ids`` mode
-        refuses a step that carries one, nor move a prefill to the host.
-        """
-        if not rows:
-            return None
-        max_val = int(self.sampling.num_logprobs[list(rows)].max().item())
-        if max_val < 0:
-            return None
-        return max_val
-
     @property
     def no_allowed_token_ids(self) -> bool:
         """True if no requests have allowed_token_ids set."""
         return len(self.sampling.has_allowed_token_ids) == 0
+
+    def requires_host_processing(
+        self, rows: Sequence[int] | None, *, token_masks: bool
+    ) -> bool:
+        """Check submitted rows for host-only token filters and named logprobs.
+
+        A masked verify handles allowlists, bad words and min_tokens on device.
+        Allowlists use request IDs. Other filters use physical row indices.
+        """
+        sampling = self.sampling
+        if _any_selected(sampling.logprob_token_ids, rows):
+            return True
+        if not token_masks:
+            if _any_selected(sampling.bad_words_token_ids, rows):
+                return True
+            allowed = sampling.has_allowed_token_ids
+            if allowed and (
+                rows is None or any(self.req_ids[row] in allowed for row in rows)
+            ):
+                return True
+        return sampling.has_active_logitsprocs(
+            include_min_tokens=not token_masks, rows=rows
+        )
+
+    def max_num_logprobs_for_rows(self, rows: Sequence[int] | None) -> int | None:
+        """Return the largest submitted score request, preserving logprobs=0."""
+        if rows is None:
+            return self.max_num_logprobs
+        if not rows:
+            return None
+        max_val = int(self.sampling.num_logprobs[list(rows)].max().item())
+        return max_val if max_val >= 0 else None
 
     def refresh_logitsprocs(self) -> None:
         """Update logits processors with batch state changes."""
@@ -1443,11 +1440,6 @@ class TTLaneInputBatch(InputBatch):
             for i, row in enumerate(rows)
             if row in sampling.bad_words_token_ids
         }
-        logprob_token_ids = {
-            i: sampling.logprob_token_ids[row]
-            for i, row in enumerate(rows)
-            if row in sampling.logprob_token_ids
-        }
         if not no_penalties:
             prompt_token_ids = self.make_prompt_token_ids_tensor(rows).to(torch.int64)
             prompt_token_ids = prompt_token_ids.masked_fill(
@@ -1486,6 +1478,13 @@ class TTLaneInputBatch(InputBatch):
                 if row in scheduled
             }
         kept = set(self.occupied_rows() if scheduled_rows is None else scheduled_rows)
+        # A slot-indexed processor can require full-width logits. An idle
+        # request still has no result and must not widen the score output.
+        logprob_token_ids = {
+            i: sampling.logprob_token_ids[row]
+            for i, row in enumerate(rows)
+            if row in sampling.logprob_token_ids and row in kept
+        }
         kept -= set(non_sampling_rows or ())
         committed_rows = [i for i, row in enumerate(rows) if row in kept]
         top_p = sampling.top_p[rows]
@@ -1501,7 +1500,7 @@ class TTLaneInputBatch(InputBatch):
             generators={
                 i: generators[row] for i, row in enumerate(rows) if row in generators
             },
-            max_num_logprobs=self.max_num_logprobs,
+            max_num_logprobs=self.max_num_logprobs_for_rows(scheduled_rows),
             logprob_token_ids=logprob_token_ids or None,
             no_penalties=no_penalties,
             prompt_token_ids=prompt_token_ids,
@@ -1814,7 +1813,7 @@ class TTLaneInputBatch(InputBatch):
         # ``build_merged_sampling_metadata`` (over the full slot batch), so
         # building them here on the host path would be dead work.
         prompt_tokens = output_tokens = None
-        if perform_device_sampling and not lane_batch.no_penalties:
+        if perform_device_sampling and lane_batch.has_penalties_for_rows(rows):
             prompt_tokens = lane_batch.make_prompt_token_ids_tensor(rows)
             output_tokens = lane_batch.make_output_token_ids_tensor(rows)
 

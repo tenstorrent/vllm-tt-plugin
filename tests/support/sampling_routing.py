@@ -7,10 +7,9 @@ host sampling, over a four-row batch whose rows sample with temperature 1.0 and
 top-k 5, which the device sampler supports.
 """
 
-from functools import partial
 from types import SimpleNamespace
 
-from vllm_tt_plugin.input_batch import InputBatch, SamplingInputBatch
+from vllm_tt_plugin.input_batch import TTLaneInputBatch
 
 
 def routing_runner(policy: str, *, cap: int | None = 32) -> SimpleNamespace:
@@ -21,30 +20,22 @@ def routing_runner(policy: str, *, cap: int | None = 32) -> SimpleNamespace:
     policy : str
         The ``seeded_sampling_policy``.
     cap : int | None
-        The model's ``max_device_top_k`` declaration; None declares no
-        capabilities.
+        The model's ``max_device_top_k`` declaration. None permits every k.
     """
-    sampling = SamplingInputBatch(4)
-    sampling.temperature[:] = 1.0
-    sampling.top_k[:] = 5
-    input_batch = SimpleNamespace(
-        sampling=sampling,
-        req_id_to_index={"target": 0, "companion": 3},
-        no_penalties=True,
-        no_allowed_token_ids=True,
-        max_num_logprobs=None,
+    batch = TTLaneInputBatch(
+        num_lanes=2, per_lane=2, max_model_len=16, vocab_size=64, block_sizes=[16]
     )
-    # The real row-scoped maximum, read from the fake's sampling rows.
-    input_batch.max_num_logprobs_for_rows = partial(
-        InputBatch.max_num_logprobs_for_rows, input_batch
-    )
+    batch.req_id_to_index.update(target=0, companion=3)
+    batch.sampling.temperature[:] = 1.0
+    batch.sampling.top_k[:] = 5
+    capabilities = {"supports_sample_on_device": True}
+    if cap is not None:
+        capabilities["max_device_top_k"] = cap
     return SimpleNamespace(
         sample_on_device_mode="all",
         seeded_sampling_policy=policy,
         num_devices=4,
         tt_data_parallel_size=1,
-        model=SimpleNamespace(
-            model_capabilities={} if cap is None else {"max_device_top_k": cap}
-        ),
-        input_batch=input_batch,
+        model=SimpleNamespace(model_capabilities=capabilities),
+        input_batch=batch,
     )

@@ -10,6 +10,7 @@ routes each step. The load and step checks use fake runners that carry only
 the attributes they read.
 """
 
+import logging
 from functools import partial
 from types import SimpleNamespace
 
@@ -19,6 +20,8 @@ from vllm.sampling_params import SamplingParams
 
 from tests.support.device_grammar import build_lane_decode, request_state
 from tests.support.platform import LOCAL_MODEL_CONFIG, StubModel, stub_model_resolution
+from tests.support.sampling_routing import routing_runner
+from vllm_tt_plugin import model_runner
 from vllm_tt_plugin.config import get_tt_supports_device_grammar
 from vllm_tt_plugin.model_runner import TTModelRunner
 
@@ -104,26 +107,12 @@ class TestStepRouting:
 
     @staticmethod
     def runner(*, supports_device_grammar: bool) -> SimpleNamespace:
-        """Build a runner that samples greedy rows on device in every mode."""
-        return SimpleNamespace(
-            sample_on_device_mode="all",
-            seeded_sampling_policy="auto",
-            supports_device_grammar=supports_device_grammar,
-            num_devices=8,
-            tt_data_parallel_size=1,
-            supports_topk_logprobs=False,
-            input_batch=SimpleNamespace(
-                no_allowed_token_ids=True,
-                no_penalties=True,
-                sampling=SimpleNamespace(
-                    bad_words_token_ids={},
-                    logprob_token_ids={},
-                    has_active_logitsprocs=lambda: False,
-                ),
-                max_num_logprobs=None,
-            ),
-            model=SimpleNamespace(model_capabilities={}),
-        )
+        """Build a device sampler that supports sampled token logprobs."""
+        runner = routing_runner("auto", cap=None)
+        runner.supports_device_grammar = supports_device_grammar
+        runner.num_devices = 8
+        runner.supports_topk_logprobs = False
+        return runner
 
     @pytest.mark.parametrize(
         "supports_device_grammar", [False, True], ids=["undeclared", "declared"]
@@ -152,7 +141,7 @@ class TestStepRouting:
     def test_structured_logprobs_sample_on_host(self) -> None:
         """A structured row with ``logprobs=0`` keeps host grammar."""
         runner = self.runner(supports_device_grammar=True)
-        runner.input_batch.max_num_logprobs = 0
+        runner.input_batch.sampling.num_logprobs[0] = 0
 
         assert not TTModelRunner.check_perform_device_sampling(
             runner, is_decode=True, has_structured_outputs=True
@@ -209,8 +198,14 @@ class TestModelLoad:
     """Checks device-grammar activation when the runner loads the model."""
 
     @staticmethod
-    def load(monkeypatch: pytest.MonkeyPatch, model: object) -> SimpleNamespace:
-        """Load ``model`` into a runner that declared device grammar."""
+    def load(
+        monkeypatch: pytest.MonkeyPatch,
+        model: object,
+        mode: str | None = "decode_only",
+        *,
+        output_tokens_per_step: int = 1,
+    ) -> SimpleNamespace:
+        """Load the adapter with device grammar eligible for device sampling."""
 
         class Loader:
             """Returns ``model`` from ``load_model``."""
@@ -227,21 +222,90 @@ class TestModelLoad:
             load_config=object(),
             vllm_config=object(),
             model_config=object(),
-            supports_device_grammar=True,
+            sample_on_device_mode=mode,
+            supports_device_grammar=mode is not None and output_tokens_per_step == 1,
+            _output_tokens_per_step=output_tokens_per_step,
             _spec_supports_narrow_decode=False,
         )
         TTModelRunner.load_model(runner)
         return runner
 
-    def test_activation_keeps_device_grammar(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("mode", ["all", "decode_only", None])
+    def test_missing_sampler_warns_only_for_device_requests(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        mode: str | None,
     ) -> None:
-        """``enable_device_grammar`` runs once and enables the runtime."""
+        """Warn at load when the adapter cannot honor the requested sampling mode."""
+        monkeypatch.setattr(model_runner.logger, "handlers", [caplog.handler])
+        monkeypatch.setattr(model_runner.logger, "propagate", False)
+        caplog.set_level(logging.WARNING, logger=model_runner.logger.name)
+        adapter = SimpleNamespace(
+            model_capabilities={"supports_sample_on_device": False}
+        )
+        runner = self.load(monkeypatch, adapter, mode)
+        assert not runner.supports_device_grammar
+        warnings = [r for r in caplog.records if r.name == model_runner.logger.name]
+        if mode is None:
+            assert not warnings
+        else:
+            [warning] = warnings
+            message = warning.getMessage()
+            assert "SimpleNamespace" in message and mode in message
+            assert "host sampling" in message
+
+    @pytest.mark.parametrize("bound", [-1, True, False, "32", 1.5])
+    def test_invalid_loaded_sampling_bound(
+        self, monkeypatch: pytest.MonkeyPatch, bound: object
+    ) -> None:
+        """Reject invalid instance limits before activating device grammar."""
+
+        class Adapter(SimpleNamespace):
+            """Override the valid class limit on the loaded instance."""
+
+            model_capabilities = {**DEVICE_GRAMMAR, "max_device_top_k": 32}
+
+        loaded = {**Adapter.model_capabilities, "max_device_top_k": bound}
+        adapter = Adapter(model_capabilities=loaded)
+        with pytest.raises(ValueError, match="Adapter.*max_device_top_k") as error:
+            self.load(monkeypatch, adapter)
+        assert repr(bound) in str(error.value)
+
+    @pytest.mark.parametrize("bound", [0, 32])
+    def test_block_output_rejects_instance_sampling_bound(
+        self, monkeypatch: pytest.MonkeyPatch, bound: int
+    ) -> None:
+        """A loaded block-output adapter cannot introduce host fallback."""
+
+        class Adapter(SimpleNamespace):
+            """Declare a block width and no class-level sampling bound."""
+
+            model_capabilities = {
+                "supports_sample_on_device": True,
+                "output_tokens_per_step": 4,
+            }
+
+        loaded = {**Adapter.model_capabilities, "max_device_top_k": bound}
+        adapter = Adapter(model_capabilities=loaded)
+        with pytest.raises(ValueError, match="Adapter.*max_device_top_k.*block-output"):
+            self.load(monkeypatch, adapter, mode="all", output_tokens_per_step=4)
+
+    @pytest.mark.parametrize("support", [True, False])
+    @pytest.mark.parametrize("bound", [None, 0, 1, 32])
+    def test_activation_requires_loaded_device_sampling(
+        self, monkeypatch: pytest.MonkeyPatch, support: bool, bound: int | None
+    ) -> None:
+        """Only a loaded device sampler can enable device grammar."""
         events: list[str] = []
 
         class Model:
             """Enables device grammar when asked."""
 
+            model_capabilities = {
+                "supports_sample_on_device": support,
+                "max_device_top_k": bound,
+            }
             device_grammar_enabled = False
 
             def enable_device_grammar(self) -> None:
@@ -254,17 +318,20 @@ class TestModelLoad:
 
         runner = self.load(monkeypatch, Model())
 
-        assert events == ["activate"]
-        assert runner.supports_device_grammar is True
+        assert events == (["activate"] if support else [])
+        assert runner.supports_device_grammar is support
 
     @pytest.mark.parametrize(
         "model",
         [
             SimpleNamespace(
+                model_capabilities=DEVICE_GRAMMAR,
                 device_grammar_enabled=False,
                 sample_deferred_decode=lambda *_args, **_kwargs: None,
             ),
-            SimpleNamespace(device_grammar_enabled=True),
+            SimpleNamespace(
+                model_capabilities=DEVICE_GRAMMAR, device_grammar_enabled=True
+            ),
         ],
         ids=["runtime-disabled", "no-sample-api"],
     )

@@ -20,7 +20,7 @@ from vllm.logprobs import append_logprobs_for_next_position
 from vllm.sampling_params import SamplingParams
 
 from vllm_tt_plugin.host_sampler import create_host_sampler
-from vllm_tt_plugin.input_batch import InputBatch, SamplingInputBatch, TTLaneInputBatch
+from vllm_tt_plugin.input_batch import InputBatch, TTLaneInputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.request_state import CachedRequestState
 
@@ -330,26 +330,20 @@ def test_per_rank_mixed_batch_keeps_top_n_rows_top_n():
 
 
 @pytest.mark.parametrize("with_ids", [False, True])
-def test_ids_keep_the_step_on_host_sampling(with_ids):
+def test_ids_keep_the_step_on_host_sampling(with_ids: bool) -> None:
     """Device samplers return the sampled token's logprob or a top-N, never a
     named token's; a step carrying ids must sample on the host."""
-    sampling = SamplingInputBatch(2)
-    if with_ids:
-        sampling.logprob_token_ids[1] = [4, 5]
+    batch = _lane_batch()
+    batch.add_request_to_row(_req("a"), 0)
+    batch.add_request_to_row(_req("b", [4, 5] if with_ids else None), 1)
     runner = SimpleNamespace(
         sample_on_device_mode="all",
         seeded_sampling_policy="auto",
         num_devices=8,
         tt_data_parallel_size=1,
-        model=SimpleNamespace(model_capabilities={}),
+        model=SimpleNamespace(model_capabilities={"supports_sample_on_device": True}),
         model_config=SimpleNamespace(logits_processors=[]),
-        input_batch=SimpleNamespace(
-            sampling=sampling,
-            req_id_to_index={"a": 0, "b": 1},
-            no_penalties=True,
-            no_allowed_token_ids=True,
-            max_num_logprobs=None,
-        ),
+        input_batch=batch,
     )
     assert TTModelRunner.check_perform_device_sampling(runner, False, False) is (
         not with_ids

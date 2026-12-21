@@ -819,17 +819,13 @@ class TTAsyncDecodeController:
 
         if not input_batch.no_penalties:
             return False
-        if not input_batch.no_allowed_token_ids:
-            return False
-        if input_batch.sampling.bad_words_token_ids:
-            return False
         max_num_logprobs = input_batch.max_num_logprobs
         # Treat logprobs=0 as a real logprobs request so decode does not
         # bypass the slower path that preserves per-token logprob metadata.
         if max_num_logprobs is not None:
             return False
-        if input_batch.sampling.has_active_logitsprocs():
-            return False
+        # The ordinary sampling decision below also checks all host-only
+        # token filters and processors. Do not duplicate those checks here.
         return runner.check_perform_device_sampling(
             is_decode=True,
             has_structured_outputs=has_structured,
@@ -2045,6 +2041,15 @@ class TTAsyncDecodeController:
         *,
         sampling_rows: list[int] | None = None,
     ) -> TTFinalizedDecode | None:
+        """Wait for output and process exactly the rows requested at submission.
+
+        Raises
+        ------
+        ValueError
+            If the caller changes the selected rows after starting a read.
+        TypeError
+            If a selective read bypasses the adapter's host processing.
+        """
         runner = self.runner
         if submission.tt_out is None:
             return None
@@ -2053,40 +2058,34 @@ class TTAsyncDecodeController:
                 "cannot finalize decode logits before deferred device sampling"
             )
 
-        if submission.readback_rows is not None and (
-            sampling_rows is None or tuple(sampling_rows) != submission.readback_rows
+        compact_rows = submission.readback_rows
+        if compact_rows is not None and (
+            sampling_rows is None or tuple(sampling_rows) != compact_rows
         ):
             raise ValueError(
                 f"Sampling rows {sampling_rows} differ from submitted readback "
-                f"rows {submission.readback_rows}"
+                f"rows {compact_rows}"
             )
 
         if submission.read_events is not None:
             for read_event in submission.read_events:
                 ttnn.event_synchronize(read_event)
-            tt_out = submission.tt_out
-        else:
-            tt_out = submission.tt_out
 
-        is_host_output = _is_host_decode_output(tt_out)
-        compact_rows = None
-        if not is_host_output and hasattr(runner.model, "process_decode_output_host"):
-            kwargs = {"is_tokens": submission.perform_device_sampling}
-            if (
-                sampling_rows is not None
-                and not submission.perform_device_sampling
-                and getattr(runner.model, "model_capabilities", {}).get(
-                    "supports_compact_host_logits", False
+        tt_out = submission.tt_out
+        if _is_host_decode_output(tt_out):
+            if compact_rows is not None:
+                raise TypeError(
+                    f"Selective read needs an adapter handle for rows {compact_rows}, "
+                    f"got {type(tt_out).__name__}"
                 )
-                and (
-                    submission.readback_rows is not None
-                    or runner.lane_batch.can_compact_host_sampling()
-                )
-            ):
-                compact_rows = tuple(sampling_rows)
+        elif hasattr(runner.model, "process_decode_output_host"):
+            kwargs: dict[str, bool | list[int]] = {
+                "is_tokens": submission.perform_device_sampling
+            }
+            if compact_rows is not None:
                 kwargs["sample_rows"] = list(compact_rows)
             tt_out = runner.model.process_decode_output_host(tt_out, **kwargs)
-        elif not is_host_output:
+        else:
             raise AttributeError(
                 "TT model must implement process_decode_output_host() "
                 "unless decode output is already a torch tensor"

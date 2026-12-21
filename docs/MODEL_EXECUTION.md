@@ -301,11 +301,9 @@ can rank on device returns an object with `sampled_logprobs` and
 logprob tensor; a bare tensor reports rank `-1`. Exact payload handling is in
 [logprobs.py](../src/vllm_tt_plugin/logprobs.py).
 
-The optional `supports_compact_host_logits` and
-`supports_selective_host_readback` declarations allow scheduled-row host
-output in lane-DP. The [selective-read contract](DECODE_RELOAD_CONTRACT.md#host-sampling-output-and-selective-reads)
-defines `sample_rows`, output order, buffer ownership, and the two readback
-callbacks. Full-row output remains required when the plugin omits `sample_rows`.
+GPT-OSS returns 32 top-k logprobs on device (`_DEVICE_LOGPROB_WIDTH`), so the runner uses host sampling when a request asks for more than 32 scores or for the entire vocabulary.
+
+The optional `supports_selective_host_readback` declaration allows the plugin to select scheduled rows before a lane-DP host read. The [selective-read contract](DECODE_RELOAD_CONTRACT.md#host-sampling-output-and-selective-reads) defines `sample_rows`, output order, buffer ownership and both callbacks. Adapters return all slots when the plugin omits `sample_rows`.
 
 ## Sampling and device grammar
 
@@ -314,6 +312,10 @@ contain per-row Python lists: `temperature`, `top_k`, `top_p`,
 `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`,
 `num_logprobs`, and `enable_log_probs`. The plugin converts unspecified seeds
 to `None` and pads decode sampling rows with neutral defaults.
+
+`InputBatch` represents unrestricted `top_k` by the vocabulary size and sends `top_p=0` for `top_k=1` to encode greedy selection. The adapter must preserve the requested distribution for every other positive `top_k` below the vocabulary size that its loaded `max_device_top_k` permits. The adapter selects any sampling trace internally. The plugin uses the same `TTSamplingParams` for prefill, immediate decode and deferred grammar sampling. A submitted request with positive `min_p` keeps the batch on the host.
+
+`TTLaneInputBatch` submits only scheduled slots for prefill. The runner checks each submitted request's `top_k`, seed, penalties, allowed tokens, bad words, built-in logits processors and logprob requirements. An idle slot cannot force prefill onto the host or increase the requested number of logprobs. Ordinary merged decode submits every occupied slot, including idle slots. Loaded custom logits processors require host sampling for all ordinary forwards.
 
 Sampling batches preserve signed 64-bit request seeds, including through slot
 compaction, and host generators retain the original seed. An adapter whose
