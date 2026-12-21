@@ -47,6 +47,9 @@ For Hy4-preview use tt-metal branch `hy4-preview/dev`. For text-only Hy4 use
 `HY4_VLLM_MODEL_ARGS`. Set `"key_slots": "frame"` for direct-DRAM NIXL
 transfer. The multimodal `HYV4VLForConditionalGeneration` has no built-in entry.
 
+Models verified with direct card-DRAM prefill/decode disaggregation are tracked
+in [Prefill/decode disaggregation: Tested models](PD_DISAGGREGATION.md#tested-models).
+
 ## Registering models dynamically (`EXTRA_MODELS_DIR`)
 
 Instead of adding a hard-coded line to `model_registry.py`, a model can be registered at
