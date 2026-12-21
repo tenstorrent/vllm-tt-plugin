@@ -16,6 +16,13 @@ TT_WORKER_CLS = "vllm_tt_plugin.worker.TTWorker"
 TT_SCHEDULER_CLS = "vllm_tt_plugin.scheduler.TTScheduler"
 TT_LANE_SCHEDULER_CLS = "vllm_tt_plugin.lane_scheduler.TTLaneCoordinator"
 
+NIXL_CONNECTORS = ("NixlConnector", "NixlPushConnector")
+"""``kv_connector`` names of vLLM's NIXL connectors that run on TT.
+
+``NixlConnector`` pulls: the decode server reads the prefill server's cards.
+``NixlPushConnector`` pushes: the prefill server writes the decode server's.
+"""
+
 
 def _extract_tt_config(
     config: dict[str, Any], config_name: str
@@ -54,7 +61,7 @@ def get_tt_seeded_sampling_policy(
 # additional_config -- deliberately outside the user "tt" namespace -- so they
 # never collide with user config and read as platform-derived state rather than
 # user input. Every value here stays JSON-encodable, because
-# VllmConfig.compute_hash calls json.dumps over the whole dictionary.
+# VllmConfig.compile_factors hashes the whole dictionary via json.dumps.
 # Written by store_tt_lane_count, store_tt_output_tokens_per_step and
 # store_tt_spec_plan; read by get_tt_data_parallel_size,
 # get_tt_output_tokens_per_step and get_tt_spec_plan.
@@ -64,6 +71,15 @@ _SUPPORTS_DEVICE_GRAMMAR_KEY = "_tt_supports_device_grammar"
 _SPEC_PLAN_KEY = "_tt_spec_plan"
 _SUPPORTS_STAGE_INPUTS_KEY = "_tt_supports_stage_inputs"
 _SUPPORTS_STAGE_OUTPUTS_KEY = "_tt_supports_stage_outputs"
+_SUPPORTS_MULTIMODAL_PREFILL_RESUME_KEY = "_tt_supports_multimodal_prefill_resume"
+# Platform-derived from the model's ``supports_prefill_over_pending_spec``,
+# for ``TTScheduler``, which has no model to ask.
+_PREFILL_OVER_PENDING_SPEC_KEY = "_tt_prefill_over_pending_spec"
+# Platform-derived from the model's ``supports_spec_device_mask``, for
+# ``TTPlatform.validate_request``, which has no model to ask.
+_SPEC_DEVICE_MASK_KEY = "_tt_spec_device_mask"
+_SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY = "_tt_supports_prefill_next_token_ids"
+_MODEL_PREFILL_CHUNK_ALIGNMENT_KEY = "_tt_model_prefill_chunk_alignment"
 
 
 def get_tt_data_parallel_size(vllm_config: "VllmConfig") -> int:
@@ -311,6 +327,81 @@ def store_tt_supports_device_grammar(
     additional[_SUPPORTS_DEVICE_GRAMMAR_KEY] = supported
 
 
+def get_tt_prefill_over_pending_spec(vllm_config: "VllmConfig") -> bool:
+    """Return the model's validated ``supports_prefill_over_pending_spec``."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return additional.get(_PREFILL_OVER_PENDING_SPEC_KEY, False) is True
+
+
+def store_tt_prefill_over_pending_spec(
+    vllm_config: "VllmConfig", supported: bool
+) -> None:
+    """Store the model's validated ``supports_prefill_over_pending_spec``."""
+    if not isinstance(supported, bool):
+        raise ValueError(
+            "resolved TT supports_prefill_over_pending_spec must be a boolean, "
+            f"got {supported!r}"
+        )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_PREFILL_OVER_PENDING_SPEC_KEY] = supported
+
+
+def get_tt_spec_device_mask(vllm_config: "VllmConfig") -> bool:
+    """Return the model's validated ``supports_spec_device_mask``."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return additional.get(_SPEC_DEVICE_MASK_KEY, False) is True
+
+
+def store_tt_spec_device_mask(vllm_config: "VllmConfig", supported: bool) -> None:
+    """Store the model's validated ``supports_spec_device_mask``."""
+    if not isinstance(supported, bool):
+        raise ValueError(
+            "resolved TT supports_spec_device_mask must be a boolean, "
+            f"got {supported!r}"
+        )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_SPEC_DEVICE_MASK_KEY] = supported
+
+
+def get_tt_supports_multimodal_prefill_resume(vllm_config: "VllmConfig") -> bool:
+    """Return the model's validated ``supports_multimodal_prefill_resume``, or
+    ``True``, the capability's default, when the platform stored none."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_SUPPORTS_MULTIMODAL_PREFILL_RESUME_KEY, True))
+
+
+def validate_and_store_tt_supports_multimodal_prefill_resume(
+    vllm_config: "VllmConfig", model_capabilities: dict | None, model_class: type
+) -> None:
+    """Validate ``supports_multimodal_prefill_resume`` and store it, for
+    ``TTScheduler`` and the frontend's request validation, which have no model
+    class to ask.
+
+    Raises:
+        ValueError: the declaration is not a boolean.
+    """
+    supported = (model_capabilities or {}).get(
+        "supports_multimodal_prefill_resume", True
+    )
+    if not isinstance(supported, bool):
+        raise ValueError(
+            f"Model {model_class.__module__}.{model_class.__name__} must declare "
+            "model_capabilities['supports_multimodal_prefill_resume'] as a "
+            f"boolean, got {supported!r}"
+        )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_SUPPORTS_MULTIMODAL_PREFILL_RESUME_KEY] = supported
+
+
 def get_tt_supports_stage_inputs(vllm_config: "VllmConfig") -> bool:
     """Return whether prefill passes each row's stage inputs to the model."""
     additional = getattr(vllm_config, "additional_config", None) or {}
@@ -347,6 +438,38 @@ def validate_and_store_tt_supports_stage_inputs(
         additional = {}
         vllm_config.additional_config = additional
     additional[_SUPPORTS_STAGE_INPUTS_KEY] = supported
+
+
+def get_tt_supports_prefill_next_token_ids(vllm_config: "VllmConfig") -> bool:
+    """Return whether prefill passes each row's next prompt token to the model."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY, False))
+
+
+def validate_and_store_tt_supports_prefill_next_token_ids(
+    vllm_config: "VllmConfig",
+    model_capabilities: dict | None,
+    model_class: type,
+) -> None:
+    """Validate ``prefill_next_token_ids`` and store it on the vLLM config.
+
+    Raises
+    ------
+    ValueError
+        If the declaration is not a boolean.
+    """
+    supported = (model_capabilities or {}).get("prefill_next_token_ids", False)
+    if not isinstance(supported, bool):
+        raise ValueError(
+            f"Model {model_class.__module__}.{model_class.__name__} must declare "
+            "model_capabilities['prefill_next_token_ids'] as a boolean, got "
+            f"{supported!r}"
+        )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY] = supported
 
 
 def get_tt_supports_stage_outputs(vllm_config: "VllmConfig") -> bool:
@@ -419,6 +542,76 @@ def resolve_tt_supports_stage_outputs(
     additional[_SUPPORTS_STAGE_OUTPUTS_KEY] = supported
 
 
+def validate_tt_prefix_hit_confirmation(
+    vllm_config: "VllmConfig",
+    model_capabilities: dict | None,
+    model_class: type,
+) -> None:
+    """Validate ``confirms_prefix_cache_hits``.
+
+    ``TTWorker.load_model`` publishes the loaded model's
+    ``confirm_prefix_cache_hit`` for the scheduler of its process, which trims
+    vLLM's prefix-cache hit to the answer.
+
+    Raises
+    ------
+    ValueError
+        If the declaration is not a boolean, or it comes without
+        ``supports_prefix_caching`` or without the method, or the executor
+        runs the worker outside the scheduler's process (anything but the
+        uniproc executor), where the published method would never reach the
+        scheduler, or the launch runs single-process lane-DP, whose lanes
+        would share one lane-blind confirmer, or a KV connector is configured
+        (``--kv-transfer-config``), whose external tokens would extend the hit
+        past the confirmed one.
+    """
+    capabilities = model_capabilities or {}
+    name = f"{model_class.__module__}.{model_class.__name__}"
+    confirms = capabilities.get("confirms_prefix_cache_hits", False)
+    if not isinstance(confirms, bool):
+        raise ValueError(
+            f"Model {name} must declare "
+            "model_capabilities['confirms_prefix_cache_hits'] as a boolean, got "
+            f"{confirms!r}"
+        )
+    if not confirms:
+        return
+    if not capabilities.get("supports_prefix_caching", False):
+        raise ValueError(
+            f"Model {name} declares model_capabilities['confirms_prefix_cache_hits']"
+            "=True without supports_prefix_caching=True"
+        )
+    if not callable(getattr(model_class, "confirm_prefix_cache_hit", None)):
+        raise ValueError(
+            f"Model {name} declares model_capabilities['confirms_prefix_cache_hits']"
+            "=True without a confirm_prefix_cache_hit(token_ids, mm_items, "
+            "num_computed_tokens) method"
+        )
+    backend = vllm_config.parallel_config.distributed_executor_backend
+    if backend not in (None, "uni"):
+        raise ValueError(
+            f"Model {name} confirms prefix-cache hits from the worker that loaded "
+            "it, which must share the scheduler's process (the uniproc executor); "
+            f"got distributed_executor_backend={backend!r}"
+        )
+    if vllm_config.kv_transfer_config is not None:
+        raise ValueError(
+            f"Model {name} confirms prefix-cache hits, and a KV connector "
+            "(--kv-transfer-config) adds its external tokens on top of the "
+            "confirmed local hit, so the request would start past what the "
+            "model confirmed. Serve this model without a KV connector."
+        )
+    if uses_tt_lane_coordinator(vllm_config):
+        raise ValueError(
+            f"Model {name} confirms prefix-cache hits through one confirmer per "
+            "process, and single-process lane-DP runs "
+            f"{get_tt_data_parallel_size(vllm_config)} TT lanes, each a "
+            "scheduler over its own KV cache: every lane would ask the same "
+            "confirmer, which cannot tell one lane's requests from another's. "
+            "Serve this model without TT lanes (data_parallel_size=1)."
+        )
+
+
 def get_tt_spec_plan(vllm_config: "VllmConfig") -> "SpecPlan | None":
     """Return the admitted speculative plan, or ``None``.
 
@@ -457,8 +650,8 @@ def store_tt_spec_plan(vllm_config: "VllmConfig", plan: "SpecPlan | None") -> No
     """Store the admitted speculative plan, or ``None`` for no speculation.
 
     Stored as a plain dictionary because every other key in
-    ``additional_config`` is JSON-encodable and ``VllmConfig.compute_hash``
-    calls ``json.dumps`` over the whole dictionary.
+    ``additional_config`` is JSON-encodable and ``VllmConfig.compile_factors``
+    hashes the whole dictionary via ``json.dumps``.
     """
     from dataclasses import asdict
 
@@ -532,6 +725,67 @@ def uses_tt_lane_coordinator(vllm_config: "VllmConfig") -> bool:
         vllm_config.parallel_config.data_parallel_size == 1
         and get_tt_data_parallel_size(vllm_config) > 1
     )
+
+
+def validate_tt_kv_transfer_config(
+    vllm_config: "VllmConfig", *, supports_prefix_caching: bool
+) -> None:
+    """Check that the launch can run ``--kv-transfer-config``.
+
+    Parameters
+    ----------
+    vllm_config
+        The launch configuration; nothing is checked without a
+        ``kv_transfer_config``.
+    supports_prefix_caching
+        The model's ``model_capabilities['supports_prefix_caching']``. A
+        request that loads KV from a connector resumes its prefill after that
+        KV, as after a prefix-cache hit, so the model must support that resume.
+
+    Raises
+    ------
+    ValueError
+        With data parallelism (standard DP, or lanes, which run with
+        ``data_parallel_size == 1``), for a model without prefix caching,
+        for a NIXL connector with a ``kv_buffer_device`` other than ``"tt"``,
+        or when ``kv_connector_extra_config["tt_kv_parts"]`` is present and not
+        a positive integer.
+    """
+    if vllm_config.kv_transfer_config is None:
+        return
+    data_parallel_size = vllm_config.parallel_config.data_parallel_size
+    lanes = get_tt_data_parallel_size(vllm_config)
+    if data_parallel_size != 1 or lanes != 1:
+        raise ValueError(
+            "--kv-transfer-config is supported only without data parallelism on "
+            f"TT; got data_parallel_size={data_parallel_size}, TT lanes={lanes}."
+        )
+    if not supports_prefix_caching:
+        raise ValueError(
+            "--kv-transfer-config needs a model that declares "
+            "model_capabilities['supports_prefix_caching']=True: a request that "
+            "loads KV from a connector resumes its prefill after that KV, as "
+            "after a prefix-cache hit."
+        )
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if (
+        kv_transfer_config.kv_connector in NIXL_CONNECTORS
+        and kv_transfer_config.kv_buffer_device != "tt"
+    ):
+        raise ValueError(
+            f"{kv_transfer_config.kv_connector} on TT transfers the KV in card "
+            'DRAM directly and needs "kv_buffer_device": "tt" in '
+            "--kv-transfer-config; got "
+            f"kv_buffer_device={kv_transfer_config.kv_buffer_device!r}."
+        )
+    parts = (kv_transfer_config.kv_connector_extra_config or {}).get("tt_kv_parts")
+    if parts is not None and (
+        isinstance(parts, bool) or not isinstance(parts, int) or parts < 1
+    ):
+        raise ValueError(
+            '"tt_kv_parts" in kv_connector_extra_config must be a positive '
+            f"integer, the other server's chip count; got {parts!r}."
+        )
 
 
 def resolve_tt_scheduler_cls(
@@ -697,23 +951,142 @@ _PREFILL_CHUNK_ALIGNMENT_KEY = "prefill_chunk_alignment"
 # that starts off that grid is realigned down by the model and the whole
 # chunk is then padded up to the next power of two (4096 + delta -> 8192).
 _PREFILL_CHUNK_ALIGNMENT_DEFAULT = 128
+# Platform-derived from the model's ``supports_prefill_resume_inside_kv_block``,
+# for ``TTScheduler``, which has no model class to ask; see the internal keys
+# at the top of this module.
+_SUPPORTS_PREFILL_RESUME_INSIDE_KV_BLOCK_KEY = (
+    "_tt_supports_prefill_resume_inside_kv_block"
+)
 
 
-def get_tt_prefill_chunk_alignment(vllm_config: "VllmConfig") -> int:
+def get_tt_supports_prefill_resume_inside_kv_block(vllm_config: "VllmConfig") -> bool:
+    """Return the model's validated ``supports_prefill_resume_inside_kv_block``,
+    or ``True``, the capability's default, when the platform stored none."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_SUPPORTS_PREFILL_RESUME_INSIDE_KV_BLOCK_KEY, True))
+
+
+def validate_and_store_tt_supports_prefill_resume_inside_kv_block(
+    vllm_config: "VllmConfig", model_capabilities: dict | None, model_class: type
+) -> None:
+    """Validate ``supports_prefill_resume_inside_kv_block`` and store it for
+    ``get_tt_prefill_chunk_alignment``.
+
+    Raises:
+        ValueError: the declaration is not a boolean.
+    """
+    supported = (model_capabilities or {}).get(
+        "supports_prefill_resume_inside_kv_block", True
+    )
+    if not isinstance(supported, bool):
+        raise ValueError(
+            f"Model {model_class.__module__}.{model_class.__name__} must declare "
+            "model_capabilities['supports_prefill_resume_inside_kv_block'] as a "
+            f"boolean, got {supported!r}"
+        )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_SUPPORTS_PREFILL_RESUME_INSIDE_KV_BLOCK_KEY] = supported
+
+
+def store_tt_model_prefill_chunk_alignment(
+    vllm_config: "VllmConfig", alignment: int
+) -> None:
+    """Record a model's required prefill grid outside the user ``tt`` namespace."""
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_MODEL_PREFILL_CHUNK_ALIGNMENT_KEY] = int(alignment)
+
+
+def get_tt_model_prefill_chunk_alignment(vllm_config: "VllmConfig") -> int | None:
+    """Return the model-declared prefill grid, or ``None`` if undeclared."""
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        return None
+    value = additional.get(_MODEL_PREFILL_CHUNK_ALIGNMENT_KEY)
+    return None if value is None else int(value)
+
+
+def get_tt_prefill_chunk_alignment(
+    vllm_config: "VllmConfig", kv_block_size: int | None = None
+) -> int:
     """Token alignment every partial prefill chunk must end on (0 disables).
 
     A request admitted on leftover budget would otherwise start every later
     chunk on an odd offset; aligning chunk ends keeps the model's chunk walk on
     its native grid for every model served through this plugin.
+
+    The default and required divisor come from two model-side sources:
+
+    - A model that declares ``supports_prefill_resume_inside_kv_block`` False
+      resumes a prefill only at the start of an attention KV block, which can
+      be larger than the default grid (Qwen3.8 uses 512 or 1024 tokens).
+      ``kv_block_size`` is that size for a model with ``MambaSpec`` KV cache
+      groups (``mamba_attention_block_size``), or ``None`` to use
+      ``cache_config.block_size``.
+    - A model class that defines ``get_prefill_chunk_alignment(vllm_config)``
+      records its required grid via ``store_tt_model_prefill_chunk_alignment``
+      (for example Hy4's 4,096-token prefill grid).
+
+    When either applies, the alignment defaults to the required grid (or the
+    LCM of both if both apply) and an operator value must be a positive
+    multiple of it (skipping the model-grid check when chunked prefill is
+    disabled so ``0`` still disables alignment there).
     """
-    tt_config = get_tt_config(vllm_config)
-    value = tt_config.get(
-        _PREFILL_CHUNK_ALIGNMENT_KEY, _PREFILL_CHUNK_ALIGNMENT_DEFAULT
+    import math
+
+    if get_tt_supports_prefill_resume_inside_kv_block(vllm_config):
+        kv_block_size = None
+    elif kv_block_size is None:
+        kv_block_size = int(vllm_config.cache_config.block_size)
+
+    model_grid = get_tt_model_prefill_chunk_alignment(vllm_config)
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    chunked_enabled = (
+        True
+        if scheduler_config is None
+        else bool(getattr(scheduler_config, "enable_chunked_prefill", True))
     )
+    active_model_grid = model_grid if chunked_enabled else None
+
+    if kv_block_size is not None and active_model_grid is not None:
+        required_grid: int | None = math.lcm(kv_block_size, active_model_grid)
+    elif kv_block_size is not None:
+        required_grid = kv_block_size
+    else:
+        required_grid = active_model_grid
+
+    default_grid = (
+        required_grid
+        if required_grid is not None
+        else (model_grid or _PREFILL_CHUNK_ALIGNMENT_DEFAULT)
+    )
+    tt_config = get_tt_config(vllm_config)
+    value = tt_config.get(_PREFILL_CHUNK_ALIGNMENT_KEY, default_grid)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(
             f"additional_config['tt']['{_PREFILL_CHUNK_ALIGNMENT_KEY}'] must be an "
             f"integer >= 0 (0 disables), got {value!r}"
+        )
+    if required_grid is not None and (value == 0 or value % required_grid):
+        if kv_block_size is not None and (value == 0 or value % kv_block_size):
+            raise ValueError(
+                f"additional_config['tt']['{_PREFILL_CHUNK_ALIGNMENT_KEY}']={value} is "
+                f"not a positive multiple of the KV block size {kv_block_size}. This "
+                "model declares model_capabilities"
+                "['supports_prefill_resume_inside_kv_block']=False and resumes a "
+                "chunked prefill only at the start of a KV block; set a multiple of "
+                f"{kv_block_size} or leave the key unset ({kv_block_size})."
+            )
+        raise ValueError(
+            f"additional_config['tt']['{_PREFILL_CHUNK_ALIGNMENT_KEY}']={value} is "
+            f"not a positive multiple of the model's required prefill grid "
+            f"{required_grid}; set a multiple of {required_grid} or leave the key "
+            f"unset ({required_grid})."
         )
     return value
 

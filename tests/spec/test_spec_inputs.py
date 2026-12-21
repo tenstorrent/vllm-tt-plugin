@@ -26,12 +26,12 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
 from vllm_tt_plugin.async_decode import TTAsyncDecodeController
 from vllm_tt_plugin.input_batch import InputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner
+from vllm_tt_plugin.request_state import CachedRequestState
 from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_ARGMAX_IDS,
     PLACEHOLDER_TOKEN_ID,
@@ -58,10 +58,8 @@ def _batch() -> InputBatch:
     return InputBatch(
         max_num_reqs=MAX_NUM_REQS,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=VOCAB_SIZE,
         block_sizes=[BLOCK_SIZE],
-        kernel_block_sizes=[BLOCK_SIZE],
     )
 
 
@@ -136,6 +134,7 @@ def _fake_runner(
         tt_data_parallel_size=1,
         max_num_blocks_per_req=MAX_MODEL_LEN // BLOCK_SIZE,
         supports_stage_inputs=False,
+        supports_prefill_next_token_ids=False,
         model_config=SimpleNamespace(is_multimodal_model=False),
         check_perform_device_sampling=lambda **_: device_sampled,
         _block_tables_per_layer=lambda _: None,
@@ -196,14 +195,12 @@ def _prepare(
     scheduler_output.total_num_scheduled_tokens = sum(s for _, s, _ in rows)
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=[r for r, *_ in rows],
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in rows],
-        all_token_ids={},
         new_block_ids=[None for _ in rows],
         num_computed_tokens=[c for _, _, c in rows],
         num_output_tokens=[OUTPUT_LEN for _ in rows],
     )
-    return TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    return TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
 
 def _decode(

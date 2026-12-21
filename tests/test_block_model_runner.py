@@ -202,6 +202,9 @@ def test_update_states_releases_model_request_before_removing_row(
         def refresh_logitsprocs(self):
             pass
 
+        def release_custom_logitsproc_slots(self, scheduler_output):
+            pass
+
     input_batch = InputBatchSpy()
 
     def release_request(slot):
@@ -217,6 +220,7 @@ def test_update_states_releases_model_request_before_removing_row(
     # State parked at a slot different from the batch row: release must
     # target the slot, not the row.
     runner._req_state_slot = {"req-0": 5}
+    runner._proposed_draft_token_ids = {}
 
     scheduler_output = SchedulerOutput.make_empty()
     scheduler_output.finished_req_ids = finished_req_ids
@@ -664,6 +668,9 @@ def test_finishing_one_request_releases_only_its_own_slot():
         def refresh_logitsprocs(self):
             pass
 
+        def release_custom_logitsproc_slots(self, scheduler_output):
+            pass
+
     runner = TTModelRunner.__new__(TTModelRunner)
     runner.requests = {"req-a": object(), "req-b": object()}
     runner.encoder_cache = {}
@@ -673,6 +680,7 @@ def test_finishing_one_request_releases_only_its_own_slot():
     # Deliberately NOT equal to the batch rows: a release that leaked the row
     # instead of the slot would name 0 here and look correct by accident.
     runner._req_state_slot = {"req-a": 7, "req-b": 4}
+    runner._proposed_draft_token_ids = {}
 
     scheduler_output = SchedulerOutput.make_empty()
     scheduler_output.finished_req_ids = {"req-a"}
@@ -718,6 +726,9 @@ def test_release_names_the_slot_the_model_currently_holds():
             pass
 
         def refresh_logitsprocs(self):
+            pass
+
+        def release_custom_logitsproc_slots(self, scheduler_output):
             pass
 
     runner = TTModelRunner.__new__(TTModelRunner)
@@ -767,3 +778,40 @@ def test_release_names_the_slot_the_model_currently_holds():
         "release must name the slot the model currently holds; the gather moved "
         "both the plugin's record and the model's owner to 0"
     )
+
+
+def test_prefill_continuation_keeps_its_slot_when_a_new_request_joins_at_a_lower_row():
+    """Two 64K prompts chunked at 16K under a 32K step budget: B's chunks went to
+    slot 1 while A (slot 0) prefilled. A finishes its prompt and decodes (an
+    off-batch holder); the next prefill step batches a new request C at row 0
+    and B's final chunk at row 1. B must keep slot 1 (its recurrent state and
+    chunk cursor live there; no gather moves state between prefill steps), so C
+    takes the free slot 2 rather than B's, and the map stays request-bound."""
+    runner = TTModelRunner.__new__(TTModelRunner)
+    runner.tt_per_lane_max_num_seqs = 4
+    runner.requests = {"req-a": object(), "req-b": object(), "req-c": object()}
+    runner._req_state_slot = {"req-a": 0, "req-b": 1}
+    assert runner._alloc_prefill_state_slots(["req-c", "req-b"]) == [2, 1]
+    assert runner._req_state_slot == {"req-a": 0, "req-b": 1, "req-c": 2}
+    # the same batch again (both requests' next chunks): nothing moves
+    assert runner._alloc_prefill_state_slots(["req-c", "req-b"]) == [2, 1]
+    # a map recording one slot for two live requests (a decode holder and a
+    # continuing prefill, or two continuing prefills) has stopped describing
+    # the device: refused with the map, never served from another slot
+    runner.requests = {"req-a": object(), "req-b": object()}
+    runner._req_state_slot = {"req-a": 1, "req-b": 1}
+    with pytest.raises(RuntimeError, match=r"slots \[1\] are recorded for more"):
+        runner._alloc_prefill_state_slots(["req-b"])
+    runner._req_state_slot = {"req-a": 0, "req-b": 0}
+    with pytest.raises(RuntimeError, match=r"slots \[0\] are recorded for more"):
+        runner._alloc_prefill_state_slots(["req-a", "req-b"])
+    # two off-batch holders on one slot: held collapses them to {0}, so a new
+    # request would be allocated as if the map still described the device
+    runner.requests = {"req-a": object(), "req-b": object(), "req-c": object()}
+    runner._req_state_slot = {"req-a": 0, "req-b": 0}
+    with pytest.raises(RuntimeError, match=r"slots \[0\] are recorded for more"):
+        runner._alloc_prefill_state_slots(["req-c"])
+    # a record left by a request that is gone is no live owner
+    runner.requests = {"req-a": object(), "req-c": object()}
+    runner._req_state_slot = {"req-a": 0, "req-z": 0}
+    assert runner._alloc_prefill_state_slots(["req-c"]) == [1]

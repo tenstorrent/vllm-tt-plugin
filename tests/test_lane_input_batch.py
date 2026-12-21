@@ -18,63 +18,53 @@ No device / ttnn execution required.
 
 from types import MethodType, SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
-from vllm.utils import torch_utils
-from vllm.v1.core.sched.output import GrammarOutput
-from vllm.v1.sample import sampler as sampler_module
-from vllm.v1.sample.logits_processor import AdapterLogitsProcessor, build_logitsprocs
-from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.sample.ops import penalties as penalties_module
-from vllm.v1.sample.sampler import Sampler
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
+from tests.support.lane import new_req as _new_req
+from tests.support.lane import plan as _plan
+from tests.support.lane import step_output as _step_output
 from vllm_tt_plugin import input_batch as input_batch_module
 from vllm_tt_plugin.input_batch import InputBatch, TTLaneInputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner
+from vllm_tt_plugin.request_state import CachedRequestState
+from vllm_tt_plugin.sample.logits_processor import build_logitsprocs
+from vllm_tt_plugin.sample.metadata import SamplingMetadata
+from vllm_tt_plugin.sample.sampler import Sampler
 
 VOCAB = 64
 BLOCK = 16
 MAX_MODEL_LEN = 256
 
 
-@pytest.fixture(autouse=True)
-def _disable_pinned_memory(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
-    monkeypatch.setattr(sampler_module, "PIN_MEMORY", False)
-    monkeypatch.setattr(penalties_module, "PIN_MEMORY", False)
-
-
-class FirstPromptTokenBoost(AdapterLogitsProcessor):
+class FirstPromptTokenBoost(LogitsProcessor):
     """Custom logits processor: boost the token equal to the request's first
     prompt token. Intrinsic to the request, so it is batching-invariant."""
 
-    def is_argmax_invariant(self) -> bool:
-        return False
+    def __init__(self, vllm_config, req_states):
+        self.req_states = req_states
 
-    def new_req_logits_processor(self, params):
-        def boost(prompt_ids, output_ids, logits):
-            if prompt_ids:
-                logits[prompt_ids[0]] = logits[prompt_ids[0]] + 50.0
-            return logits
-
-        return boost
+    def apply(self, logits, ctx):
+        slots = ctx.expanded_idx_mapping.long()
+        rows = torch.arange(logits.shape[0])[self.req_states.prompt_len.gpu[slots] > 0]
+        first = self.req_states.all_token_ids.gpu[slots[rows], 0].long()
+        logits[rows, first] += 50.0
+        return logits
 
 
 def _make_logitsprocs(max_num_reqs, with_custom=True):
     cfg = SimpleNamespace(
         speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_reqs),
+        model_config=SimpleNamespace(
+            max_model_len=MAX_MODEL_LEN, get_vocab_size=lambda: VOCAB
+        ),
     )
     return build_logitsprocs(
-        cfg,
-        torch.device("cpu"),
-        is_pin_memory=False,
-        is_pooling_model=False,
-        custom_logitsprocs=[FirstPromptTokenBoost] if with_custom else [],
+        cfg, custom_logitsprocs=[FirstPromptTokenBoost] if with_custom else []
     )
 
 
@@ -100,10 +90,8 @@ def _lane_batch(num_lanes, per_lane, with_custom=True, disable_logprobs=False):
         num_lanes=num_lanes,
         per_lane=per_lane,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN * num_lanes * per_lane,
         vocab_size=VOCAB,
         block_sizes=[BLOCK],
-        kernel_block_sizes=[BLOCK],
         logitsprocs=_make_logitsprocs(num_lanes * per_lane, with_custom=with_custom),
         disable_logprobs=disable_logprobs,
     )
@@ -196,52 +184,6 @@ def test_condense_is_noop():
 # --------------------------------------------------------------------------
 
 
-def _new_req(req_id, prompt):
-    """A scheduled_new_reqs entry (the fields build_cached_request_state reads)."""
-    return SimpleNamespace(
-        req_id=req_id,
-        sampling_params=SamplingParams(temperature=0.0),
-        prompt_token_ids=list(prompt),
-        mm_features=None,
-        num_computed_tokens=len(prompt),
-        block_ids=([0],),
-        lora_request=None,
-        prompt_embeds=None,
-    )
-
-
-def _step_output(new_reqs=(), finished=(), plan_rows=None, preempted=None, cached=None):
-    from vllm.v1.core.sched.output import SchedulerOutput
-
-    out = SchedulerOutput.make_empty()
-    out.scheduled_new_reqs = list(new_reqs)
-    out.finished_req_ids = set(finished)
-    out.preempted_req_ids = None if preempted is None else set(preempted)
-    if cached is not None:
-        out.scheduled_cached_reqs = cached
-    return out
-
-
-def _plan(req_id_to_row, *, is_decode=False, capacity=4, num_lanes=1):
-    from vllm_tt_plugin.lane_scheduler import TTStepPlan
-
-    rows = tuple(sorted(req_id_to_row.values()))
-    per_lane = capacity // num_lanes
-    per_lane_counts = [0] * num_lanes
-    for row in rows:
-        per_lane_counts[row // per_lane] += 1
-    return TTStepPlan(
-        is_decode=is_decode,
-        capacity=capacity,
-        scheduled_req_ids=tuple(sorted(req_id_to_row, key=req_id_to_row.get)),
-        scheduled_rows=rows,
-        input_rows=tuple(range(capacity)) if is_decode else rows,
-        req_id_to_row=dict(req_id_to_row),
-        batch_size_per_dp=tuple(per_lane_counts),
-        prefill_empty_slots=None if is_decode else rows,
-    )
-
-
 def test_apply_step_plan_places_new_requests_and_reports_layout_change():
     from vllm_tt_plugin.lane_scheduler import TTStepPlan
 
@@ -308,14 +250,18 @@ def test_apply_step_plan_finished_request_releases_slot():
     assert b.occupied_rows() == []
 
 
-def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(monkeypatch):
+@pytest.mark.parametrize("num_lanes, lane", [(1, 0), (2, 1)])
+def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(
+    monkeypatch, num_lanes, lane
+):
     from vllm.v1.core.sched.output import SchedulerOutput
 
     from vllm_tt_plugin.lane_scheduler import TTStepPlan
 
-    batch = _lane_batch(num_lanes=1, per_lane=1)
+    batch = _lane_batch(num_lanes=num_lanes, per_lane=1)
     request = _make_req("request", list(range(8)), [], dict(temperature=0.0))
-    row = _add_to_lane(batch, request, lane=0)
+    row = _add_to_lane(batch, request, lane=lane)
+    assert row == lane
     # Two prompt tokens already computed; this step schedules one more, so the
     # chunk ends at position 3 while the prompt runs to 8.
     batch.num_computed_tokens_cpu[row] = 2
@@ -325,12 +271,12 @@ def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(monkeypatch):
     scheduler_output.total_num_scheduled_tokens = 1
     plan = TTStepPlan(
         is_decode=False,
-        capacity=1,
+        capacity=num_lanes,
         scheduled_req_ids=("request",),
         scheduled_rows=(row,),
         input_rows=(row,),
         req_id_to_row={"request": row},
-        batch_size_per_dp=(1,),
+        batch_size_per_dp=tuple(int(i == lane) for i in range(num_lanes)),
         prefill_empty_slots=(row,),
     )
     runner = _without_speculation(
@@ -341,6 +287,7 @@ def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(monkeypatch):
             _output_tokens_per_step=1,
             model_config=SimpleNamespace(is_multimodal_model=False),
             requests={"request": request},
+            supports_prefill_next_token_ids=False,
         )
     )
 
@@ -351,7 +298,7 @@ def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(monkeypatch):
         SimpleNamespace(info=lambda msg, *args: logged.append(msg % args)),
     )
 
-    model_input = batch.build_model_input(runner, scheduler_output, None, plan)
+    model_input = batch.build_model_input(runner, scheduler_output, plan)
 
     assert logged == ["Prefill chunk for request request: tokens [2, 3) of 8."]
     assert model_input.input_positions.tolist() == [2]
@@ -360,6 +307,61 @@ def test_lane_prefill_input_ends_at_scheduled_chunk_boundary(monkeypatch):
     assert model_input.intermediate_prefill_mask.tolist() == [True]
     # An intermediate chunk must not advance device RNG state.
     assert model_input.perform_device_sampling is False
+    assert model_input.prefill_next_token_ids is None
+    # A model declaring prefill_next_token_ids also gets the next chunk's first
+    # prompt token, which ``input_tokens`` stops short of, read from the
+    # request's own row (lane 1's row in a two-lane batch).
+    runner.supports_prefill_next_token_ids = True
+    model_input = batch.build_model_input(runner, scheduler_output, plan)
+    assert model_input.prefill_next_token_ids.tolist() == [3]
+
+
+@pytest.mark.parametrize("prefill_logprobs", [None, 0])
+def test_lane_prefill_reads_logprobs_from_its_own_rows(prefill_logprobs):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    from vllm_tt_plugin.lane_scheduler import TTStepPlan
+
+    batch = _lane_batch(num_lanes=2, per_lane=1)
+    prefill = _make_req(
+        "prefill", [1, 2, 3], [], dict(temperature=1.0, logprobs=prefill_logprobs)
+    )
+    # A decoding request in the other lane asks for its sampled token's
+    # logprob; this step does not sample it.
+    resident = _make_req("resident", [4, 5], [6], dict(temperature=1.0, logprobs=0))
+    row = _add_to_lane(batch, prefill, lane=0)
+    _add_to_lane(batch, resident, lane=1)
+    batch.num_computed_tokens_cpu[row] = 0
+
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {"prefill": 3}
+    scheduler_output.total_num_scheduled_tokens = 3
+    plan = TTStepPlan(
+        is_decode=False,
+        capacity=2,
+        scheduled_req_ids=("prefill",),
+        scheduled_rows=(row,),
+        input_rows=(row,),
+        req_id_to_row={"prefill": row},
+        batch_size_per_dp=(1, 0),
+        prefill_empty_slots=(row,),
+    )
+    runner = _without_speculation(
+        SimpleNamespace(
+            max_num_blocks_per_req=MAX_MODEL_LEN // BLOCK,
+            _block_tables_per_layer=lambda _: None,
+            check_perform_device_sampling=lambda **_: True,
+            _output_tokens_per_step=1,
+            model_config=SimpleNamespace(is_multimodal_model=False),
+            requests={"prefill": prefill, "resident": resident},
+            supports_prefill_next_token_ids=False,
+        )
+    )
+
+    model_input = batch.build_model_input(runner, scheduler_output, plan)
+
+    assert batch.max_num_logprobs == 0
+    assert model_input.max_num_logprobs == [prefill_logprobs]
 
 
 def test_lane_structured_decode_captures_expected_grammar_request_ids():
@@ -391,74 +393,39 @@ def test_lane_structured_decode_captures_expected_grammar_request_ids():
         )
     )
 
-    model_input = batch.build_model_input(runner, scheduler_output, None, plan)
+    model_input = batch.build_model_input(runner, scheduler_output, plan)
 
     assert model_input.grammar_bitmask == [None]
     assert model_input.structured_output_req_ids == frozenset({"request"})
     assert model_input.defer_device_sampling is True
 
 
-def test_slot_grammar_bitmask_default_preserves_non_strict_mapping():
-    batch = _lane_batch(num_lanes=1, per_lane=2, with_custom=False)
-    request = _make_req(
-        "request",
-        [1, 2],
-        [3],
-        {"temperature": 0.0},
-    )
-    _add_to_lane(batch, request, lane=0)
-    grammar = GrammarOutput(
-        structured_output_request_ids=["request"],
-        grammar_bitmask=np.array([[10, 11]], dtype=np.int32),
-    )
-
-    reordered = batch.slot_grammar_bitmask(grammar, batch_length=2)
-
-    assert reordered.tolist() == [[10, 11], [-1, -1]]
-
-
-def test_sparse_two_lane_grammar_uses_submitted_row_snapshot():
+def test_lane_decode_input_gaps_a_slot_with_prefill_work() -> None:
+    """Keep partial prompts and preemption replays inactive during decode."""
     from vllm.v1.core.sched.output import SchedulerOutput
 
-    batch = _lane_batch(num_lanes=2, per_lane=2, with_custom=False)
-    structured_a = _make_req(
-        "structured-a",
-        [1, 2],
-        [3],
-        {
-            "temperature": 0.0,
-            "structured_outputs": StructuredOutputsParams(json_object=True),
-        },
+    batch = _lane_batch(num_lanes=1, per_lane=3, with_custom=False)
+    decoding = _make_req("decoding", [1, 2, 3], [4], dict(temperature=0.0))
+    decoding.block_ids = ([3],)
+    # Four of the eight prompt tokens are written; the coordinator interleaves
+    # a decode step of the other request before the next chunk.
+    prefilling = _make_req("prefilling", list(range(8)), [], dict(temperature=0.0))
+    prefilling.block_ids = ([5],)
+    prefilling.num_computed_tokens = 4
+    # Resumed after preemption: the replay of its eight prompt tokens and four
+    # outputs has reached ten, past the prompt but two short of the sequence.
+    resumed = _make_req(
+        "resumed", list(range(8)), [8, 9, 10, 11], dict(temperature=0.0)
     )
-    plain = _make_req("plain", [4, 5], [6], {"temperature": 0.0})
-    structured_b = _make_req(
-        "structured-b",
-        [7, 8],
-        [9],
-        {
-            "temperature": 0.0,
-            "structured_outputs": StructuredOutputsParams(json_object=True),
-        },
-    )
-    batch.add_request_to_row(structured_a, 1)
-    batch.add_request_to_row(plain, 2)
-    batch.add_request_to_row(structured_b, 3)
-    requests = {
-        request.req_id: request for request in (structured_a, plain, structured_b)
-    }
+    resumed.block_ids = ([6],)
+    resumed.num_computed_tokens = 10
+    decoding_row = _add_to_lane(batch, decoding, lane=0)
+    prefilling_row = _add_to_lane(batch, prefilling, lane=0)
+    resumed_row = _add_to_lane(batch, resumed, lane=0)
     scheduler_output = SchedulerOutput.make_empty()
-    scheduler_output.num_scheduled_tokens = {
-        "structured-a": 1,
-        "plain": 1,
-        "structured-b": 1,
-    }
-    scheduler_output.total_num_scheduled_tokens = 3
-    plan = _plan(
-        {"structured-a": 1, "plain": 2, "structured-b": 3},
-        is_decode=True,
-        capacity=4,
-        num_lanes=2,
-    )
+    scheduler_output.num_scheduled_tokens = {"decoding": 1}
+    scheduler_output.total_num_scheduled_tokens = 1
+    plan = _plan({"decoding": decoding_row}, is_decode=True, capacity=3)
     runner = _without_speculation(
         SimpleNamespace(
             max_num_blocks_per_req=MAX_MODEL_LEN // BLOCK,
@@ -466,51 +433,28 @@ def test_sparse_two_lane_grammar_uses_submitted_row_snapshot():
             check_perform_device_sampling=lambda **_: True,
             _decode_layout_changed_since_last_decode=False,
             model_config=SimpleNamespace(is_multimodal_model=False),
-            requests=requests,
+            requests={
+                "decoding": decoding,
+                "prefilling": prefilling,
+                "resumed": resumed,
+            },
         )
     )
 
-    model_input = batch.build_model_input(runner, scheduler_output, None, plan)
-    grammar = GrammarOutput(
-        structured_output_request_ids=["structured-b", "structured-a"],
-        grammar_bitmask=np.array([[30, 31], [10, 11]], dtype=np.int32),
-    )
-    reordered = TTModelRunner._reorder_grammar_bitmask(
-        SimpleNamespace(),
-        grammar,
-        model_input,
-        lane_total=4,
-    )
+    model_input = batch.build_model_input(runner, scheduler_output, plan)
 
-    assert model_input.grammar_row_req_ids == (
-        None,
-        "structured-a",
-        "plain",
-        "structured-b",
-    )
-    assert reordered.tolist() == [
-        [-1, -1],
-        [10, 11],
-        [-1, -1],
-        [30, 31],
-    ]
-
-    missing = GrammarOutput(
-        structured_output_request_ids=["structured-a"],
-        grammar_bitmask=np.array([[10, 11]], dtype=np.int32),
-    )
-    with pytest.raises(RuntimeError, match="structured-b"):
-        TTModelRunner._reorder_grammar_bitmask(
-            SimpleNamespace(),
-            missing,
-            model_input,
-            lane_total=4,
-        )
+    # A slot with prefill work decodes nothing: no position, no token, no blocks.
+    table = model_input.block_tables_per_group[0]
+    for row in (prefilling_row, resumed_row):
+        assert model_input.input_positions.tolist()[row] == -1
+        assert model_input.input_tokens.tolist()[row] == [0]
+        assert not table[row].any()
+    assert model_input.input_positions.tolist()[decoding_row] == 3
+    assert model_input.input_tokens.tolist()[decoding_row] == [4]
+    assert table[decoding_row, 0] == 3
 
 
 def test_apply_step_plan_preempted_request_frees_its_row_and_keeps_its_state():
-    from vllm.v1.core.sched.output import CachedRequestData
-
     b = _lane_batch(num_lanes=1, per_lane=2)
     requests: dict = {}
     b.apply_step_plan(
@@ -545,19 +489,14 @@ def test_apply_step_plan_preempted_request_frees_its_row_and_keeps_its_state():
     )
     assert b.req_id_to_index == {"c": 0, "b": 1}
 
-    # "c" finishes, and "a" resumes into the row it left: the resume re-prefills
-    # from the state kept above, so it never has to look the request up again.
-    resumed = CachedRequestData(
-        req_ids=["a"],
-        resumed_req_ids={"a"},
-        new_token_ids=[[]],
-        all_token_ids={"a": [1]},
-        new_block_ids=[([7],)],
-        num_computed_tokens=[0],
-        num_output_tokens=[0],
-    )
+    # "c" finishes, and "a" resumes into the row it left. The V2 scheduler output
+    # delivers the resume as a new request with fresh blocks; the state kept
+    # above is what ``build_cached_request_state`` reads as the held state.
+    resumed = _new_req("a", [1])
+    resumed.block_ids = ([7],)
+    resumed.num_computed_tokens = 0
     b.apply_step_plan(
-        _step_output(finished=["c"], cached=resumed),
+        _step_output(finished=["c"], new_reqs=[resumed]),
         _plan({"a": 0}, capacity=2),
         requests,
         {},
@@ -712,6 +651,7 @@ def _ref_sampling_metadata(batch, n):
         allowed_token_ids_mask=allowed,
         bad_words_token_ids=dict(s.bad_words_token_ids),
         logitsprocs=s.logitsprocs,
+        committed_rows=list(range(n)),
     )
 
 
@@ -721,10 +661,8 @@ def _plain_batch_of_one(
     b = InputBatch(
         max_num_reqs=1,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=VOCAB,
         block_sizes=[BLOCK],
-        kernel_block_sizes=[BLOCK],
         logitsprocs=_make_logitsprocs(1, with_custom=with_custom),
         disable_logprobs=disable_logprobs,
         output_tokens_per_step=output_tokens_per_step,
@@ -1072,18 +1010,19 @@ def test_lane_top_k_uses_rows_in_submitted_step(scheduled_top_k, is_decode):
         num_devices=4,
         tt_data_parallel_size=2,
         model=SimpleNamespace(model_capabilities={"max_device_top_k": 32}),
-        model_config=SimpleNamespace(is_multimodal_model=False, logits_processors=[]),
+        model_config=SimpleNamespace(is_multimodal_model=False),
         max_num_blocks_per_req=MAX_MODEL_LEN // BLOCK,
         _decode_layout_changed_since_last_decode=False,
         _output_tokens_per_step=1,
         _block_tables_per_layer=lambda _: None,
         requests={"prompt": prompt, "waiting": waiting},
+        supports_prefill_next_token_ids=False,
     )
     _without_speculation(runner)
     runner.check_perform_device_sampling = (
         lambda **kwargs: TTModelRunner.check_perform_device_sampling(runner, **kwargs)
     )
-    result = batch.build_model_input(runner, output, None, plan)
+    result = batch.build_model_input(runner, output, plan)
     # Prefill submits only the selected row; merged decode submits every
     # occupied slot, including the waiting top-k 64 request in the other lane.
     assert result.perform_device_sampling is (not is_decode and scheduled_top_k <= 32)
