@@ -212,6 +212,18 @@ only part of the token budget. The request then moves to `running` with
 `is_prefill_chunk` set, and later prefill steps schedule the next chunk until
 the prompt is fully computed.
 
+A positive `long_prefill_token_threshold` caps each chunk. vLLM lifts that cap
+when `get_request_counts` reports a single request, because a lone prefill
+starves no other request. A TT prefill pass hides the running decodes from the
+base scheduler, but they wait for the whole step, so
+`TTScheduler.get_request_counts` still counts them during that pass. The cap
+therefore holds for a long prompt that arrives beside running decodes and for
+each later chunk of it. In single-process lane-DP, every lane runs the one
+prefill step, so `TTLaneCoordinator._schedule_all_lanes` also has each lane's
+prefill pass count the requests that the other lanes hold, running or waiting.
+The cap is lifted only when no other request is running or waiting, on any
+lane.
+
 Two things follow for the TT execution path:
 
 - The value handed to the generator as `prompt_lens` is the *end position of
@@ -270,6 +282,99 @@ only for it:
 
 Text requests of the same launch keep prefix caching and chunked prefill. A
 model that declares True, or omits the key, keeps vLLM's multimodal rules.
+
+#### Long prompts
+
+Two `additional_config["tt"]` keys bound the prefill work of one step further.
+Both need chunked prefill: the platform refuses either key on a launch where
+chunked prefill is off. Both are off when absent, and `TTScheduler` logs one
+line at startup for each key that is set.
+
+The platform also refuses `max_concurrent_partial_prefills` above 0 on a launch with a KV connector: `--kv-transfer-config`, or `--kv-offloading-size`, which vLLM turns into a connector. vLLM queues a request that may load KV asynchronously in `async_kv_waiting`, and a request whose remote KV has arrived in `kv_holding_waiting`. The limit selects only from `running` and `waiting`, so these requests would bypass it.
+
+`max_concurrent_partial_prefills` (integer, at least 0, default 0 = no limit)
+limits the *multi-chunk* requests of a step: requests whose uncached
+remainder needs more than one chunk. Without it, the base scheduler gives
+every running partial prefill and every admitted waiting request a chunk in
+each step, so several long prompts on one engine advance together and all
+reach their first token late. With a limit L above 0:
+
+- A prefill step advances at most L multi-chunk requests, oldest first:
+  running partial prefills in `running` order, then waiting requests in queue
+  order. A request whose remainder fits in one chunk (a short prompt, or the
+  last chunk of a long one) is always admitted, within the step budget.
+- While a waiting multi-chunk request that has a place under L waits next to
+  waiting single-chunk requests, the single-chunk requests go first, also
+  ahead of a multi-chunk request of higher priority under
+  `--scheduling-policy priority`. This lasts at most 8 consecutive prefill
+  steps that admit a request ahead of it (`SHORT_FIRST_MAX_STEPS`), so a
+  stream of short prompts cannot starve a long one. A prefill pass that
+  admits nothing, because running decodes hold every slot, the scheduler is
+  paused or KV blocks run short, does not count. Once the bound is reached,
+  single-chunk requests stop going first until a multi-chunk request that has
+  a place is admitted.
+- A waiting request that the base pass would skip in this step is not a candidate (`TTScheduler._can_start_waiting_request`): its structured-output grammar still compiles or failed to compile, its remote KV has not arrived, it waits for streaming input, or its output from before a preemption is still in flight. It takes no place under L, makes no multi-chunk request wait for it as a single-chunk request, and is not held. It stays in `waiting`, where the base pass promotes it when it is ready, or reports its grammar error. A grammar that finishes compiling after the selection and before the base pass reaches its request lets that request start in the same step, even when it needs more than one chunk and L requests already advance. From the next step it is a running partial prefill and counts against L.
+- One chunk is what `Scheduler.schedule` gives a request from where it
+  starts: at most `max_num_scheduled_tokens`, `max_num_batched_tokens` less
+  the draft slots, a positive `long_prefill_token_threshold` and the
+  `prefill_chunk_cap_table` cap. The multimodal part of a prompt of a model
+  that declares `supports_multimodal_prefill_resume` False takes a whole step.
+  vLLM's lift of the threshold for a lone request, its adaptive floor and the
+  chunk ends of its Mamba split are not modelled.
+- A waiting request that has computed nothing starts where its prefix-cache
+  hit would end. `TTScheduler._estimated_cache_hit` asks the KV cache
+  coordinator's `find_longest_cache_hit`, which only reads the block pool. For
+  a model with `MambaSpec` groups, the hit holds only up to a block boundary
+  where the GDN state block is cached too, so a follow-up turn whose cached
+  attention blocks reach past the last cached GDN state is not taken for a
+  short prompt. The lookup has the bound that `get_computed_blocks` uses
+  (`Request.get_max_cache_hit_length`), so a request that asks for prompt
+  logprobs counts at most its `prompt_logprob_start` tokens, and none unless
+  it sets `skip_reading_prefix_cache` False. A model's
+  `confirm_prefix_cache_hit` and a KV connector's external tokens are not
+  asked.
+
+`_schedule_prefill_only` hides the requests the limit holds back (held
+requests, `HeldPrefills`) from its base `schedule()` pass, like the running
+decodes, and puts them back in their places before it returns. A held partial prefill keeps its computed tokens, blocks and slot,
+and lowers both `max_num_running_reqs` and `max_num_active_reqs` for the pass.
+`get_request_counts` counts the held requests during the pass, so the
+threshold stays on the prompt that runs while they wait. Outside the pass
+nothing is hidden: `_has_pending_prefill`, the decode interleave, the decode
+fallback and a prefill kept in `_deferred_prefill` see every request. Requests
+in `kv_holding_waiting` are neither held nor counted. vLLM queues a waiting
+request there when it holds KV blocks (`Scheduler._enqueue_waiting_request`).
+Without a KV connector, which the platform refuses beside the limit, that is
+a resumable streaming-input request whose earlier input is computed.
+
+In single-process lane-DP, each lane's `TTScheduler` applies
+`max_concurrent_partial_prefills` to its own requests only, so one prefill
+step of N lanes can advance up to N times L multi-chunk requests, at most L
+on each lane.
+
+`prefill_chunk_cap_table` (list of `[start_tokens, max_chunk_tokens]` integer
+pairs, default empty) caps a text chunk by the depth it starts at: a chunk
+that starts at depth `s` holds at most the `max_chunk_tokens` of the pair with
+the largest `start_tokens <= s`, and a chunk that starts before every pair is
+not capped. Attention work per token grows with depth, so deeper chunks can be
+kept shorter to bound a step's duration. `start_tokens` must be at least 0
+and unique; `max_chunk_tokens` must be positive and a multiple of
+`prefill_chunk_alignment`, and of the KV block size when vLLM's Mamba split
+ends chunks on KV block boundaries (`MambaSpec` groups in mode `align`).
+`TTScheduler.__init__` checks the alignment, which it alone knows for a model
+with `MambaSpec` groups. In `_mamba_block_aligned_split` the cap applies after
+vLLM's split and before `_align_prefill_chunk_end`. Unlike
+`long_prefill_token_threshold`, it also caps a request that runs alone. Decode
+steps and multimodal chunks are not capped. For a model that declares
+`supports_multimodal_prefill_resume` True, that is every chunk of a multimodal
+request. For a model that declares False, it is the chunk that holds the
+multimodal items, which `_multimodal_prefill_grant` sizes; the text chunks
+after the last item are capped.
+
+Example: `{"tt": {"max_concurrent_partial_prefills": 1, "prefill_chunk_cap_table": [[0, 16384], [131072, 8192]]}}`.
+With `long_prefill_token_threshold` 16384, a 200000-token prompt then runs in
+chunks of 16384 tokens up to depth 131072 and of 8192 after it, and a second
+long prompt waits for it while short prompts still join its steps.
 
 ### Decode interleave
 
