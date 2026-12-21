@@ -108,7 +108,10 @@ def kv_transfer_layout(
     model
         The TT model; its optional ``get_kv_transfer_layout(kv_caches,
         kv_cache_config)`` returns, per layer name, a sequence of
-        ``(tensor, block_bytes, shards)``.
+        ``(tensor, block_bytes, shards)``. A layer that aliases another layer's
+        physical KV buffer (for example a KV-shared sink layer) may return an
+        empty sequence ``()`` so connectors transfer the shared buffer only
+        once under its source layer.
     kv_caches
         What the model's KV allocator returned.
     kv_cache_config
@@ -118,8 +121,8 @@ def kv_transfer_layout(
     ------
     ValueError
         When the layout leaves out a layer name of ``kv_cache_config``,
-        gives a layer no part, or a part's ``block_bytes`` or ``shards`` are
-        empty.
+        declares no part across all layers, or a part's ``block_bytes`` or
+        ``shards`` are empty.
     """
     declare = getattr(model, "get_kv_transfer_layout", None)
     if declare is None:
@@ -133,9 +136,9 @@ def kv_transfer_layout(
         for name, parts in declared.items()
     }
     _check_covers(layers, kv_cache_config)
+    if not any(layers.values()):
+        raise ValueError("The KV layout declares no part holding any layer's KV.")
     for name, parts in layers.items():
-        if not parts:
-            raise ValueError(f"Layer {name} declares no part holding its KV.")
         for part in parts:
             if part.block_bytes <= 0 or not part.shards or not all(part.shards):
                 raise ValueError(f"Layer {name} declares an empty part: {part}.")

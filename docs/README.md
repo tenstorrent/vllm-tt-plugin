@@ -15,6 +15,7 @@ Model contracts specify what a TT model adapter must implement.
 | [DiffusionGemma block serving](diffusion-gemma.md) | Launch command, request validation, and block metrics |
 | [Runtime architecture](ARCHITECTURE.md) | Runtime classes the plugin selects and the TT execution model |
 | [Scheduling](SCHEDULING.md) | Scheduling, queueing, and the execution flow of each data-parallel mode |
+| [Prefill/decode disaggregation](PD_DISAGGREGATION.md) | Direct card-DRAM KV transfer over RDMA (`NixlPushConnector` chunked push and `NixlConnector` pull); host requirements, install, launch commands, limits |
 | [vLLM-Omni](VLLM_OMNI.md) | TT stages under `vllm serve --omni`: installation, the `tt_llm` pipeline, stage requirements and payloads |
 
 ## Model contracts
@@ -36,4 +37,6 @@ Model contracts specify what a TT model adapter must implement.
 |---|---|
 | [install-vllm-tt.sh](install-vllm-tt.sh) | Installs vLLM and the plugin into a prepared environment; source it, do not execute it |
 | [vllm-overrides.txt](vllm-overrides.txt) | Dependency overrides applied by the install script |
+| [pd-install.sh](pd-install.sh) | Builds and installs NIXL's Tenstorrent build (`tenstorrent/nixl`) and `vllm-router` for P/D; run it with `bash` |
+| [pd-check-host.sh](pd-check-host.sh) | Checks a host for P/D and prints its RDMA settings; changes nothing |
 | [install-vllm-omni.sh](install-vllm-omni.sh) | Installs vLLM-Omni after `install-vllm-tt.sh`; source it, do not execute it |
