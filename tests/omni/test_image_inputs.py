@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
-"""TT_OMNI_IMAGE_INPUTS: reference-image capacity for pipeline classes vLLM-Omni does not describe."""
+"""TT_OMNI_IMAGE_INPUTS: reference-image capacity for pipelines vLLM-Omni lacks."""
 
 import pytest
 
@@ -8,7 +8,10 @@ pytest.importorskip("vllm_omni")
 
 from vllm_omni.diffusion import model_metadata as mm  # noqa: E402
 
-from vllm_tt_plugin.omni.entrypoints import parse_image_inputs, register_image_inputs  # noqa: E402
+from vllm_tt_plugin.omni.entrypoints import (  # noqa: E402
+    parse_image_inputs,
+    register_image_inputs,
+)
 
 
 def test_parse_rejects_malformed():
@@ -18,15 +21,22 @@ def test_parse_rejects_malformed():
 
 
 def test_register_adds_unknown_class_only():
-    table = {"Flux3Pipeline": mm.DiffusionModelMetadata(supports_multimodal_inputs=True,
-                                                        max_multimodal_image_inputs=10)}
+    table = {
+        "Flux3Pipeline": mm.DiffusionModelMetadata(
+            supports_multimodal_inputs=True, max_multimodal_image_inputs=10
+        )
+    }
     added = register_image_inputs(table, env="Ideogram46Pipeline=10,Flux3Pipeline=1")
     assert added == ["Ideogram46Pipeline"]
     entry = table["Ideogram46Pipeline"]
     assert entry.supports_multimodal_inputs and entry.max_multimodal_image_inputs == 10
     assert entry.final_output_type == "image"
-    assert table["Flux3Pipeline"].max_multimodal_image_inputs == 10  # vLLM-Omni's own entry is kept
-    assert register_image_inputs(table, env="Ideogram46Pipeline=10") == []  # repeat calls change nothing
+    assert (
+        table["Flux3Pipeline"].max_multimodal_image_inputs == 10
+    )  # vLLM-Omni's own entry is kept
+    assert (
+        register_image_inputs(table, env="Ideogram46Pipeline=10") == []
+    )  # repeat calls change nothing
 
 
 def test_unset_env_changes_nothing():

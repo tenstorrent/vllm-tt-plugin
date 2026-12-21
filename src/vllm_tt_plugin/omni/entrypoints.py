@@ -98,13 +98,18 @@ def parse_image_inputs(value: str) -> dict[str, int]:
             continue
         name, sep, count = item.partition("=")
         if not sep or not name.strip() or not count.strip().isdigit() or int(count) < 1:
-            raise ValueError(f"{IMAGE_INPUTS_ENV}: expected PipelineClass=N with N >= 1, got {item!r}")
+            raise ValueError(
+                f"{IMAGE_INPUTS_ENV}: expected PipelineClass=N with N >= 1, "
+                f"got {item!r}"
+            )
         out[name.strip()] = int(count)
     return out
 
 
-def register_image_inputs(table: dict | None = None, env: str | None = None) -> list[str]:
-    """Let image endpoints accept reference images for diffusion pipelines vLLM-Omni has no entry for.
+def register_image_inputs(
+    table: dict | None = None, env: str | None = None
+) -> list[str]:
+    """Accept reference images for diffusion pipelines vLLM-Omni has no entry for.
 
     vLLM-Omni's ``/v1/images/edits`` admits at most one image for a pipeline class
     missing from its capability table (``vllm_omni.diffusion.model_metadata``),
@@ -121,7 +126,9 @@ def register_image_inputs(table: dict | None = None, env: str | None = None) -> 
     """
     import os
 
-    wanted = parse_image_inputs(os.environ.get(IMAGE_INPUTS_ENV, "") if env is None else env)
+    wanted = parse_image_inputs(
+        os.environ.get(IMAGE_INPUTS_ENV, "") if env is None else env
+    )
     if not wanted:
         return []
     from vllm_omni.diffusion import model_metadata as mm
@@ -131,12 +138,18 @@ def register_image_inputs(table: dict | None = None, env: str | None = None) -> 
     for name, count in wanted.items():
         if name in table:
             continue
-        table[name] = mm.DiffusionModelMetadata(supports_multimodal_inputs=True,
-                                                max_multimodal_image_inputs=count,
-                                                final_output_type="image")
+        table[name] = mm.DiffusionModelMetadata(
+            supports_multimodal_inputs=True,
+            max_multimodal_image_inputs=count,
+            final_output_type="image",
+        )
         added.append(name)
     if added:
-        logger.info("Pipelines that take reference images (%s): %s", IMAGE_INPUTS_ENV, ", ".join(added))
+        logger.info(
+            "Pipelines that take reference images (%s): %s",
+            IMAGE_INPUTS_ENV,
+            ", ".join(added),
+        )
     return added
 
 
