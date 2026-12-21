@@ -39,7 +39,7 @@ covers Python 3.12.
 export VIRTUAL_ENV="$PWD/.venv"
 export UV_TORCH_BACKEND=cpu
 uv venv --python 3.12 "$VIRTUAL_ENV"
-uv pip install torch                # stands in for what tt-metal owns
+uv pip install "torch==2.11.0"      # Match torchvision in docs/install-vllm-tt.sh
 source docs/install-vllm-tt.sh      # sourced, not executed
 uv pip install -e ".[dev]"
 ```
