@@ -22,6 +22,8 @@ area is reorganized.
 | [unit/kv/test_push.py](unit/kv/test_push.py) | Chunked KV push eligibility and launch constraints |
 | [support/kv_cache.py](support/kv_cache.py) | A fake paged KV cache and the cluster facts around it (cards, DRAM bank tables), shared by the KV tests |
 | [support/front_packed.py](support/front_packed.py), [support/lane.py](support/lane.py), [support/platform.py](support/platform.py), [support/sampling_routing.py](support/sampling_routing.py) | Runner fakes, scheduler outputs, step plans, and config stubs shared by the custom logits processor tests and older root-level tests |
+| [omni/](omni/) | vLLM-Omni glue: platform detection and registration, the `tt_llm` deploy config, the AR stage scheduler under Omni's request handling, the AR and generation stage runners, and the diffusion worker's process groups; skipped without `vllm_omni` (`source docs/install-vllm-omni.sh`) |
+| [support/omni.py](support/omni.py) | Stage payloads shared by the vLLM-Omni tests |
 | [tt/test_logprobs.py](tt/test_logprobs.py) | Logprobs returned by a live server on TT hardware |
 | [tt/test_systemone.py](tt/test_systemone.py) | `/v1/systemone` structured decisions on a live server; skips on models vLLM does not serve it for |
 

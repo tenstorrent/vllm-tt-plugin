@@ -99,6 +99,7 @@ and adapter-specific restrictions.
 | [Sampling](docs/CONFIGURATION.md#structured-output-sampling) | The runner selects device or host sampling based on adapter capabilities and request settings, including structured output constraints. |
 | [Speculative decoding](docs/SPECULATIVE_DECODING.md) | Supporting adapters verify draft tokens from the host `ngram` proposer or the model's `custom_class` drafter. |
 | [Prefill/decode disaggregation](docs/PD_DISAGGREGATION.md) | Direct card-DRAM KV transfer over RDMA (`NixlPushConnector` chunked push and `NixlConnector` pull) on Blackhole hardware. |
+| [vLLM-Omni](docs/VLLM_OMNI.md) | With vLLM-Omni installed (`source docs/install-vllm-omni.sh`), `vllm serve <model> --omni` runs its stages on TT hardware: any TT LLM serves as a one-stage `tt_llm` pipeline, and a TT diffusion pipeline class serves through vLLM-Omni's diffusion engine. |
 
 <details>
 <summary><strong>Package layout by responsibility</strong></summary>
@@ -116,6 +117,7 @@ and adapter-specific restrictions.
 | Speculative decoding | [`spec_admission.py`](src/vllm_tt_plugin/spec_admission.py), [`spec_decode.py`](src/vllm_tt_plugin/spec_decode.py), [`ngram_proposer.py`](src/vllm_tt_plugin/ngram_proposer.py), [`spec_accept.py`](src/vllm_tt_plugin/spec_accept.py), [`spec_chain.py`](src/vllm_tt_plugin/spec_chain.py), [`spec_token_mask.py`](src/vllm_tt_plugin/spec_token_mask.py) |
 | Pooling and pipeline outputs | [`pooling.py`](src/vllm_tt_plugin/pooling.py), [`stage_outputs.py`](src/vllm_tt_plugin/stage_outputs.py) |
 | Output parsers | [`parsers/`](src/vllm_tt_plugin/parsers/) |
+| vLLM-Omni platform, stage workers, runners and pipelines | [`omni/`](src/vllm_tt_plugin/omni/) |
 | Logging and exceptions | [`logger.py`](src/vllm_tt_plugin/logger.py), [`exceptions.py`](src/vllm_tt_plugin/exceptions.py) |
 | Legacy tt-run / MPI launcher | [`launcher.py`](src/vllm_tt_plugin/launcher.py) (vLLM 0.34.0 does not invoke this launcher) |
 

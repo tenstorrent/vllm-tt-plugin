@@ -1,0 +1,20 @@
+# Serve a TT LLM through vLLM-Omni as one text stage:
+#
+#   vllm serve <model> --omni --deploy-config examples/omni/tt_llm.yaml
+#
+# `pipeline: tt_llm` is registered by vllm-tt-plugin; the stage runs the TT
+# architecture of the model's own (``TT`` + its Hugging Face architecture), as
+# plain `vllm serve` does.
+pipeline: tt_llm
+
+stages:
+  - stage_id: 0
+    # TT_VISIBLE_DEVICES for this stage's process.
+    devices: "0"
+    # A TT vLLM-Omni stage returns synchronous outputs; Omni defaults to async.
+    async_scheduling: false
+    max_num_seqs: 32
+    max_model_len: 4096
+    # Options under `tt`, as in --additional-config for plain `vllm serve`.
+    additional_config:
+      tt: {}
