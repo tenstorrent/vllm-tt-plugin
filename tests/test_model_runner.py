@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 """Host-only tests for ``TTModelRunner`` (non-lane path)."""
 
+from collections import deque
+from threading import Event, Lock
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,20 +11,23 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
-from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.output import CachedRequestData, GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheTensor,
 )
-from vllm.v1.sample.ops.bad_words import apply_bad_words
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
 from vllm_tt_plugin import input_batch as input_batch_module
-from vllm_tt_plugin.input_batch import InputBatch
+from vllm_tt_plugin.async_decode import TTAsyncDecodeController
+from vllm_tt_plugin.host_sampler import create_host_sampler
+from vllm_tt_plugin.input_batch import InputBatch, TTLaneInputBatch
+from vllm_tt_plugin.lane_scheduler import TTStepPlan
 from vllm_tt_plugin.model_runner import TTModelRunner
+from vllm_tt_plugin.request_state import CachedRequestState
+from vllm_tt_plugin.sample.bad_words import apply_bad_words
 from vllm_tt_plugin.worker import TTWorker
 
 # region Constants
@@ -47,10 +52,8 @@ def _batch_with_one_request(
     batch = InputBatch(
         max_num_reqs=MAX_NUM_REQS,
         max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_MODEL_LEN,
         vocab_size=VOCAB_SIZE,
         block_sizes=[BLOCK_SIZE],
-        kernel_block_sizes=[BLOCK_SIZE],
     )
     request = CachedRequestState(
         req_id="r",
@@ -82,6 +85,7 @@ def _fake_runner(batch: InputBatch, request: CachedRequestState) -> SimpleNamesp
         tt_data_parallel_size=DP_SIZE,
         max_num_blocks_per_req=MAX_MODEL_LEN // BLOCK_SIZE,
         supports_stage_inputs=False,
+        supports_prefill_next_token_ids=False,
         model_config=SimpleNamespace(is_multimodal_model=False),
         check_perform_device_sampling=lambda **_: False,
         _block_tables_per_layer=lambda _: None,
@@ -90,6 +94,7 @@ def _fake_runner(batch: InputBatch, request: CachedRequestState) -> SimpleNamesp
         _sampling_params_for_padded_decode=lambda params, req_indices, n: params,
         _decode_layout_changed_since_last_decode=False,
         _build_host_generators=TTModelRunner._build_host_generators,
+        _mamba_groups=None,
     )
     # The output-commit methods resolve the step's committed width through
     # _tt_committed_width (reads _is_adaptive_block_output + _output_tokens_per_step).
@@ -100,10 +105,50 @@ def _fake_runner(batch: InputBatch, request: CachedRequestState) -> SimpleNamesp
     # that does not speculate they return the rows unchanged.
     for name in (
         "_spec_decode_rows",
+        "_decode_device_sampled",
         "_reset_spec_state_for_prefill",
         "_spec_grammar_rows_per_request",
     ):
         setattr(runner, name, getattr(TTModelRunner, name).__get__(runner))
+    return runner
+
+
+def _async_decode_runner(
+    batch: InputBatch, request: CachedRequestState
+) -> TTModelRunner:
+    """Build a runner that schedules asynchronously and samples decode on device.
+
+    The input batch comes from ``_fake_runner``; sampling decisions are the
+    production ones. The caller sets ``supports_device_grammar``,
+    ``trace_mode`` and the model.
+    """
+    runner = TTModelRunner.__new__(TTModelRunner)
+    runner.__dict__.update(vars(_fake_runner(batch, request)))
+    del runner.check_perform_device_sampling
+    del runner._decode_device_sampled
+    del runner._sampling_params_for_padded_decode
+    runner.model_config.logits_processors = []
+    runner.model_config.max_model_len = MAX_MODEL_LEN
+    runner.encoder_cache = {}
+    runner.kv_caches = object()
+    runner.request_specific_rope = False
+    runner.supports_stage_outputs = False
+    runner.supports_topk_logprobs = False
+    runner.sample_on_device_mode = "decode_only"
+    runner.seeded_sampling_policy = "auto"
+    runner.num_devices = 1
+    runner.vocab_size = VOCAB_SIZE
+    runner.bitmask_size = VOCAB_SIZE // 32
+    runner.async_decode_scheduling = True
+    runner.scheduler_config = SimpleNamespace(async_scheduling=True)
+    runner._steady_decode_lock = Lock()
+    runner._pending_samples = deque()
+    runner._pending_async_steps = deque()
+    runner._pending_async_overlap_ok = deque()
+    runner._completed_decode_steps = deque()
+    runner._pending_state_slot_settle = None
+    runner._pending_decode_state_slot_remap = None
+    runner._pending_state_slot_moves = None
     return runner
 
 
@@ -162,7 +207,9 @@ def test_kv_cache_layout_resolves_to_lbnhc_for_mixed_specs():
         for num_kv_heads in (1, 4)
     ]
     vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(kv_cache_layout=None),
+        cache_config=SimpleNamespace(
+            kv_cache_layout=None, enable_extensible_kv_cache=False
+        ),
         kv_transfer_config=None,
     )
     supported = TTWorker.get_supported_kv_cache_layouts(TTWorker.__new__(TTWorker))
@@ -181,14 +228,12 @@ def _prepare(runner, *rows):
     out.total_num_scheduled_tokens = sum(s for _, s, _, _ in rows)
     out.scheduled_cached_reqs = CachedRequestData(
         req_ids=[r for r, *_ in rows],
-        resumed_req_ids=set(),
         new_token_ids=[[] for _ in rows],
-        all_token_ids={},
         new_block_ids=[None for _ in rows],
         num_computed_tokens=[c for _, _, c, _ in rows],
         num_output_tokens=[o for *_, o in rows],
     )
-    return TTModelRunner._prepare_model_inputs(runner, out, None)
+    return TTModelRunner._prepare_model_inputs(runner, out)
 
 
 # endregion Test helpers
@@ -218,20 +263,79 @@ def test_cached_chunked_prefill_classification(
     scheduler_output.total_num_scheduled_tokens = num_scheduled_tokens
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=["r"],
-        resumed_req_ids=set(),
         new_token_ids=[[]],
-        all_token_ids={},
         new_block_ids=[None],
         num_computed_tokens=[num_computed_tokens],
         num_output_tokens=[0],
     )
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
     assert model_input is not None
     assert model_input.prompt_lens.tolist() == [
         num_computed_tokens + num_scheduled_tokens
     ]
     assert model_input.intermediate_prefill_mask.tolist() == [intermediate_prefill_mask]
+
+
+@pytest.mark.parametrize(
+    "rows, next_token_ids",
+    [
+        ([(8, 0, 0, 2)], [2]),
+        ([(8, 0, 4, 2)], [6]),
+        ([(8, 0, 6, 2)], [-1]),
+        # Resumed replay of a 4-token prompt and 6 outputs: the chunk ending at
+        # 6 hands the output token there.
+        ([(4, 6, 4, 2)], [6]),
+        # An intermediate row next to a final one, front-packed in one step.
+        ([(8, 0, 4, 2), (3, 0, 0, 3)], [6, -1]),
+    ],
+)
+@pytest.mark.parametrize("declared", [True, False])
+def test_prefill_next_token_ids_for_a_declaring_model(
+    rows: list[tuple[int, int, int, int]], next_token_ids: list[int], declared: bool
+):
+    """``prefill_next_token_ids``: an intermediate row carries its next token.
+
+    Each row is ``(prompt_len, output_len, num_computed, num_scheduled)`` of
+    one request, whose token at position p is p, so a chunk ending at e short
+    of the request's length hands the model e (the next chunk's first token);
+    a chunk that ends the scheduled sequence hands -1. ``tokens`` stops at the
+    step's largest chunk end. Without the declaration nothing is built.
+    """
+    (prompt_len, output_len, num_computed, num_scheduled), *others = rows
+    batch, request = _batch_with_one_request(
+        prompt_len=prompt_len,
+        output_len=output_len,
+        num_computed_tokens=num_computed,
+    )
+    runner = _fake_runner(batch, request)
+    runner.supports_prefill_next_token_ids = declared
+    scheduled = [("r", num_scheduled, num_computed, output_len)]
+    for i, (prompt_len, output_len, num_computed, num_scheduled) in enumerate(
+        others, start=1
+    ):
+        _, other = _batch_with_one_request(
+            prompt_len=prompt_len,
+            output_len=output_len,
+            num_computed_tokens=num_computed,
+        )
+        other.req_id = f"r{i}"
+        batch.add_request(other)
+        runner.requests[other.req_id] = other
+        scheduled.append((other.req_id, num_scheduled, num_computed, output_len))
+
+    model_input = _prepare(runner, *scheduled)
+
+    ends = [
+        num_computed + num_scheduled for _, num_scheduled, num_computed, _ in scheduled
+    ]
+    assert model_input.prompt_lens.tolist() == ends
+    assert model_input.input_tokens[0].tolist() == list(range(max(ends)))
+    if declared:
+        assert model_input.prefill_next_token_ids.dtype == torch.int64
+        assert model_input.prefill_next_token_ids.tolist() == next_token_ids
+    else:
+        assert model_input.prefill_next_token_ids is None
 
 
 def test_resumed_replay_past_prompt_length_remains_prefill():
@@ -254,15 +358,13 @@ def test_resumed_replay_past_prompt_length_remains_prefill():
 
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=["r"],
-        resumed_req_ids=set(),
         new_token_ids=[[]],
-        all_token_ids={},
         new_block_ids=[None],
         num_computed_tokens=[num_computed_tokens],
         num_output_tokens=[6],
     )
 
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
     assert model_input is not None
     # A decode step would set `prompt_lens=None` and sample a token.
@@ -404,15 +506,13 @@ def test_completed_cached_request_builds_decode_input(output_len: int):
     scheduler_output.total_num_scheduled_tokens = num_scheduled_tokens
     scheduler_output.scheduled_cached_reqs = CachedRequestData(
         req_ids=["r"],
-        resumed_req_ids=set(),
         new_token_ids=[[]],
-        all_token_ids={},
         new_block_ids=[None],
         num_computed_tokens=[num_computed_tokens],
         num_output_tokens=[output_len],
     )
 
-    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
+    model_input = TTModelRunner._prepare_model_inputs(runner, scheduler_output)
 
     assert model_input is not None
     assert model_input.prompt_lens is None
@@ -509,7 +609,7 @@ def test_block_resume_replay_past_one_canvas_remains_prefill():
 
 
 def test_decode_with_bad_words_carries_the_output_history_without_penalties():
-    """vLLM's bad-words op bans a word's last token only after the rest of it.
+    """The bad-words op bans a word's last token only after the rest of it.
 
     It reads the rest of the word from the output history the host sampler is
     handed, so a decode with bad words carries that history even when no row
@@ -584,15 +684,301 @@ def test_device_penalties_follow_model_capability(declared, has_penalties):
         num_devices=4,
         tt_data_parallel_size=1,
         model=SimpleNamespace(model_capabilities=capabilities),
-        model_config=SimpleNamespace(logits_processors=[]),
         input_batch=SimpleNamespace(
             no_penalties=not has_penalties,
             no_allowed_token_ids=True,
             max_num_logprobs=None,
             sampling=SimpleNamespace(
-                bad_words_token_ids={}, has_active_logitsprocs=lambda: False
+                bad_words_token_ids={},
+                logprob_token_ids={},
+                has_active_logitsprocs=lambda: False,
             ),
         ),
     )
     expected = not (has_penalties and declared is False)
     assert TTModelRunner.check_perform_device_sampling(runner, True, False) is expected
+
+
+@pytest.mark.parametrize("lane", [False, True], ids=["front-packed", "lane"])
+@pytest.mark.parametrize("transition", ["steady", "page-table", "layout"])
+def test_structured_decode_submits_next_forward_before_readback(
+    monkeypatch, lane: bool, transition: str
+) -> None:
+    """Check when the next forward must wait for a sampled token's host copy.
+
+    Run a forward, sample a token using a grammar mask, and start
+    copying that token from device to host without finishing the copy.
+    It checks that the next forward runs while the copy is pending for an
+    unchanged batch or a KV block mapping update, but waits for the copy and
+    reloads inputs when the batch layout is marked as changed.
+    """
+    # region Build batch and request
+    batch, request = _batch_with_one_request(
+        prompt_len=4,
+        output_len=1,
+        num_computed_tokens=4,
+        sampling_params=SamplingParams(
+            temperature=0,
+            structured_outputs=StructuredOutputsParams(regex="4567"),
+        ),
+    )
+
+    slot = 3 if lane else 0  # Batch row occupied by `request`.
+    if lane:
+        batch = TTLaneInputBatch(
+            num_lanes=2,
+            per_lane=2,
+            max_model_len=MAX_MODEL_LEN,
+            vocab_size=VOCAB_SIZE,
+            block_sizes=[BLOCK_SIZE],
+        )
+        batch.add_request_to_row(request, slot)
+    # endregion
+
+    # region Simulate model runner
+    runner = _async_decode_runner(batch, request)
+    runner.supports_device_grammar = True
+    runner.trace_mode = "decode_only"
+    # endregion
+
+    # region Simulate device forward, sampling, and readback
+    state = SimpleNamespace(tokens=None, payload=None)
+    forwards, reads = [], []
+    page_reloads = []
+    drain_allowed = Event()
+    waits = []
+
+    def decode_forward(*, tokens, reload_inputs, **kwargs):
+        assert state.payload is None, "Previous logits were not sampled."
+        assert kwargs["defer_device_sampling"], (
+            "Forward should defer device sampling until grammar is supplied."
+        )
+
+        if reload_inputs:
+            state.tokens = tokens.clone()
+
+        forwards.append((int(state.tokens[slot, 0]), reload_inputs))
+        page_reloads.append(kwargs["reload_page_table"])
+
+        state.payload = object()
+        return state.payload
+
+    def sample_deferred_decode(payload, *, grammar_bitmask, sampling_params):
+        assert payload is state.payload, (
+            "Sampling should consume the current forward's logits payload."
+        )
+
+        token = int(state.tokens[slot, 0]) + 1
+        assert int(grammar_bitmask[slot, 0]) == 1 << token, (
+            f"Grammar at row {slot} should allow only token {token}."
+        )
+
+        state.tokens[slot, 0] = token
+        state.payload = None
+
+        return state.tokens
+
+    def read_decode_output(tokens, *, async_read):
+        assert async_read, "Token readback should be asynchronous."
+
+        host = torch.full_like(tokens, -99)
+        event = Event()
+        reads.append((host, tokens.clone(), event))
+
+        return host, [event]
+
+    def synchronize(event):
+        if not event.is_set():
+            assert drain_allowed.is_set(), (
+                "forward waited for a deliberately held readback"
+            )
+
+            release(next(i for i, read in enumerate(reads) if read[2] is event))
+
+        waits.append((event, len(forwards)))
+
+    runner.model = SimpleNamespace(
+        decode_input_update_contract=1,
+        model_capabilities={
+            "supports_async_decode": True,
+            "supports_sample_on_device": True,
+            "supports_device_grammar": True,
+        },
+        decode_forward=decode_forward,
+        sample_deferred_decode=sample_deferred_decode,
+        read_decode_output=read_decode_output,
+    )
+    runner.async_decode = TTAsyncDecodeController(runner)
+    monkeypatch.setattr(
+        "vllm_tt_plugin.async_decode.ttnn.event_synchronize", synchronize
+    )
+    # endregion
+
+    # region Define helpers to forward, sample, and finish readback
+    def forward(step):
+        output = SchedulerOutput.make_empty()
+        output.num_scheduled_tokens = {"r": 1}
+        output.total_num_scheduled_tokens = 1
+        output.scheduled_cached_reqs = CachedRequestData(
+            req_ids=["r"],
+            new_token_ids=[[]],
+            new_block_ids=[None],
+            num_computed_tokens=[4 + step],
+            num_output_tokens=[1 + step],
+        )
+        if step == 2 and transition == "page-table":
+            output.scheduled_cached_reqs.new_block_ids = [([1],)]
+        output.pending_structured_output_tokens = step > 0
+        if lane:
+            output._tt_step_state = SimpleNamespace(
+                plan=TTStepPlan(
+                    is_decode=True,
+                    capacity=MAX_NUM_REQS,
+                    scheduled_req_ids=("r",),
+                    scheduled_rows=(slot,),
+                    input_rows=tuple(range(MAX_NUM_REQS)),
+                    req_id_to_row={"r": slot},
+                    batch_size_per_dp=(2, 2),
+                    prefill_empty_slots=None,
+                )
+            )
+
+        assert runner.execute_model(output) is None, (
+            "Forward should leave sampling to sample_tokens()."
+        )
+
+    def sample(token):
+        mask = np.zeros((1, VOCAB_SIZE // 32), dtype=np.int32)
+        mask[0, 0] = 1 << token
+        return runner.sample_tokens(GrammarOutput(["r"], mask))
+
+    def release(index):
+        host, snapshot, event = reads[index]
+        host.copy_(snapshot)
+        event.set()
+
+    # endregion
+
+    # region Run first forward, finish readback
+    forward(0)
+    first = sample(5)
+    release(0)
+    assert first.get_output().sampled_token_ids == [[5]], (
+        "Readback should be finished, with host output storing token 5."
+    )
+    # endregion
+
+    # region Run second forward, leave readback pending
+    forward(1)
+    second = sample(6)
+    assert not reads[1][2].is_set(), "Token 6 sampled but readback should be pending."
+    # endregion
+
+    # region Run third forward, check whether it waited for readback
+    if transition == "layout":
+        runner._decode_layout_changed_since_last_decode = True
+        drain_allowed.set()
+
+    forward(2)
+    assert forwards == [(4, True), (5, False), (6, transition == "layout")], (
+        "Tokens 4, 5, 6 should've been forwarded."
+    )
+    assert page_reloads == [False, False, transition == "page-table"], (
+        "Only the third forward in the 'page-table' case should reload "
+        "the KV block mapping."
+    )
+
+    if transition == "layout":
+        assert reads[1][2].is_set(), "Token 6 readback is finished."
+        assert (reads[1][2], 2) in waits, (
+            "Layout change should drain token 6 readback before the third forward."
+        )
+        assert request.output_token_ids == [4, 5, 6], (
+            "Host should store tokens 4, 5, 6."
+        )
+    else:
+        assert not reads[1][2].is_set(), (
+            "Third forward should consume token 6 while its readback is pending."
+        )
+        assert request.output_token_ids == [4, 5], (
+            "Host should still store only tokens 4, 5 while device consumes token 6."
+        )
+    # endregion
+
+    # region Finish second readback, sample and read back third output
+    release(1)
+    assert second.get_output().sampled_token_ids == [[6]], (
+        "Finished second readback should return host output storing token 6."
+    )
+
+    third = sample(7)
+    release(2)
+    assert third.get_output().sampled_token_ids == [[7]], (
+        "Finished third readback should return host output storing token 7."
+    )
+    # endregion
+
+
+def test_a_grammar_only_vllm_tracks_keeps_decode_on_the_host() -> None:
+    """Sample on the host when vLLM has a grammar the runner cannot see.
+
+    A streaming continuation may replace a request's sampling parameters with
+    plain ones while vLLM keeps its grammar. The runner then holds plain
+    parameters, but vLLM marks the step's structured token as pending and
+    supplies a mask after the forward. Once the model has sampled on device,
+    that mask can no longer be applied, so the step must keep the logits for
+    the host. The model favors token 6; the grammar allows only token 5.
+    """
+    batch, request = _batch_with_one_request(
+        prompt_len=4,
+        output_len=1,
+        num_computed_tokens=4,
+        sampling_params=SamplingParams(temperature=0, max_tokens=8),
+    )
+    runner = _async_decode_runner(batch, request)
+    runner.supports_device_grammar = False
+    runner.trace_mode = "none"
+    runner.host_sampler = create_host_sampler()
+    runner.structured_output_arange = torch.arange(0, 32)
+    runner._is_block_output_model = False
+    routes: list[str] = []
+
+    def decode_forward(*, tokens: torch.Tensor, **kwargs: object) -> torch.Tensor:
+        """Return token 6 when sampling on device, else logits favoring it."""
+        if kwargs.get("sampling_params") is not None:
+            routes.append("device")
+            return torch.full((tokens.shape[0], 1), 6, dtype=torch.int32)
+        routes.append("host")
+        logits = torch.full((tokens.shape[0], 1, VOCAB_SIZE), -10.0)
+        logits[..., 6] = 5.0
+        logits[..., 5] = 4.0
+        return logits
+
+    runner.model = SimpleNamespace(
+        decode_input_update_contract=1,
+        model_capabilities={
+            "supports_async_decode": True,
+            "supports_sample_on_device": True,
+        },
+        decode_forward=decode_forward,
+    )
+    runner.async_decode = TTAsyncDecodeController(runner)
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = {"r": 1}
+    output.total_num_scheduled_tokens = 1
+    output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=["r"],
+        new_token_ids=[[]],
+        new_block_ids=[None],
+        num_computed_tokens=[4],
+        num_output_tokens=[1],
+    )
+    output.pending_structured_output_tokens = True
+    mask = np.zeros((1, VOCAB_SIZE // 32), dtype=np.int32)
+    mask[0, 0] = 1 << 5
+
+    assert runner.execute_model(output) is None
+    sampled = runner.sample_tokens(GrammarOutput(["r"], mask)).get_output()
+
+    assert routes == ["host"]
+    assert sampled.sampled_token_ids == [[5]]

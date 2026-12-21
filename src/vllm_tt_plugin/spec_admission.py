@@ -16,12 +16,11 @@ implement, is documented in ``docs/SPEC_DECODE_CONTRACT.md``.
 """
 
 import dataclasses
-from typing import TYPE_CHECKING, get_args
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, get_args
 
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.spec_decode import (
-    ACCEPT_MODE_ARGMAX_IDS,
-    ACCEPT_MODE_LOGITS,
     DRAFTER_STATE_PAGED,
     HIDDEN_HANDOFF_ROUNDTRIP,
     HIDDEN_HANDOFFS,
@@ -35,26 +34,73 @@ from vllm_tt_plugin.spec_decode import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import SpeculativeConfig, VllmConfig
 
 logger = init_tt_logger(__name__)
 
-# Accept modes the runner can drive today. A plan offering none of these is
-# refused; a plan offering more keeps its extra modes and is still admitted,
-# so declaring a real capability never makes a model less admissible.
-#
-# ``argmax_ids`` certifies greedy rows only. ``logits`` certifies every row the
-# platform admits on a speculating launch, by rejection sampling on the host,
-# so a logits-only plan is runnable too. ``fused_sample`` has no runner path.
-_RUNNABLE_ACCEPT_MODES = (ACCEPT_MODE_ARGMAX_IDS, ACCEPT_MODE_LOGITS)
-
-# Upstream custom_class is a user-provided proposer extension that needs no
-# separate draft checkpoint configuration. The TT runner uses that category
-# to call the loaded model's propose_draft_tokens instead of importing and
-# constructing an upstream proposer. The model value is therefore a fixed TT
-# dispatch marker, not an executable class path or a weights location.
+# The TT runner routes this custom speculative method to the loaded model's
+# ``propose_draft_tokens`` instead of constructing an upstream proposer. The
+# method is registered with vLLM's custom-speculator registry via
+# ``register_tt_speculative_methods`` so ``SpeculativeConfig`` accepts it
+# without requiring a separate draft checkpoint. The model value stays pinned
+# to a fixed TT dispatch marker rather than an executable class path or weights
+# location.
 MODEL_OWNED_DRAFT_METHOD = "custom_class"
 MODEL_OWNED_DRAFT_SENTINEL = "vllm_tt_plugin.model_owned_drafter"
+
+# Cached SpeculatorConfig subclass registered for MODEL_OWNED_DRAFT_METHOD so
+# repeated registration calls pass the identical class object.
+_MODEL_OWNED_SPECULATOR_CONFIG: type | None = None
+
+
+def register_tt_speculative_methods() -> None:
+    """Register TT's custom speculative methods with vLLM's speculator registry.
+
+    Idempotent across repeated calls in the same process. Called from the
+    general plugin entry point (so every vLLM process sees the method before
+    constructing ``SpeculativeConfig``) and from
+    ``TTPlatform.pre_register_and_update`` (for launches where ``VLLM_PLUGINS``
+    filters out the general entry point).
+    """
+    global _MODEL_OWNED_SPECULATOR_CONFIG
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        SpeculatorConfig,
+        register_speculative_method,
+    )
+
+    if _MODEL_OWNED_SPECULATOR_CONFIG is None:
+
+        class _TTModelOwnedSpeculatorConfig(SpeculatorConfig):
+            """Speculator config for TT model-owned drafting (``custom_class``).
+
+            ``TTModelRunner`` drives drafting through the target model's
+            ``propose_draft_tokens`` hook and never instantiates
+            ``speculator_class``; the sentinel satisfies vLLM's non-None
+            custom-speculator check.
+            """
+
+            speculator_class = MODEL_OWNED_DRAFT_SENTINEL
+
+        _MODEL_OWNED_SPECULATOR_CONFIG = _TTModelOwnedSpeculatorConfig
+
+    register_speculative_method(
+        MODEL_OWNED_DRAFT_METHOD, _MODEL_OWNED_SPECULATOR_CONFIG
+    )
+
+
+def resolve_speculative_method(
+    speculative_config: "SpeculativeConfig | None",
+) -> str | None:
+    """Return the active speculative method name from a vLLM ``SpeculativeConfig``.
+
+    For a registered custom speculative method, vLLM stores the method name in
+    ``custom_method`` and sets ``method`` to the speculator's ``base_method``
+    (``None`` for standalone custom methods). Built-in methods use ``method``.
+    """
+    if speculative_config is None:
+        return None
+    return speculative_config.custom_method or speculative_config.method
+
 
 # Methods the runner can actually propose drafts for. The requirements table
 # below says what a method needs *of the model*; this says what the plugin has
@@ -93,10 +139,6 @@ def _build_method_requirements() -> dict[str, tuple[str, ...]]:
             SPEC_REQUIREMENT_DEVICE_PROPOSE,
             SPEC_REQUIREMENT_PAGED_DRAFTER_CACHE,
         ),
-        # Device drafters that read the target's hidden state but are not in
-        # vLLM's EagleModelTypes grouping.
-        "medusa": _DEVICE_DRAFTER,
-        "mlp_speculator": _DEVICE_DRAFTER,
         # The model's own drafter, proposing on device through
         # ``propose_draft_tokens``. It proposes, and that is all this method
         # can demand: what its drafter reads is the model's own business. An
@@ -165,8 +207,8 @@ def resolve_speculative_plan(
             "speculative_config. Drop the speculative flags"
         )
 
-    method = str(speculative_config.method)
-    required = method_requirements(method)
+    method = resolve_speculative_method(speculative_config)
+    required = method_requirements(str(method))
     declared = normalize_declared_values(
         capabilities.get("spec_requirements"),
         SPEC_REQUIREMENTS,
@@ -292,12 +334,6 @@ def resolve_speculative_plan(
             f"{DRAFTER_STATE_PAGED!r}, which needs a scheduler-owned drafter "
             "cache the TT backend does not yet allocate"
         )
-    if not any(mode in outcome.accept_modes for mode in _RUNNABLE_ACCEPT_MODES):
-        raise ValueError(
-            f"{model_class.__name__}.spec_plan offers accept modes "
-            f"{list(outcome.accept_modes)}, none of which the runner can "
-            f"drive; it drives {list(_RUNNABLE_ACCEPT_MODES)}"
-        )
 
     # An ordinary decode returns no VerifyOutput, so it produces no hidden
     # handle, and a model-owned drafter fed its target hidden state through
@@ -327,7 +363,92 @@ def resolve_speculative_plan(
     return outcome
 
 
+SUPPORTS_CHAINED_SPEC_VERIFY = "supports_chained_spec_verify"
+
+
+def validate_chained_spec_verify(
+    model_capabilities: Mapping[str, Any] | None, model_name: str
+) -> None:
+    """Raise for a ``supports_chained_spec_verify`` declaration the plugin
+    cannot honor: not a bool, or without ``supports_async_spec_decode``, whose
+    deferred readback a chained step relies on."""
+    value = (model_capabilities or {}).get(SUPPORTS_CHAINED_SPEC_VERIFY, False)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"TT model {model_name} declares {SUPPORTS_CHAINED_SPEC_VERIFY}="
+            f"{value!r}; the capability is a bool"
+        )
+    if value and not (model_capabilities or {}).get(
+        "supports_async_spec_decode", False
+    ):
+        raise ValueError(
+            f"TT model {model_name} declares {SUPPORTS_CHAINED_SPEC_VERIFY} "
+            "without supports_async_spec_decode; a chained verify is "
+            "submitted over a verify whose readback is deferred"
+        )
+
+
+SUPPORTS_SPEC_DEVICE_MASK = "supports_spec_device_mask"
+
+
+def validate_spec_device_mask(
+    model_capabilities: Mapping[str, Any] | None, model_name: str
+) -> bool:
+    """Return the model's ``supports_spec_device_mask``; raise for a
+    declaration the plugin cannot honor: not a bool, or without
+    ``spec_ids_are_sampled``, whose device draws the masked draws of a verify
+    are."""
+    value = (model_capabilities or {}).get(SUPPORTS_SPEC_DEVICE_MASK, False)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"TT model {model_name} declares {SUPPORTS_SPEC_DEVICE_MASK}="
+            f"{value!r}; the capability is a bool"
+        )
+    if value and (model_capabilities or {}).get("spec_ids_are_sampled") is not True:
+        raise ValueError(
+            f"TT model {model_name} declares {SUPPORTS_SPEC_DEVICE_MASK} without "
+            "spec_ids_are_sampled; a masked verify answers argmax_ids with the "
+            "device sampler's draws"
+        )
+    return value
+
+
+SUPPORTS_PREFILL_OVER_PENDING_SPEC = "supports_prefill_over_pending_spec"
+
+
+def validate_prefill_over_pending_spec(
+    model_capabilities: Mapping[str, Any] | None, model_name: str
+) -> bool:
+    """Return the model's ``supports_prefill_over_pending_spec``; raise for a
+    declaration the plugin cannot honor: not a bool, or without
+    ``supports_async_spec_decode``, whose deferred readback leaves the verify
+    unread under the prefill."""
+    value = (model_capabilities or {}).get(SUPPORTS_PREFILL_OVER_PENDING_SPEC, False)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"TT model {model_name} declares {SUPPORTS_PREFILL_OVER_PENDING_SPEC}="
+            f"{value!r}; the capability is a bool"
+        )
+    if value and not (model_capabilities or {}).get(
+        "supports_async_spec_decode", False
+    ):
+        raise ValueError(
+            f"TT model {model_name} declares {SUPPORTS_PREFILL_OVER_PENDING_SPEC} "
+            "without supports_async_spec_decode; the prefill runs behind a "
+            "verify whose readback is deferred"
+        )
+    return value
+
+
 __all__ = [
+    "SUPPORTS_CHAINED_SPEC_VERIFY",
+    "SUPPORTS_PREFILL_OVER_PENDING_SPEC",
+    "SUPPORTS_SPEC_DEVICE_MASK",
     "method_requirements",
+    "register_tt_speculative_methods",
+    "resolve_speculative_method",
     "resolve_speculative_plan",
+    "validate_chained_spec_verify",
+    "validate_prefill_over_pending_spec",
+    "validate_spec_device_mask",
 ]

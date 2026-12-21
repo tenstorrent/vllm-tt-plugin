@@ -128,9 +128,7 @@ def merge_lane_scheduler_outputs(
     Each field is combined according to its kind: list fields are concatenated
     in lane order, per-request dicts are merged (request IDs are globally
     unique, so keys never collide), set fields are unioned, and booleans are
-    OR-ed. ``num_common_prefix_blocks`` is the elementwise max across lanes,
-    since the gathered batch must reserve the largest common prefix any lane
-    needs.
+    OR-ed.
 
     Block IDs carried in ``scheduled_cached_reqs`` / ``scheduled_new_reqs`` are
     lane-local and may repeat across lanes; this is intentional — each lane
@@ -150,7 +148,6 @@ def merge_lane_scheduler_outputs(
     num_scheduled_tokens: dict[str, int] = {}
     scheduled_spec_decode_tokens: dict[str, list[int]] = {}
     scheduled_encoder_inputs: dict[str, list[int]] = {}
-    num_common_prefix_blocks: list[int] = []
     finished_req_ids: set[str] = set()
     free_encoder_mm_hashes: list[str] = []
     preempted_req_ids: set[str] | None = None
@@ -162,43 +159,23 @@ def merge_lane_scheduler_outputs(
     for out in lane_outputs:
         scheduled_new_reqs.extend(out.scheduled_new_reqs)
         # ``CachedRequestData`` is a struct-of-arrays (parallel ``req_ids`` /
-        # ``new_token_ids`` / ``new_block_ids`` / ... lists plus
-        # ``resumed_req_ids`` and ``all_token_ids``); concatenate each field so
-        # the merged object stays internally consistent. An idle lane returns a
-        # ``CachedRequestData.make_empty()`` struct (all-empty arrays), so the
-        # ``num_reqs > 0`` guard just skips lanes that would contribute nothing
-        # -- it is a clarity/efficiency skip, not a correctness guard
-        # (``make_empty()`` builds a fresh object each call, so there is no
-        # shared instance to protect).
+        # ``new_token_ids`` / ``new_block_ids`` / ... lists); concatenate each
+        # list so the merged object stays internally consistent. An idle lane
+        # returns a ``CachedRequestData.make_empty()`` struct (all-empty
+        # arrays), so the ``num_reqs > 0`` guard just skips lanes that would
+        # contribute nothing -- it is a clarity/efficiency skip, not a
+        # correctness guard (``make_empty()`` builds a fresh object each call,
+        # so there is no shared instance to protect).
         lane_cached = out.scheduled_cached_reqs
         if lane_cached.num_reqs > 0:
             cached.req_ids.extend(lane_cached.req_ids)
-            cached.resumed_req_ids |= lane_cached.resumed_req_ids
             cached.new_token_ids.extend(lane_cached.new_token_ids)
-            cached.all_token_ids.update(lane_cached.all_token_ids)
             cached.new_block_ids.extend(lane_cached.new_block_ids)
             cached.num_computed_tokens.extend(lane_cached.num_computed_tokens)
             cached.num_output_tokens.extend(lane_cached.num_output_tokens)
         num_scheduled_tokens.update(out.num_scheduled_tokens)
         scheduled_spec_decode_tokens.update(out.scheduled_spec_decode_tokens)
         scheduled_encoder_inputs.update(out.scheduled_encoder_inputs)
-        # Take the elementwise max so the merged batch reserves enough common
-        # prefix blocks for the most demanding lane. All lanes share one
-        # ``kv_cache_config`` and so report one entry per KV cache group, making
-        # the per-lane lists equal length; ``strict=True`` turns any mismatch
-        # into an error instead of silently dropping the extra groups.
-        if out.num_common_prefix_blocks:
-            if not num_common_prefix_blocks:
-                num_common_prefix_blocks = list(out.num_common_prefix_blocks)
-            else:
-                num_common_prefix_blocks = [
-                    max(a, b)
-                    for a, b in zip(
-                        num_common_prefix_blocks,
-                        out.num_common_prefix_blocks,
-                        strict=True,
-                    )
-                ]
         finished_req_ids |= out.finished_req_ids
         free_encoder_mm_hashes.extend(out.free_encoder_mm_hashes)
         # A lane can preempt a running request under its own KV pressure. Union
@@ -230,7 +207,6 @@ def merge_lane_scheduler_outputs(
         total_num_scheduled_tokens=total_num_scheduled_tokens,
         scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
         scheduled_encoder_inputs=scheduled_encoder_inputs,
-        num_common_prefix_blocks=num_common_prefix_blocks,
         finished_req_ids=finished_req_ids,
         free_encoder_mm_hashes=free_encoder_mm_hashes,
         preempted_req_ids=preempted_req_ids,
@@ -342,9 +318,15 @@ class TTLaneCoordinator(SchedulerInterface):
         Shallow-copies ``vllm_config`` and its ``scheduler_config`` so the
         per-lane ``max_num_seqs`` override does not leak back onto the shared
         config the coordinator and model runner read for global sizing. All
-        lanes share this one view; the base scheduler only reads
-        ``max_num_seqs`` from it (to set ``max_num_running_reqs``), never
+        lanes share this one view; the base scheduler reads it and never
         mutates it.
+
+        ``max_num_active_seqs`` passes through unchanged because it is already
+        per-lane: only ``_convert_dp_to_lanes`` enters lane mode, so the user's
+        ``--max-num-seqs`` and ``--max-num-active-seqs`` are per-rank values,
+        and vLLM checks ``max_num_active_seqs <= max_num_seqs`` when it builds
+        ``SchedulerConfig``, before that conversion multiplies ``max_num_seqs``
+        by the lane count.
         """
         per_lane_vllm_config = copy.copy(vllm_config)
         per_lane_scheduler_config = copy.copy(vllm_config.scheduler_config)
@@ -359,8 +341,8 @@ class TTLaneCoordinator(SchedulerInterface):
     def _pick_lane(self, request: Request | None = None) -> int:
         """Choose the lane for a newly arriving request.
 
-        Scores each lane ``waiting * 4 + running`` (waiting = ``waiting`` plus
-        ``skipped_waiting``, vLLM's ``num_waiting_reqs``) and picks the lowest
+        Scores each lane ``waiting * 4 + running`` (both from vLLM's
+        ``Scheduler.get_request_counts``) and picks the lowest
         (ties resolve to the lowest lane index). This is intentionally the same
         load score vLLM uses to route requests across DP engines
         (``DPLBAsyncMPClient.get_core_engine_for_request`` in
@@ -377,12 +359,12 @@ class TTLaneCoordinator(SchedulerInterface):
         lane holding the most of the prompt wins over the least-loaded lane
         unless it is full while the least-loaded lane is not, or the prefill
         queued ahead on it outweighs the extra prefill the hit saves. Queued
-        prefill counts the waiting requests' uncached tokens, the ready
-        requests parked in ``skipped_waiting`` (vLLM schedules those first
-        once their grammar or remote KVs arrive) and the running partial
-        prefills' remaining prompt tokens, which vLLM processes before
-        admitting anything new. The lookup is the KV cache manager's own
-        longest-hit search, read-only.
+        prefill counts the uncached tokens of the waiting requests that are
+        ready to schedule (a request blocked on its grammar, its remote KVs or
+        its streaming input is skipped) and the running partial prefills'
+        remaining prompt tokens, which vLLM processes before admitting anything
+        new. The lookup is the KV cache manager's own longest-hit search,
+        read-only.
 
         Assignment is static: a request is bound to one lane at admission
         (recorded in the coordinator's maps) and never migrates,
@@ -391,11 +373,10 @@ class TTLaneCoordinator(SchedulerInterface):
         the same as an idle DP rank. Cross-lane rebalancing (e.g. work-stealing)
         is a possible future follow-up.
         """
-        # waiting counts skipped_waiting too, as vLLM's num_waiting_reqs does
-        scores = [
-            (len(sched.waiting) + len(sched.skipped_waiting)) * 4 + len(sched.running)
-            for sched in self.lanes
-        ]
+        scores = []
+        for sched in self.lanes:
+            num_running, num_waiting = sched.get_request_counts()
+            scores.append(num_waiting * 4 + num_running)
         least_lane = min(range(len(scores)), key=lambda lane: (scores[lane], lane))
         if request is None or not self._prefix_cache_routing:
             return least_lane
@@ -424,47 +405,47 @@ class TTLaneCoordinator(SchedulerInterface):
         if not manager.prefix_cache_lookup_enabled(request):
             return 0
         hit = manager.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            request.block_hashes, request.get_max_cache_hit_length()
         )
         return int(hit[1])
 
     def _queued_prefill_tokens(self, lane: int) -> int:
         """Prefill tokens ``lane`` must process before it admits a new request.
 
-        Each waiting request counts its uncached prompt tokens as recorded when
-        it was routed (its whole prompt when it holds no record: routed before
-        a cache reset, or re-queued by a preemption). A request parked in
-        ``skipped_waiting`` counts the same way once it is ready: vLLM's FCFS
-        scheduler takes ``skipped_waiting`` before ``waiting`` and promotes a
-        ready request there ahead of every ordinary waiting one. Each running
-        partial prefill counts the prompt tokens it has not computed yet: vLLM
-        advances running partial prefills before it admits waiting requests,
-        so that work is ahead of a newcomer too.
+        Each ready request in ``kv_holding_waiting`` or ``waiting`` counts its
+        uncached prompt tokens as recorded when it was routed (its whole prompt
+        when it holds no record: routed before a cache reset, or re-queued by a
+        preemption). A blocked request counts nothing until it is ready, because
+        vLLM's prefill loop skips it until then. Each running partial prefill
+        counts the prompt tokens it has not computed yet: vLLM advances running
+        partial prefills before it admits waiting requests, so that work is
+        ahead of a newcomer too.
         """
         sched = self.lanes[lane]
         waiting = sum(
             self._uncached_tokens.get(req.request_id, req.num_tokens)
-            for req in sched.waiting
-        )
-        ready_skipped = sum(
-            self._uncached_tokens.get(req.request_id, req.num_tokens)
-            for req in sched.skipped_waiting
-            if self._skipped_request_is_ready(sched, req)
+            for queue in (
+                sched.kv_holding_waiting,
+                sched.waiting,
+                sched.async_kv_waiting,
+            )
+            for req in queue
+            if self._waiting_request_is_ready(sched, req)
         )
         partial = sum(
             max(req.num_tokens - req.num_computed_tokens, 0)
             for req in sched.running
             if req.is_prefill_chunk
         )
-        return waiting + ready_skipped + partial
+        return waiting + partial
 
     @staticmethod
-    def _skipped_request_is_ready(sched: TTScheduler, request: Request) -> bool:
-        """Whether a ``skipped_waiting`` request is promoted at the next prefill
-        step (vLLM ``Scheduler._try_promote_blocked_waiting_request``): its
+    def _waiting_request_is_ready(sched: TTScheduler, request: Request) -> bool:
+        """Whether a waiting request is scheduled at the next prefill step if
+        budget allows (vLLM ``Scheduler._handle_blocked_waiting_request``): its
         structured-output grammar has compiled, its remote KVs have arrived, or
-        it no longer carries a blocked status. A streaming-input request stays
-        blocked until the scheduler itself sees its input."""
+        it carries no blocked status. A streaming-input request stays blocked
+        until the scheduler itself sees its input."""
         status = request.status
         if status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
             structured = request.structured_output_request
@@ -478,8 +459,7 @@ class TTLaneCoordinator(SchedulerInterface):
         plus the queued ones (waiting and grammar-blocked) that take a slot
         when admitted, so a burst routed before any scheduling step sees the
         slots its earlier members will occupy."""
-        sched = self.lanes[lane]
-        return len(sched.running) + len(sched.waiting) + len(sched.skipped_waiting)
+        return sum(self.lanes[lane].get_request_counts())
 
     def _local_prefill_intent(self, sched: TTScheduler) -> int:
         """Whether this lane *wants* to prefill this step (1) or not (0).
@@ -492,12 +472,12 @@ class TTLaneCoordinator(SchedulerInterface):
         lane at capacity: it already holds one of those slots and only a
         prefill step can advance it.
 
-        ``skipped_waiting`` holds prefill requests blocked on grammar
-        compilation. We want to try to schedule them, because otherwise the
-        base scheduler won't revisit and promote them - decode intent hides
-        that queue.
+        A request blocked on grammar compilation still counts as waiting. We
+        want to try to schedule it, because only the base scheduler's prefill
+        loop checks whether the grammar is ready, and decode intent hides the
+        waiting queues from that loop.
         """
-        has_waiting = bool(sched.waiting) or bool(sched.skipped_waiting)
+        has_waiting = sched.get_request_counts()[1] > 0
         has_running = bool(sched.running)
         has_partial_prefill = any(r.is_prefill_chunk for r in sched.running)
         has_capacity = len(sched.running) < self._per_lane_max
@@ -633,10 +613,12 @@ class TTLaneCoordinator(SchedulerInterface):
             # estimate is the prompt again, not the admission-time remainder.
             self._uncached_tokens.pop(req_id, None)
 
-        resumed_req_ids = set(merged.scheduled_cached_reqs.resumed_req_ids)
-        for req_id in resumed_req_ids:
-            decode_layout_changed |= req_id in self._req_to_row
-            self._release_slot(req_id)
+        # A request listed as new while it still holds its row is placed on that
+        # row again with a rebuilt state (``TTLaneInputBatch.apply_step_plan``):
+        # a resumable streaming-input request with its next input chunk. The
+        # row's contents change although the row does not move.
+        for new_req_data in merged.scheduled_new_reqs:
+            decode_layout_changed |= new_req_data.req_id in self._req_to_row
 
         for req_id in merged.num_scheduled_tokens:
             lane = lane_of_req.get(req_id, self._req_to_lane.get(req_id))
@@ -741,7 +723,7 @@ class TTLaneCoordinator(SchedulerInterface):
         # Mirrors the base scheduler, but over the union of every lane's
         # requests (request IDs are globally unique). Row order within the
         # bitmask is irrelevant: the runner remaps rows back to batch positions
-        # by request ID via reorder_grammar_bitmask_for_tt_batch.
+        # by request ID via reorder_grammar_bitmask.
         #
         # The merged flag is the union over the lanes, so a false value means no
         # lane scheduled a constrained request and the per-step union below is
@@ -783,9 +765,9 @@ class TTLaneCoordinator(SchedulerInterface):
             return {}
 
         # Each lane scheduler processes only its own SchedulerOutput. The merged
-        # model_runner_output is passed through unchanged: its req_id_to_index
-        # spans all lanes and the per-request dicts are keyed by (globally
-        # unique) request ID, and the base update loop is driven by the lane's
+        # model_runner_output is passed through unchanged: its req_ids span all
+        # lanes and the per-request dicts are keyed by (globally unique) request
+        # ID, and the base update loop is driven by the lane's
         # num_scheduled_tokens, so a lane only ever touches its own requests.
         per_lane_outputs: list[dict[int, EngineCoreOutputs]] = [
             sched.update_from_output(lane_output, model_runner_output)
@@ -847,11 +829,11 @@ class TTLaneCoordinator(SchedulerInterface):
         for sched, lane_output in zip(self.lanes, state.lane_outputs, strict=True):
             sched.update_draft_token_ids_in_output(draft_token_ids, lane_output)
             # The lane scheduler rebinds each request's draft list in its own
-            # output (trimmed to the reservation, grammar-filtered, padded with
-            # -1) and sets its ``num_invalid_spec_tokens``. The merged output,
-            # which ``get_grammar_bitmask`` reads for the candidate positions,
-            # still holds the placeholder lists the merge copied, so carry the
-            # lane's view over; the lane's keys are a subset of the merged ones.
+            # output (trimmed to the reservation, padded with -1) and sets its
+            # ``num_invalid_spec_tokens``. The merged output, which
+            # ``get_grammar_bitmask`` reads for the candidate positions, still
+            # holds the placeholder lists the merge copied, so carry the lane's
+            # view over; the lane's keys are a subset of the merged ones.
             for req_id, drafts in lane_output.scheduled_spec_decode_tokens.items():
                 if req_id in merged_drafts:
                     merged_drafts[req_id] = drafts
@@ -889,6 +871,9 @@ class TTLaneCoordinator(SchedulerInterface):
     # ------------------------------------------------------------------
     # SchedulerInterface: queries / lifecycle
     # ------------------------------------------------------------------
+
+    def has_request(self, request_id: str) -> bool:
+        return any(sched.has_request(request_id) for sched in self.lanes)
 
     def get_num_unfinished_requests(self) -> int:
         return sum(sched.get_num_unfinished_requests() for sched in self.lanes)

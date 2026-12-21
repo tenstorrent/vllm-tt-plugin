@@ -19,7 +19,10 @@ ownership, see the [model-plugin interface](MODEL_INTERFACE.md).
 | `reset_sampling_state` | Rebuild mutable penalty and RNG state for the current request layout. |
 
 `reload_inputs` already includes page tables, so the legal forward-input modes
-are "everything", "page tables only", and "nothing". The plugin asserts that
+are "everything", "page tables only", and "nothing". With `MambaSpec` groups,
+`mamba_state` is a page-table input, and the plugin sets `reload_page_table`
+when `mamba_state` changes while the page tables stay the same; see
+[recurrent state blocks](MODEL_EXECUTION.md#recurrent-state-blocks). The plugin asserts that
 `reload_inputs` and `reload_page_table` are never both true. It also asserts
 that `reset_sampling_state` implies `reload_inputs`, because a sampler may align
 seed counters from host positions only on a step that makes those positions
@@ -86,6 +89,8 @@ Prefill placement is explicit through `empty_slots`: it initializes a new or
 resumed request's state in its scheduler-owned destination slot. Lane-DP keeps
 live decode rows stable, so merely omitting a live request from a prefill step
 does not constitute a layout change.
+
+During lane decode, `TTLaneInputBatch` keeps requests with incomplete prefill or replay at position `-1`, with token `0` and zero page tables. `TTLaneInputBatch` retains prefill status across scheduler omission; an omitted ordinary decoder keeps its own page tables even if completed output has advanced beyond its computed-token snapshot. Prefill submission invalidates resident inputs, and row ownership changes invalidate the layout, so the next decode reloads inactive positions together with zero page tables. A page-table-only refresh must not turn a row inactive while its device position remains active.
 
 A remap describes only continuing ownership: new slot `i` takes existing state
 from old slot `j`. It has no "new request / no predecessor" sentinel. When a

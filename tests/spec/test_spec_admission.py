@@ -60,7 +60,10 @@ def _config(
     return SimpleNamespace(
         speculative_config=(
             SimpleNamespace(
-                method=method, num_speculative_tokens=requested_k, model=model
+                method=None if method == MODEL_OWNED_DRAFT_METHOD else method,
+                custom_method=method if method == MODEL_OWNED_DRAFT_METHOD else None,
+                num_speculative_tokens=requested_k,
+                model=model,
             )
             if speculative
             else None
@@ -94,8 +97,6 @@ def test_host_drafters_ask_nothing_of_the_model():
         "eagle",
         "eagle3",
         "dflash",
-        "medusa",
-        "mlp_speculator",
         # Table-only: SpeculativeConfig rewrites this to "mtp" before
         # admission ever sees it, so it can never arrive in production.
         "qwen3_5_mtp",
@@ -335,18 +336,10 @@ def test_a_logits_only_plan_is_admitted():
     assert _admit(_config(), model_class=variant).accept_modes == ("logits",)
 
 
-def test_a_fused_sample_only_plan_is_refused():
-    """A mode the runner never asks for cannot be the only one offered.
-
-    No runner path consumes ``fused_sample``, so a plan offering only it would
-    pass admission and fail on its first decode.
-    """
+def test_a_fused_sample_only_plan_is_admitted():
+    """``fused_sample`` has a runner path: the walk takes the device's commit."""
     variant = make_fake_spec_model(accept_modes=("fused_sample",))
-    with pytest.raises(ValueError) as excinfo:
-        _admit(_config(), model_class=variant)
-    message = str(excinfo.value)
-    assert "fused_sample" in message
-    assert "argmax_ids" in message and "logits" in message
+    assert _admit(_config(), model_class=variant).accept_modes == ("fused_sample",)
 
 
 def test_a_plan_offering_more_than_the_runner_drives_is_still_admitted():
@@ -425,10 +418,10 @@ def test_an_absent_capability_dictionary_is_refused_not_crashed():
     assert "supports_spec_decode" in str(excinfo.value)
 
 
-# --- surfaces refused until something implements them ---------------------
+# --- every accept mode is admitted; a paged drafter cache is still refused --
 
 
-def test_offering_fused_sample_alongside_a_runnable_mode_is_still_admitted():
+def test_offering_fused_sample_alongside_argmax_ids_is_admitted():
     # Declaring a real capability must not make a model less admissible, or a
     # model author's only remedy is to hide what the device can do.
     variant = make_fake_spec_model(
@@ -436,15 +429,6 @@ def test_offering_fused_sample_alongside_a_runnable_mode_is_still_admitted():
     )
     plan = _admit(_config(), model_class=variant)
     assert ACCEPT_MODE_FUSED_SAMPLE in plan.accept_modes
-
-
-def test_a_plan_offering_only_unrunnable_modes_is_refused():
-    variant = make_fake_spec_model(accept_modes=(ACCEPT_MODE_FUSED_SAMPLE,))
-    with pytest.raises(ValueError) as excinfo:
-        _admit(_config(), model_class=variant)
-    message = str(excinfo.value)
-    assert ACCEPT_MODE_FUSED_SAMPLE in message
-    assert ACCEPT_MODE_ARGMAX_IDS in message
 
 
 def test_a_paged_drafter_cache_is_refused():
@@ -576,10 +560,18 @@ def test_every_mapped_method_name_is_one_vllm_knows():
     from typing import get_args
 
     from vllm.config.speculative import SpeculativeMethod
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        registered_speculative_methods,
+    )
 
-    from vllm_tt_plugin.spec_admission import _build_method_requirements
+    from vllm_tt_plugin.spec_admission import (
+        _build_method_requirements,
+        register_tt_speculative_methods,
+    )
 
-    assert set(_build_method_requirements()) <= set(get_args(SpeculativeMethod))
+    register_tt_speculative_methods()
+    known = set(get_args(SpeculativeMethod)) | set(registered_speculative_methods())
+    assert set(_build_method_requirements()) <= known
 
 
 def test_the_refusal_quotes_method_names_the_backend_does_serve():
