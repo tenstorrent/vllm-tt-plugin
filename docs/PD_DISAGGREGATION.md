@@ -96,7 +96,7 @@ The first two steps are the normal plugin install from `main`. Step 3 adds the P
    bash docs/pd-install.sh --with-router
    ```
 
-   The script checks the build tools, clones [tenstorrent/nixl](https://github.com/tenstorrent/nixl) at a pinned commit (`8fadb91608e9bf052d395e3f048e41b548e29b4f`), runs `contrib/tt/build-tt-wheel.sh` (which downloads and patches UCX 1.23.0, hides system `absl_*.pc` files so meson builds NIXL's bundled Abseil, and builds `nixl-tt` without a `torch` dependency plus the `nixl` meta package that makes `import nixl` load `nixl-tt`), and installs both wheels with `--no-deps` so the tt-metal environment's pinned `numpy` and CPU `torch` stay untouched. Building takes about 5 to 15 minutes (set `MAKE_JOBS=16` on a shared host to cap UCX build jobs). `--with-router` also installs `vllm-router` 0.1.17 into its own environment (`~/.cache/vllm-tt-pd/router-venv`). Use `--router-only` on a host that only runs the router.
+   The script checks the build tools, clones [tenstorrent/nixl](https://github.com/tenstorrent/nixl) at a pinned commit (`44a000009e5abc6d26b4e42efcc8210ba898969e`), runs `contrib/tt/build-tt-wheel.sh` (which downloads and patches UCX 1.23.0, hides system `absl_*.pc` files so meson builds NIXL's bundled Abseil, and builds `nixl-tt` without a `torch` dependency plus the `nixl` meta package that makes `import nixl` load `nixl-tt`), and installs both wheels with `--no-deps` so the tt-metal environment's pinned `numpy` and CPU `torch` stay untouched. Building takes about 5 to 15 minutes (set `MAKE_JOBS=16` on a shared host to cap UCX build jobs). `--with-router` also installs `vllm-router` 0.1.17 into its own environment (`~/.cache/vllm-tt-pd/router-venv`). Use `--router-only` on a host that only runs the router.
 
 4. **Check each P and D host:**
 
@@ -112,8 +112,6 @@ The first two steps are the normal plugin install from `main`. Step 3 adds the P
    eval "$(bash docs/pd-check-host.sh --env)"
    python -m pytest ~/.cache/vllm-tt-pd/nixl/test/python/test_tt_dmabuf.py
    ```
-
-   At the pinned `tenstorrent/nixl` commit (`8fadb91608e9bf052d395e3f048e41b548e29b4f`), `test_tt_dmabuf.py` still calls `DramBankDmabuf(device_id, BANK)` with 2 arguments and indexes `card.bank["fd"]`, whereas merged [tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101) takes 3 arguments `DramBankDmabuf(mesh_device, device_id, bank_id)`, so the test fails with `TypeError` against tt-metal `main` until [tenstorrent/nixl#7](https://github.com/tenstorrent/nixl/pull/7) merges. The `nixl-tt` library itself does not call `DramBankDmabuf`, so vLLM P/D serving is unaffected.
 
 A later `pip install nixl`, for example by another package, replaces the Tenstorrent build with the stock one. Then run step 3 again; `pd-check-host.sh` detects this case.
 
@@ -243,6 +241,6 @@ Models verified end to end with direct card-DRAM P/D disaggregation on `vllm-tt-
 |---|---|---|
 | tt-metal: `ttnn._ttnn.operations.experimental.DramBankDmabuf` | [`tenstorrent/tt-metal`](https://github.com/tenstorrent/tt-metal) `main` ([tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101)) | Merged on `main` (`1ea26ba` and later) |
 | vllm-tt-plugin: `vllm_tt_plugin.kv` (layout, DRAM regions, NIXL registration, chunked push) | [`tenstorrent/vllm-tt-plugin`](https://github.com/tenstorrent/vllm-tt-plugin) `main` ([tenstorrent/vllm-tt-plugin#377](https://github.com/tenstorrent/vllm-tt-plugin/pull/377), [#407](https://github.com/tenstorrent/vllm-tt-plugin/pull/407), [#410](https://github.com/tenstorrent/vllm-tt-plugin/pull/410), [#412](https://github.com/tenstorrent/vllm-tt-plugin/pull/412), [#425](https://github.com/tenstorrent/vllm-tt-plugin/pull/425)) | Merged on `main` |
-| NIXL 1.5.0 with dma-buf memory in its UCX backend, and the UCX 1.23.0 patch | [`tenstorrent/nixl`](https://github.com/tenstorrent/nixl) `main` | `8fadb91608e9bf052d395e3f048e41b548e29b4f` (pinned in `docs/pd-install.sh`; self-test update in [tenstorrent/nixl#7](https://github.com/tenstorrent/nixl/pull/7)) |
+| NIXL 1.5.0 with dma-buf memory in its UCX backend, and the UCX 1.23.0 patch | [`tenstorrent/nixl`](https://github.com/tenstorrent/nixl) `main` | `44a000009e5abc6d26b4e42efcc8210ba898969e` (pinned in `docs/pd-install.sh`) |
 | UCX | `openucx/ucx` release tarball, downloaded and patched by `contrib/tt/build-tt-wheel.sh` | `1.23.0` |
 | vllm-router | PyPI, installed by `docs/pd-install.sh --with-router` | `0.1.17` |
