@@ -14,14 +14,16 @@
 #   SIDE_PORT  NIXL side channel port; give each server on a host its own
 #
 # Environment:
-#   MODEL      model to serve (default: meta-llama/Llama-3.1-8B-Instruct)
+#   MODEL      model to serve (default: meta-llama/Llama-3.1-8B-Instruct);
+#              do not pass --model as a trailing argument
 #   PD_MODE    push (default: P writes D's cards, chunk by chunk while it
 #              prefills) or pull (D reads P's cards after the prefill);
 #              P and D must use the same mode
 #   PD_NIC     RDMA device, if the host check picks the wrong one
 #
 # Arguments after SIDE_PORT go to vllm serve (python -m vllm.entrypoints.cli.main serve);
-# they come after the defaults below, so they override them.
+# they come after the defaults below, so they override them. Use MODEL=... to select
+# the model so vLLM and tt-metal's HF_MODEL always match.
 
 set -euo pipefail
 
@@ -37,7 +39,8 @@ Usage:
   SIDE_PORT  NIXL side channel port; give each server on a host its own
 
 Environment:
-  MODEL      model to serve (default: meta-llama/Llama-3.1-8B-Instruct)
+  MODEL      model to serve (default: meta-llama/Llama-3.1-8B-Instruct);
+             do not pass --model as a trailing argument
   PD_MODE    push (default) or pull; P and D must use the same mode
   PD_NIC     RDMA device, if docs/pd-check-host.sh picks the wrong one
 
@@ -52,11 +55,26 @@ if [ $# -lt 4 ]; then usage >&2; exit 2; fi
 ROLE=$1 CHIPS=$2 HTTP_PORT=$3 SIDE_PORT=$4
 shift 4
 
+for arg in "$@"; do
+    case $arg in
+        --model|--model=*)
+            echo "serve.sh: select the model with MODEL=... in the environment instead of passing $arg" >&2
+            exit 2
+            ;;
+    esac
+done
+
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 MODEL=${MODEL:-meta-llama/Llama-3.1-8B-Instruct}
-# tt-metal's model code reads the model from HF_MODEL, not from --model.
-export HF_MODEL=${HF_MODEL:-$MODEL}
+# tt-metal's model code reads the model from HF_MODEL, while vLLM reads the
+# positional model argument. Refuse a conflicting inherited HF_MODEL so the two
+# never load different checkpoints.
+if [ -n "${HF_MODEL:-}" ] && [ "$HF_MODEL" != "$MODEL" ]; then
+    echo "serve.sh: MODEL ($MODEL) and inherited HF_MODEL ($HF_MODEL) disagree; unset HF_MODEL or set them to the same value" >&2
+    exit 2
+fi
+export HF_MODEL=$MODEL
 
 case ${PD_MODE:-push} in
     push) CONNECTOR=NixlPushConnector ;;
@@ -75,9 +93,14 @@ case $CHIPS in
 esac
 FIRST_CHIP=${CHIPS%%,*}
 
-NIC_ARG=()
-[ -n "${PD_NIC:-}" ] && NIC_ARG=(--nic "$PD_NIC")
-eval "$(bash "$ROOT/docs/pd-check-host.sh" --env "${NIC_ARG[@]}")"
+# Capture exports in an assignment before eval so set -e aborts immediately when
+# pd-check-host.sh --env fails instead of keeping inherited UCX_* / side-channel vars.
+if [ -n "${PD_NIC:-}" ]; then
+    PD_ENV=$(bash "$ROOT/docs/pd-check-host.sh" --env --nic "$PD_NIC")
+else
+    PD_ENV=$(bash "$ROOT/docs/pd-check-host.sh" --env)
+fi
+eval "$PD_ENV"
 export VLLM_NIXL_SIDE_CHANNEL_PORT=$SIDE_PORT
 
 # In pull mode D's network card reads P's card memory. Without PFC or ECN on
@@ -116,8 +139,8 @@ export TT_METAL_LOGS_PATH=${TT_METAL_LOGS_PATH:-$PWD/tt-logs-$ROLE-$FIRST_CHIP}
 KV_CONFIG="{\"kv_connector\": \"$CONNECTOR\", \"kv_role\": \"$KV_ROLE\", \"kv_buffer_device\": \"tt\", \"kv_load_failure_policy\": \"fail\"}"
 
 echo "serve.sh: $ROLE ($CONNECTOR) on chips $CHIPS, port $HTTP_PORT, NIXL side channel $VLLM_NIXL_SIDE_CHANNEL_HOST:$SIDE_PORT, $UCX_NET_DEVICES"
-exec python -m vllm.entrypoints.cli.main serve \
-    --model "$MODEL" --port "$HTTP_PORT" \
+exec python -m vllm.entrypoints.cli.main serve "$MODEL" \
+    --port "$HTTP_PORT" \
     --block-size 64 --max-num-seqs 32 --max-model-len 16384 --async-scheduling \
     --additional-config "{\"tt\": {$TT_CONFIG}}" \
     --kv-transfer-config "$KV_CONFIG" \

@@ -49,7 +49,7 @@ vllm-router learns that P pushes from P's first answer (`"transfer_mode": "push"
 | Hardware | Blackhole Galaxy with a Broadcom BCM57608 RoCE network card. P and D on different chips of one Galaxy, or on two Galaxies | Wormhole. Blackhole chips with 7 DRAM banks (P100a, Bin6 Galaxy): refused at server start. Mellanox network cards (not run). LoudBox and QuietBox (not run). Any host without an RDMA network card: there is no TCP fallback, also not for P and D on one host |
 | Models | Verified in [Tested models](#tested-models): `meta-llama/Llama-3.1-8B-Instruct` (`P150` TP=1, `P150x4` TP=4), `Qwen/Qwen3-32B` (`P150x4` TP=4), and `TTHYV4ForCausalLM` (`tencent/Hy4` MLA + DRAM `NdShardSpec`, 2x 32-chip BH Galaxies, requires tt-metal `hy4/dev` or `hy4-preview/dev`). On `main`, NIXL registration supports attention and MLA (`MLAAttentionSpec`), DRAM interleaved and DRAM `NdShardSpec` (`ROUND_ROBIN_1D` over all 8 banks), multi-group KV caches, and KV-shared sink layers declaring `()` in `get_kv_transfer_layout` | Models with Mamba or GDN recurrent state (`MambaSpec`): refused at server start on `main`. Models with `supports_prefix_caching` false or `confirms_prefix_cache_hits` true: refused. Shards copied across multiple chips, non-DRAM tensors, or blocks not divisible into whole pages (or ND shards) across 8 DRAM banks: refused. Multi-group models fall back from chunked push to one end-of-prefill write and have not run on hardware yet. Other models that pass startup checks have not run on hardware |
 | Chunk-by-chunk push | With 1 KV cache group when `prefill_chunk_alignment` (128 tokens by default, or the model's `get_prefill_chunk_alignment` grid) is nonzero and either `block_size` divides `prefill_chunk_alignment` (for example `block_size=64`, `prefill_chunk_alignment=128`) or `prefill_chunk_alignment` divides `block_size` (for example `prefill_chunk_alignment=4096`, `block_size=8192`) | Otherwise `ChunkedPushScheduler` logs `NixlPushConnector sends each request's KV in one write when its prefill ends, not chunk by chunk: <reason>.` and sends the KV in one write after the prefill |
-| Topology | 1 P to 1 D, 2 P to 1 D, 1 P to 2 D, the same chip count on P and D | Data parallelism (standard or lane): refused at server start. Pipeline parallelism: refused. Different chip counts on P and D (`tt_kv_parts`): implemented and host-tested, not run on hardware |
+| Topology | 1 P to 1 D, 2 P to 1 D, 1 P to 2 D, the same chip count on P and D | Refused: data parallelism (standard or lane), pipeline parallelism. Not tested on hardware: different chip counts on P and D (implemented and host-tested via `tt_kv_parts`; see [Model-plugin interface](MODEL_INTERFACE.md#nixlconnector)) |
 | Software | vLLM 0.34.0, vllm-router 0.1.17, `nixl-tt` 1.5.0 from `tenstorrent/nixl` | Other vLLM versions |
 | Same everything on P and D | The same mode (`push` or `pull`), model, KV block size, region layout, physical DRAM bank striping, per-group block sizes, and compatible tt-metal, plugin and NIXL builds | A peer whose KV block size, region names, per-region `block_lens`, physical DRAM bank striping, or per-group logical block sizes differ: refused in the NIXL handshake |
 
@@ -73,14 +73,15 @@ Every P and D host needs all of these. `bash docs/pd-check-host.sh` checks each 
 
 The first two steps are the normal plugin install from `main`. Step 3 adds the P/D parts. Do steps 1 to 4 on every P and D host, or once on a shared file system.
 
-1. **tt-metal with `DramBankDmabuf`** (merged in [tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101)). Follow tt-metal's [INSTALLING.md](https://github.com/tenstorrent/tt-metal/blob/main/INSTALLING.md) to build from source on `main` with Python 3.12 (vLLM 0.34 needs it):
+1. **tt-metal with `DramBankDmabuf`** (merged in [tenstorrent/tt-metal#68101](https://github.com/tenstorrent/tt-metal/pull/68101)). Follow tt-metal's [INSTALLING.md](https://github.com/tenstorrent/tt-metal/blob/main/INSTALLING.md) to build from source on `main` with Python 3.12 (vLLM 0.34 needs it). Setting `PYTHON_ENV_DIR` explicitly and activating it before `./build_metal.sh` keeps `create_venv.sh` from touching any existing environment and lets `build_metal.sh` build Python bindings for Python 3.12:
 
    ```bash
    git clone https://github.com/tenstorrent/tt-metal.git && cd tt-metal
    git submodule update --init --recursive
-   ./create_venv.sh --python-version 3.12 --force
+   export PYTHON_ENV_DIR="$PWD/python_env"
+   ./create_venv.sh --python-version 3.12 --env-dir "$PYTHON_ENV_DIR"
+   source "$PYTHON_ENV_DIR/bin/activate"
    ./build_metal.sh
-   source python_env/bin/activate
    ```
 
 2. **vLLM and `vllm-tt-plugin`** from `main`, as in [Installation](INSTALLATION.md):
@@ -96,7 +97,7 @@ The first two steps are the normal plugin install from `main`. Step 3 adds the P
    bash docs/pd-install.sh --with-router
    ```
 
-   The script checks the build tools, clones [tenstorrent/nixl](https://github.com/tenstorrent/nixl) at a pinned commit (`44a000009e5abc6d26b4e42efcc8210ba898969e`), runs `contrib/tt/build-tt-wheel.sh` (which downloads and patches UCX 1.23.0, hides system `absl_*.pc` files so meson builds NIXL's bundled Abseil, and builds `nixl-tt` without a `torch` dependency plus the `nixl` meta package that makes `import nixl` load `nixl-tt`), and installs both wheels with `--no-deps` so the tt-metal environment's pinned `numpy` and CPU `torch` stay untouched. Building takes about 5 to 15 minutes (set `MAKE_JOBS=16` on a shared host to cap UCX build jobs). `--with-router` also installs `vllm-router` 0.1.17 into its own environment (`~/.cache/vllm-tt-pd/router-venv`). Use `--router-only` on a host that only runs the router.
+   The script checks the build tools, clones [tenstorrent/nixl](https://github.com/tenstorrent/nixl) at a pinned commit (`44a000009e5abc6d26b4e42efcc8210ba898969e`) into an installer-managed folder (`$PD_BUILD_DIR/nixl-src`, default `~/.cache/vllm-tt-pd/nixl-src`), runs `contrib/tt/build-tt-wheel.sh` (which downloads and patches UCX 1.23.0, hides system `absl_*.pc` files so meson builds NIXL's bundled Abseil, and builds `nixl-tt` without a `torch` dependency plus the `nixl` meta package that makes `import nixl` load `nixl-tt`), and installs both wheels with `--no-deps` so the tt-metal environment's pinned `numpy` and CPU `torch` stay untouched. Building takes about 5 to 15 minutes (set `MAKE_JOBS=16` on a shared host to cap UCX build jobs). `--with-router` also installs `vllm-router` 0.1.17 into its own environment (`~/.cache/vllm-tt-pd/router-venv`). Use `--router-only` on a host that only runs the router.
 
 4. **Check each P and D host:**
 
@@ -109,15 +110,15 @@ The first two steps are the normal plugin install from `main`. Step 3 adds the P
 5. **Optional self-test of the data path**, before any server starts. It needs cards 0 and 1 of the host, overwrites a scratch range of their DRAM bank 0, and takes about one minute. It proves that tt-kmd exports the dma-buf, the network card registers it, and the card-to-card transfer is correct:
 
    ```bash
-   eval "$(bash docs/pd-check-host.sh --env)"
-   python -m pytest ~/.cache/vllm-tt-pd/nixl/test/python/test_tt_dmabuf.py
+   settings=$(bash docs/pd-check-host.sh --env) && eval "$settings" && \
+       python -m pytest ~/.cache/vllm-tt-pd/nixl-src/test/python/test_tt_dmabuf.py
    ```
 
 A later `pip install nixl`, for example by another package, replaces the Tenstorrent build with the stock one. Then run step 3 again; `pd-check-host.sh` detects this case.
 
 ## Run
 
-`examples/pd/serve.sh ROLE CHIPS HTTP_PORT SIDE_PORT` starts one server with every P/D setting: the connector config, the chips, the RDMA network card and its GID index (from `pd-check-host.sh --env`), the NIXL side channel, and a separate tt-metal inspector port and log folder for each server. `PD_MODE` selects `push` (default) or `pull`; P and D must use the same. `MODEL` selects the model (default `meta-llama/Llama-3.1-8B-Instruct`). Arguments after `SIDE_PORT` go to `vllm serve` (`python -m vllm.entrypoints.cli.main serve`) and override the script's defaults. Set the environment that any server on the host needs first, for example `TT_CACHE_PATH` when the model folder is read-only (and `TT_METAL_HOME` for 1-chip `P150` mode).
+`examples/pd/serve.sh ROLE CHIPS HTTP_PORT SIDE_PORT` starts one server with every P/D setting: the connector config, the chips, the RDMA network card and its GID index (from `pd-check-host.sh --env`), the NIXL side channel, and a separate tt-metal inspector port and log folder for each server. `PD_MODE` selects `push` (default) or `pull`; P and D must use the same. `MODEL` selects the model (default `meta-llama/Llama-3.1-8B-Instruct`); do not pass `--model` as a trailing argument because `serve.sh` passes `MODEL` to both vLLM and `HF_MODEL` (and refuses a conflicting inherited `HF_MODEL`). Other arguments after `SIDE_PORT` go to `vllm serve` (`python -m vllm.entrypoints.cli.main serve`) and override the script's defaults. When overriding `--additional-config`, pass the full `tt` JSON object (for example `{"tt": {"trace_region_size": 402653184, "sample_on_device_mode": "all", "fabric_config": "FABRIC_1D"}}`) because vLLM replaces the earlier JSON rather than merging individual keys. Set the environment that any server on the host needs first, for example `TT_CACHE_PATH` when the model folder is read-only (and `TT_METAL_HOME` for 1-chip `P150` mode).
 
 ### One Galaxy, TP=4
 
@@ -139,13 +140,13 @@ Then the router:
 
 ### Two Galaxies, TP=4
 
-The same commands, with P on host A and D on host B. The router can run on either host, or on a third host that reaches both HTTP ports. Use the host addresses in the router command:
+The same commands, with P on host A and D on host B. The router can run on either host, or on a third host that reaches both HTTP ports. For `Llama-3.1-8B-Instruct` on two Galaxies, only pull mode (`PD_MODE=pull`, which enables the UCX read limits for switches without PFC) has been verified on hardware; two-host push with `Llama-3.1-8B-Instruct` is unverified:
 
 ```bash
 # host A
-bash examples/pd/serve.sh prefill 0,1,2,3 8100 5600
+PD_MODE=pull bash examples/pd/serve.sh prefill 0,1,2,3 8100 5600
 # host B
-bash examples/pd/serve.sh decode 0,1,2,3 8200 5600
+PD_MODE=pull bash examples/pd/serve.sh decode 0,1,2,3 8200 5600
 # router host
 ~/.cache/vllm-tt-pd/router-venv/bin/vllm-router --host 0.0.0.0 --port 8000 \
     --vllm-pd-disaggregation --kv-connector nixl --policy round_robin \
@@ -162,13 +163,13 @@ curl -s http://127.0.0.1:8000/v1/completions -H 'Content-Type: application/json'
     -d '{"model": "meta-llama/Llama-3.1-8B-Instruct", "prompt": "The capital of France is", "max_tokens": 16, "temperature": 0}'
 ```
 
-About every 10 seconds, vLLM logs a sum of the transfers so far, for example:
+About every 10 seconds, vLLM logs the transfers observed in that interval and resets its counters for the next interval (it prints no line during an idle interval):
 
 ```text
-KV Transfer metrics: Num successful transfers=19, Avg xfer time (ms)=21.784, ... Throughput (MB/s)=...
+KV Transfer metrics: Num successful transfers=19, Avg xfer time (ms)=21.784, ... Throughput (MB/s)=..., Num failed transfers=0, Num KV expired reqs=0, Num notifs after expiry=0
 ```
 
-In pull mode D logs `KV Transfer metrics`. In push mode the transfers run on P, so P logs `KV Transfer metrics` (D logs 0 transfers). A line with `Num failed transfers` greater than 0 means a transfer failed. In push mode the transfer time of chunk writes reads too high: NIXL stops the clock of a chunk write only when the prefill ends.
+In pull mode D runs the transfers and logs `KV Transfer metrics`. In push mode P runs the transfers and logs `KV Transfer metrics`, while D prints no line unless it records a handshake or notification failure. Because counters reset after every line, inspect all `KV Transfer metrics` lines across the run on both P and D rather than only the last line. `Num failed transfers` sums failed transfers, failed handshakes, and failed notifications; any line with `Num failed transfers` greater than 0 means an error occurred in that interval. In push mode the transfer time of chunk writes reads too high: NIXL stops the clock of a chunk write only when the prefill ends.
 
 ### Settings that `serve.sh` makes
 
@@ -180,14 +181,14 @@ In pull mode D logs `KV Transfer metrics`. In push mode the transfers run on P, 
 | `VLLM_NIXL_SIDE_CHANNEL_HOST` | The IPv4 address of that port | The other server connects to this server's side channel at this address |
 | `VLLM_NIXL_SIDE_CHANNEL_PORT` | `SIDE_PORT` | Each server on one host needs its own |
 | `UCX_RC_VERBS_TX_NUM_GET_BYTES=512K`, `UCX_RC_VERBS_MAX_GET_ZCOPY=64K` | Pull mode only: smaller RDMA reads, fewer in flight | Needed on networks without PFC or ECN; tested with TP=4 |
-| `HF_MODEL` | `MODEL`, unless already set | tt-metal's model code reads the model from it, not from `--model` |
+| `HF_MODEL` | `MODEL` (conflicting inherited `HF_MODEL` is refused) | tt-metal's model code reads the model from `HF_MODEL`, while vLLM reads the positional model argument |
 | `TT_VISIBLE_DEVICES`, `MESH_DEVICE`, `TT_MESH_GRAPH_DESC_PATH`, `fabric_config` | 1 chip: `P150`. 4 chips: `P150x4`, `examples/pd/bh_galaxy_1x4_line.textproto`, `FABRIC_1D` | Opens one Galaxy row as its own 1x4 mesh |
 | `TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS`, `TT_METAL_LOGS_PATH` | Port from the first chip, a log folder per server | Two tt-metal processes on one host must not share them |
-| `trace_region_size`, `sample_on_device_mode` | `76000000`, `all` | The tested Llama-3.1-8B setting |
+| `trace_region_size`, `sample_on_device_mode` | `76000000`, `all` | The tested Llama-3.1-8B setting (pass the full `{"tt": {...}}` JSON when overriding `--additional-config`) |
 
 NIXL's Tenstorrent build sets `UCX_TLS=rc`, `UCX_ZCOPY_THRESH=0` and `UCX_RC_TX_INLINE_RESP=0` itself, because the CPU cannot touch card memory. Do not override them.
 
-In push mode, D fails a request whose KV does not arrive within `push_registration_timeout` seconds, a key of `kv_connector_extra_config` (default: vLLM's lease of the KV blocks).
+In push mode, if P's completion notification does not arrive within `push_registration_timeout` seconds (a key of `kv_connector_extra_config`; default: `decoder_kv_blocks_ttl`, 480 seconds), `NixlPushConnectorScheduler` drops the stale registration and logs a warning (`NixlPushConnector: registration for request ... timed out after ...s without a push completion`), without immediately returning an error to the client. `kv_lease_duration` (default: 30 seconds) controls how long P initially holds completed blocks. Clients must still set their own request timeout.
 
 ## Operating rules
 
@@ -203,14 +204,14 @@ In push mode, D fails a request whose KV does not arrive within `push_registrati
 | Symptom | Cause | Fix |
 |---|---|---|
 | Server start: `ibv_reg_dmabuf_mr` fails with errno 95 (Operation not supported) | The RDMA provider cannot register dma-buf memory (seen with Ubuntu's rdma-core 39 provider and `bnxt_re`) | Install rdma-core 50 or later, or the network card vendor's provider |
-| Server start: `ValueError: Please set HF_MODEL` | Server started without `serve.sh`, with a model folder | Set `HF_MODEL` to the same value as `--model` |
+| Server start: `ValueError: Please set HF_MODEL` | Server started without `serve.sh`, with a model folder | Set `HF_MODEL` to the same value as the model passed to vLLM |
 | P and D on one host: the first transfer fails with `local QP operation error` | The network card does not send RDMA to its own port (seen with Broadcom NIC firmware 231.2.26.0 and the in-kernel `bnxt_re`) | NIC firmware 237.1.148.0 and Broadcom's `bnxt_re` 237.1.137.0 work, or put P and D on two hosts |
 | Transfers slow down or stop; `rx_roce_discards` on the receiving network card rises | RDMA traffic overflows the receiving network card | Pull: keep the UCX read limits of `serve.sh`. Push: enable PFC on the switches; there is no UCX limit for writes |
-| First transfer hangs, then `transport retry counter exceeded` | Wrong `UCX_IB_GID_INDEX`, or no route between the RoCE addresses | Use `pd-check-host.sh --env`; check that the hosts reach each other's RoCE address |
+| First transfer hangs, then `transport retry counter exceeded` | Wrong `UCX_IB_GID_INDEX`, or no route between the RoCE addresses | Use `settings=$(bash docs/pd-check-host.sh --env) && eval "$settings"`; check that the hosts reach each other's RoCE address |
 | `pd-check-host.sh`: `import nixl` does not load the Tenstorrent build; or the server refuses the `dmabuf_fd` note | Stock NIXL replaced the Tenstorrent build | Run `docs/pd-install.sh` again |
 | `import nixl`: `detected CUDA 13 but nixl-cu13 is not installed` | A CUDA build of torch is in the environment; the `nixl` package then looks for a CUDA build of NIXL | Use the tt-metal environment, which has the CPU build of torch |
 | Log: `NixlPushConnector sends each request's KV in one write when its prefill ends` | `prefill_chunk_alignment` and `block_size` do not evenly divide each other, or the model has more than one KV cache group | Push still works, without overlap; for chunk-by-chunk push make `block_size` divide `prefill_chunk_alignment` or `prefill_chunk_alignment` divide `block_size` |
-| D fails requests after `push_registration_timeout` | P never wrote the KV: P is down, or P cannot reach D's side channel or RoCE address | Check P's log and the network |
+| D logs `NixlPushConnector: registration for request ... timed out`, or requests stall waiting on D | P never wrote the KV: P is down, or P cannot reach D's side channel or RoCE address | Check P's log and the network; set a client request timeout because `push_registration_timeout` logs a warning and drops the registration without guaranteeing an immediate client error |
 | Server start or handshake refused: data parallel, Mamba state, pipeline parallelism, 7 DRAM banks, or peer mismatch | Outside [What is supported](#what-is-supported), or P and D differ in KV block size, region layout, physical DRAM bank striping, or per-group block sizes | Use a supported configuration and matching P/D launch settings |
 | `tt-smi -r` refused, or a new server cannot open the cards | A server or its `VLLM::EngineCore` still runs | Stop it, see [Operating rules](#operating-rules) |
 | Building NIXL by hand fails in meson with an Abseil error | Ubuntu 22.04's `libabsl-dev` is too old | Use `docs/pd-install.sh` or `contrib/tt/build-tt-wheel.sh` from `tenstorrent/nixl`, which hides system `absl_*.pc` files so meson builds NIXL's bundled Abseil |
@@ -222,7 +223,7 @@ Models verified end to end with direct card-DRAM P/D disaggregation on `vllm-tt-
 | Model | Adapter class | Topology / mesh | Block size | Modes verified | Required launch overrides and notes |
 |---|---|---|---|---|---|
 | `meta-llama/Llama-3.1-8B-Instruct` | `models.ttt_compat.tt.generator_vllm:LlamaForCausalLM` | `P150` (TP=1), `P150x4` (TP=4), 1 or 2 BH Galaxies | `64` | `pull` (1 and 2 Galaxies) | `trace_region_size: 76000000`, `sample_on_device_mode: all`, `fabric_config: FABRIC_1D` (TP=4); UCX read limits (`UCX_RC_VERBS_TX_NUM_GET_BYTES=512K`, `UCX_RC_VERBS_MAX_GET_ZCOPY=64K`) on switches without PFC |
-| `Qwen/Qwen3-32B` | `models.ttt_compat.tt.generator_vllm:QwenForCausalLM` | `P150x4` (TP=4), 1 BH Galaxy (P chips `0,1,2,3`, D chips `27,26,25,24`) | `64` | `push` (chunk-by-chunk) and `pull` | `trace_region_size: 402653184`, `sample_on_device_mode: all`, `fabric_config: FABRIC_1D`, `--enable-prefix-caching --enable-chunked-prefill --max-num-batched-tokens 2048 --max-model-len 16384`; `8/8` push-vs-pull greedy parity, `7/8` vs single-server ref (same prompt-5 nondeterminism as ref cold vs cached), `16/16` parallel HTTP 200, `0` failed transfers |
+| `Qwen/Qwen3-32B` | `models.ttt_compat.tt.generator_vllm:QwenForCausalLM` | `P150x4` (TP=4), 1 BH Galaxy (P chips `0,1,2,3`, D chips `27,26,25,24`) | `64` | `push` (chunk-by-chunk) and `pull` | `MODEL=Qwen/Qwen3-32B` with `--additional-config '{"tt": {"trace_region_size": 402653184, "sample_on_device_mode": "all", "fabric_config": "FABRIC_1D"}}' --enable-prefix-caching --enable-chunked-prefill --max-num-batched-tokens 2048 --max-model-len 16384`; `8/8` push-vs-pull greedy parity, `7/8` vs single-server ref (same prompt-5 nondeterminism as ref cold vs cached), `16/16` parallel HTTP 200, `0` failed transfers |
 | `TTHYV4ForCausalLM` (`tencent/Hy4`, 6-layer and 78-layer) | `models.experimental.hy4_preview.fused.serve.generator_vllm_engine:HYV4EngineForCausalLM` | 2x 32-chip `(8, 4)` BH Galaxies | `8192` | `pull` (6-layer and 78-layer) and `push` (frame-aligned chunk-by-chunk, 6-layer) | Requires tt-metal `hy4/dev` or `hy4-preview/dev` (with [tenstorrent/tt-metal#69359](https://github.com/tenstorrent/tt-metal/pull/69359) / [#68101](https://github.com/tenstorrent/tt-metal/pull/68101)), `HY4_VLLM_POOL_FRAMES`, `HY4_VLLM_MODEL_ARGS` with `"key_slots": "frame"`, `--max-num-batched-tokens 4096`; bit-exact greedy parity vs single-Galaxy reference (`7/7` in pull for 6-layer and 78-layer, `5/5` in chunked push for 6-layer), `0` failed transfers |
 
 ## Tested configurations

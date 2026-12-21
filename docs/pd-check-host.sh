@@ -8,7 +8,7 @@
 #   bash docs/pd-check-host.sh              runtime checks, in the activated environment
 #   bash docs/pd-check-host.sh --build      only the tools that docs/pd-install.sh needs;
 #                                           the build host needs no cards or RDMA device
-#   eval "$(bash docs/pd-check-host.sh --env)"
+#   settings=$(bash docs/pd-check-host.sh --env) && eval "$settings"
 #                                           sets UCX_NET_DEVICES, UCX_IB_GID_INDEX and
 #                                           VLLM_NIXL_SIDE_CHANNEL_HOST for this host
 #   --nic DEVICE                            use this RDMA device (default: the first
@@ -24,7 +24,7 @@ usage() {
 Usage:
   bash docs/pd-check-host.sh [--nic DEVICE]   runtime checks in the activated environment
   bash docs/pd-check-host.sh --build          check build tools needed by docs/pd-install.sh
-  eval "$(bash docs/pd-check-host.sh --env [--nic DEVICE])"
+  settings=$(bash docs/pd-check-host.sh --env [--nic DEVICE]) && eval "$settings"
                                               print UCX_NET_DEVICES, UCX_IB_GID_INDEX and
                                               VLLM_NIXL_SIDE_CHANNEL_HOST for this host
 
@@ -35,6 +35,7 @@ EOF
 MODE=check
 BUILD=0
 NIC=""
+NIC_ARG_GIVEN=0
 while [ $# -gt 0 ]; do
     case $1 in
         --build) BUILD=1 ;;
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
                 exit 2
             fi
             NIC=$2
+            NIC_ARG_GIVEN=1
             shift
             ;;
         -h|--help) usage; exit 0 ;;
@@ -80,30 +82,124 @@ roce_v2_ipv4_gid() {
     return 1
 }
 
+# rdma_port_eligible DEVICE: succeeds iff port 1 of DEVICE is ACTIVE, Ethernet,
+# and has a RoCE v2 IPv4 GID. Shared by automatic discovery and explicit --nic.
+rdma_port_eligible() {
+    local dev=$1
+    [ -d /sys/class/infiniband/"$dev" ] || return 1
+    grep -q ACTIVE /sys/class/infiniband/"$dev"/ports/1/state 2>/dev/null || return 1
+    [ "$(cat /sys/class/infiniband/"$dev"/ports/1/link_layer 2>/dev/null)" = Ethernet ] || return 1
+    roce_v2_ipv4_gid "$dev" > /dev/null || return 1
+    return 0
+}
+
+# rdma_driver_for_device DEVICE: resolve the RDMA kernel module for DEVICE from
+# its own sysfs subtree so a multi-vendor host does not attribute one vendor's
+# driver or user-space provider to another vendor's NIC.
+rdma_driver_for_device() {
+    local dev=$1 aux mod pci_mod holders_count=0 sole_holder=""
+    for aux in /sys/class/infiniband/"$dev"/device/*.rdma*/driver/module \
+               /sys/class/infiniband/"$dev"/device/*.roce*/driver/module \
+               /sys/class/infiniband/"$dev"/device/*.iwarp*/driver/module; do
+        [ -e "$aux" ] || continue
+        mod=$(basename "$(readlink -f "$aux" 2>/dev/null)" 2>/dev/null || true)
+        if [ -n "$mod" ]; then
+            echo "$mod"
+            return 0
+        fi
+    done
+
+    pci_mod=""
+    if [ -e /sys/class/infiniband/"$dev"/device/driver/module ]; then
+        pci_mod=$(basename "$(readlink -f /sys/class/infiniband/"$dev"/device/driver/module 2>/dev/null)" 2>/dev/null || true)
+    fi
+    case $pci_mod in
+        bnxt_en) echo bnxt_re; return 0 ;;
+        mlx5_core) echo mlx5_ib; return 0 ;;
+        mlx4_core) echo mlx4_ib; return 0 ;;
+        ice|i40e) echo irdma; return 0 ;;
+        mana) echo mana_ib; return 0 ;;
+        "") ;;
+        *)
+            if [ -e /sys/module/ib_core/holders/"$pci_mod" ] || [ -e /etc/libibverbs.d/"$pci_mod".driver ]; then
+                echo "$pci_mod"
+                return 0
+            fi
+            ;;
+    esac
+
+    case $dev in
+        bnxt_re*) echo bnxt_re; return 0 ;;
+        mlx5*) echo mlx5_ib; return 0 ;;
+        mlx4*) echo mlx4_ib; return 0 ;;
+        irdma*) echo irdma; return 0 ;;
+        efa*) echo efa; return 0 ;;
+        rxe*) echo rdma_rxe; return 0 ;;
+        siw*) echo siw; return 0 ;;
+    esac
+
+    # Only fall back to ib_core holders when the PCI driver was absent and
+    # exactly one provider-backed RDMA driver is loaded on the host.
+    if [ -z "$pci_mod" ]; then
+        for aux in /sys/module/ib_core/holders/*; do
+            [ -e "$aux" ] || continue
+            mod=$(basename "$aux")
+            [ -e /etc/libibverbs.d/"$mod".driver ] || continue
+            holders_count=$((holders_count + 1))
+            sole_holder=$mod
+        done
+        if [ "$holders_count" -eq 1 ]; then
+            echo "$sole_holder"
+            return 0
+        fi
+    fi
+
+    echo ""
+    return 1
+}
+
+# libibverbs_provider_stem DRIVER: stem used in lib<stem>-rdmav*.so.
+libibverbs_provider_stem() {
+    case $1 in
+        mlx5_ib) echo mlx5 ;;
+        mlx4_ib) echo mlx4 ;;
+        rdma_rxe) echo rxe ;;
+        mana_ib) echo mana ;;
+        *) echo "$1" ;;
+    esac
+}
+
 if [ -z "$NIC" ]; then
     for d in /sys/class/infiniband/*; do
         [ -e "$d" ] || continue
         dev=$(basename "$d")
-        grep -q ACTIVE "$d/ports/1/state" 2>/dev/null || continue
-        [ "$(cat "$d/ports/1/link_layer" 2>/dev/null)" = Ethernet ] || continue
-        roce_v2_ipv4_gid "$dev" > /dev/null || continue
+        rdma_port_eligible "$dev" || continue
         NIC=$dev
         break
     done
 fi
 
-GIDX="" NETDEV="" ROCE_IP=""
+PORT_STATE="" LINK_LAYER="" GIDX="" NETDEV="" ROCE_IP="" NIC_ELIGIBLE=0
 if [ -n "$NIC" ] && [ -d /sys/class/infiniband/"$NIC" ]; then
-    GIDX=$(roce_v2_ipv4_gid "$NIC") || GIDX=""
-    if [ -n "$GIDX" ]; then
-        NETDEV=$(cat /sys/class/infiniband/"$NIC"/ports/1/gid_attrs/ndevs/"$GIDX" 2>/dev/null)
-        ROCE_IP=$(ip -4 -o addr show dev "$NETDEV" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+    PORT_STATE=$(awk '{print $2}' /sys/class/infiniband/"$NIC"/ports/1/state 2>/dev/null || true)
+    LINK_LAYER=$(cat /sys/class/infiniband/"$NIC"/ports/1/link_layer 2>/dev/null || true)
+    if rdma_port_eligible "$NIC"; then
+        GIDX=$(roce_v2_ipv4_gid "$NIC") || GIDX=""
+        if [ -n "$GIDX" ]; then
+            NETDEV=$(cat /sys/class/infiniband/"$NIC"/ports/1/gid_attrs/ndevs/"$GIDX" 2>/dev/null || true)
+            ROCE_IP=$(ip -4 -o addr show dev "$NETDEV" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+        fi
+        [ -n "$GIDX" ] && [ -n "$ROCE_IP" ] && NIC_ELIGIBLE=1
     fi
 fi
 
 if [ $MODE = env ]; then
-    if [ -z "$NIC" ] || [ -z "$GIDX" ] || [ -z "$ROCE_IP" ]; then
-        echo "pd-check-host: no active RoCE v2 port with an IPv4 address; run without --env for details" >&2
+    if [ "$NIC_ELIGIBLE" != 1 ]; then
+        if [ "$NIC_ARG_GIVEN" = 1 ]; then
+            echo "pd-check-host: RDMA device $NIC is not an active Ethernet RoCE v2 port with an IPv4 address; run without --env for details" >&2
+        else
+            echo "pd-check-host: no active RoCE v2 port with an IPv4 address; run without --env for details" >&2
+        fi
         exit 1
     fi
     echo "export UCX_NET_DEVICES=$NIC:1"
@@ -163,32 +259,42 @@ fi
 info "Blackhole chips with 7 DRAM banks (P100a, Bin6 Galaxy) are refused when a server starts"
 
 echo "== RDMA network card"
+DRIVER=""
+PROVIDER_STEM=""
 if [ -z "$NIC" ]; then
     fail "no active RoCE v2 port with an IPv4 address in /sys/class/infiniband; P/D has no TCP fallback"
 elif [ ! -d /sys/class/infiniband/"$NIC" ]; then
     fail "RDMA device $NIC does not exist"
 else
-    # The PCI device belongs to the Ethernet driver (bnxt_en); the RDMA driver
-    # (bnxt_re) is the ib_core user that has a libibverbs provider.
-    DRIVER=""
-    for h in /sys/module/ib_core/holders/*; do
-        m=$(basename "$h")
-        [ -e /etc/libibverbs.d/"$m".driver ] && { DRIVER=$m; break; }
-    done
-    [ -n "$DRIVER" ] || DRIVER=$(basename "$(readlink -f /sys/class/infiniband/"$NIC"/device/driver/module 2>/dev/null)")
-    DRVVER=$(cat /sys/module/"$DRIVER"/version 2>/dev/null)
-    pass "$NIC: $(cat /sys/class/infiniband/"$NIC"/ports/1/state 2>/dev/null | awk '{print $2}'), $(cat /sys/class/infiniband/"$NIC"/ports/1/rate 2>/dev/null), driver $DRIVER ${DRVVER:-(in-kernel)}, firmware $(cat /sys/class/infiniband/"$NIC"/fw_ver 2>/dev/null)"
+    DRIVER=$(rdma_driver_for_device "$NIC" || true)
+    DRVVER=""
+    if [ -n "$DRIVER" ]; then
+        DRVVER=$(cat /sys/module/"$DRIVER"/version 2>/dev/null || true)
+        PROVIDER_STEM=$(libibverbs_provider_stem "$DRIVER")
+    fi
+    PORT_RATE=$(cat /sys/class/infiniband/"$NIC"/ports/1/rate 2>/dev/null || true)
+    FW_VER=$(cat /sys/class/infiniband/"$NIC"/fw_ver 2>/dev/null || true)
+    if [ "$PORT_STATE" != ACTIVE ]; then
+        fail "$NIC: port 1 state is ${PORT_STATE:-unknown} (need ACTIVE)"
+    elif [ "$LINK_LAYER" != Ethernet ]; then
+        fail "$NIC: port 1 link layer is ${LINK_LAYER:-unknown} (need Ethernet / RoCE v2)"
+    else
+        pass "$NIC: $PORT_STATE, ${PORT_RATE:-unknown rate}, driver ${DRIVER:-unknown} ${DRVVER:-(in-kernel)}, firmware ${FW_VER:-unknown}"
+    fi
     case $DRIVER in
         bnxt_re) ;;
+        "") warn "RDMA driver for $NIC could not be determined; tested: Broadcom bnxt_re" ;;
         *) warn "driver $DRIVER has not run P/D; tested: Broadcom bnxt_re" ;;
     esac
-    if [ -n "$GIDX" ] && [ -n "$ROCE_IP" ]; then
-        pass "RoCE v2 IPv4 GID index $GIDX on $NETDEV, address $ROCE_IP"
-    else
-        fail "$NIC has no RoCE v2 GID with an IPv4 address"
+    if [ "$PORT_STATE" = ACTIVE ] && [ "$LINK_LAYER" = Ethernet ]; then
+        if [ -n "$GIDX" ] && [ -n "$ROCE_IP" ]; then
+            pass "RoCE v2 IPv4 GID index $GIDX on $NETDEV, address $ROCE_IP"
+        else
+            fail "$NIC has no RoCE v2 GID with an IPv4 address"
+        fi
+        MTU=$(cat /sys/class/net/"$NETDEV"/mtu 2>/dev/null || true)
+        [ -n "$MTU" ] && info "$NETDEV MTU $MTU (tested: 9000)"
     fi
-    MTU=$(cat /sys/class/net/"$NETDEV"/mtu 2>/dev/null)
-    [ -n "$MTU" ] && info "$NETDEV MTU $MTU (tested: 9000)"
 fi
 UVERBS_OK=1
 for u in /dev/infiniband/uverbs*; do
@@ -205,10 +311,10 @@ info "memlock limit: $(ulimit -l) (all tested hosts: no change needed; minimum n
 # comes from no distribution package, so the package version alone misleads.
 RDMA_CORE=$(dpkg-query -W -f='${Version}' ibverbs-providers 2>/dev/null || rpm -q --qf '%{VERSION}' rdma-core 2>/dev/null)
 PROVIDERS=""
-if [ -n "${DRIVER:-}" ]; then
-    PROVIDERS=$( { ldconfig -p | awk -v p="lib$DRIVER-rdmav" 'index($1, p) == 1 {print $NF}'
-                   ls /usr/lib/x86_64-linux-gnu/libibverbs/lib"$DRIVER"-rdmav*.so /usr/lib64/libibverbs/lib"$DRIVER"-rdmav*.so \
-                      /usr/local/lib/lib"$DRIVER"-rdmav*.so /usr/local/lib64/lib"$DRIVER"-rdmav*.so 2>/dev/null; } |
+if [ -n "$PROVIDER_STEM" ]; then
+    PROVIDERS=$( { ldconfig -p 2>/dev/null | awk -v p="lib$PROVIDER_STEM-rdmav" 'index($1, p) == 1 {print $NF}'
+                   ls /usr/lib/x86_64-linux-gnu/libibverbs/lib"$PROVIDER_STEM"-rdmav*.so /usr/lib64/libibverbs/lib"$PROVIDER_STEM"-rdmav*.so \
+                      /usr/local/lib/lib"$PROVIDER_STEM"-rdmav*.so /usr/local/lib64/lib"$PROVIDER_STEM"-rdmav*.so 2>/dev/null; } |
                  xargs -r readlink -f | sort -u)
 fi
 VENDOR=""
@@ -217,8 +323,10 @@ for p in $PROVIDERS; do
 done
 if [ -n "$VENDOR" ]; then
     pass "user-space provider from outside the distribution (vendor build):$VENDOR"
+elif [ -z "$PROVIDER_STEM" ] && [ -z "$RDMA_CORE" ]; then
+    warn "rdma-core version unknown and RDMA provider library for ${NIC:-this host} could not be determined; run the self-test"
 elif [ -z "$RDMA_CORE" ]; then
-    warn "rdma-core version unknown and no ${DRIVER:-RDMA} provider library found; run the self-test"
+    warn "rdma-core version unknown and no $PROVIDER_STEM provider library found; run the self-test"
 elif version_ge "${RDMA_CORE%%[-+~]*}" 50; then
     pass "rdma-core $RDMA_CORE"
 else
@@ -315,9 +423,11 @@ EOF
 fi
 
 echo "== Settings for this host"
-if [ -n "$NIC" ] && [ -n "$GIDX" ] && [ -n "$ROCE_IP" ]; then
+if [ "$NIC_ELIGIBLE" = 1 ]; then
+    NIC_HINT=""
+    [ "$NIC_ARG_GIVEN" = 1 ] && NIC_HINT=" --nic $NIC"
     echo "      UCX_NET_DEVICES=$NIC:1 UCX_IB_GID_INDEX=$GIDX VLLM_NIXL_SIDE_CHANNEL_HOST=$ROCE_IP"
-    echo "      set them with: eval \"\$(bash $0 --env)\""
+    echo "      set them with: settings=\$(bash $0 --env$NIC_HINT) && eval \"\$settings\""
 fi
 
 if [ $FAILED = 1 ]; then

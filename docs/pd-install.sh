@@ -47,7 +47,6 @@ EOF
 PD_NIXL_REPO=${PD_NIXL_REPO:-https://github.com/tenstorrent/nixl.git}
 PD_NIXL_REF=${PD_NIXL_REF:-44a000009e5abc6d26b4e42efcc8210ba898969e}
 PD_BUILD_DIR=${PD_BUILD_DIR:-$HOME/.cache/vllm-tt-pd}
-PD_ROUTER_VENV=${PD_ROUTER_VENV:-$PD_BUILD_DIR/router-venv}
 PD_ROUTER_VERSION=${PD_ROUTER_VERSION:-0.1.17}
 PD_ROUTER_PYTHON=${PD_ROUTER_PYTHON:-3.12}
 
@@ -64,6 +63,12 @@ esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 stage() { echo "== pd-install: $*"; }
 
+# Resolve PD_BUILD_DIR to an absolute path: contrib/tt/build-tt-wheel.sh changes
+# directories while using WORK and NIXL_DIR.
+mkdir -p "$PD_BUILD_DIR"
+PD_BUILD_DIR=$(cd "$PD_BUILD_DIR" && pwd)
+PD_ROUTER_VENV=${PD_ROUTER_VENV:-$PD_BUILD_DIR/router-venv}
+
 if [ $NIXL = 1 ]; then
     PY=$(command -v python || true)
     if [ -z "$PY" ] || [ -z "${VIRTUAL_ENV:-}" ]; then
@@ -76,12 +81,26 @@ if [ $NIXL = 1 ]; then
     bash "$HERE/pd-check-host.sh" --build
 
     stage "fetch NIXL $PD_NIXL_REF from $PD_NIXL_REPO"
-    mkdir -p "$PD_BUILD_DIR"
-    SRC=$PD_BUILD_DIR/nixl
-    [ -d "$SRC/.git" ] || git init -q "$SRC"
+    SRC=$PD_BUILD_DIR/nixl-src
+    MARKER=$SRC/.vllm-tt-pd-managed
+    if [ -e "$SRC" ]; then
+        if [ ! -f "$MARKER" ] || [ ! -d "$SRC/.git" ]; then
+            echo "pd-install: $SRC already exists and is not a pd-install.sh managed checkout; set another PD_BUILD_DIR or remove $SRC" >&2
+            exit 1
+        fi
+        if git -C "$SRC" rev-parse --verify -q HEAD > /dev/null; then
+            if ! git -C "$SRC" diff --quiet || ! git -C "$SRC" diff --cached --quiet; then
+                echo "pd-install: $SRC has uncommitted changes; commit, stash, or set another PD_BUILD_DIR" >&2
+                exit 1
+            fi
+        fi
+    else
+        git init -q "$SRC"
+        printf 'Managed by vllm-tt-plugin docs/pd-install.sh\n' > "$MARKER"
+    fi
     # Fetch by commit: the pinned commit need not be the head of a branch.
     git -C "$SRC" fetch -q --depth 1 "$PD_NIXL_REPO" "$PD_NIXL_REF"
-    git -C "$SRC" -c advice.detachedHead=false checkout -q --force FETCH_HEAD
+    git -C "$SRC" -c advice.detachedHead=false checkout -q FETCH_HEAD
 
     stage "build UCX 1.23.0 with the dma-buf patch and NIXL for Python $PYVER (about 5 to 15 minutes)"
     find "$SRC/dist" -maxdepth 1 -name '*.whl' -delete 2>/dev/null || true
@@ -122,7 +141,7 @@ if [ $NIXL = 1 ]; then
     cat <<EOF
 Optional self-test (about 1 minute; see docs/PD_DISAGGREGATION.md, step 5). It overwrites a scratch range of DRAM
 bank 0 on cards 0 and 1, so nothing else may use those cards:
-  eval "\$(bash $HERE/pd-check-host.sh --env)"
-  python -m pytest $SRC/test/python/test_tt_dmabuf.py
+  settings=\$(bash $HERE/pd-check-host.sh --env) && eval "\$settings" && \\
+      python -m pytest $SRC/test/python/test_tt_dmabuf.py
 EOF
 fi
