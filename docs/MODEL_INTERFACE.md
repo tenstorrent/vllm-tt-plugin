@@ -73,6 +73,21 @@ refused at launch:
 --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_consumer", "kv_buffer_device": "tt"}'
 ```
 
+When an adapter's `initialize_vllm_model` explicitly declares an optional
+`kv_role` keyword parameter, `TTModelLoader.load_model` forwards
+`vllm_config.kv_transfer_config.kv_role` (`"kv_producer"`, `"kv_consumer"`,
+`"kv_both"`, or `None` on a single-server launch) so the adapter can construct
+a prefill-only or decode-only build.
+
+**Role-specific admission and temporary preemption guards (when `initialize_vllm_model` declares `kv_role`):**
+- On a prefill-only `kv_producer` (`kv_role == "kv_producer"`, not `"kv_both"`), `TTPlatform.validate_request` accepts only routed prefill requests (`kv_transfer_params['do_remote_decode'] is True` and `max_tokens == 1`) so direct client generation cannot receive placeholder output or crash in `decode_forward`.
+- On a decode-only `kv_consumer` (`kv_role == "kv_consumer"`, not `"kv_both"`), until host-RAM KV frame swap is integrated, the plugin enables temporary Option A guards:
+  1. `TTPlatform` refuses `kv_load_failure_policy != "fail"` at startup (local recomputation after transfer failure is unavailable on D-only).
+  2. `TTScheduler.__init__` refuses a KV pool whose usable blocks (`num_blocks - 1`) cannot hold `max_num_seqs` requests at `max_model_len`.
+  3. `TTScheduler` caps total KV-holding requests (running + paused streaming + in-flight/completed-waiting/aborted async KV loads) to `max_num_seqs` across both async KV loads and local admissions so queued work cannot exhaust the pool and preempt running decodes.
+  4. `tt_requests_cannot_resume` includes decode-only `kv_consumer`, enabling forced-reset abort and pause protections so live requests are never replayed locally.
+  5. `TTPlatform.validate_request` requires multi-token requests to carry `do_remote_prefill=True`, peer coordinates (`remote_host`, `remote_port`, `remote_engine_id`), and `skip_reading_prefix_cache=False`.
+
 A server with fewer chips than the other sets `"tt_kv_parts"` in
 `kv_connector_extra_config` to the other server's shard count per KV part,
 which is its chip count when heads are split one shard per chip (the default

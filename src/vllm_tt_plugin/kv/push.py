@@ -246,6 +246,34 @@ class ChunkedPushScheduler(NixlPushConnectorScheduler):
         }
         return meta
 
+    def request_finished(
+        self,
+        request: "Request",
+        block_ids: "BlockIds",
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Ignore pre-aborted remote-prefill requests missing peer coordinates.
+
+        vLLM's ``_with_kv_transfer_rejection_cleanup`` submits an
+        ``abort_immediately`` request whenever a request with
+        ``do_remote_prefill=True`` is rejected at admission (HTTP 400). If the
+        rejected request lacked ``remote_engine_id`` / ``remote_request_id`` /
+        ``remote_host`` / ``remote_port``, upstream's ``request_finished``
+        still queues an empty recv entry that crashes ``build_connector_meta``
+        with ``KeyError``. Drop those incomplete cleanup entries here.
+        """
+        params = request.kv_transfer_params
+        if params and params.get("do_remote_prefill"):
+            required = (
+                "remote_engine_id",
+                "remote_request_id",
+                "remote_host",
+                "remote_port",
+            )
+            if not all(params.get(key) for key in required):
+                params["do_remote_prefill"] = False
+                return False, None
+        return super().request_finished(request, block_ids)
+
 
 @dataclass
 class _Push:

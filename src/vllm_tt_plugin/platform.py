@@ -33,12 +33,16 @@ from vllm_tt_plugin.config import (
     get_tt_supports_multimodal_prefill_resume,
     is_tt_adaptive_block_output_model,
     is_tt_block_output_model,
+    is_tt_kv_consumer_decode_only,
+    is_tt_kv_producer_prefill_only,
     require_tt_output_tokens_per_step,
     resolve_tt_scheduler_cls,
     resolve_tt_supports_stage_outputs,
     store_tt_adaptive_block_max_prompt_tokens,
     store_tt_adaptive_block_output,
     store_tt_block_kv_extent_tokens,
+    store_tt_kv_consumer_decode_only,
+    store_tt_kv_producer_prefill_only,
     store_tt_lane_count,
     store_tt_model_prefill_chunk_alignment,
     store_tt_output_tokens_per_step,
@@ -1687,7 +1691,8 @@ def _install_block_output_reset_abort_patch() -> None:
             )
             logger.warning(
                 "Prefix-cache reset aborted %d running request(s) that cannot "
-                "resume (block output or stage outputs).",
+                "resume (block output, stage outputs, or decode-only "
+                "kv_consumer).",
                 len(aborted),
             )
             send_abort_outputs(aborted)
@@ -1736,8 +1741,8 @@ def _install_block_output_pause_guard_patch() -> None:
                 raise ValueError(
                     "pause_generation(mode='keep', clear_cache=True) cannot "
                     "clear the cache of a live request that cannot be preempted "
-                    "and resumed (block output or stage outputs). Retry with "
-                    "clear_cache=False or mode='abort'."
+                    "and resumed (block output, stage outputs, or decode-only "
+                    "kv_consumer). Retry with clear_cache=False or mode='abort'."
                 )
             return original(self, mode, clear_cache, reset_connector=reset_connector)
 
@@ -2175,6 +2180,30 @@ class TTPlatform(Platform):
             vllm_config, model_capabilities, model_class
         )
         _apply_model_prefill_chunk_alignment(vllm_config, model_class)
+        # TEMPORARY (Option A preemption/routing guards until host-RAM KV frame
+        # swap is integrated): match the exact kv_role ("kv_consumer" or
+        # "kv_producer", NOT kv_both) when initialize_vllm_model declares
+        # kv_role so plugin and model share one effective role.
+        from vllm_tt_plugin.loader import model_accepts_kv_role
+
+        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        kv_role = getattr(kv_transfer_config, "kv_role", None)
+        role_aware = model_accepts_kv_role(model_class)
+        is_decode_only_consumer = bool(kv_role == "kv_consumer" and role_aware)
+        is_prefill_only_producer = bool(kv_role == "kv_producer" and role_aware)
+        store_tt_kv_consumer_decode_only(vllm_config, is_decode_only_consumer)
+        store_tt_kv_producer_prefill_only(vllm_config, is_prefill_only_producer)
+        if is_decode_only_consumer:
+            failure_policy = getattr(
+                kv_transfer_config, "kv_load_failure_policy", "recompute"
+            )
+            if failure_policy != "fail":
+                raise ValueError(
+                    "A decode-only kv_consumer build has no prefill stack and "
+                    "cannot recompute KV after a transfer failure (got "
+                    f"kv_load_failure_policy={failure_policy!r}; set "
+                    "'kv_load_failure_policy': 'fail' in --kv-transfer-config)."
+                )
         output_tokens_per_step = cls._resolve_output_tokens_per_step(model_class)
         if output_tokens_per_step > 1 and seeded_sampling_policy == "host":
             raise ValueError(
@@ -3085,6 +3114,81 @@ class TTPlatform(Platform):
             )
 
     @classmethod
+    def _reject_unrouted_decode_only_request(
+        cls,
+        processed_inputs: "EngineInput",
+        params: "SamplingParams",
+    ) -> None:
+        """Reject unrouted or incompatible requests on role-only P/D servers.
+
+        - On a prefill-only ``kv_producer`` (permanent guard: P builds no
+          decode model and returns placeholder output for the router to
+          discard): require ``kv_transfer_params['do_remote_decode'] is True``
+          and ``max_tokens == 1``.
+        - On a decode-only ``kv_consumer`` (TEMPORARY Option A admission guard
+          until host-RAM KV frame swap / decode-only fallback is integrated):
+          for multi-token prompts require a valid remote-prefill route
+          (``do_remote_prefill is True``, ``remote_host``, ``remote_port``,
+          ``remote_engine_id``) and ``skip_reading_prefix_cache`` False so vLLM
+          does not fall back to local prefill inside ``EngineCore``.
+        """
+        from vllm.exceptions import VLLMValidationError
+
+        vllm_config = _tt_request_vllm_config.get()
+        if vllm_config is None:
+            vllm_config = cls._resolve_tt_admission_handle()
+        if vllm_config is None:
+            return
+        extra_args = getattr(params, "extra_args", None) or {}
+        kv_params = extra_args.get("kv_transfer_params")
+
+        if is_tt_kv_producer_prefill_only(vllm_config):
+            if not (isinstance(kv_params, dict) and kv_params.get("do_remote_decode")):
+                raise VLLMValidationError(
+                    "This prefill-only kv_producer server has no decode model "
+                    "and only accepts routed prefill requests with "
+                    "kv_transfer_params={'do_remote_decode': True}."
+                )
+            if params.max_tokens != 1:
+                raise VLLMValidationError(
+                    "This prefill-only kv_producer server has no decode model "
+                    f"and requires max_tokens=1 (got max_tokens={params.max_tokens})."
+                )
+            return
+
+        if not is_tt_kv_consumer_decode_only(vllm_config):
+            return
+        prompt_len = length_from_prompt_token_ids_or_embeds(
+            processed_inputs.get("prompt_token_ids"),
+            processed_inputs.get("prompt_embeds"),
+        )
+        if prompt_len <= 1:
+            return
+        if getattr(params, "skip_reading_prefix_cache", False):
+            raise VLLMValidationError(
+                "This decode-only kv_consumer server has no prefill stack and "
+                "cannot serve multi-token prompts with "
+                "skip_reading_prefix_cache=True."
+            )
+        if not (isinstance(kv_params, dict) and kv_params.get("do_remote_prefill")):
+            raise VLLMValidationError(
+                "This decode-only kv_consumer server has no prefill stack and "
+                "requires kv_transfer_params with do_remote_prefill=True for "
+                f"multi-token prompts (got {prompt_len} prompt tokens)."
+            )
+        missing = [
+            key
+            for key in ("remote_host", "remote_port", "remote_engine_id")
+            if not kv_params.get(key)
+        ]
+        if missing:
+            raise VLLMValidationError(
+                "This decode-only kv_consumer server requires complete peer "
+                "coordinates in kv_transfer_params for multi-token prompts "
+                f"(missing {missing})."
+            )
+
+    @classmethod
     def validate_request(
         cls,
         processed_inputs: "EngineInput",
@@ -3111,6 +3215,7 @@ class TTPlatform(Platform):
 
         if isinstance(params, SamplingParams):
             cls._reject_unsupported_speculative_request(params)
+            cls._reject_unrouted_decode_only_request(processed_inputs, params)
 
         cls._reject_multimodal_prompt_longer_than_a_step(processed_inputs)
 

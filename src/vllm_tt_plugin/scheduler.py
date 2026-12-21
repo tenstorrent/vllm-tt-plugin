@@ -14,7 +14,11 @@ from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import RequestQueue, create_request_queue
 from vllm.v1.engine import EngineCoreOutputs
-from vllm.v1.metrics.stats import SchedulerStats
+from vllm.v1.metrics.stats import (
+    KV_FETCH_COMPLETED_WAITING,
+    KV_FETCH_IN_PROGRESS,
+    SchedulerStats,
+)
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -30,6 +34,7 @@ from vllm_tt_plugin.config import (
     get_tt_supports_stage_outputs,
     is_tt_adaptive_block_output_model,
     is_tt_block_output_model,
+    is_tt_kv_consumer_decode_only,
     tt_requests_cannot_resume,
 )
 from vllm_tt_plugin.logger import init_tt_logger
@@ -351,16 +356,24 @@ def _validate_prefill_chunk_alignment(
         )
 
 
-def _require_kv_for_every_sequence(vllm_config, kv_cache_config) -> None:
-    """Refuse a KV pool that could make vLLM preempt a stage-output request.
+def _require_kv_for_every_sequence(
+    vllm_config,
+    kv_cache_config,
+    *,
+    reason: str = (
+        "a model with supports_stage_outputs cannot resume a preempted request"
+    ),
+) -> None:
+    """Refuse a KV pool that could make vLLM preempt a non-resumable request.
 
-    vLLM preempts a running request when a step finds no free block, and a request
-    of a model with ``supports_stage_outputs`` cannot resume. While ``max_num_seqs``
-    requests at their peak fit in the pool at once, no step runs short. One
-    request's peak is upstream's admission bound: the full context for a
-    full-attention group, the window plus in-flight tokens for a sliding one.
-    Every request is charged the whole in-flight budget, an over-count when
-    several share it.
+    vLLM preempts a running request when a step finds no free block. When a
+    model cannot resume a preempted request (``supports_stage_outputs``, or a
+    decode-only ``kv_consumer`` under the temporary Option A guard until
+    host-RAM KV frame swap is integrated), ``max_num_seqs`` requests at their
+    peak must fit in the pool at once so no step runs short. One request's peak
+    is upstream's admission bound: the full context for a full-attention group,
+    the window plus in-flight tokens for a sliding one. Every request is
+    charged the whole in-flight budget, an over-count when several share it.
     """
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
     from vllm.v1.core.kv_cache_planning import (
@@ -384,7 +397,7 @@ def _require_kv_for_every_sequence(vllm_config, kv_cache_config) -> None:
     usable = kv_cache_config.num_blocks - 1
     if usable < needed:
         raise ValueError(
-            "a model with supports_stage_outputs cannot resume a preempted request, "
+            f"{reason}, "
             f"so its KV pool must hold max_num_seqs={max_num_seqs} requests at "
             f"max_model_len={max_model_len}: {needed} blocks across "
             f"{len(groups)} KV cache group(s), but only "
@@ -632,6 +645,26 @@ class TTScheduler(AsyncScheduler):
         self._requests_cannot_resume = tt_requests_cannot_resume(self.vllm_config)
         if get_tt_supports_stage_outputs(self.vllm_config):
             _require_kv_for_every_sequence(self.vllm_config, self.kv_cache_config)
+        # TEMPORARY (Option A preemption guard until host-RAM KV frame swap is
+        # integrated): a decode-only kv_consumer has no prefill stack to
+        # recompute preempted requests. Require full-capacity KV blocks and cap
+        # total KV-holding requests (running + async KV loads) to max_num_seqs.
+        self._cap_kv_holding_to_max_seqs = is_tt_kv_consumer_decode_only(
+            self.vllm_config
+        )
+        if self._cap_kv_holding_to_max_seqs:
+            _require_kv_for_every_sequence(
+                self.vllm_config,
+                self.kv_cache_config,
+                reason=(
+                    "a decode-only kv_consumer model cannot recompute a "
+                    "preempted request (temporary guard until host-RAM KV "
+                    "frame swap is integrated)"
+                ),
+            )
+            if self.connector is not None and self._kv_fetch_stages is None:
+                self._kv_fetch_stages = {}
+            self._install_decode_only_kv_holder_gate()
         # Adaptive: emit the block only on a solo decode step; batch >1 decodes
         # as plain baseline. Lets max_num_seqs>1 coexist with block-output.
         self._is_adaptive_block = is_tt_adaptive_block_output_model(self.vllm_config)
@@ -1308,6 +1341,66 @@ class TTScheduler(AsyncScheduler):
         limit, _ = _effective_prefill_step_limit(cfg)
         return limit
 
+    def _count_kv_holding_requests(self) -> int:
+        """Total requests currently holding KV blocks on this scheduler.
+
+        Counts running requests, paused streaming requests, in-flight async KV
+        loads, completed-waiting async loads, and aborted loads whose blocks
+        are still pinned until transfer completion.
+        """
+        return (
+            len(self.running)
+            + self.num_waiting_for_streaming_input
+            + self._kv_fetch_counts[KV_FETCH_IN_PROGRESS]
+            + self._kv_fetch_counts[KV_FETCH_COMPLETED_WAITING]
+            + len(self._aborted_kv_loads)
+        )
+
+    def _install_decode_only_kv_holder_gate(self) -> None:
+        """Gate brand-new KV block allocations on a decode-only ``kv_consumer``.
+
+        TEMPORARY (Option A preemption guard until host-RAM KV frame swap is
+        integrated): ``_admits_inflight_kv_load`` only runs for asynchronous
+        remote KV loads, so a direct local request (e.g. a 1-token prompt) can
+        otherwise enter ``running`` and take blocks while ``max_num_seqs``
+        async loads are already in flight, exhausting the pool and causing
+        preemption. Wrapping ``kv_cache_manager.allocate_slots`` blocks any
+        request that does not already hold KV blocks once
+        ``_count_kv_holding_requests() >= max_num_running_reqs`` while always
+        allowing existing block holders (running decodes and completed remote
+        loads entering ``running``) to allocate.
+        """
+        orig_allocate = self.kv_cache_manager.allocate_slots
+
+        def gated_allocate_slots(request: Request, *args, **kwargs):
+            already_holds = request in self.running or any(
+                self.kv_cache_manager.get_block_ids(request.request_id)
+            )
+            if (
+                not already_holds
+                and self._count_kv_holding_requests() >= self.max_num_running_reqs
+            ):
+                return None
+            return orig_allocate(request, *args, **kwargs)
+
+        self.kv_cache_manager.allocate_slots = gated_allocate_slots  # type: ignore[method-assign]
+
+    def _admits_inflight_kv_load(self) -> bool:
+        """Bound total KV-holding requests on a decode-only ``kv_consumer``.
+
+        TEMPORARY (Option A preemption guard until host-RAM KV frame swap is
+        integrated): keep total KV-holding requests strictly below
+        ``max_num_running_reqs`` before starting another async KV load.
+        Combined with ``_install_decode_only_kv_holder_gate`` and
+        ``_require_kv_for_every_sequence``, no running request can run out of
+        blocks or trigger preemption.
+        """
+        if not super()._admits_inflight_kv_load():
+            return False
+        if not getattr(self, "_cap_kv_holding_to_max_seqs", False):
+            return True
+        return self._count_kv_holding_requests() < self.max_num_running_reqs
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         # NOTE: `throttle_prefills` accepted for interface compatibility with the base
         #        scheduler but unused - TT separates prefill/decode explicitly.
@@ -1731,8 +1824,8 @@ class TTScheduler(AsyncScheduler):
         if self._requests_cannot_resume and reset_running_requests and self.running:
             message = (
                 "Cannot reset prefix cache while a request that cannot resume "
-                "(block output or stage outputs) is running; finish or abort the "
-                "request first."
+                "(block output, stage outputs, or decode-only kv_consumer) is "
+                "running; finish or abort the request first."
             )
             # pause_generation(mode="keep") retains live requests on purpose,
             # so a refused reset is an expected result there: return the
