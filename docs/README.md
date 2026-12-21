@@ -15,7 +15,7 @@ Model contracts specify what a TT model adapter must implement.
 | [DiffusionGemma block serving](diffusion-gemma.md) | Launch command, request validation, and block metrics |
 | [Runtime architecture](ARCHITECTURE.md) | Runtime classes the plugin selects and the TT execution model |
 | [Scheduling](SCHEDULING.md) | Scheduling, queueing, and the execution flow of each data-parallel mode |
-| [Prefill/decode disaggregation](PD_DISAGGREGATION.md) | Experimental: KV moved card to card over RDMA, chunked push; requirements, install, P, D and router commands, limits |
+| [Prefill/decode disaggregation](PD_DISAGGREGATION.md) | Direct card-DRAM KV transfer over RDMA (`NixlPushConnector` chunked push and `NixlConnector` pull); host requirements, install, launch commands, limits |
 
 ## Model contracts
 
@@ -36,5 +36,5 @@ Model contracts specify what a TT model adapter must implement.
 |---|---|
 | [install-vllm-tt.sh](install-vllm-tt.sh) | Installs vLLM and the plugin into a prepared environment; source it, do not execute it |
 | [vllm-overrides.txt](vllm-overrides.txt) | Dependency overrides applied by the install script |
-| [pd-install.sh](pd-install.sh) | Builds and installs NIXL's Tenstorrent build and vllm-router for P/D; run it with bash |
+| [pd-install.sh](pd-install.sh) | Builds and installs NIXL's Tenstorrent build (`tenstorrent/nixl`) and `vllm-router` for P/D; run it with `bash` |
 | [pd-check-host.sh](pd-check-host.sh) | Checks a host for P/D and prints its RDMA settings; changes nothing |

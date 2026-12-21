@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+#
 # Checks that this host can run a P or D server for prefill/decode
 # disaggregation (docs/PD_DISAGGREGATION.md). Reads only; changes nothing.
 #
@@ -16,6 +19,19 @@
 
 set -uo pipefail
 
+usage() {
+    cat <<'EOF'
+Usage:
+  bash docs/pd-check-host.sh [--nic DEVICE]   runtime checks in the activated environment
+  bash docs/pd-check-host.sh --build          check build tools needed by docs/pd-install.sh
+  eval "$(bash docs/pd-check-host.sh --env [--nic DEVICE])"
+                                              print UCX_NET_DEVICES, UCX_IB_GID_INDEX and
+                                              VLLM_NIXL_SIDE_CHANNEL_HOST for this host
+
+Exit status: 0 when no check failed, 1 otherwise. WARN does not fail the check.
+EOF
+}
+
 MODE=check
 BUILD=0
 NIC=""
@@ -23,8 +39,15 @@ while [ $# -gt 0 ]; do
     case $1 in
         --build) BUILD=1 ;;
         --env) MODE="env" ;;
-        --nic) NIC=$2; shift ;;
-        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+        --nic)
+            if [ $# -lt 2 ]; then
+                echo "pd-check-host: --nic requires a device name" >&2
+                exit 2
+            fi
+            NIC=$2
+            shift
+            ;;
+        -h|--help) usage; exit 0 ;;
         *) echo "pd-check-host: unknown argument $1" >&2; exit 2 ;;
     esac
     shift
@@ -109,7 +132,8 @@ if [ $BUILD = 1 ]; then
     exit 0
 fi
 
-info "CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//') (tested: AMD EPYC 9354P)"
+CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')
+info "CPU: ${CPU_MODEL:-unknown} (tested: AMD EPYC 9354P)"
 
 echo "== Tenstorrent cards and driver"
 KMD=$(cat /sys/module/tenstorrent/version 2>/dev/null)
@@ -201,7 +225,7 @@ else
     warn "rdma-core $RDMA_CORE provider: dma-buf registration failed with rdma-core 39 and bnxt_re; rdma-core 50 or the vendor provider works"
 fi
 
-if grep -qw 'iommu=pt' /proc/cmdline; then
+if grep -qw 'iommu=pt' /proc/cmdline 2>/dev/null; then
     pass "IOMMU passthrough (iommu=pt), as on every tested host"
 elif [ -z "$(ls /sys/kernel/iommu_groups 2>/dev/null)" ]; then
     warn "IOMMU off: not tested; the network card must reach card memory over PCIe"
@@ -249,10 +273,10 @@ if v is None:
 elif v.startswith("0.34."):
     say("PASS", f"vLLM {v}")
 else:
-    say("FAIL", f"vLLM {v}: the P/D commits need vLLM 0.34.0")
+    say("FAIL", f"vLLM {v}: vllm-tt-plugin on main targets vLLM 0.34.0 (source docs/install-vllm-tt.sh)")
 
-if find("vllm_tt_plugin.kv.push") is None:
-    say("FAIL", "this vllm_tt_plugin has no P/D code (vllm_tt_plugin.kv.push); install a commit with PR #377 and #412")
+if find("vllm_tt_plugin.kv.dram") is None or find("vllm_tt_plugin.kv.push") is None:
+    say("FAIL", "this vllm_tt_plugin has no P/D code (vllm_tt_plugin.kv.dram, vllm_tt_plugin.kv.push); install vllm-tt-plugin main")
 else:
     say("PASS", "vllm_tt_plugin has the P/D code")
 
@@ -263,7 +287,7 @@ try:
     if hasattr(api, "DramBankDmabuf"):
         say("PASS", "ttnn._ttnn.operations.experimental has DramBankDmabuf")
     else:
-        say("FAIL", "ttnn._ttnn.operations.experimental lacks DramBankDmabuf; build a tt-metal that has tt-metal#68101")
+        say("FAIL", "ttnn._ttnn.operations.experimental lacks DramBankDmabuf; build tt-metal main (with tt-metal#68101)")
 except Exception as e:  # any import failure means the environment is not usable
     say("FAIL", f"import ttnn failed: {type(e).__name__}: {e}")
 

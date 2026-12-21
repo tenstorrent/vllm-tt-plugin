@@ -98,6 +98,7 @@ and adapter-specific restrictions.
 | [Prefix caching](docs/MODEL_CAPABILITIES.md) | Adapters that declare support can reuse cached KV blocks for shared prompt prefixes. |
 | [Sampling](docs/CONFIGURATION.md#structured-output-sampling) | The runner selects device or host sampling based on adapter capabilities and request settings, including structured output constraints. |
 | [Speculative decoding](docs/SPECULATIVE_DECODING.md) | Supporting adapters verify draft tokens from the host `ngram` proposer or the model's `custom_class` drafter. |
+| [Prefill/decode disaggregation](docs/PD_DISAGGREGATION.md) | Direct card-DRAM KV transfer over RDMA (`NixlPushConnector` chunked push and `NixlConnector` pull) on Blackhole hardware. |
 
 <details>
 <summary><strong>Package layout by responsibility</strong></summary>

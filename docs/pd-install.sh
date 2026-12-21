@@ -1,8 +1,12 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+#
 # Installs what prefill/decode disaggregation needs on top of the plugin
-# install (docs/PD_DISAGGREGATION.md): NIXL's Tenstorrent build, which carries
-# UCX 1.23.0 with the dma-buf patch, into the activated environment. Optionally
-# installs vllm-router into a separate environment.
+# install (docs/PD_DISAGGREGATION.md): NIXL's Tenstorrent build from
+# https://github.com/tenstorrent/nixl, which carries UCX 1.23.0 with the
+# dma-buf patch, into the activated environment. Optionally installs
+# vllm-router into a separate environment.
 #
 #   bash docs/pd-install.sh                 NIXL's Tenstorrent build
 #   bash docs/pd-install.sh --with-router   also vllm-router
@@ -13,16 +17,35 @@
 #
 # Environment:
 #   PD_BUILD_DIR         clone and build folder (default: ~/.cache/vllm-tt-pd)
-#   PD_NIXL_REPO         NIXL repository to clone
-#   PD_NIXL_REF          NIXL commit to build
+#   PD_NIXL_REPO         NIXL repository to clone (default: https://github.com/tenstorrent/nixl.git)
+#   PD_NIXL_REF          NIXL commit or ref to build
+#   MAKE_JOBS            parallel jobs for the UCX build (default: all cores)
 #   PD_ROUTER_VENV       environment for vllm-router (default: $PD_BUILD_DIR/router-venv)
 #   PD_ROUTER_VERSION    vllm-router version (default: 0.1.17)
 #   PD_ROUTER_PYTHON     Python version for that environment (default: 3.12)
 
 set -euo pipefail
 
-PD_NIXL_REPO=${PD_NIXL_REPO:-https://github.com/lingjunwenTT/nixl.git}
-PD_NIXL_REF=${PD_NIXL_REF:-252e5f4886ba4be404194c76cbb0d4c73fbab5ae}
+usage() {
+    cat <<'EOF'
+Usage:
+  bash docs/pd-install.sh                 install NIXL's Tenstorrent build
+  bash docs/pd-install.sh --with-router   also install vllm-router
+  bash docs/pd-install.sh --router-only   install only vllm-router
+
+Environment:
+  PD_BUILD_DIR         clone and build folder (default: ~/.cache/vllm-tt-pd)
+  PD_NIXL_REPO         NIXL repository to clone (default: https://github.com/tenstorrent/nixl.git)
+  PD_NIXL_REF          NIXL commit or ref to build
+  MAKE_JOBS            parallel jobs for the UCX build (default: all cores)
+  PD_ROUTER_VENV       environment for vllm-router (default: $PD_BUILD_DIR/router-venv)
+  PD_ROUTER_VERSION    vllm-router version (default: 0.1.17)
+  PD_ROUTER_PYTHON     Python version for that environment (default: 3.12)
+EOF
+}
+
+PD_NIXL_REPO=${PD_NIXL_REPO:-https://github.com/tenstorrent/nixl.git}
+PD_NIXL_REF=${PD_NIXL_REF:-8fadb91608e9bf052d395e3f048e41b548e29b4f}
 PD_BUILD_DIR=${PD_BUILD_DIR:-$HOME/.cache/vllm-tt-pd}
 PD_ROUTER_VENV=${PD_ROUTER_VENV:-$PD_BUILD_DIR/router-venv}
 PD_ROUTER_VERSION=${PD_ROUTER_VERSION:-0.1.17}
@@ -34,7 +57,7 @@ case ${1:-} in
     "") ;;
     --with-router) ROUTER=1 ;;
     --router-only) NIXL=0; ROUTER=1 ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
     *) echo "pd-install: unknown argument $1" >&2; exit 2 ;;
 esac
 
@@ -56,34 +79,22 @@ if [ $NIXL = 1 ]; then
     mkdir -p "$PD_BUILD_DIR"
     SRC=$PD_BUILD_DIR/nixl
     [ -d "$SRC/.git" ] || git init -q "$SRC"
-    # Fetch by commit: the tested commit need not be the head of a branch.
+    # Fetch by commit: the pinned commit need not be the head of a branch.
     git -C "$SRC" fetch -q --depth 1 "$PD_NIXL_REPO" "$PD_NIXL_REF"
     git -C "$SRC" -c advice.detachedHead=false checkout -q --force FETCH_HEAD
 
-    # NIXL's meson build prefers a system Abseil when pkg-config finds one, and
-    # Ubuntu 22.04's libabsl-dev (20210324) is too old for it. A pkg-config path
-    # without the absl_*.pc files makes meson build its bundled copy instead.
-    PC=$PD_BUILD_DIR/pkgconfig-without-absl
-    mkdir -p "$PC"
-    find "$PC" -maxdepth 1 -type l -delete
-    for d in $(pkg-config --variable pc_path pkg-config | tr : ' '); do
-        [ -d "$d" ] || continue
-        for f in "$d"/*.pc; do
-            [ -e "$f" ] || continue
-            case $(basename "$f") in absl_*) ;; *) ln -sf "$f" "$PC/" ;; esac
-        done
-    done
-
     stage "build UCX 1.23.0 with the dma-buf patch and NIXL for Python $PYVER (about 5 to 15 minutes)"
     find "$SRC/dist" -maxdepth 1 -name '*.whl' -delete 2>/dev/null || true
-    PKG_CONFIG_LIBDIR=$PC PYTHON=$PYVER WORK=$PD_BUILD_DIR/nixl-build \
+    # contrib/tt/build-tt-wheel.sh downloads and patches UCX 1.23.0, hides
+    # system absl_*.pc files so meson builds NIXL's bundled Abseil, omits torch
+    # from nixl-tt's dependencies, and honors MAKE_JOBS when set.
+    PYTHON=$PYVER WORK=$PD_BUILD_DIR/nixl-build \
         bash "$SRC/contrib/tt/build-tt-wheel.sh"
 
     stage "install nixl-tt and the nixl package that loads it"
-    # nixl-tt declares an unpinned torch. Resolving it could replace the
-    # environment's CPU torch with a CUDA build, and with CUDA torch present
-    # 'import nixl' looks for nixl-cu13 instead of nixl-tt. The environment
-    # already has the torch and numpy that NIXL uses.
+    # nixl-tt omits torch from its dependencies (so CPU torch stays) and
+    # declares unpinned numpy. Installing with --no-deps keeps the tt-metal
+    # environment's pinned numpy and CPU torch untouched.
     "$PY" -c 'import importlib.metadata as m; [m.version(d) for d in ("torch", "numpy")]' 2> /dev/null || {
         echo "pd-install: this environment has no torch or numpy; activate the tt-metal environment" >&2
         exit 1
@@ -93,6 +104,10 @@ if [ $NIXL = 1 ]; then
 fi
 
 if [ $ROUTER = 1 ]; then
+    if ! command -v uv > /dev/null; then
+        echo "pd-install: uv not found; install uv first" >&2
+        exit 1
+    fi
     # vllm-router runs as its own process and needs none of vLLM; its own
     # environment keeps its dependencies away from the pins of the vLLM one.
     stage "install vllm-router $PD_ROUTER_VERSION into $PD_ROUTER_VENV"

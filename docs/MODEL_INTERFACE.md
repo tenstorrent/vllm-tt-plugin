@@ -47,20 +47,22 @@ storage, device execution, and any model-specific state.
 
 ## KV connectors
 
-KV connector support on TT is experimental. `--kv-transfer-config` is
-supported without data parallelism, for a model that declares
-`supports_prefix_caching`: a request that loads KV from a connector resumes its
-prefill after that KV, as after a prefix-cache hit, and a model without that
-resume would compute on KV or state that never arrived. With a connector,
-`TTModelRunner.initialize_kv_cache` calls the worker-side connector's
-`register_kv_caches` once, after the model adapter allocates KV storage, with
-the KV's DRAM regions (see [KV in DRAM banks](#kv-in-dram-banks)).
+`--kv-transfer-config` is supported without data parallelism, for a model that
+declares `supports_prefix_caching`: a request that loads KV from a connector
+resumes its prefill after that KV, as after a prefix-cache hit, and a model
+without that resume would compute on KV or state that never arrived. With a
+connector, `TTModelRunner.initialize_kv_cache` calls the worker-side
+connector's `register_kv_caches` once, after the model adapter allocates KV
+storage, with the KV's DRAM regions (see [KV in DRAM banks](#kv-in-dram-banks)).
+For operator setup, host requirements, and verified models, see
+[Prefill/decode disaggregation](PD_DISAGGREGATION.md).
 
 ### NixlConnector
 
 `NixlConnector` (pull mode) moves KV directly between the DRAM of two servers'
 cards: an RDMA network card reads and writes the cards' memory, and no KV
-passes through host memory. It needs NIXL's Tenstorrent build, tt-kmd 2.10.0
+passes through host memory. It needs NIXL's Tenstorrent build
+([tenstorrent/nixl](https://github.com/tenstorrent/nixl)), tt-kmd 2.10.0
 or newer, a tt-metal with `ttnn._ttnn.operations.experimental.DramBankDmabuf`, and an
 RDMA network card; there is no TCP fallback. It runs only with
 `"kv_buffer_device": "tt"` (the default on TT); any other buffer device is
