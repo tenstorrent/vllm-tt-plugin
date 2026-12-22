@@ -2156,7 +2156,12 @@ class TTPlatform(Platform):
         # must perform local import to get around circular import
         from vllm.model_executor.model_loader.utils import get_model_architecture
 
-        model_class, _ = get_model_architecture(vllm_config.model_config)
+        if getattr(model_config, "convert_type", None) == "embed":
+            from vllm_tt_plugin.loader import resolve_tt_model_class
+
+            model_class = resolve_tt_model_class(model_config)
+        else:
+            model_class, _ = get_model_architecture(model_config)
 
         # Get model capabilities from the class
         model_capabilities: dict | None = getattr(

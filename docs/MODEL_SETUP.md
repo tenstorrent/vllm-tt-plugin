@@ -69,7 +69,7 @@ allocation, and lifecycle hooks. The adapter owns model and weight preparation;
 | `max_batch_size` | Engine-local capacity, including all lanes in lane-DP. |
 | `max_seq_len` | Resolved `model_config.max_model_len`. |
 | `tt_data_parallel` | In-process lane count; 1 for each standard multi-process DP rank. |
-| `optimizations` | `None`, `"performance"`, or `"accuracy"`, from `additional_config["tt"]`. |
+| `optimizations` | Forwarded unchanged from `additional_config["tt"]`, defaulting to `None`. The adapter defines accepted presets. |
 
 `TTWorker.shutdown` releases runner resources before closing the mesh. See
 [Model lifecycle](MODEL_LIFECYCLE.md) for adapter cleanup hooks.
@@ -81,7 +81,10 @@ converted model constructor. See [embedding execution](MODEL_EXECUTION.md#poolin
 for the required hidden-state output. Native pooling models keep their own
 factory and pooler, identified by their existing `is_pooling_model` marker;
 they do not need upstream constructor or forward interfaces. Unsupported
-conversion pooling types raise `VTTValueError` before the TT factory runs.
+conversion pooling types, including an unset type, raise `VTTValueError` during
+platform configuration, before TT hardware opens; the loader repeats the same
+check for direct callers. Converted models with other than one KV cache group
+raise `VTTValueError` during KV initialization, before allocation or warmup.
 The loader forwards `optimizations` unchanged; the adapter owns preset
 validation, and its exceptions propagate unchanged.
 

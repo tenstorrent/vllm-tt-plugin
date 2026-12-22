@@ -7,7 +7,7 @@ conversion supplies an upstream LAST pooler without using the upstream model
 constructor; native pooling adapters retain their own factory and pooler.
 """
 
-__all__ = ("TTModelLoader",)
+__all__ = ("TTModelLoader", "resolve_tt_model_class")
 
 from torch import nn
 from vllm.config import ModelConfig, VllmConfig
@@ -24,6 +24,45 @@ from vllm_tt_plugin.exceptions import VTTNotImplementedError, VTTValueError
 from vllm_tt_plugin.logger import init_tt_logger
 
 logger = init_tt_logger(__name__)
+
+
+def resolve_tt_model_class(model_config: ModelConfig) -> type:
+    """Resolve the TT factory class and validate embedding conversion.
+
+    Parameters
+    ----------
+    model_config
+        Checkpoint and conversion settings after TT architecture registration.
+
+    Returns
+    -------
+    type
+        The original TT class for embedding conversion, otherwise vLLM's class.
+        Native pooling classes retain their own pooling configuration.
+
+    Raises
+    ------
+    VTTValueError
+        Converted embedding pooling is missing or differs from LAST.
+    """
+    if model_config.convert_type != "embed":
+        model_class, _ = get_model_architecture(model_config)
+        return model_class
+
+    model_class, _ = model_config.registry.resolve_model_cls(
+        model_config.hf_config.architectures, model_config=model_config
+    )
+    if not getattr(model_class, "is_pooling_model", False):
+        pooler_config = model_config.pooler_config
+        pooling_type = (
+            pooler_config.seq_pooling_type if pooler_config is not None else None
+        )
+        if pooling_type != "LAST":
+            raise VTTValueError(
+                "TT embedding conversion requires seq_pooling_type='LAST'; "
+                f"got {pooling_type!r}"
+            )
+    return model_class
 
 
 class TTModelLoader(BaseModelLoader):
@@ -58,27 +97,10 @@ class TTModelLoader(BaseModelLoader):
             An embedding conversion requests pooling other than LAST.
         """
         device_config = vllm_config.device_config
-        convert_embedding = False
-        if model_config.convert_type == "embed":
-            # TT factories need the original class, including for native poolers.
-            model_class, _ = model_config.registry.resolve_model_cls(
-                model_config.hf_config.architectures, model_config=model_config
-            )
-            convert_embedding = not getattr(model_class, "is_pooling_model", False)
-            if convert_embedding:
-                pooler_config = model_config.pooler_config
-                pooling_type = (
-                    pooler_config.get_seq_pooling_type()
-                    if pooler_config is not None
-                    else None
-                )
-                if pooling_type != "LAST":
-                    raise VTTValueError(
-                        "TT embedding conversion requires seq_pooling_type='LAST'; "
-                        f"got {pooling_type!r}"
-                    )
-        else:
-            model_class, _ = get_model_architecture(model_config)
+        model_class = resolve_tt_model_class(model_config)
+        convert_embedding = model_config.convert_type == "embed" and not getattr(
+            model_class, "is_pooling_model", False
+        )
 
         optimizations = get_tt_config(vllm_config).get("optimizations")
         tt_data_parallel = get_tt_data_parallel_size(vllm_config)

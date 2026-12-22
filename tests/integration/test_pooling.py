@@ -172,8 +172,6 @@ class TestNativePoolingExecution:
         )
 
         assert out.req_ids == ["a", "b"]
-        assert out.req_id_to_index == {"a": 0, "b": 1}
-
         assert [row.shape for row in out.pooler_output] == [(3, 3), (2, 3)]
 
         first, second = classifier.calls

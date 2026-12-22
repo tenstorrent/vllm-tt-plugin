@@ -26,6 +26,11 @@ from vllm.model_executor.layers.pooler.seqwise.methods import LastPool
 from vllm.model_executor.layers.pooler.seqwise.poolers import SequencePooler
 from vllm.model_executor.models.adapters import as_embedding_model
 from vllm.pooling_params import PoolingParams
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+)
 
 from tests.support.platform import LOCAL_MODEL_CONFIG, stub_model_resolution
 from vllm_tt_plugin.exceptions import VTTValueError
@@ -118,10 +123,10 @@ def test_conversion_preserves_the_tt_factory(
     assert model.pooler.get_supported_tasks() == {"embed"}
 
 
-@pytest.mark.parametrize("pooling_type", ["MEAN", "CLS"])
+@pytest.mark.parametrize("pooling_type", ["MEAN", "CLS", None])
 def test_conversion_rejects_pooling_that_needs_other_tokens(
     embedding: _EmbeddingSetup,
-    pooling_type: str,
+    pooling_type: str | None,
 ) -> None:
     """Last-token readback cannot silently substitute for mean or CLS pooling."""
     config = embedding.config
@@ -167,6 +172,8 @@ def _pooling_launch(
     chunked_prefill: bool = True,
     parallel_config: ParallelConfig | None = None,
     kv_transfer_config: KVTransferConfig | None = None,
+    pooling_type: str | None = "LAST",
+    model_class: type = _Generator,
 ) -> VllmConfig:
     """Run real pooling admission with a local checkpoint and TT adapter double."""
     model_config = ModelConfig(
@@ -176,11 +183,17 @@ def _pooling_launch(
         dtype="float16",
         skip_tokenizer_init=True,
     )
+    model_config.pooler_config.seq_pooling_type = pooling_type
 
     with stub_model_resolution(), monkeypatch.context() as resolution:
         resolution.setattr(
             "vllm.model_executor.model_loader.utils.get_model_architecture",
-            lambda _: (_Generator, "TTQwen2ForCausalLM"),
+            lambda _: (as_embedding_model(model_class), "TTQwen2ForCausalLM"),
+        )
+        resolution.setattr(
+            model_config.registry,
+            "resolve_model_cls",
+            lambda *args, **kwargs: (model_class, "TTQwen2ForCausalLM"),
         )
         return VllmConfig(
             model_config=model_config,
@@ -252,6 +265,60 @@ def test_pooling_admission_rejects_kv_transfer(
         _pooling_launch(monkeypatch, kv_transfer_config=transfer)
 
     assert isinstance(error.value.errors()[0]["ctx"]["error"], VTTValueError)
+
+
+@pytest.mark.parametrize("pooling_type", ["MEAN", "CLS", None])
+def test_conversion_requires_last_pooling_during_platform_admission(
+    monkeypatch: pytest.MonkeyPatch, pooling_type: str | None
+) -> None:
+    """Invalid conversion fails during configuration, before workers open hardware."""
+    with pytest.raises(ValidationError) as error:
+        _pooling_launch(monkeypatch, pooling_type=pooling_type)
+
+    assert isinstance(error.value.errors()[0]["ctx"]["error"], VTTValueError)
+
+
+def test_native_pooling_keeps_its_pooling_method_during_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Conversion's LAST restriction excludes native TT pooling adapters."""
+
+    class Native(_Generator):
+        """Represent an adapter supplying its own pooler."""
+
+        is_pooling_model = True
+
+    config = _pooling_launch(monkeypatch, pooling_type="MEAN", model_class=Native)
+
+    assert config.model_config.pooler_config.seq_pooling_type == "MEAN"
+
+
+def test_converted_embedding_rejects_multiple_kv_groups_before_allocation(
+    embedding: _EmbeddingSetup,
+) -> None:
+    """Unsupported conversion layouts fail before input buffers or KV allocation."""
+    spec = FullAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=4, dtype=torch.float32
+    )
+    cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=[f"model.layers.{i}.self_attn"], kv_cache_spec=spec
+            )
+            for i in range(2)
+        ],
+    )
+    runner = TTModelRunner.__new__(TTModelRunner)
+    runner.model_config = embedding.config.model_config
+    runner.model = embedding.model
+    runner._allocate_kv_caches = Mock()
+
+    with pytest.raises(VTTValueError):
+        runner.initialize_kv_cache(cache_config)
+
+    runner._allocate_kv_caches.assert_not_called()
 
 
 @pytest.mark.parametrize("normalize", [True, False], ids=["normalized", "raw"])

@@ -48,8 +48,10 @@ runner converts the result to the per-request list required by
 `ModelRunnerOutput.pooler_output`.
 
 Invalid pooling tasks and unsupported KV group layouts raise the shared
-`VTTValueError`. Scheduler inconsistencies, page-table overflow, and malformed
-converted hidden states raise `VTTRuntimeError`.
+`VTTValueError`. Conversion validates LAST pooling before hardware opens and
+the single-group KV layout before KV allocation or warmup. Scheduler
+inconsistencies, page-table overflow, and malformed converted hidden states
+raise `VTTRuntimeError`.
 
 See [Qwen3 embedding serving](SERVING.md#qwen3-text-embeddings) for the validated
 checkpoint, precision settings, and launch command. An adapter that only
