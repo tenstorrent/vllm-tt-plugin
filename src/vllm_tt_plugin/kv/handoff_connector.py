@@ -14,9 +14,9 @@ GDN state it continues from is h(N-1)); requests whose GPU-local prefix is short
 locally.
 
 Worker side: once the handoff is complete in the source (receiver ring, broker, or a recorded stream), the packed
-blocks this rank needs (its KV heads, its tokens) are copied H2D and a Triton kernel (bfp_unpack.py) unpacks bfp8_b K
+blocks this rank needs (its KV heads, its tokens) are copied H2D and a Triton kernel (handoff_bfp.py) unpacks bfp8_b K
 and bfp4_b V tiles into the fp8 paged cache at vLLM's block size and offsets; the GDN recurrent state (bf16) and the
-three live conv rows are written into the request's mamba state slot (state_import.py). All of it runs on a side CUDA
+three live conv rows are written into the request's mamba state slot (handoff_state.py). All of it runs on a side CUDA
 stream; the request is reported finished-receiving when its event completes.
 
 MTP draft-layer KV (round 3, wire v1.1): when the handoff carries MTP_KV frames (TT's MTP layer warmed over the prompt,
@@ -34,14 +34,14 @@ target}``, url checked against ``fill_allow``) for a second export of [floor2048
 token ids, and the load waits for both handoffs (``fill_timeout_s``; a failed load is recomputed by vLLM). Banners
 ``TT_HANDOFF_DIVERGENT engaged``, ``TT_HANDOFF_DELTA``.
 
-Every TT layout mapping is a field of layout.TTLayout, set from
+Every TT layout mapping is a field of handoff.HandoffLayout, set from
 ``kv_connector_extra_config["tt_layout"]``; the defaults are verified for Qwen3.8-27B (docs/pd-handoff.md).
 
 kv_connector_extra_config:
   source: {"kind": "dir", "path": "/srv/pd/..."}            recorded wire streams <path>/<handoff>.pdw
           {"kind": "broker", "name": "pd-handoff"}             transport/broker.py daemon (TP>1 production)
           {"kind": "receiver", "port": 18731, "arena_mb": N}   in-process receiver (TP=1 only)
-  tt_layout: {...}                                             layout.TTLayout fields
+  tt_layout: {...}                                             handoff.HandoffLayout fields
   load_timeout_s: 600                                          a handoff not complete by then fails the load
   lean_rpc: true                                               collect worker outputs from every TP rank only while a
                                                                load is in flight (vLLM otherwise waits for all ranks'
