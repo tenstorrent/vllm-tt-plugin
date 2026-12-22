@@ -243,8 +243,12 @@ layout and state mapping, not only the TT-to-TT byte ranges. The ttnn-free
 contract is in [`vllm_tt_plugin.kv.handoff`](../src/vllm_tt_plugin/kv/handoff.py):
 the wire v1/v1.1 frame codec, XXH64 frame checksums, RESUME/DONE resume keys,
 the completeness manifest, and the `HandoffLayout` descriptor (packed tile
-sizes, head maps, conv rows and recurrent-state axes). The TT-to-TT NIXL path
-above does not use it and is unchanged.
+sizes, head maps, conv rows and recurrent-state axes). The consumer side is in
+`vllm_tt_plugin.kv.handoff_connector` (`TTHandoffConnector`, a `kv_consumer`
+using `SupportsHMA`), with the conversion helpers in
+`vllm_tt_plugin.kv.handoff_bfp`, `vllm_tt_plugin.kv.handoff_state`, and
+`vllm_tt_plugin.kv.handoff_sources`. The TT-to-TT NIXL path above does not use
+it and is unchanged.
 
 ## Code locations
 
