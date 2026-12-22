@@ -89,7 +89,9 @@ KIND_NAMES = {
 }
 DATA_KINDS = (KV_BLOCK, GDN_STATE, MTP_TAIL, MTP_KV)
 HDR = struct.Struct("<IQ")  # kind, payload length
-MAX_JSON = 1 << 20  # a manifest with 1M token ids is ~7 MB; control frames above this are refused
+MAX_JSON = (
+    1 << 20
+)  # a manifest with 1M token ids is ~7 MB; control frames above this are refused
 MAX_JSON_MANIFEST = 64 << 20
 TT_BLOCK = 2048
 WIRE_VERSION = 1
@@ -142,12 +144,14 @@ def _xxh64_py(data: bytes, seed: int = 0) -> int:
         v3 = seed & _MASK64
         v4 = (seed - _P1) & _MASK64
         while i + 32 <= n:
-            v1 = _xxh_round(v1, int.from_bytes(data[i:i + 8], "little"))
-            v2 = _xxh_round(v2, int.from_bytes(data[i + 8:i + 16], "little"))
-            v3 = _xxh_round(v3, int.from_bytes(data[i + 16:i + 24], "little"))
-            v4 = _xxh_round(v4, int.from_bytes(data[i + 24:i + 32], "little"))
+            v1 = _xxh_round(v1, int.from_bytes(data[i : i + 8], "little"))
+            v2 = _xxh_round(v2, int.from_bytes(data[i + 8 : i + 16], "little"))
+            v3 = _xxh_round(v3, int.from_bytes(data[i + 16 : i + 24], "little"))
+            v4 = _xxh_round(v4, int.from_bytes(data[i + 24 : i + 32], "little"))
             i += 32
-        h = (_rotl64(v1, 1) + _rotl64(v2, 7) + _rotl64(v3, 12) + _rotl64(v4, 18)) & _MASK64
+        h = (
+            _rotl64(v1, 1) + _rotl64(v2, 7) + _rotl64(v3, 12) + _rotl64(v4, 18)
+        ) & _MASK64
         h = _xxh_merge(h, v1)
         h = _xxh_merge(h, v2)
         h = _xxh_merge(h, v3)
@@ -156,12 +160,12 @@ def _xxh64_py(data: bytes, seed: int = 0) -> int:
         h = (seed + _P5) & _MASK64
     h = (h + n) & _MASK64
     while i + 8 <= n:
-        k1 = _xxh_round(0, int.from_bytes(data[i:i + 8], "little"))
+        k1 = _xxh_round(0, int.from_bytes(data[i : i + 8], "little"))
         h ^= k1
         h = (_rotl64(h, 27) * _P1 + _P4) & _MASK64
         i += 8
     if i + 4 <= n:
-        h ^= (int.from_bytes(data[i:i + 4], "little") * _P1) & _MASK64
+        h ^= (int.from_bytes(data[i : i + 4], "little") * _P1) & _MASK64
         h = (_rotl64(h, 23) * _P2 + _P3) & _MASK64
         i += 4
     while i < n:
@@ -347,7 +351,7 @@ def recv_data_header(sock: socket.socket, n: int) -> tuple[dict, bytes, int]:
         i = chunk.find(b"\n")
         if i >= 0:
             buf += chunk[: i + 1]
-            return json.loads(bytes(buf[:-1])), chunk[i + 1:], len(buf)
+            return json.loads(bytes(buf[:-1])), chunk[i + 1 :], len(buf)
         buf += chunk
         if len(buf) > 65536:
             raise WireError("data header too long")
@@ -382,7 +386,7 @@ def read_stream_end(f) -> tuple[dict, list[tuple[int, dict, bytes]], dict | None
         elif kind in DATA_KINDS:
             i = payload.index(b"\n")
             h = json.loads(payload[:i])
-            raw = payload[i + 1:]
+            raw = payload[i + 1 :]
             if xxh64_hex(raw) != h["xxh64"]:
                 raise WireError(f"xxh64 mismatch in {frame_key(kind, h)}")
             frames.append((kind, h, raw))
@@ -476,7 +480,7 @@ class HandoffLayout:
     plant: dict = field(default_factory=dict)
 
     @classmethod
-    def from_config(cls, d: dict | None, **geom: Any) -> "HandoffLayout":
+    def from_config(cls, d: dict | None, **geom: Any) -> HandoffLayout:
         """Build and validate a layout, overriding fields from ``d``."""
         kw = dict(geom)
         for k, v in (d or {}).items():
@@ -551,15 +555,16 @@ class HandoffLayout:
         ]
 
     def gpu_kv_heads(self, tp: int, rank: int) -> list[int]:
-        """HF KV heads held by GPU rank ``rank`` of ``tp`` (contiguous, or replicated)."""
+        """HF KV heads held by GPU rank ``rank`` of ``tp``.
+
+        Contiguous across ranks, or replicated when ``tp > kv_heads``.
+        """
         if tp <= self.kv_heads:
             n = self.kv_heads // tp
             return list(range(rank * n, (rank + 1) * n))
         return [rank * self.kv_heads // tp]
 
-    def kv_local_heads_for_card(
-        self, card: int, tp: int, rank: int
-    ) -> dict[int, int]:
+    def kv_local_heads_for_card(self, card: int, tp: int, rank: int) -> dict[int, int]:
         """Map TT local KV head -> GPU local head for this rank."""
         mine = self.gpu_kv_heads(tp, rank)
         out = {}

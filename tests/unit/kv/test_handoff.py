@@ -86,7 +86,9 @@ def test_xxh64_known_vectors(data, expected):
 def test_xxh64_fallback_matches_extension_on_long_data():
     data = bytes(range(256)) * 5
     if handoff._xxhash is not None:
-        assert f"{handoff._xxh64_py(data):016x}" == handoff._xxhash.xxh64(data).hexdigest()
+        assert (
+            f"{handoff._xxh64_py(data):016x}" == handoff._xxhash.xxh64(data).hexdigest()
+        )
 
 
 def test_stream_roundtrip_and_expected_keys():
