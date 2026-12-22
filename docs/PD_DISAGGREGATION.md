@@ -236,6 +236,20 @@ Models verified end to end with direct card-DRAM P/D disaggregation on `vllm-tt-
 | One Galaxy, `meta-llama/Llama-3.1-8B-Instruct` TP=4, chips `0,1,2,3` and `27,26,25,24`; server stops with SIGTERM and SIGKILL, and restarts behind `vllm-router` (pull mode) | 1x Exabox BH Galaxy, same versions as above | No host reset; the behavior in [Operating rules](#operating-rules) |
 | One Galaxy, `meta-llama/Llama-3.1-8B-Instruct` TP=4 with `serve.sh` and `vllm-router` (pull mode) | 1x Exabox BH Galaxy, same versions as above | 3 correct answers, 16 of 16 parallel requests, 19 pulls, `0` failed |
 
+## Heterogeneous handoff contract
+
+A non-TT decode consumer (for example a CUDA vLLM server) needs the packed KV
+layout and state mapping, not only the TT-to-TT byte ranges. The ttnn-free
+contract is in [`vllm_tt_plugin.kv.handoff`](../src/vllm_tt_plugin/kv/handoff.py):
+the wire v1/v1.1 frame codec, XXH64 frame checksums, RESUME/DONE resume keys,
+the completeness manifest, and the `HandoffLayout` descriptor (packed tile
+sizes, head maps, conv rows and recurrent-state axes). The consumer side is in
+`vllm_tt_plugin.kv.handoff_connector` (`TTHandoffConnector`, a `kv_consumer`
+using `SupportsHMA`), with the conversion helpers in
+`vllm_tt_plugin.kv.handoff_bfp`, `vllm_tt_plugin.kv.handoff_state`, and
+`vllm_tt_plugin.kv.handoff_sources`. The TT-to-TT NIXL path above does not use
+it and is unchanged.
+
 ## Code locations
 
 | Component | Repository / source | Version / pin |

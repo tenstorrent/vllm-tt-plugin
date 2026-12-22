@@ -20,6 +20,9 @@ area is reorganized.
 | [unit/kv/test_layout.py](unit/kv/test_layout.py) | Default and model-declared KV transfer layouts, and the caches the default refuses |
 | [unit/kv/test_dram.py](unit/kv/test_dram.py) | KV in DRAM banks: each region read back from simulated banks, a 1-chip server in parts against a 2-chip server, and the KV that NIXL cannot address |
 | [unit/kv/test_push.py](unit/kv/test_push.py) | Chunked KV push eligibility and launch constraints |
+| [unit/kv/test_handoff.py](unit/kv/test_handoff.py) | Raw TT-to-non-TT handoff wire format, checksums, stream round trip, and layout descriptor |
+| [unit/kv/test_handoff_consumer.py](unit/kv/test_handoff_consumer.py) | CPU tests for the raw handoff consumer: tile unpack/slicing, int4 reference, GDN state round trip, and recorded-stream source |
+| [unit/kv/test_handoff_connector.py](unit/kv/test_handoff_connector.py) | Scheduler-side raw handoff connector: N−1 guard, external hit, and load metadata |
 | [support/kv_cache.py](support/kv_cache.py) | A fake paged KV cache and the cluster facts around it (cards, DRAM bank tables), shared by the KV tests |
 | [support/front_packed.py](support/front_packed.py), [support/lane.py](support/lane.py), [support/platform.py](support/platform.py), [support/sampling_routing.py](support/sampling_routing.py) | Runner fakes, scheduler outputs, step plans, and config stubs shared by the custom logits processor tests and older root-level tests |
 | [tt/test_logprobs.py](tt/test_logprobs.py) | Logprobs returned by a live server on TT hardware |
