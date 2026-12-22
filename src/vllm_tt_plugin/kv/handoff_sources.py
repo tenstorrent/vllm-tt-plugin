@@ -11,6 +11,7 @@ TT prefill deployment, not of this plugin.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import logging
@@ -66,15 +67,10 @@ class DirSource:
             return None
         with open(f, "rb") as fh:
             m, frames, end = wire.read_stream_end(fh)
-        miss = wire.expected_keys(m, end) - {
-            wire.frame_key(k, h) for k, h, _ in frames
-        }
+        miss = wire.expected_keys(m, end) - {wire.frame_key(k, h) for k, h, _ in frames}
         if miss:
             raise ValueError(f"{f}: incomplete stream, missing {sorted(miss)[:4]}")
-        tab = {
-            wire.frame_key(k, h): memoryview(bytearray(raw))
-            for k, h, raw in frames
-        }
+        tab = {wire.frame_key(k, h): memoryview(bytearray(raw)) for k, h, raw in frames}
         r = self._cache[hid] = Ready(m, tab.__getitem__, tab.keys(), end)
         return r
 
@@ -209,7 +205,7 @@ class BrokerSource:
         buf = self.buf
         return Ready(
             r["manifest"],
-            lambda k: buf[tab[k][0]: tab[k][0] + tab[k][1]],
+            lambda k: buf[tab[k][0] : tab[k][0] + tab[k][1]],
             tab.keys(),
             r.get("end"),
         )
@@ -230,10 +226,8 @@ class BrokerSource:
         )
 
     def close(self) -> None:
-        try:
+        with contextlib.suppress(OSError):
             self.sock.close()
-        except OSError:
-            pass
 
 
 def make_source(cfg: dict, tp: int, rank: int):

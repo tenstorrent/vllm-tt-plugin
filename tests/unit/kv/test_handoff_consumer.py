@@ -17,8 +17,14 @@ def test_tile_constants_and_slicing():
     assert B.TILE_BYTES == {"bfp8_b": 1088, "bfp4_b": 576}
     assert B.k8b4_content_bytes(256) == 256 + 128 + 16
     slices = B.frame_slices(
-        fmt="bfp8_b", tt_block=2048, block_id=0, head_dim=256, nkv_local=2,
-        local_heads={1: 3}, t_lo=10, t_hi=80,
+        fmt="bfp8_b",
+        tt_block=2048,
+        block_id=0,
+        head_dim=256,
+        nkv_local=2,
+        local_heads={1: 3},
+        t_lo=10,
+        t_hi=80,
     )
     assert len(slices) == 1
     off, nbytes, tok0, gh = slices[0]
@@ -29,10 +35,19 @@ def test_tile_constants_and_slicing():
     assert off == rows_per_head * n_tc * tb
     assert nbytes == 3 * n_tc * tb
     assert gh == 3
-    assert B.frame_slices(
-        fmt="bfp4_b", tt_block=2048, block_id=1, head_dim=256, nkv_local=2,
-        local_heads={0: 0}, t_lo=0, t_hi=2048,
-    ) == []
+    assert (
+        B.frame_slices(
+            fmt="bfp4_b",
+            tt_block=2048,
+            block_id=1,
+            head_dim=256,
+            nkv_local=2,
+            local_heads={0: 0},
+            t_lo=0,
+            t_hi=2048,
+        )
+        == []
+    )
 
 
 def test_unpack_tiles_and_reference_frame():
@@ -43,9 +58,19 @@ def test_unpack_tiles_and_reference_frame():
     frame_words = np.zeros(8 * (16 + 256), dtype=np.uint32)
     cache = np.zeros((1, 1, 32, 512), dtype=np.uint8)
     B.reference_frame_to_paged(
-        frame_words, "bfp8_b", tt_block=32, block_id=0, nkv_local=1, head_dim=256,
-        local_heads={0: 0}, kv=0, cache=cache, block_table=[0], block_size=32,
-        t_lo=0, t_hi=32,
+        frame_words,
+        "bfp8_b",
+        tt_block=32,
+        block_id=0,
+        nkv_local=1,
+        head_dim=256,
+        local_heads={0: 0},
+        kv=0,
+        cache=cache,
+        block_table=[0],
+        block_size=32,
+        t_lo=0,
+        t_hi=32,
     )
     assert np.all(cache == 0)
     with pytest.raises(ValueError):
@@ -78,12 +103,12 @@ def test_handoff_state_roundtrip(tp):
         ssm_parts.append(got_ssm)
         got_conv = S.gpu_conv_from_tt(convs, lay, tp, rank)
         q_parts.append(got_conv[:, : kd // tp])
-        k_parts.append(got_conv[:, kd // tp: 2 * kd // tp])
-        v_parts.append(got_conv[:, 2 * kd // tp:])
+        k_parts.append(got_conv[:, kd // tp : 2 * kd // tp])
+        v_parts.append(got_conv[:, 2 * kd // tp :])
     assert torch.equal(torch.cat(ssm_parts, dim=0), ssm)
     assert torch.equal(torch.cat(q_parts, dim=1), conv[:, :kd])
-    assert torch.equal(torch.cat(k_parts, dim=1), conv[:, kd:2 * kd])
-    assert torch.equal(torch.cat(v_parts, dim=1), conv[:, 2 * kd:])
+    assert torch.equal(torch.cat(k_parts, dim=1), conv[:, kd : 2 * kd])
+    assert torch.equal(torch.cat(v_parts, dim=1), conv[:, 2 * kd :])
 
 
 def test_write_state_slot_layouts():
@@ -102,12 +127,26 @@ def test_write_state_slot_layouts():
 
 def test_dir_source_reads_recorded_stream(tmp_path):
     manifest = {
-        "v": 1, "wire_minor": 0, "req_id": "h1", "model": "m",
-        "token_ids": [1, 2], "n_tokens": 2, "prefix_tokens": 0,
-        "tt_block": 2048, "cards": 1,
-        "kv": {"layers": 1, "nkv_per_card": 1, "head_dim": 256,
-               "k_fmt": "bfp8_b", "v_fmt": "bfp4_b"},
-        "gdn": None, "mtp_tail": None, "layout_version": 1, "hash": "xxh64",
+        "v": 1,
+        "wire_minor": 0,
+        "req_id": "h1",
+        "model": "m",
+        "token_ids": [1, 2],
+        "n_tokens": 2,
+        "prefix_tokens": 0,
+        "tt_block": 2048,
+        "cards": 1,
+        "kv": {
+            "layers": 1,
+            "nkv_per_card": 1,
+            "head_dim": 256,
+            "k_fmt": "bfp8_b",
+            "v_fmt": "bfp4_b",
+        },
+        "gdn": None,
+        "mtp_tail": None,
+        "layout_version": 1,
+        "hash": "xxh64",
     }
     frames = [
         (wire.KV_BLOCK, {"block": 0, "card": 0, "layer": 0, "which": "k"}, b"k"),

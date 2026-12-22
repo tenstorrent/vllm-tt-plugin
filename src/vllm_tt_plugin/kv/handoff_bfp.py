@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+# ruff: noqa: E501
 """Packed TT bfp8_b/bfp4_b tile conversion for a raw handoff consumer.
 
 This is the GPU-side conversion used by a non-TT decode consumer. The CPU
 reference below is exact and needs no GPU; the Triton kernels are imported
 lazily when a CUDA device is available.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -96,14 +98,18 @@ if triton is not None:
         PER: tl.constexpr = 32 // BITS
         cidx = face * 256 + r * 16 + c
         cw = tl.load(tile + 16 + cidx // PER).to(tl.uint32, bitcast=True)
-        code = ((cw >> ((cidx % PER) * BITS).to(tl.uint32)) & ((1 << BITS) - 1)).to(tl.int32)
+        code = ((cw >> ((cidx % PER) * BITS).to(tl.uint32)) & ((1 << BITS) - 1)).to(
+            tl.int32
+        )
         mag = (code & ((1 << W) - 1)).to(tl.float32)
         neg = ((code >> W) & 1) != 0
         # value = mag * 2^(e - 127 - (W - 1)), exact: one normal power of two when e - (W - 1) >= 1, else two steps
         # (a subnormal result, which fp8 rounds to +-0 anyway)
         se = e - (W - 1)
         p_hi = (tl.maximum(se, 1) << 23).to(tl.float32, bitcast=True)
-        p_lo = (tl.maximum(e, 1) << 23).to(tl.float32, bitcast=True) * (1.0 / (1 << (W - 1)))
+        p_lo = (tl.maximum(e, 1) << 23).to(tl.float32, bitcast=True) * (
+            1.0 / (1 << (W - 1))
+        )
         p2 = tl.where(se >= 1, p_hi, tl.where(e >= 1, p_lo, 0.0))
         # magnitude only: Triton's unary minus is 0 - x, which loses -0, so the sign goes straight into the fp8 byte
         a = tl.math.div_rn(mag * p2, scale)
@@ -141,10 +147,20 @@ if triton is not None:
         tl.store(dst_ptr + addr, out, mask=ok & (j < 32))
 
 
-def launch_bfp_to_fp8_paged(src_words: torch.Tensor, slices: list[Slice], fmt: str, block_table: torch.Tensor,
-                            dst_base: torch.Tensor, strides: tuple[int, int, int, int], block_size: int,
-                            head_dim: int, t_lo: int, t_hi: int, scale: float = 1.0,
-                            kernel_block: int | None = None) -> None:
+def launch_bfp_to_fp8_paged(
+    src_words: torch.Tensor,
+    slices: list[Slice],
+    fmt: str,
+    block_table: torch.Tensor,
+    dst_base: torch.Tensor,
+    strides: tuple[int, int, int, int],
+    block_size: int,
+    head_dim: int,
+    t_lo: int,
+    t_hi: int,
+    scale: float = 1.0,
+    kernel_block: int | None = None,
+) -> None:
     """Decode every slice into the paged fp8 cache. ``src_words``: int32 CUDA tensor; ``dst_base``: uint8 CUDA tensor
     whose data_ptr the slices' ``dst_off`` are relative to; ``strides``: (block, head, token, col) in bytes of the
     destination layer views (all layers must share them)."""
@@ -152,13 +168,32 @@ def launch_bfp_to_fp8_paged(src_words: torch.Tensor, slices: list[Slice], fmt: s
         return
     assert triton is not None, "Triton is required for the GPU path"
     W = FMT_W[fmt]
-    desc = torch.tensor([[s.src_byte // 4, s.n_tile_rows, s.tok0, s.head, s.dst_off, s.kv] for s in slices],
-                        dtype=torch.int64, device=src_words.device)
+    desc = torch.tensor(
+        [
+            [s.src_byte // 4, s.n_tile_rows, s.tok0, s.head, s.dst_off, s.kv]
+            for s in slices
+        ],
+        dtype=torch.int64,
+        device=src_words.device,
+    )
     max_rows = max(s.n_tile_rows for s in slices)
     grid = (len(slices), max_rows, head_dim // 32)
     _bfp_to_fp8_paged_kernel[grid](
-        src_words, desc, block_table, dst_base, float(scale), t_lo, t_hi, *strides,
-        BLOCK_SIZE=block_size, KBS=kernel_block or block_size, HEAD_DIM=head_dim, W=W, TILE_W=TILE_WORDS[fmt], num_warps=4)
+        src_words,
+        desc,
+        block_table,
+        dst_base,
+        float(scale),
+        t_lo,
+        t_hi,
+        *strides,
+        BLOCK_SIZE=block_size,
+        KBS=kernel_block or block_size,
+        HEAD_DIM=head_dim,
+        W=W,
+        TILE_W=TILE_WORDS[fmt],
+        num_warps=4,
+    )
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -206,13 +241,17 @@ def hadamard(d: int) -> torch.Tensor:
 _KV4_CONST: dict = {}
 
 
-def _kv4_consts(head_dim: int, device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _kv4_consts(
+    head_dim: int, device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     key = (head_dim, str(device))
     if key not in _KV4_CONST:
         H = hadamard(head_dim)
-        _KV4_CONST[key] = (H[:, 0::2].contiguous().to(device=device, dtype=torch.bfloat16),
-                           H[:, 1::2].contiguous().to(device=device, dtype=torch.bfloat16),
-                           rht_signs(head_dim).to(device=device, dtype=torch.float32))
+        _KV4_CONST[key] = (
+            H[:, 0::2].contiguous().to(device=device, dtype=torch.bfloat16),
+            H[:, 1::2].contiguous().to(device=device, dtype=torch.bfloat16),
+            rht_signs(head_dim).to(device=device, dtype=torch.float32),
+        )
     return _KV4_CONST[key]
 
 
@@ -249,9 +288,25 @@ if triton is not None:
 
     @triton.jit
     def _bfp_to_int4_paged_kernel(
-        src_ptr, desc_ptr, table_ptr, dst_ptr, hlo_ptr, hhi_ptr, sgn_ptr, scale, t_lo, t_hi,
-        s_blk, s_head, s_tok, s_col,
-        BLOCK_SIZE: tl.constexpr, KBS: tl.constexpr, HEAD_DIM: tl.constexpr, W: tl.constexpr, TILE_W: tl.constexpr,
+        src_ptr,
+        desc_ptr,
+        table_ptr,
+        dst_ptr,
+        hlo_ptr,
+        hhi_ptr,
+        sgn_ptr,
+        scale,
+        t_lo,
+        t_hi,
+        s_blk,
+        s_head,
+        s_tok,
+        s_col,
+        BLOCK_SIZE: tl.constexpr,
+        KBS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        W: tl.constexpr,
+        TILE_W: tl.constexpr,
         DOT_BF16: tl.constexpr,
     ):
         sid = tl.program_id(0)
@@ -285,15 +340,21 @@ if triton is not None:
             ew = tl.load(tile + eidx // 4).to(tl.uint32, bitcast=True)
             e = ((ew >> ((eidx % 4) * 8).to(tl.uint32)) & 0xFF).to(tl.int32)
             cw = tl.load(tile + 16 + cidx // PER).to(tl.uint32, bitcast=True)
-            code = ((cw >> ((cidx % PER) * BITS).to(tl.uint32)) & ((1 << BITS) - 1)).to(tl.int32)
+            code = ((cw >> ((cidx % PER) * BITS).to(tl.uint32)) & ((1 << BITS) - 1)).to(
+                tl.int32
+            )
             mag = (code & ((1 << W) - 1)).to(tl.float32)
             neg = ((code >> W) & 1) != 0
             se = e - (W - 1)
             p_hi = (tl.maximum(se, 1) << 23).to(tl.float32, bitcast=True)
-            p_lo = (tl.maximum(e, 1) << 23).to(tl.float32, bitcast=True) * (1.0 / (1 << (W - 1)))
+            p_lo = (tl.maximum(e, 1) << 23).to(tl.float32, bitcast=True) * (
+                1.0 / (1 << (W - 1))
+            )
             p2 = tl.where(se >= 1, p_hi, tl.where(e >= 1, p_lo, 0.0))
             a = tl.math.div_rn(mag * p2, scale)
-            x = tl.where(neg, -a, a).to(tl.bfloat16).to(tl.float32)        # the bf16 key/value vLLM would write
+            x = (
+                tl.where(neg, -a, a).to(tl.bfloat16).to(tl.float32)
+            )  # the bf16 key/value vLLM would write
             sg = tl.load(sgn_ptr + tc * 32 + j)
             hrow = (tc * 32 + kr) * HALF + hc
             if DOT_BF16:
@@ -302,22 +363,46 @@ if triton is not None:
                 acc_o += tl.dot(xb, tl.load(hhi_ptr + hrow), out_dtype=tl.float32)
             else:  # Triton interpreter (numpy has no bf16): same values in fp32, exact products, IEEE fp32 sums
                 xf = x * sg
-                acc_e += tl.dot(xf, tl.load(hlo_ptr + hrow).to(tl.float32), input_precision="ieee")
-                acc_o += tl.dot(xf, tl.load(hhi_ptr + hrow).to(tl.float32), input_precision="ieee")
+                acc_e += tl.dot(
+                    xf, tl.load(hlo_ptr + hrow).to(tl.float32), input_precision="ieee"
+                )
+                acc_o += tl.dot(
+                    xf, tl.load(hhi_ptr + hrow).to(tl.float32), input_precision="ieee"
+                )
         ye = acc_e.to(tl.bfloat16).to(tl.float32)
         yo = acc_o.to(tl.bfloat16).to(tl.float32)
         mn = tl.minimum(tl.min(ye, axis=1), tl.min(yo, axis=1))[:, None]
         mx = tl.maximum(tl.max(ye, axis=1), tl.max(yo, axis=1))[:, None]
         sc = tl.maximum((mx - mn) / 15.0, 1e-6)
         z = -mn / sc
-        zp = tl.clamp(tl.where(z >= 0, (z + 0.5).to(tl.int32), (z - 0.5).to(tl.int32)).to(tl.float32), 0.0, 15.0)
+        zp = tl.clamp(
+            tl.where(z >= 0, (z + 0.5).to(tl.int32), (z - 0.5).to(tl.int32)).to(
+                tl.float32
+            ),
+            0.0,
+            15.0,
+        )
         inv = 1.0 / sc
         se_ = ye * inv + zp
         so_ = yo * inv + zp
-        qe = tl.clamp(tl.where(se_ >= 0, (se_ + 0.5).to(tl.int32), (se_ - 0.5).to(tl.int32)).to(tl.float32), 0.0, 15.0)
-        qo = tl.clamp(tl.where(so_ >= 0, (so_ + 0.5).to(tl.int32), (so_ - 0.5).to(tl.int32)).to(tl.float32), 0.0, 15.0)
+        qe = tl.clamp(
+            tl.where(se_ >= 0, (se_ + 0.5).to(tl.int32), (se_ - 0.5).to(tl.int32)).to(
+                tl.float32
+            ),
+            0.0,
+            15.0,
+        )
+        qo = tl.clamp(
+            tl.where(so_ >= 0, (so_ + 0.5).to(tl.int32), (so_ - 0.5).to(tl.int32)).to(
+                tl.float32
+            ),
+            0.0,
+            15.0,
+        )
         packed = ((qe.to(tl.int32) & 0xF) | ((qo.to(tl.int32) & 0xF) << 4)).to(tl.uint8)
-        bits = ((sc.to(tl.int32, bitcast=True) & -16) | (zp.to(tl.int32) & 0xF)).to(tl.uint32, bitcast=True)
+        bits = ((sc.to(tl.int32, bitcast=True) & -16) | (zp.to(tl.int32) & 0xF)).to(
+            tl.uint32, bitcast=True
+        )
 
         tok = tok0 + tr * 32 + i  # [32, 1]
         ok = (tok >= t_lo) & (tok < t_hi)
@@ -332,10 +417,20 @@ if triton is not None:
         tl.store(dst_ptr + row + (cb + HALF + bb) * s_col, sbytes, mask=ok & (bb < 4))
 
 
-def launch_bfp_to_int4_paged(src_words: torch.Tensor, slices: list[Slice], fmt: str, block_table: torch.Tensor,
-                             dst_base: torch.Tensor, strides: tuple[int, int, int, int], block_size: int,
-                             head_dim: int, t_lo: int, t_hi: int, scale: float = 1.0,
-                             kernel_block: int | None = None) -> None:
+def launch_bfp_to_int4_paged(
+    src_words: torch.Tensor,
+    slices: list[Slice],
+    fmt: str,
+    block_table: torch.Tensor,
+    dst_base: torch.Tensor,
+    strides: tuple[int, int, int, int],
+    block_size: int,
+    head_dim: int,
+    t_lo: int,
+    t_hi: int,
+    scale: float = 1.0,
+    kernel_block: int | None = None,
+) -> None:
     """Like launch_bfp_to_fp8_paged, into vLLM's int4_per_token_head layer views (uint8, content
     kv4_content_bytes(head_dim)); Slice.kv selects the K (0) or V (1) half of the content row."""
     if not slices:
@@ -343,13 +438,35 @@ def launch_bfp_to_int4_paged(src_words: torch.Tensor, slices: list[Slice], fmt: 
     assert triton is not None, "Triton is required for the GPU path"
     W = FMT_W[fmt]
     hlo, hhi, sgn = _kv4_consts(head_dim, src_words.device)
-    desc = torch.tensor([[s.src_byte // 4, s.n_tile_rows, s.tok0, s.head, s.dst_off, s.kv] for s in slices],
-                        dtype=torch.int64, device=src_words.device)
+    desc = torch.tensor(
+        [
+            [s.src_byte // 4, s.n_tile_rows, s.tok0, s.head, s.dst_off, s.kv]
+            for s in slices
+        ],
+        dtype=torch.int64,
+        device=src_words.device,
+    )
     max_rows = max(s.n_tile_rows for s in slices)
     _bfp_to_int4_paged_kernel[(len(slices), max_rows)](
-        src_words, desc, block_table, dst_base, hlo, hhi, sgn, float(scale), t_lo, t_hi, *strides,
-        BLOCK_SIZE=block_size, KBS=kernel_block or block_size, HEAD_DIM=head_dim, W=W, TILE_W=TILE_WORDS[fmt],
-        DOT_BF16=src_words.device.type == "cuda", num_warps=4)
+        src_words,
+        desc,
+        block_table,
+        dst_base,
+        hlo,
+        hhi,
+        sgn,
+        float(scale),
+        t_lo,
+        t_hi,
+        *strides,
+        BLOCK_SIZE=block_size,
+        KBS=kernel_block or block_size,
+        HEAD_DIM=head_dim,
+        W=W,
+        TILE_W=TILE_WORDS[fmt],
+        DOT_BF16=src_words.device.type == "cuda",
+        num_warps=4,
+    )
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -357,8 +474,17 @@ def launch_bfp_to_int4_paged(src_words: torch.Tensor, slices: list[Slice], fmt: 
 # ----------------------------------------------------------------------------------------------------------------
 
 
-def frame_slices(*, fmt: str, tt_block: int, block_id: int, head_dim: int, nkv_local: int, local_heads: dict[int, int],
-                 t_lo: int, t_hi: int) -> list[tuple[int, int, int, int]]:
+def frame_slices(
+    *,
+    fmt: str,
+    tt_block: int,
+    block_id: int,
+    head_dim: int,
+    nkv_local: int,
+    local_heads: dict[int, int],
+    t_lo: int,
+    t_hi: int,
+) -> list[tuple[int, int, int, int]]:
     """For one packed frame (block ``block_id`` of one card): [(byte_off, n_bytes, tok0, gpu_head), ...] covering the
     tile rows of each TT-local head in ``local_heads`` (tt_local_head -> gpu_local_head) that intersect [t_lo, t_hi).
 
@@ -395,15 +521,21 @@ def unpack_tiles(words, R: int, C: int, fmt: str):
     words = np.ascontiguousarray(words, dtype=np.uint32)
     tile_words = 16 + 1024 // per
     if words.size != tr * tc * tile_words:
-        raise ValueError(f"{words.size} words, want {tr * tc * tile_words} for [{R}, {C}] {fmt}")
+        raise ValueError(
+            f"{words.size} words, want {tr * tc * tile_words} for [{R}, {C}] {fmt}"
+        )
     t = words.reshape(tr, tc, tile_words)
     exps = t[..., :16].copy().view(np.uint8).reshape(tr, tc, 2, 2, 16)
     mw = t[..., 16:]
     shifts = np.arange(per, dtype=np.uint32) * bits
-    codes = ((mw[..., None] >> shifts) & ((1 << bits) - 1)).reshape(tr, tc, 2, 2, 16, 16)
+    codes = ((mw[..., None] >> shifts) & ((1 << bits) - 1)).reshape(
+        tr, tc, 2, 2, 16, 16
+    )
     mag = (codes & ((1 << W) - 1)).astype(np.float32)
     sign = np.where((codes >> W) & 1, np.float32(-1.0), np.float32(1.0))
-    scale = np.ldexp(np.float32(1.0), exps.astype(np.int32) - 127 - (W - 1)).astype(np.float32)[..., None]
+    scale = np.ldexp(np.float32(1.0), exps.astype(np.int32) - 127 - (W - 1)).astype(
+        np.float32
+    )[..., None]
     v = sign * mag * scale
     return np.ascontiguousarray(v.transpose(0, 2, 4, 1, 3, 5)).reshape(R, C)
 
@@ -415,18 +547,41 @@ def fp8_reference(x: np.ndarray, scale: float = 1.0) -> np.ndarray:
     return t.to(torch.float8_e4m3fn).view(torch.uint8).numpy()
 
 
-def reference_frame_to_paged(words: np.ndarray, fmt: str, *, tt_block: int, block_id: int, nkv_local: int,
-                             head_dim: int, local_heads: dict[int, int], kv: int, cache: np.ndarray,
-                             block_table: list[int], block_size: int, t_lo: int, t_hi: int,
-                             scale: float = 1.0, kernel_block: int | None = None) -> None:
+def reference_frame_to_paged(
+    words: np.ndarray,
+    fmt: str,
+    *,
+    tt_block: int,
+    block_id: int,
+    nkv_local: int,
+    head_dim: int,
+    local_heads: dict[int, int],
+    kv: int,
+    cache: np.ndarray,
+    block_table: list[int],
+    block_size: int,
+    t_lo: int,
+    t_hi: int,
+    scale: float = 1.0,
+    kernel_block: int | None = None,
+) -> None:
     """CPU reference for one frame into ``cache`` (uint8 [num_blocks, H, block_size, 2 * head_dim], in place)."""
-    m = unpack_tiles(words, nkv_local * tt_block, head_dim, fmt).reshape(nkv_local, tt_block, head_dim)
+    m = unpack_tiles(words, nkv_local * tt_block, head_dim, fmt).reshape(
+        nkv_local, tt_block, head_dim
+    )
     q = fp8_reference(m, scale)
     for th, gh in local_heads.items():
-        for t in range(max(t_lo, block_id * tt_block), min(t_hi, (block_id + 1) * tt_block)):
+        for t in range(
+            max(t_lo, block_id * tt_block), min(t_hi, (block_id + 1) * tt_block)
+        ):
             kb = kernel_block or block_size
-            b = block_table[t // block_size] * (block_size // kb) + (t % block_size) // kb
-            cache[b, gh, t % kb, kv * head_dim:(kv + 1) * head_dim] = q[th, t - block_id * tt_block]
+            b = (
+                block_table[t // block_size] * (block_size // kb)
+                + (t % block_size) // kb
+            )
+            cache[b, gh, t % kb, kv * head_dim : (kv + 1) * head_dim] = q[
+                th, t - block_id * tt_block
+            ]
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -437,6 +592,7 @@ def reference_frame_to_paged(words: np.ndarray, fmt: str, *, tt_block: int, bloc
 # the k8b4 group, and TT's sign-magnitude nibbles (element 0 in the low bits) are the k8b4 nibbles. No arithmetic.
 # ----------------------------------------------------------------------------------------------------------------
 
+
 def k8b4_content_bytes(head_dim: int) -> int:
     return head_dim + head_dim // 2 + head_dim // 16
 
@@ -444,9 +600,22 @@ def k8b4_content_bytes(head_dim: int) -> int:
 if triton is not None:
 
     @triton.jit
-    def _bfp4_to_k8b4_v_kernel(src_ptr, desc_ptr, table_ptr, dst_ptr, t_lo, t_hi, s_blk, s_head, s_tok, s_col,
-                               BLOCK_SIZE: tl.constexpr, KBS: tl.constexpr, HEAD_DIM: tl.constexpr,
-                               TILE_W: tl.constexpr):
+    def _bfp4_to_k8b4_v_kernel(
+        src_ptr,
+        desc_ptr,
+        table_ptr,
+        dst_ptr,
+        t_lo,
+        t_hi,
+        s_blk,
+        s_head,
+        s_tok,
+        s_col,
+        BLOCK_SIZE: tl.constexpr,
+        KBS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        TILE_W: tl.constexpr,
+    ):
         sid = tl.program_id(0)
         tr = tl.program_id(1)
         tc = tl.program_id(2)
@@ -459,29 +628,47 @@ if triton is not None:
         head = tl.load(d + 3)
         dst_off = tl.load(d + 4)
         n_tc: tl.constexpr = HEAD_DIM // 32
-        tile = (src_ptr + src_word + (tr * n_tc + tc) * TILE_W).to(tl.pointer_type(tl.uint8))
-        i = tl.arange(0, 32)[:, None]                       # token row in the tile
-        f = tl.arange(0, 2)[None, :]                        # face column (16 head dims each)
-        face = (i // 16) * 2 + f                            # [32, 2]
+        tile = (src_ptr + src_word + (tr * n_tc + tc) * TILE_W).to(
+            tl.pointer_type(tl.uint8)
+        )
+        i = tl.arange(0, 32)[:, None]  # token row in the tile
+        f = tl.arange(0, 2)[None, :]  # face column (16 head dims each)
+        face = (i // 16) * 2 + f  # [32, 2]
         tok = tok0 + tr * 32 + i
         ok = (tok >= t_lo) & (tok < t_hi)
         mblk = tl.load(table_ptr + tok // BLOCK_SIZE, mask=ok, other=0).to(tl.int64)
         blk = mblk * (BLOCK_SIZE // KBS) + ((tok % BLOCK_SIZE) // KBS).to(tl.int64)
         row = dst_off + blk * s_blk + head * s_head + (tok % KBS).to(tl.int64) * s_tok
-        g = tc * 2 + f                                      # k8b4 exponent group
+        g = tc * 2 + f  # k8b4 exponent group
         e = tl.load(tile + face * 16 + i % 16)
-        tl.store(dst_ptr + row + (HEAD_DIM + HEAD_DIM // 2 + g).to(tl.int64) * s_col, e, mask=ok & (f < 2))
+        tl.store(
+            dst_ptr + row + (HEAD_DIM + HEAD_DIM // 2 + g).to(tl.int64) * s_col,
+            e,
+            mask=ok & (f < 2),
+        )
         b = tl.arange(0, 8)[None, None, :]
         src = 64 + face[:, :, None] * 128 + (i % 16)[:, :, None] * 8 + b
         nib = tl.load(tile + src)
         col = (HEAD_DIM + g[:, :, None] * 8 + b).to(tl.int64)
-        tl.store(dst_ptr + row[:, :, None] + col * s_col, nib, mask=ok[:, :, None] & (b < 8))
+        tl.store(
+            dst_ptr + row[:, :, None] + col * s_col, nib, mask=ok[:, :, None] & (b < 8)
+        )
 
 
-def launch_bfp_to_k8b4_paged(src_words: torch.Tensor, slices: list[Slice], fmt: str, block_table: torch.Tensor,
-                             dst_base: torch.Tensor, strides: tuple[int, int, int, int], block_size: int,
-                             head_dim: int, t_lo: int, t_hi: int, scale: float = 1.0,
-                             kernel_block: int | None = None) -> None:
+def launch_bfp_to_k8b4_paged(
+    src_words: torch.Tensor,
+    slices: list[Slice],
+    fmt: str,
+    block_table: torch.Tensor,
+    dst_base: torch.Tensor,
+    strides: tuple[int, int, int, int],
+    block_size: int,
+    head_dim: int,
+    t_lo: int,
+    t_hi: int,
+    scale: float = 1.0,
+    kernel_block: int | None = None,
+) -> None:
     """Like launch_bfp_to_fp8_paged, into the k8b4 content (k8b4_content_bytes). K slices (kv 0): bfp -> e4m3 at
     columns [0, D) via the fp8 kernel. V slices (kv 1): bfp4_b only, byte re-layout; scale must be 1.0 (the k8b4
     cache stores TT's V values as they are)."""
@@ -490,16 +677,49 @@ def launch_bfp_to_k8b4_paged(src_words: torch.Tensor, slices: list[Slice], fmt: 
     ks = [s for s in slices if s.kv == 0]
     vs = [s for s in slices if s.kv == 1]
     if ks:
-        if scale != 1.0:  # the k8b4 readers (rtxopt/k8v4.py) apply no K scale (review 2026-11-09 LOW)
+        if (
+            scale != 1.0
+        ):  # the k8b4 readers (rtxopt/k8v4.py) apply no K scale (review 2026-11-09 LOW)
             raise NotImplementedError(f"k8b4 K import needs k_scale 1.0 (got {scale})")
-        launch_bfp_to_fp8_paged(src_words, ks, fmt, block_table, dst_base, strides, block_size, head_dim, t_lo, t_hi,
-                                scale, kernel_block=kernel_block)
+        launch_bfp_to_fp8_paged(
+            src_words,
+            ks,
+            fmt,
+            block_table,
+            dst_base,
+            strides,
+            block_size,
+            head_dim,
+            t_lo,
+            t_hi,
+            scale,
+            kernel_block=kernel_block,
+        )
     if vs:
         if fmt != "bfp4_b" or scale != 1.0:
-            raise NotImplementedError(f"k8b4 V import needs bfp4_b at v_scale 1.0 (got {fmt}, {scale})")
-        desc = torch.tensor([[s.src_byte // 4, s.n_tile_rows, s.tok0, s.head, s.dst_off, 1] for s in vs],
-                            dtype=torch.int64, device=src_words.device)
+            raise NotImplementedError(
+                f"k8b4 V import needs bfp4_b at v_scale 1.0 (got {fmt}, {scale})"
+            )
+        desc = torch.tensor(
+            [
+                [s.src_byte // 4, s.n_tile_rows, s.tok0, s.head, s.dst_off, 1]
+                for s in vs
+            ],
+            dtype=torch.int64,
+            device=src_words.device,
+        )
         grid = (len(vs), max(s.n_tile_rows for s in vs), head_dim // 32)
-        _bfp4_to_k8b4_v_kernel[grid](src_words, desc, block_table, dst_base, t_lo, t_hi, *strides,
-                                     BLOCK_SIZE=block_size, KBS=kernel_block or block_size, HEAD_DIM=head_dim,
-                                     TILE_W=TILE_WORDS[fmt], num_warps=4)
+        _bfp4_to_k8b4_v_kernel[grid](
+            src_words,
+            desc,
+            block_table,
+            dst_base,
+            t_lo,
+            t_hi,
+            *strides,
+            BLOCK_SIZE=block_size,
+            KBS=kernel_block or block_size,
+            HEAD_DIM=head_dim,
+            TILE_W=TILE_WORDS[fmt],
+            num_warps=4,
+        )

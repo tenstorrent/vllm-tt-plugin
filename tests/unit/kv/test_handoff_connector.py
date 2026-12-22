@@ -36,11 +36,15 @@ class _Req:
         self.num_prompt_tokens = prompt_tokens
         self.prompt_token_ids = list(range(prompt_tokens))
         self.mm_features = ()
-        self.kv_transfer_params = params if params is not None else {
-            "tt_handoff": "h1",
-            "n_tokens": n_tokens,
-            "prefix_tokens": 0,
-        }
+        self.kv_transfer_params = (
+            params
+            if params is not None
+            else {
+                "tt_handoff": "h1",
+                "n_tokens": n_tokens,
+                "prefix_tokens": 0,
+            }
+        )
 
 
 class _Blocks:
