@@ -57,6 +57,7 @@ from vllm_tt_plugin.config import (
     validate_tt_prefix_hit_confirmation,
     validate_tt_scheduler_config,
 )
+from vllm_tt_plugin.exceptions import VTTValueError
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.model_registry import (
     DIFFUSION_GEMMA_TT_ARCHITECTURES,
@@ -186,34 +187,30 @@ def _disable_chunked_prefill(vllm_config: "VllmConfig", reason: str) -> None:
         )
         scheduler_config.enable_chunked_prefill = False
 
-        # vLLM does this bump silently earlier if chunked prefill is already
-        # disabled and max_num_batched_tokens is not explicitly set. We can't
-        # know if it was specified or the default, hence the warning.
-        max_num_batched_tokens = scheduler_config.max_num_batched_tokens
-        max_model_len = model_config.max_model_len
-        if max_num_batched_tokens < max_model_len:
-            logger.warning(
-                "max_num_batched_tokens=%d < max_model_len=%d with chunked "
-                "prefill disabled, bumping max_num_batched_tokens to match.",
-                max_num_batched_tokens,
-                max_model_len,
-            )
-            scheduler_config.max_num_batched_tokens = max_model_len
+    # Unsplit execution needs every active budget to fit whole prompts.
+    max_num_batched_tokens = scheduler_config.max_num_batched_tokens
+    max_model_len = model_config.max_model_len
+    if max_num_batched_tokens < max_model_len:
+        logger.warning(
+            "max_num_batched_tokens=%d < max_model_len=%d with chunked "
+            "prefill disabled, bumping max_num_batched_tokens to match.",
+            max_num_batched_tokens,
+            max_model_len,
+        )
+        scheduler_config.max_num_batched_tokens = max_model_len
 
-        # Unsplit prefill needs a full prompt to fit in one step under every
-        # per-step budget the scheduler applies.
-        max_num_scheduled_tokens = scheduler_config.max_num_scheduled_tokens
-        if (
-            max_num_scheduled_tokens is not None
-            and max_num_scheduled_tokens < max_model_len
-        ):
-            logger.warning(
-                "max_num_scheduled_tokens=%d < max_model_len=%d with chunked "
-                "prefill disabled, bumping max_num_scheduled_tokens to match.",
-                max_num_scheduled_tokens,
-                max_model_len,
-            )
-            scheduler_config.max_num_scheduled_tokens = max_model_len
+    max_num_scheduled_tokens = scheduler_config.max_num_scheduled_tokens
+    if (
+        max_num_scheduled_tokens is not None
+        and max_num_scheduled_tokens < max_model_len
+    ):
+        logger.warning(
+            "max_num_scheduled_tokens=%d < max_model_len=%d with chunked "
+            "prefill disabled, bumping max_num_scheduled_tokens to match.",
+            max_num_scheduled_tokens,
+            max_model_len,
+        )
+        scheduler_config.max_num_scheduled_tokens = max_model_len
 
     # The base scheduler caps a prefill at this threshold before it consults
     # ``enable_chunked_prefill``, so leaving it nonzero still splits prefills
@@ -259,6 +256,9 @@ def _apply_chunked_prefill_policy(
     """Restrict token-chunked prefill to the models that declare support for it."""
     scheduler_config = vllm_config.scheduler_config
     model_desc = f"TT model {model_class.__name__} ({model_class.__module__})"
+    if getattr(vllm_config.model_config, "runner_type", None) == "pooling":
+        _disable_chunked_prefill(vllm_config, "TT pooling requires whole prompts")
+        return
 
     supports_chunked_prefill = (
         model_capabilities.get("supports_chunked_prefill", False)
@@ -2156,7 +2156,12 @@ class TTPlatform(Platform):
         # must perform local import to get around circular import
         from vllm.model_executor.model_loader.utils import get_model_architecture
 
-        model_class, _ = get_model_architecture(vllm_config.model_config)
+        if getattr(model_config, "convert_type", None) == "embed":
+            from vllm_tt_plugin.loader import resolve_tt_model_class
+
+            model_class = resolve_tt_model_class(model_config)
+        else:
+            model_class, _ = get_model_architecture(model_config)
 
         # Get model capabilities from the class
         model_capabilities: dict | None = getattr(
@@ -2364,9 +2369,9 @@ class TTPlatform(Platform):
                 "but block-output models (output_tokens_per_step > 1) bypass "
                 "the vLLM prefix cache; fix the model's capability declaration"
             )
-        if (
-            vllm_config.cache_config.enable_prefix_caching
-            and not supports_prefix_caching
+        if vllm_config.cache_config.enable_prefix_caching and (
+            not supports_prefix_caching
+            or getattr(model_config, "runner_type", None) == "pooling"
         ):
             vllm_config.cache_config.enable_prefix_caching = False
             logger.warning(
@@ -2752,6 +2757,12 @@ class TTPlatform(Platform):
             vllm_config, supports_prefix_caching=supports_prefix_caching
         )
         is_lane_mode = uses_tt_lane_coordinator(vllm_config)
+        if is_lane_mode and getattr(model_config, "runner_type", None) == "pooling":
+            raise VTTValueError(
+                "TT runner_type='pooling' does not implement lane cache routing; "
+                f"got TT lanes={get_tt_data_parallel_size(vllm_config)}. "
+                "Use --data-parallel-size 1."
+            )
         if (
             getattr(model_config, "is_moe", False)
             and parallel_config.data_parallel_size > 1

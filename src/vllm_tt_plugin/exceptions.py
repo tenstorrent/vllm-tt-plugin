@@ -3,10 +3,11 @@
 """Defines shared exception categories for plugin-owned failures.
 
 ``VTTError`` is the shared base for deliberately raised plugin failures.
-``VTTValueError`` and ``VTTRuntimeError`` also preserve their built-in categories
-for existing callers. Dependency exceptions retain their original types unless
-an owning boundary explicitly translates them. This module imports no runtime
-components and does not depend on feature-specific exception hierarchies.
+``VTTValueError``, ``VTTRuntimeError``, and ``VTTNotImplementedError`` also
+preserve their built-in categories for existing callers. Dependency exceptions
+retain their original types unless an owning boundary explicitly translates
+them. This module imports no runtime components and does not depend on
+feature-specific exception hierarchies.
 
 Examples
 --------
@@ -16,7 +17,7 @@ Examples
 (True, True)
 """
 
-__all__ = ("VTTError", "VTTValueError", "VTTRuntimeError")
+__all__ = ("VTTError", "VTTValueError", "VTTRuntimeError", "VTTNotImplementedError")
 
 
 class VTTError(Exception):
@@ -29,3 +30,7 @@ class VTTValueError(VTTError, ValueError):
 
 class VTTRuntimeError(VTTError, RuntimeError):
     """Reports inconsistent execution state with RuntimeError compatibility."""
+
+
+class VTTNotImplementedError(VTTError, NotImplementedError):
+    """Reports unsupported operations with NotImplementedError compatibility."""

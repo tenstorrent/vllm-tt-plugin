@@ -3,6 +3,7 @@
 
 from typing import TYPE_CHECKING, Any, Literal
 
+from vllm_tt_plugin.exceptions import VTTValueError
 from vllm_tt_plugin.logger import init_tt_logger
 
 if TYPE_CHECKING:
@@ -744,6 +745,8 @@ def validate_tt_kv_transfer_config(
 
     Raises
     ------
+    VTTValueError
+        A pooling runner requests KV transfer without its connector lifecycle.
     ValueError
         With data parallelism (standard DP, or lanes, which run with
         ``data_parallel_size == 1``), for a model without prefix caching,
@@ -753,6 +756,14 @@ def validate_tt_kv_transfer_config(
     """
     if vllm_config.kv_transfer_config is None:
         return
+    runner_type = getattr(
+        getattr(vllm_config, "model_config", None), "runner_type", None
+    )
+    if runner_type == "pooling":
+        raise VTTValueError(
+            f"TT runner_type={runner_type!r} does not implement KV transfer; "
+            "remove --kv-transfer-config."
+        )
     data_parallel_size = vllm_config.parallel_config.data_parallel_size
     lanes = get_tt_data_parallel_size(vllm_config)
     if data_parallel_size != 1 or lanes != 1:

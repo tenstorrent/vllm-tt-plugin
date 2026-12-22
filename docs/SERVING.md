@@ -3,6 +3,54 @@
 Run the offline and server examples, serve Galaxy models as in-process lanes,
 use model-output parsers, and benchmark.
 
+## Qwen3 text embeddings
+
+`Qwen/Qwen3-Embedding-0.6B` can reuse the TT Qwen3 adapter with vLLM's existing
+`pooling` runner and `embed` conversion. On a prepared P150 environment, with
+this plugin and tt-metal importable, run:
+
+```bash
+HF_MODEL=Qwen/Qwen3-Embedding-0.6B MESH_DEVICE=P150 \
+"$VIRTUAL_ENV/bin/python" -m vllm.entrypoints.cli.main serve \
+  Qwen/Qwen3-Embedding-0.6B \
+  --runner pooling --convert embed \
+  --dtype bfloat16 --max-model-len 1024 --max-num-seqs 4 --block-size 64 \
+  --no-async-scheduling \
+  --hf-overrides '{"is_matryoshka":true}' \
+  --additional-config '{"tt":{"optimizations":"accuracy","trace_region_size":200000000}}'
+```
+
+Use the embedding-trained checkpoint and its tokenizer. The accuracy preset
+improves numerical agreement with the reference; the default performance
+preset uses lower precision. The command keeps default trace-enabled model
+warmup. The 1,024-token allocation covers the TT prefill bucket used for
+prompts longer than 128 tokens; a smaller allocation such as 256 cannot run
+that bucket. The settings above were validated on one P150; other model sizes,
+meshes, and context limits need their own validation.
+
+Call the OpenAI-compatible endpoint:
+
+```bash
+curl http://localhost:8000/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen3-Embedding-0.6B","input":["The capital of China is Beijing.","Gravity attracts objects."],"encoding_format":"float"}'
+```
+
+The model returns normalized 1,024-dimensional vectors. Add `"dimensions":128`
+to request a shorter vector; the upstream Matryoshka override enables this
+checkpoint's trained dimension reduction. For retrieval, format queries with
+the model's instruction prefix, for example
+`Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: What is the capital of China?`.
+Retrieval documents do not need that query instruction. See the
+[model card](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) for task prompts.
+
+Offline, use `LLM(model=..., runner="pooling", convert="embed", ...)` with the
+same settings and call `llm.embed(texts)`. Native poolers remain supported;
+converted TT embedding execution currently requires LAST pooling, one KV
+group, and a model that returns final hidden states. It executes each whole
+request separately and disables prefix caching and chunked prefill. See the
+[execution contract](MODEL_EXECUTION.md#pooling-and-embedding-conversion).
+
 ## Running The Offline Inference Example
 
 Run offline generation with the default Llama 3.1 70B model:

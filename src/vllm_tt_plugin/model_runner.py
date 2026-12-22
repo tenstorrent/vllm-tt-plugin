@@ -60,7 +60,7 @@ from vllm_tt_plugin.config import (
     is_tt_block_output_model,
     is_tt_device_grammar_preload_eligible,
 )
-from vllm_tt_plugin.exceptions import VTTRuntimeError
+from vllm_tt_plugin.exceptions import VTTRuntimeError, VTTValueError
 from vllm_tt_plugin.host_sampler import create_host_sampler
 from vllm_tt_plugin.input_batch import (
     SEED_NONE_SENTINEL,
@@ -667,20 +667,35 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         return tuple(tasks)
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
-        """
-        Initialize KV cache based on ``kv_cache_config``.
+        """Validate the cache topology and allocate model-owned KV storage.
 
-        Args:
-            kv_cache_config: Configuration for the KV cache. May contain one
-                group (uniform attention) or multiple groups (hybrid models
-                like Gemma3/4 / GPT-OSS that mix sliding-window and full
-                attention layers).
+        Parameters
+        ----------
+        kv_cache_config
+            Cache allocation and attention groups. Converted embeddings require
+            one group; other adapters may use supported hybrid layouts.
 
+        Raises
+        ------
+        VTTValueError
+            Embedding conversion receives other than one KV cache group.
+
+        Notes
+        -----
         With a KV connector, the worker-side connector's
         ``register_kv_caches`` gets the allocated KV's DRAM regions, a
         ``KVDramLayout`` (see ``vllm_tt_plugin.kv.dram``).
         """
         kv_cache_groups = kv_cache_config.kv_cache_groups
+        if (
+            getattr(self.model_config, "convert_type", None) == "embed"
+            and not getattr(self.model, "is_pooling_model", False)
+            and len(kv_cache_groups) != 1
+        ):
+            raise VTTValueError(
+                "TT embedding conversion requires one KV cache group; "
+                f"got {len(kv_cache_groups)}"
+            )
         self._validate_kv_cache_groups(kv_cache_groups)
         self._mamba_groups = mamba_cache_groups(kv_cache_config, self.vllm_config)
         if self._mamba_groups is not None and not callable(
@@ -3603,7 +3618,17 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         """
         TTModelRunner._raise_if_device_grammar_poisoned(self)
         if getattr(self, "runs_pooling", False):
-            return execute_pooling_step(self.model, scheduler_output)
+            converted = getattr(
+                getattr(self, "model_config", None), "convert_type", None
+            ) == "embed" and not getattr(self.model, "is_pooling_model", False)
+            return execute_pooling_step(
+                self.model,
+                scheduler_output,
+                last_token_only=converted,
+                kv_cache=getattr(self, "kv_caches", None),
+                max_num_blocks=getattr(self, "max_num_blocks_per_req", 0),
+                enable_trace=getattr(self, "trace_mode", "all") == "all",
+            )
 
         # Single-process lane-DP: the lane scheduler attaches a per-step plan to
         # the scheduler output. When present, the step runs over the merged lane
