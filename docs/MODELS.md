@@ -31,6 +31,7 @@ device mesh, sequence limits and launch settings before serving.
 | | DiffusionGemma | `TTDiffusionGemmaForBlockDiffusion`, `TTDiffusionGemmaForCausalLM` | [Block output](diffusion-gemma.md). These aliases remain active with built-ins disabled. |
 | | Gemma 3 | `TTGemma3ForConditionalGeneration` | Multimodal |
 | **Alibaba Qwen** | Qwen3.8, 3.6 and 3.5 dense | `TTQwen3_5ForConditionalGeneration` | Blackhole Qwen36 adapter |
+| | Qwen3.6-35B-A3B | `TTQwen3_5MoeForConditionalGeneration` | Same adapter, sparse MoE on P150x4 |
 | | Qwen 2.5-VL and Qwen 3-VL | `TTQwen2_5_VLForConditionalGeneration`, `TTQwen3VLForConditionalGeneration` | Vision-language |
 | | Qwen 2.5 and Qwen 3 | `TTQwen2ForCausalLM`, `TTQwen3ForCausalLM` | Text |
 | | Qwen3-ForcedAligner-0.6B | `TTQwen3ASRForcedAlignerForTokenClassification` | Word timestamps via token classification. Use `--runner pooling` with a tt-metal revision containing the [forced aligner adapter](https://github.com/tenstorrent/tt-metal/blob/98cca6bacf549778d671fd5c6915ec7449a1c072/models/demos/audio/qwen3_asr/tt/generator_vllm.py). |
