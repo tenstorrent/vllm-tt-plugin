@@ -111,7 +111,14 @@ BUILTIN_CASES = {
     ),
     "qwen36": BuiltinCase(
         target="models.demos.blackhole.qwen36.tt.qwen36_vllm:Qwen36ForCausalLM",
-        tt_archs=("TTQwen3_5ForConditionalGeneration",),
+        tt_archs=(
+            "TTQwen3_5ForConditionalGeneration",
+            "TTQwen3_5MoeForConditionalGeneration",
+        ),
+        upstream_archs=(
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3_5MoeForConditionalGeneration",
+        ),
     ),
 }
 
@@ -121,16 +128,15 @@ def test_builtin_architectures_resolve_to_the_tt_adapter(
     registry: "_ModelRegistry", case: BuiltinCase
 ):
     """Built-in names map to the TT adapter; upstream names stay upstream's."""
+    upstream = {name: registry.models[name] for name in case.upstream_archs}
     model_registry.register_tt_models()
 
     for arch in case.tt_archs:
         assert model_registry._target_of(registry, arch) == case.target, (
             f"{arch} is not the TT adapter"
         )
-    for arch in case.upstream_archs:
-        assert model_registry._target_of(registry, arch) != case.target, (
-            f"{arch} lost upstream's class"
-        )
+    for arch, entry in upstream.items():
+        assert registry.models[arch] is entry, f"{arch} lost upstream's class"
 
 
 @dataclass(frozen=True)
