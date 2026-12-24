@@ -157,12 +157,17 @@ def tokenize_prompt_cached(prompt, tokenizer) -> list[int]:
     )
     cache = _cache_for(plain)
 
+    from vllm_tt_plugin import tokpar
+
     def text_ids(seg: str):
         if len(seg) < _MIN_CHARS:
             return plain.encode(seg, add_special_tokens=False).ids
         ids = cache.get(seg)
         if ids is None:
-            ids = plain.encode(seg, add_special_tokens=False).ids
+            # DSV41_PH_TOKPAR: a long new span (a tool result, a pasted document) is encoded as safe-cut pieces, same ids
+            ids = tokpar.encode_ids(plain, seg) if tokpar.enabled() else None
+            if ids is None:
+                ids = plain.encode(seg, add_special_tokens=False).ids
             cache.put(seg, ids)
         return ids
 

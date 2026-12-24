@@ -219,6 +219,18 @@ def wrap_tokenizer(wrapped, tokenizer):
                 return token_ids
             return LiteralPrompt(str(prompt), token_ids)
 
+        def __call__(self, text=None, *args, **kwargs):
+            # DSV41_PH_TOKPAR: a long completion prompt is encoded as safe-cut pieces (vllm_tt_plugin.tokpar) with the same ids and
+            # the same BatchEncoding as the stock call; every other call is the stock one.
+            from vllm_tt_plugin import tokpar
+
+            ids = tokpar.call_ids(self.backend_tokenizer, text, args, kwargs) if tokpar.enabled() else None
+            if ids is None:
+                return super().__call__(text, *args, **kwargs)
+            from transformers import BatchEncoding
+
+            return BatchEncoding({"input_ids": ids, "attention_mask": [1] * len(ids)})
+
         def __reduce__(self):
             return _rebuild, (tokenizer,)
 
