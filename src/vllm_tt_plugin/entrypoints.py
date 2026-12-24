@@ -15,6 +15,7 @@ def register() -> None:
     _register_tt_tool_parsers()
     _install_prestream_validation()
     _install_dsv41_literal_text()
+    _install_hostpath()
 
 
 # Parsers for TT-served models that upstream vLLM lacks. Registered lazily and
@@ -38,6 +39,13 @@ _TT_TOOL_PARSERS = {
         "DeepSeekV41Rel10ParserToolAdapter",
     ),
 }
+
+
+def _install_hostpath() -> None:
+    """rf-dram host-path trims on the long-prompt time to first token (vllm_tt_plugin.hostpath; each off unless its DSV41_HP_* flag is 1)."""
+    from vllm_tt_plugin import hostpath
+
+    hostpath.install()
 
 
 def _install_prestream_validation() -> None:
