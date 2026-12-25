@@ -68,7 +68,9 @@ from vllm_tt_plugin.platform import (
     _min_block_output_max_model_len,
 )
 from vllm_tt_plugin.scheduler import (
+    AdmissionGateMethods,
     PrefixHitConfirmer,
+    publish_admission_gate,
     publish_prefix_hit_confirmer,
 )
 from vllm_tt_plugin.utils.dp_discovery import (
@@ -363,6 +365,7 @@ class TTWorker(WorkerBase):
         # (EngineCore.__init__: executor, KV caches, then the scheduler) and
         # takes the confirmer from here; None for a model without one.
         publish_prefix_hit_confirmer(self._prefix_hit_confirmer())
+        publish_admission_gate(self._admission_gate())
 
     def take_draft_token_ids(self) -> "DraftTokenIds | None":
         """Hand the runner's proposed drafts to the engine.
@@ -396,6 +399,29 @@ class TTWorker(WorkerBase):
         if not confirms:
             return None
         return model.confirm_prefix_cache_hit
+
+    def _admission_gate(self) -> AdmissionGateMethods | None:
+        """The loaded model's ``(admit_request, release_admission, begin_pass)``
+        bound methods when it declares ``model_capabilities["gates_admission"]``
+        (the platform checked the methods are there), else None.
+
+        Raises
+        ------
+        ValueError
+            If the loaded model's declaration is not a boolean.
+        """
+        model = self.model_runner.model
+        capabilities = getattr(model, "model_capabilities", None) or {}
+        gates = capabilities.get("gates_admission", False)
+        if not isinstance(gates, bool):
+            raise ValueError(
+                f"Model {type(model).__module__}.{type(model).__name__} must "
+                "declare model_capabilities['gates_admission'] as a "
+                f"boolean, got {gates!r}"
+            )
+        if not gates:
+            return None
+        return (model.admit_request, model.release_admission, model.begin_pass)
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.model_runner.get_supported_tasks()
@@ -667,6 +693,7 @@ class TTWorker(WorkerBase):
         # left in place it would keep the model alive past the mesh close
         # below. The scheduler holds it weakly.
         publish_prefix_hit_confirmer(None)
+        publish_admission_gate(None)
         if getattr(self, "model_runner", None) is not None:
             try:
                 self.model_runner.shutdown()

@@ -43,6 +43,7 @@ from vllm_tt_plugin.config import (
     tt_requests_cannot_resume,
     uses_tt_lane_coordinator,
     validate_and_store_tt_supports_multimodal_prefill_resume,
+    validate_and_store_tt_gates_admission,
     validate_and_store_tt_supports_prefill_next_token_ids,
     validate_and_store_tt_supports_prefill_resume_inside_kv_block,
     validate_and_store_tt_supports_stage_inputs,
@@ -2143,6 +2144,10 @@ class TTPlatform(Platform):
         )
         # After lane conversion, which pins the executor backend it checks.
         validate_tt_prefix_hit_confirmation(
+            vllm_config, model_capabilities, model_class
+        )
+        # Same place, same reason: it checks the executor backend and lane mode.
+        validate_and_store_tt_gates_admission(
             vllm_config, model_capabilities, model_class
         )
         validate_tt_scheduler_config(vllm_config)

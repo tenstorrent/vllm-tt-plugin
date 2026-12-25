@@ -72,6 +72,7 @@ _PREFILL_OVER_PENDING_SPEC_KEY = "_tt_prefill_over_pending_spec"
 # ``TTPlatform.validate_request``, which has no model to ask.
 _SPEC_DEVICE_MASK_KEY = "_tt_spec_device_mask"
 _SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY = "_tt_supports_prefill_next_token_ids"
+_GATES_ADMISSION_KEY = "_tt_gates_admission"
 
 
 def get_tt_data_parallel_size(vllm_config: "VllmConfig") -> int:
@@ -462,6 +463,81 @@ def validate_and_store_tt_supports_prefill_next_token_ids(
         additional = {}
         vllm_config.additional_config = additional
     additional[_SUPPORTS_PREFILL_NEXT_TOKEN_IDS_KEY] = supported
+
+
+def get_tt_gates_admission(vllm_config: "VllmConfig") -> bool:
+    """Return whether the model gates admission (``gates_admission``): the runner then passes ``request_ids`` to prefill."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_GATES_ADMISSION_KEY, False))
+
+
+def validate_and_store_tt_gates_admission(
+    vllm_config: "VllmConfig",
+    model_capabilities: dict | None,
+    model_class: type,
+) -> None:
+    """Validate ``gates_admission`` and store it on the vLLM config.
+
+    ``TTWorker.load_model`` publishes the loaded model's ``admit_request`` /
+    ``release_admission`` / ``begin_pass`` for the scheduler of its process,
+    which asks ``admit_request`` before it schedules a waiting request's prefill
+    and WAITs (skips the request for this pass) instead of letting the model
+    refuse it for lack of lanes or KV pages.
+
+    Raises
+    ------
+    ValueError
+        If the declaration is not a boolean, or it comes without
+        ``confirms_prefix_cache_hits`` (the gate's answer caps the confirmed
+        hit) or without one of the three methods, or the executor runs the
+        worker outside the scheduler's process (anything but the uniproc
+        executor), or the launch runs single-process lane-DP (one gate per
+        process), or a KV connector is configured.
+    """
+    capabilities = model_capabilities or {}
+    name = f"{model_class.__module__}.{model_class.__name__}"
+    gates = capabilities.get("gates_admission", False)
+    if not isinstance(gates, bool):
+        raise ValueError(
+            f"Model {name} must declare model_capabilities['gates_admission'] "
+            f"as a boolean, got {gates!r}"
+        )
+    if gates:
+        if not capabilities.get("confirms_prefix_cache_hits", False):
+            raise ValueError(
+                f"Model {name} declares model_capabilities['gates_admission']"
+                "=True without confirms_prefix_cache_hits=True"
+            )
+        for method in ("admit_request", "release_admission", "begin_pass"):
+            if not callable(getattr(model_class, method, None)):
+                raise ValueError(
+                    f"Model {name} declares model_capabilities['gates_admission']"
+                    f"=True without a {method}() method"
+                )
+        backend = vllm_config.parallel_config.distributed_executor_backend
+        if backend not in (None, "uni"):
+            raise ValueError(
+                f"Model {name} gates admission from the worker that loaded it, "
+                "which must share the scheduler's process (the uniproc "
+                f"executor); got distributed_executor_backend={backend!r}"
+            )
+        if vllm_config.kv_transfer_config is not None:
+            raise ValueError(
+                f"Model {name} gates admission and a KV connector "
+                "(--kv-transfer-config) adds external tokens on top of the "
+                "gate's hit. Serve this model without a KV connector."
+            )
+        if uses_tt_lane_coordinator(vllm_config):
+            raise ValueError(
+                f"Model {name} gates admission through one gate per process, "
+                "and single-process lane-DP runs several TT lanes that would "
+                "share it."
+            )
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_GATES_ADMISSION_KEY] = gates
 
 
 def get_tt_supports_stage_outputs(vllm_config: "VllmConfig") -> bool:

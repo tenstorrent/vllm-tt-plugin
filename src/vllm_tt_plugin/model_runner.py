@@ -52,6 +52,7 @@ from vllm_tt_plugin.config import (
     get_tt_seeded_sampling_policy,
     get_tt_spec_plan,
     get_tt_supports_device_grammar,
+    get_tt_gates_admission,
     get_tt_supports_prefill_next_token_ids,
     get_tt_supports_stage_inputs,
     get_tt_supports_stage_outputs,
@@ -381,6 +382,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         self.supports_prefill_next_token_ids = get_tt_supports_prefill_next_token_ids(
             vllm_config
         )
+        # MODEL_CAPABILITIES.md ``gates_admission``: a prefill also names the
+        # request of every row, so the model binds the hold it made for it.
+        self.gates_admission = get_tt_gates_admission(vllm_config)
         self.supports_stage_outputs = get_tt_supports_stage_outputs(vllm_config)
         self.supports_device_grammar = is_tt_device_grammar_preload_eligible(
             vllm_config,
@@ -4791,6 +4795,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             kwargs["empty_slots"] = list(empty_slots)
         if model_input.prefill_next_token_ids is not None:
             kwargs["next_token_ids"] = model_input.prefill_next_token_ids
+        if self.gates_admission:
+            kwargs["request_ids"] = list(self.input_batch.req_ids)  # row order, as ``rope_deltas`` below
 
         if self.request_specific_rope:
             tt_out, rope_deltas = self.model.prefill_forward(**kwargs)

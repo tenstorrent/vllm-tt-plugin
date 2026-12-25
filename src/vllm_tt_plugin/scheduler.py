@@ -468,6 +468,21 @@ def publish_prefix_hit_confirmer(confirmer: PrefixHitConfirmer | None) -> None:
     _published_confirmer = confirmer
 
 
+# A model's admission gate (``model_capabilities["gates_admission"]``): its bound
+# ``admit_request(request_id, token_ids, max_tokens, mm_items)`` (answers a
+# NamedTuple ``(verdict, pair, hit_tokens, reason)``, verdict "ADMIT" or "WAIT"),
+# ``release_admission(request_id)`` and ``begin_pass()``, published by
+# ``TTWorker.load_model`` like the confirmer (docs/MODEL_CAPABILITIES.md).
+AdmissionGateMethods = tuple[Callable, Callable, Callable]
+_published_gate: AdmissionGateMethods | None = None
+
+
+def publish_admission_gate(gate: AdmissionGateMethods | None) -> None:
+    """Record the loaded model's admission gate for the schedulers of this process."""
+    global _published_gate
+    _published_gate = gate
+
+
 class TTScheduler(AsyncScheduler):
     """Scheduler for the TT (Tenstorrent) platform.
 
@@ -537,6 +552,7 @@ class TTScheduler(AsyncScheduler):
                 "--enable-return-routed-experts."
             )
         self._take_published_prefix_hit_confirmer()
+        self._take_published_admission_gate()
         self._forced_mode = TTSchedulingMode.DEFAULT
         # Read only in DEFAULT mode. A lane coordinator sets a forced mode
         # before every one of its lanes' schedule() calls and owns the one
@@ -713,6 +729,80 @@ class TTScheduler(AsyncScheduler):
             "Prefix-cache hits are confirmed by the model before they are scheduled"
         )
 
+    def _take_published_admission_gate(self) -> None:
+        """Ask the model's gate before a waiting request is scheduled (held weakly, like the confirmer)."""
+        gate = _published_gate
+        self._gate_refs = (
+            None
+            if gate is None
+            else tuple(
+                weakref.WeakMethod(m) if inspect.ismethod(m) else (lambda m=m: m)
+                for m in gate
+            )
+        )
+        # request id -> the hit the gate admitted it with (caps the confirmed hit)
+        self._gate_hits: dict[str, int] = {}
+        if gate is not None:
+            logger.info("Admission is gated by the model: WAIT instead of refusing")
+
+    def _gate_methods(self) -> AdmissionGateMethods:
+        methods = tuple(ref() for ref in self._gate_refs)
+        if any(m is None for m in methods):
+            raise RuntimeError(
+                "the model that gates admission was released (TTWorker.shutdown) "
+                "while its scheduler still schedules"
+            )
+        return methods  # type: ignore[return-value]
+
+    def _begin_admission_pass(self) -> None:
+        """Once per ``schedule()``: the gate's per-pair FIFO state starts over."""
+        if self._gate_refs is not None:
+            self._gate_methods()[2]()
+
+    def _release_admission(self, request_id: str) -> None:
+        self._gate_hits.pop(request_id, None)
+        if self._gate_refs is not None:
+            self._gate_methods()[1](request_id)
+
+    def _handle_blocked_waiting_request(self, request: Request) -> bool:
+        """The base checks (remote KV, grammar, streaming input), then the model's gate: WAIT = skip the request for this pass (vLLM parks it in ``deferred_waiting``, order preserved, the loop goes on with the next one)."""
+        ready = super()._handle_blocked_waiting_request(request)
+        if not ready or self._gate_refs is None:
+            return ready
+        mm_items = [
+            (
+                f.identifier,
+                int(f.mm_position.offset),
+                int(f.mm_position.length),
+                f.modality,
+            )
+            for f in request.mm_features
+        ]
+        # a request resumed from preemption prefills its whole history and
+        # decodes what is left of its budget
+        verdict = self._gate_methods()[0](
+            request.request_id,
+            request.all_token_ids,
+            request.max_tokens - request.num_output_tokens,
+            mm_items,
+        )
+        if verdict.verdict != "ADMIT":
+            return False
+        self._gate_hits[request.request_id] = int(verdict.hit_tokens)
+        return True
+
+    def _free_request(self, request: Request, delay_free_blocks: bool = False):
+        """Finish, abort (waiting or running) and natural stop all land here: the model gives back any hold."""
+        out = super()._free_request(request, delay_free_blocks)
+        self._release_admission(request.request_id)
+        return out
+
+    def _preempt_request(
+        self, request: Request, timestamp: float, drop_stale_output: bool = False
+    ) -> None:
+        super()._preempt_request(request, timestamp, drop_stale_output)
+        self._release_admission(request.request_id)  # it asks again when it waits
+
     def _confirmed_computed_blocks(
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> "tuple[KVCacheBlocks, int, int]":
@@ -759,6 +849,12 @@ class TTScheduler(AsyncScheduler):
                 f"confirm_prefix_cache_hit answered {honoured} cached tokens for the "
                 f"{num_new}-token hit of request {request.request_id}"
             )
+        # a gated model admitted the request with a hold that skips this much
+        # (less than the confirmation when it runs the request cold on another
+        # pair): the scheduler must not count more than the hold will serve
+        admitted = self._gate_hits.get(request.request_id)
+        if admitted is not None:
+            honoured = min(honoured, admitted)
         honoured = min(honoured, num_new) // self.block_size * self.block_size
         if honoured == num_new:
             return blocks, num_new, boundary
@@ -1301,6 +1397,7 @@ class TTScheduler(AsyncScheduler):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         # NOTE: `throttle_prefills` accepted for interface compatibility with the base
         #        scheduler but unused - TT separates prefill/decode explicitly.
+        self._begin_admission_pass()
         self._step_granted_tokens = 0
         self._step_granted_rows = 0
         has_pending_prefill = self._has_pending_prefill()
