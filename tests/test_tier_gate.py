@@ -878,6 +878,24 @@ def test_short_prompts_and_an_empty_tier_never_reach_the_model(monkeypatch, hook
     assert st["short"] >= 1 and st["empty"] >= 1 and st["asked"] == 0
 
 
+def test_gate_counters_are_logged_every_60_s(monkeypatch, hook, caplog):
+    """the gate's counters (why a request was or was not asked) reach the log, next to the model's stats line: at most once a minute"""
+    import logging
+
+    s = _tsched(monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr("vllm_tt_plugin.scheduler.time.monotonic", lambda: clock[0])
+    s._tier_stats_log_t = 0.0
+    req = _req("L", 5000, tok=73, max_tokens=2)
+    with caplog.at_level(logging.INFO):
+        s._tier_gate_open(req)
+        s._tier_gate_open(req)  # (the same minute: no second line)
+        clock[0] += 61.0
+        s._tier_gate_open(req)
+    lines = [r.getMessage() for r in caplog.records if "tier gate counters" in r.getMessage()]
+    assert len(lines) == 2 and "'empty'" in lines[0]
+
+
 def test_only_gate_eligible_waiting_requests_are_prepared_without_admit_prehash(
     monkeypatch, hook
 ):

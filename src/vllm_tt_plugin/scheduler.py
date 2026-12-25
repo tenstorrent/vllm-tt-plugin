@@ -661,6 +661,7 @@ class TTScheduler(AsyncScheduler):
         self._tier_plan: dict[str, int] = {}  # request id -> the model's planned hit (tokens), from ``_get_local_prefix_cache_hit`` to the connector call of the same admission
         self._tier_ext: dict[str, int] = {}  # request id -> external (tier) tokens the request was admitted with; dropped when it finishes, is preempted or restarts
         self._tier_stats = {"asked": 0, "hits": 0, "ext_tokens": 0, "short": 0, "empty": 0, "skipped": 0}
+        self._tier_stats_log_t = 0.0
         self._tier_wipe_failed = False  # (a failed ``reset_model_tiers``: the gate stays shut until a wipe succeeds)
         self._tier_min = 0
         if not tier_enabled():
@@ -1987,6 +1988,10 @@ class TTScheduler(AsyncScheduler):
             return False
         why = self._tier_closed_why(request)
         self._tier_stats["asked" if why is None else why] += 1
+        now = time.monotonic()
+        if now - self._tier_stats_log_t >= 60.0:  # (the gate's own counters next to the model's stats line: why a request was or was not asked)
+            self._tier_stats_log_t = now
+            logger.info("DSV4.1 tier gate counters: %s", self._tier_stats)
         return why is None
 
     def _tier_admitted(self, request: Request, ext: int) -> None:
