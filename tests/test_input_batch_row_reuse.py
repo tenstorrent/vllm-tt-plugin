@@ -120,3 +120,28 @@ def test_min_p_survives_a_row_reuse_too():
         logits = processor.apply(logits)
     # Every other token has probability far below half the top one's.
     assert bool((logits[freed, 1:] == float("-inf")).all()), logits[freed]
+
+
+def test_explicit_score_list_survives_compaction_and_ends_at_removal():
+    batch = _batch()
+    batch.add_request(_request("default", logprob_token_ids=[1, 2]))
+    assert batch.max_num_logprobs is None
+    assert batch.selected_logprob_ids(["default"]) is None
+    batch.logprob_token_ids = {}
+    batch.add_request(_request("ids", logprob_token_ids=[9, 2]))
+    assert batch.max_num_logprobs == 0
+    batch.add_request(_request("top", logprobs=4))
+    assert batch.max_num_logprobs == 4
+    batch.remove_request("default")
+    batch.condense([])
+    assert batch.selected_logprob_ids(["top"]) is None
+    submitted = batch.selected_logprob_ids(["top", "ids"])
+    assert submitted == {1: [9, 2]}
+    freed = batch.remove_request("ids")
+    batch.add_request(_request("ids", logprob_token_ids=[3]), freed)
+    batch.condense([])
+    assert batch.selected_logprob_ids(["ids", "top"]) == {0: [3]}
+    assert submitted == {1: [9, 2]}
+    batch.remove_request("ids")
+    batch.condense([])
+    assert not batch.logprob_token_ids

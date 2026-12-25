@@ -197,6 +197,9 @@ class SpecPlan:
     # draft to a small batch and a short one to a large batch. The call shape
     # stays ``1 + effective_k`` wide either way. Empty means ``effective_k`` at
     # every batch size.
+    # A model that sets ``supports_narrow_decode`` may give k = 0: at that many
+    # rows it verifies no drafts, and a proposal made for a smaller batch is
+    # dropped when peers join before its verify (the step decodes narrow).
     k_by_rows: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
@@ -261,10 +264,11 @@ class SpecPlan:
                     "SpecPlan.k_by_rows max_rows must be positive integers in "
                     f"strictly ascending order, got {k_by_rows!r}"
                 )
-            if not _is_int(k) or not 1 <= k <= self.effective_k:
+            min_k = 0 if self.supports_narrow_decode else 1
+            if not _is_int(k) or not min_k <= k <= self.effective_k:
                 raise ValueError(
                     "SpecPlan.k_by_rows draft caps must be integers in "
-                    f"[1, effective_k={self.effective_k}], got {entry!r}"
+                    f"[{min_k}, effective_k={self.effective_k}], got {entry!r}"
                 )
             previous_max_rows = max_rows
         # effective_k is what the platform publishes as num_speculative_tokens

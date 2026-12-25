@@ -81,6 +81,8 @@ class TTSamplingParams:
     seed: torch.Tensor | list[int | None] | int = 0
     num_logprobs: torch.Tensor | list[int] | int | None = None
     enable_log_probs: torch.Tensor | list[bool] | None = None
+    # Populated for full-vocabulary device decode and opted-in prefill.
+    min_p: torch.Tensor | list[float] | None = None
 
 
 def slice_tt_sampling_params(
@@ -223,6 +225,11 @@ class TTModelInput:
     # ``supports_stage_inputs``.
     stage_inputs: list[Any] | None = None
 
+    # Prefill-only, captured in submitted row order for a model declaring
+    # ``supports_original_prompt_lens``, including replayed outputs. The original
+    # prompt length can exceed an intermediate chunk's end.
+    original_prompt_lens: list[int] | None = None
+
     # Decode-only: retain device logits until sample_tokens supplies the grammar,
     # then invoke the model's device sampler. Structured prefills stay on host.
     defer_device_sampling: bool = False
@@ -249,6 +256,12 @@ class TTModelInput:
     # time, because the walk may run on the readback thread after the
     # request's output has grown.
     spec_min_tokens: dict[int, tuple[int, tuple[int, ...]]] | None = None
+
+    # Explicit score selections in front-packed forward order.
+    logprob_token_ids: dict[int, list[int]] | None = None
+
+    # Optional per-submit device draws within a host sampling forward.
+    seeded_plan: Any | None = None
 
 
 def live_row_index(

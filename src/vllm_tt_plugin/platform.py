@@ -18,6 +18,7 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds
 
 from vllm_tt_plugin.config import (
     TT_WORKER_CLS,
+    get_model_supports_prefill_sampling_mask,
     get_tt_config,
     get_tt_data_parallel_size,
     get_tt_decode_interleave_config,
@@ -28,7 +29,10 @@ from vllm_tt_plugin.config import (
     is_tt_adaptive_block_output_model,
     is_tt_block_output_model,
     require_tt_output_tokens_per_step,
+    resolve_tt_prefix_cache_recurrent_state_in_model,
+    resolve_tt_preserve_prefill_state_slots,
     resolve_tt_scheduler_cls,
+    resolve_tt_supports_original_prompt_lens,
     resolve_tt_supports_stage_outputs,
     store_tt_adaptive_block_max_prompt_tokens,
     store_tt_adaptive_block_output,
@@ -280,7 +284,17 @@ def _apply_chunked_prefill_policy(
     # their positions. Only meaningful while prefill can be split, and vLLM
     # rejects the flag outright when one item exceeds the token budget, so it
     # stays off for every model that does not reach here.
-    scheduler_config.disable_chunked_mm_input = True
+    # Exception: hybrid (mamba/linear-attention) prefix caching in vLLM's mamba
+    # "align" mode, which must be free to cut a chunk at any block boundary
+    # (vLLM asserts disable_chunked_mm_input is False there, so such a launch
+    # cannot start otherwise). Text-only adapters reject multimodal items anyway.
+    # A model declaring prefix_cache_recurrent_state_in_model leaves align mode
+    # later in the platform hook, so it keeps the flag.
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if getattr(cache_config, "mamba_cache_mode", None) != "align" or (
+        (model_capabilities or {}).get("prefix_cache_recurrent_state_in_model", False)
+    ):
+        scheduler_config.disable_chunked_mm_input = True
 
     # The only signal from outside the process that chunked prefill is active and
     # at what budget: the scheduler config is absent from /metrics and an
@@ -1230,6 +1244,47 @@ def _install_tt_dp_prefix_cache_routing_patch() -> None:
 
     client_cls.get_core_engine_for_request = get_core_engine_for_request_tt
     client_cls.reset_prefix_cache_async = reset_prefix_cache_async_tt
+
+
+def _install_prefix_hit_clip() -> None:
+    """Clip vLLM attention prefix-cache hits to what the model can restore.
+
+    Installed only for a model declaring
+    ``prefix_cache_recurrent_state_in_model`` with prefix caching on. Such a
+    model snapshots its own recurrent state and may register
+    ``vllm_tt_plugin.prefix_hit_clip(token_ids, n) -> m`` (the longest
+    restorable prefix ``m <= n``, block aligned). Without the clip, a hit whose
+    recurrent state is not snapshotted makes the model re-prefill the whole
+    prefix inside one scheduler step that vLLM budgeted as a few tokens, stalling
+    every decoder; clipping keeps vLLM's token budget and chunking in charge of
+    the re-prefill. With no clip registered the wrapper returns vLLM's result.
+    """
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    if getattr(KVCacheManager.get_computed_blocks, "_tt_prefix_hit_clip", False):
+        return
+    original = KVCacheManager.get_computed_blocks
+
+    def get_computed_blocks(self, request):
+        result = original(self, request)
+        blocks, num_computed = result[0], result[1]
+        import vllm_tt_plugin
+
+        clip = getattr(vllm_tt_plugin, "prefix_hit_clip", None)
+        if clip is None or num_computed <= 0:
+            return result
+        keep = int(clip(request.all_token_ids, num_computed))
+        if keep >= num_computed:
+            return result
+        if keep <= 0:
+            return (self.empty_kv_cache_blocks, 0, *result[2:])
+        return (self.truncate_computed_blocks(blocks, keep), keep, *result[2:])
+
+    get_computed_blocks._tt_prefix_hit_clip = True
+    KVCacheManager.get_computed_blocks = get_computed_blocks
+    logger.info(
+        "Prefix caching: hits clipped to model-restorable recurrent-state snapshots."
+    )
 
 
 def _install_block_output_streaming_input_patch() -> None:
@@ -2191,6 +2246,9 @@ class TTPlatform(Platform):
             )
         store_tt_block_kv_extent_tokens(vllm_config, block_kv_extent)
         is_block_output_model = is_tt_block_output_model(vllm_config)
+        resolve_tt_preserve_prefill_state_slots(model_capabilities)
+        get_model_supports_prefill_sampling_mask(model_class)
+        resolve_tt_supports_original_prompt_lens(model_capabilities)
         supports_device_grammar = (
             model_capabilities.get("supports_device_grammar", False)
             if model_capabilities
@@ -2285,6 +2343,16 @@ class TTPlatform(Platform):
                 model_class.__module__,
             )
             _renormalize_mamba_cache_config(vllm_config)
+        if vllm_config.cache_config.enable_prefix_caching and (
+            resolve_tt_prefix_cache_recurrent_state_in_model(model_capabilities)
+        ):
+            # A hybrid model that snapshots its own recurrent state and exposes
+            # only attention KV to vLLM uses plain attention prefix caching:
+            # core's hybrid "align" mode (recurrent state in KV blocks,
+            # block-aligned chunk splits) does not apply.
+            if getattr(vllm_config.cache_config, "mamba_cache_mode", "none") != "none":
+                _renormalize_mamba_cache_config(vllm_config)
+            _install_prefix_hit_clip()
         logger.info(
             "Automatic prefix caching is %s",
             "enabled" if vllm_config.cache_config.enable_prefix_caching else "disabled",

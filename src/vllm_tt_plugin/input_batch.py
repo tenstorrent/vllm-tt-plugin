@@ -24,6 +24,10 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.worker.block_table import MultiGroupBlockTable
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+from vllm_tt_plugin.config import (
+    get_model_supports_prefill_sampling_mask,
+    resolve_tt_supports_original_prompt_lens,
+)
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
 from vllm_tt_plugin.model_input import (
@@ -313,10 +317,26 @@ class SamplingInputBatch:
         # req_index -> bad_words_token_ids
         self.bad_words_token_ids: dict[int, list[list[int]]] = {}
 
-    def has_active_logitsprocs(self) -> bool:
-        """True if any logits processors have active per-request state."""
-        for proc in self.logitsprocs.all:
+    def decode_min_p(self, rows: int) -> list[float]:
+        """Snapshot vLLM's slot-indexed thresholds, including neutral padding."""
+        for proc in self.logitsprocs.argmax_invariant:
             if isinstance(proc, MinPLogitsProcessor) and proc.min_p_count:
+                return proc.min_p_cpu_tensor[:rows].tolist()
+        return [0.0] * rows
+
+    def prefill_min_p(self, rows: list[int]) -> torch.Tensor:
+        """Snapshot only the current request rows in scheduled prefill order."""
+        thresholds = self.decode_min_p(max(rows, default=-1) + 1)
+        return torch.tensor([thresholds[i] for i in rows], dtype=torch.float32)
+
+    def has_active_logitsprocs(self, *, ignore_min_p: bool = False) -> bool:
+        """True if any applicable logits processors have active request state."""
+        for proc in self.logitsprocs.all:
+            if (
+                not ignore_min_p
+                and isinstance(proc, MinPLogitsProcessor)
+                and proc.min_p_count
+            ):
                 return True
             if isinstance(proc, LogitBiasLogitsProcessor) and proc.biases:
                 return True
@@ -361,6 +381,9 @@ class InputBatch:
         self.max_num_reqs = max_num_reqs
         self.max_model_len = max_model_len
         self.vocab_size = vocab_size
+        # Enabled only on a front-packed runner that can return full logits.
+        # Key by request so condense and slot reuse cannot move the wrong list.
+        self.logprob_token_ids: dict[str, list[int]] | None = None
         self.disable_logprobs = disable_logprobs
         self.output_tokens_per_step = output_tokens_per_step
 
@@ -569,11 +592,17 @@ class InputBatch:
         if request.generator is not None:
             self.sampling.generators[req_index] = request.generator
 
+        if self.logprob_token_ids is not None:
+            self.logprob_token_ids.pop(req_id, None)
         # Block-output models cannot return per-token logprobs. Keep this
         # worker-side guard even if a prebuilt EngineCoreRequest bypasses the
         # frontend validation.
         if self.disable_logprobs:
             self.sampling.num_logprobs[req_index] = LOGPROBS_NONE_SENTINEL
+        elif self.logprob_token_ids is not None and sampling_params.logprob_token_ids:
+            self.logprob_token_ids[req_id] = list(sampling_params.logprob_token_ids)
+            # Need scores, but contribute zero to the ordinary top-k width.
+            self.sampling.num_logprobs[req_index] = 0
         # Logprobs (-1 means all vocab logprobs, remap to vocab_size)
         elif sampling_params.logprobs is not None:
             self.sampling.num_logprobs[req_index] = (
@@ -618,6 +647,8 @@ class InputBatch:
         req_index = self.req_id_to_index.pop(req_id, None)
         if req_index is None:
             return None
+        if self.logprob_token_ids is not None:
+            self.logprob_token_ids.pop(req_id, None)
         self.sampling.batch_update_builder.removed_append(req_index)
         self._req_ids[req_index] = None
         self.req_output_token_ids[req_index] = None
@@ -733,6 +764,15 @@ class InputBatch:
         # Trim lists to the batch size.
         del self._req_ids[self.num_reqs :]
         del self.req_output_token_ids[self.num_reqs :]
+
+    def selected_logprob_ids(self, req_ids: list[str]) -> dict[int, list[int]] | None:
+        """Snapshot the submitted rows before the next async scheduler update."""
+        ids = self.logprob_token_ids
+        if not ids:
+            return None
+        return {
+            i: ids[rid].copy() for i, rid in enumerate(req_ids) if rid in ids
+        } or None
 
     @property
     def max_num_logprobs(self) -> int | None:
@@ -1647,10 +1687,16 @@ class TTLaneInputBatch(InputBatch):
             has_structured_outputs=has_structured,
             sampling_rows=rows,
         )
-        if intermediate_prefill_mask.any():
+        if (
+            intermediate_prefill_mask.any()
+            and not get_model_supports_prefill_sampling_mask(
+                getattr(runner, "model", None)
+            )
+        ):
             # Device sampling advances device RNG state for every row it reads,
             # which an intermediate chunk must not do. Host sampling can hand
-            # those rows a generator clone instead.
+            # those rows a generator clone instead. Only a model declaring
+            # supports_prefill_sampling_mask suppresses those updates itself.
             perform_device_sampling = False
 
         # Device-side penalties only; host sampling rebuilds these in
@@ -1671,6 +1717,13 @@ class TTLaneInputBatch(InputBatch):
             input_tokens=input_tokens,
             input_positions=input_positions,
             prompt_lens=prompt_lens,
+            original_prompt_lens=(
+                lane_batch.num_prompt_tokens[rows_np].tolist()
+                if resolve_tt_supports_original_prompt_lens(
+                    getattr(getattr(runner, "model", None), "model_capabilities", None)
+                )
+                else None
+            ),
             block_tables=block_tables_per_group[0],
             block_tables_per_group=block_tables_per_group,
             block_tables_per_layer=runner._block_tables_per_layer(
@@ -1744,10 +1797,13 @@ class TTLaneInputBatch(InputBatch):
                 # tokens are dropped by the caller.
                 return torch.zeros((n, 1), dtype=torch.int32), None
         if model_input.perform_device_sampling:
-            assert not intermediate_rows, (
-                "Intermediate prefill rows must use host sampling so their "
-                "device RNG state is not advanced."
-            )
+            if not get_model_supports_prefill_sampling_mask(
+                getattr(runner, "model", None)
+            ):
+                assert not intermediate_rows, (
+                    "Intermediate prefill rows must use host sampling so their "
+                    "device RNG state is not advanced."
+                )
             assert model_input.grammar_bitmask[0] is None, (
                 "grammar bitmask is set but device sampling can't apply it"
             )

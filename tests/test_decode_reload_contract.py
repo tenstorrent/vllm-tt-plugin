@@ -1457,3 +1457,168 @@ def test_unscheduled_live_request_keeps_accepted_token_in_cached_state():
     )
 
     assert request_state.output_token_ids == [7]
+
+
+def test_full_vocab_min_p_decode_uses_current_slots_and_keeps_other_filters():
+    from vllm.v1.sample.logits_processor import (
+        LogitBiasLogitsProcessor,
+        LogitsProcessors,
+        MinPLogitsProcessor,
+        MoveDirectionality,
+    )
+
+    from vllm_tt_plugin.input_batch import SamplingInputBatch
+
+    cfg = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4))
+    min_p = MinPLogitsProcessor(cfg, torch.device("cpu"), False)
+    bias = LogitBiasLogitsProcessor(cfg, torch.device("cpu"), False)
+    sampling = SamplingInputBatch(4, LogitsProcessors([min_p, bias]))
+    sampling.top_k[:] = 1000
+    sampling.temperature[:] = 1.0
+    builder = sampling.batch_update_builder
+    builder.added.append((0, SamplingParams(min_p=0.005), [], []))
+    min_p.update_state(builder.get_and_reset(1))
+    controller, model = _verifying_controller()
+    model.model_capabilities = {}
+    runner = controller.runner
+    runner.sample_on_device_mode = "all"
+    runner.seeded_sampling_policy = "auto"
+    runner.num_devices = 4
+    runner.tt_data_parallel_size = 1
+    runner.vocab_size = 1000
+    runner.model_config = SimpleNamespace(logits_processors=[])
+    runner.input_batch = SimpleNamespace(
+        sampling=sampling,
+        req_id_to_index={"a": 0},
+        no_penalties=True,
+        no_allowed_token_ids=True,
+        max_num_logprobs=None,
+    )
+
+    def on_device(decode=True):
+        return TTModelRunner.check_perform_device_sampling(runner, decode, False)
+
+    runner._decode_layout_changed_since_last_decode = False
+    runner.requests = {}
+    runner.check_perform_device_sampling = partial(
+        TTModelRunner.check_perform_device_sampling, runner
+    )
+    controller._decode_chain_valid = True
+    controller._previous_device_sampling = True
+    output = SimpleNamespace(
+        num_scheduled_tokens={"a": 1},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=_cached_reqs(["a"]),
+        pending_structured_output_tokens=False,
+    )
+
+    def can_overlap():
+        return controller.steady_decode_scheduler_invariants_met(
+            output, decode_layout_changed=False
+        )
+
+    assert not on_device()
+    assert not can_overlap()
+    model.model_capabilities["device_sampler_full_vocab"] = True
+    # Full vocabulary alone (an adapter without device min_p) keeps min_p rows on the host.
+    assert not on_device()
+    assert not can_overlap()
+    model.model_capabilities["device_decode_min_p"] = True
+    assert can_overlap()
+    assert not on_device(decode=False)
+    assert on_device()
+    _submit(controller)
+    params = model.calls[-1]["sampling_params"]
+    assert params.min_p == pytest.approx([0.005])
+    builder.added.append((0, SamplingParams(min_p=0.1), [], []))
+    min_p.update_state(builder.get_and_reset(1))
+    assert sampling.decode_min_p(4) == pytest.approx([0.1, 0, 0, 0])
+    builder.added.append((1, SamplingParams(min_p=0.25), [], []))
+    min_p.update_state(builder.get_and_reset(2))
+    builder.moved.append((1, 0, MoveDirectionality.UNIDIRECTIONAL))
+    min_p.update_state(builder.get_and_reset(1))
+    assert sampling.decode_min_p(4) == pytest.approx([0.25, 0, 0, 0])
+    assert params.min_p == pytest.approx([0.005])
+    sampling.top_p[0] = 0.9
+    assert not on_device()
+    sampling.top_p[0] = 1.0
+    sampling.top_k[0] = 32
+    assert not on_device()
+    sampling.top_k[0] = 1000
+    bias.biases[0] = {4: 1.0}
+    assert not on_device()
+    assert not can_overlap()
+
+
+def test_full_vocab_prefill_min_p_is_opt_in_and_selects_scheduled_rows():
+    from vllm.v1.sample.logits_processor import (
+        LogitBiasLogitsProcessor,
+        LogitsProcessors,
+        MinPLogitsProcessor,
+    )
+
+    from vllm_tt_plugin.input_batch import SamplingInputBatch
+
+    cfg = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4))
+    min_p = MinPLogitsProcessor(cfg, torch.device("cpu"), False)
+    bias = LogitBiasLogitsProcessor(cfg, torch.device("cpu"), False)
+    sampling = SamplingInputBatch(4, LogitsProcessors([min_p, bias]))
+    sampling.top_k[:] = 1000
+    sampling.temperature[:] = 1.0
+    builder = sampling.batch_update_builder
+    builder.added.append((0, SamplingParams(min_p=0.005), [], []))
+    min_p.update_state(builder.get_and_reset(1))
+    controller, model = _verifying_controller()
+    model.model_capabilities = {}
+    runner = controller.runner
+    runner.sample_on_device_mode = "all"
+    runner.seeded_sampling_policy = "auto"
+    runner.num_devices = 4
+    runner.tt_data_parallel_size = 1
+    runner.vocab_size = 1000
+    runner.model_config = SimpleNamespace(logits_processors=[])
+    runner.input_batch = SimpleNamespace(
+        sampling=sampling,
+        req_id_to_index={"a": 0},
+        no_penalties=True,
+        no_allowed_token_ids=True,
+        max_num_logprobs=None,
+    )
+
+    def device():
+        return TTModelRunner.check_perform_device_sampling(
+            runner, False, False, sampling_rows=[0]
+        )
+
+    model.model_capabilities = {"device_sampler_full_vocab": True}
+    assert not device()
+    model.model_capabilities["device_prefill_min_p"] = True
+    assert device()
+    builder.added.append((1, SamplingParams(min_p=0.25), [], []))
+    min_p.update_state(builder.get_and_reset(2))
+    selected = sampling.prefill_min_p([1, 0])
+    assert selected.tolist() == pytest.approx([0.25, 0.005])
+    builder.added.append((0, SamplingParams(min_p=0.0), [], []))
+    min_p.update_state(builder.get_and_reset(2))
+    assert sampling.prefill_min_p([0, 1]).tolist() == pytest.approx([0.0, 0.25])
+    assert selected.tolist() == pytest.approx([0.25, 0.005])
+    runner.seeded_sampling_policy = "host"
+    sampling.seed[0] = 55
+    assert not device()
+    runner.seeded_sampling_policy = "auto"
+    assert device()
+    runner.input_batch.max_num_logprobs = 1
+    assert not device()
+    runner.input_batch.max_num_logprobs = None
+    assert not TTModelRunner.check_perform_device_sampling(runner, False, True)
+    runner.input_batch.no_penalties = False
+    assert not device()
+    runner.input_batch.no_penalties = True
+    sampling.top_p[0] = 0.8
+    assert not device()
+    sampling.top_p[0] = 1.0
+    sampling.top_k[0] = 10
+    assert not device()
+    sampling.top_k[0] = 1000
+    bias.biases[0] = {4: 1.0}
+    assert not device()

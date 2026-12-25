@@ -13,6 +13,7 @@ import torch
 import ttnn
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
 
+from vllm_tt_plugin.config import get_model_capability_flag
 from vllm_tt_plugin.input_batch import SEED_NONE_SENTINEL
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.model_input import TTCompactedHostLogits
@@ -653,7 +654,14 @@ class TTAsyncDecodeController:
         # bypass the slower path that preserves per-token logprob metadata.
         if max_num_logprobs is not None:
             return False
-        if input_batch.sampling.has_active_logitsprocs():
+        # A full-vocabulary sampler consumes min_p on the device. Keep
+        # overlap eligibility consistent with check_perform_device_sampling.
+        if (
+            input_batch.sampling.has_active_logitsprocs(ignore_min_p=True)
+            if get_model_capability_flag(runner.model, "device_sampler_full_vocab")
+            and get_model_capability_flag(runner.model, "device_decode_min_p")
+            else input_batch.sampling.has_active_logitsprocs()
+        ):
             return False
         if runner.model_config.logits_processors:
             return False
@@ -1433,6 +1441,12 @@ class TTAsyncDecodeController:
                 None if s == SEED_NONE_SENTINEL else s
                 for s in sampling_param_dict["seed"]
             ]
+            if get_model_capability_flag(
+                runner.model, "device_sampler_full_vocab"
+            ) and get_model_capability_flag(runner.model, "device_decode_min_p"):
+                sampling_param_dict["min_p"] = runner.input_batch.sampling.decode_min_p(
+                    model_input.input_tokens.shape[0]
+                )
             device_sampling_params = type(sampling_params)(**sampling_param_dict)
             if deferred_device_sampling:
                 kwargs["defer_device_sampling"] = True
@@ -1442,6 +1456,8 @@ class TTAsyncDecodeController:
                 assert model_input.output_tokens is not None
                 kwargs["prompt_tokens"] = model_input.prompt_tokens
                 kwargs["output_tokens"] = model_input.output_tokens
+        elif getattr(model_input, "seeded_plan", None) is not None:
+            kwargs["seeded_plan"] = model_input.seeded_plan
         # Standalone-plugin models already receive state-slot remaps in both
         # sampling modes. Preserve that behavior for legacy adapters too.
         if model_input.slot_remap is not None:
