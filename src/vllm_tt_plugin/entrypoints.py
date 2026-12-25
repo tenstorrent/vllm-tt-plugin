@@ -16,6 +16,7 @@ def register() -> None:
     _install_prestream_validation()
     _install_dsv41_literal_text()
     _install_hostpath()
+    _install_tier_pin()
 
 
 # Parsers for TT-served models that upstream vLLM lacks. Registered lazily and
@@ -46,6 +47,17 @@ def _install_hostpath() -> None:
     from vllm_tt_plugin import hostpath
 
     hostpath.install()
+
+
+def _install_tier_pin() -> None:
+    """DSV41_TIER=1 (default off): a top-level ``prompt_cache_retention`` of a chat / completion request becomes the pin hint ``vllm_xargs.tt_pin`` (API-server processes only)."""
+    import multiprocessing
+
+    if multiprocessing.current_process().name.startswith(("EngineCore", "VllmWorker", "Worker", "DPEngineCore")):
+        return
+    from vllm_tt_plugin import tier_gate
+
+    tier_gate.install_retention_mirror()
 
 
 def _install_prestream_validation() -> None:

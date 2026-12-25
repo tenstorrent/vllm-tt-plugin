@@ -1255,6 +1255,10 @@ class TTModelRunner:
         # placeholders lie past the chunk end has no slots yet). Appended after
         # the processor fields so positional readers of those are unchanged.
         fields = fields + list(self._MM_PLACEHOLDER_FIELDS)
+        # DSV41_TIER=1: the request's pin hint (seconds, ``extra_args["tt_pin"]``) goes to the model like the cache_salt does: ``mm_pin``, one entry per item (text: one entry)
+        tier_pin = os.environ.get("DSV41_TIER", "0") == "1"
+        if tier_pin:
+            fields.append("mm_pin")
         multi_modal_kwargs: dict[str, Any] = {key: [] for key in fields}
 
         # The model input tensors are built in persistent batch order, so
@@ -1270,6 +1274,10 @@ class TTModelRunner:
                     ea = getattr(getattr(req_state, "sampling_params", None), "extra_args", None) or {}
                     if ea.get("tt_cache_salt"):
                         multi_modal_kwargs["mm_cache_salt"][-1] = [ea["tt_cache_salt"]]
+                if tier_pin:
+                    ea = getattr(getattr(req_state, "sampling_params", None), "extra_args", None) or {}
+                    if ea.get("tt_pin"):
+                        multi_modal_kwargs["mm_pin"][-1] = [ea["tt_pin"]]
                 continue
 
             per_field: dict[str, list[torch.Tensor | None]] = {
@@ -1296,6 +1304,9 @@ class TTModelRunner:
                         # snapshots by image content needs it to keep salts apart. One entry per item (the same value).
                         ea = getattr(getattr(req_state, "sampling_params", None), "extra_args", None) or {}
                         per_field[key].append(ea.get("tt_cache_salt"))
+                    elif key == "mm_pin":
+                        ea = getattr(getattr(req_state, "sampling_params", None), "extra_args", None) or {}
+                        per_field[key].append(ea.get("tt_pin"))
                     elif item is None or key not in item:
                         per_field[key].append(None)
                     else:

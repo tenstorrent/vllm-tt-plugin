@@ -111,3 +111,70 @@ def test_peek_model_home_is_none_without_hook_or_peek_and_survives_a_failing_hoo
     assert ph.peek_model_home("r", [1, 2], 2) == (4096, 2, [1, 0, 0, 2])
     ph.set_prefix_hook(Peeking(fail=True))
     assert ph.peek_model_home("r", [1, 2], 2) is None
+
+
+# ---- tiered prefix cache (DSV41_TIER=1): pin forwarding, tier_nonempty, reset_tiers ----------------------------------------------------------------------------------
+
+
+class PinHook(Hook):
+    def __init__(self, hit=8192, **kw):
+        super().__init__(hit=hit, **kw)
+        self.kw = []
+
+    def plan_hit(self, request_id, tokens, num_tokens, max_hit=None, **kw):
+        self.kw.append(kw)
+        return super().plan_hit(request_id, tokens, num_tokens, max_hit=max_hit)
+
+
+def test_plan_model_hit_forwards_pin_only_when_given_and_clamps_to_max_hit():
+    h = PinHook(hit=8192)
+    ph.set_prefix_hook(h)
+    assert ph.plan_model_hit("a", [1] * 10, 10, max_hit=4096, pin=3600) == 4096  # (clamped to max_hit whatever the hook says)
+    assert h.kw[-1] == {"pin": 3600}
+    assert ph.plan_model_hit("a", [1] * 10, 10, max_hit=4096) == 4096
+    assert h.kw[-1] == {}  # (no pin: no kwarg, a hook written before the tier keeps working)
+    assert ph.plan_model_hit("a", [1] * 10, 10, max_hit=4096, pin=0) == 4096 and h.kw[-1] == {}
+    ph.set_prefix_hook(Hook(hit=2048))  # (a hook without **kw: pin must not be sent unless asked)
+    assert ph.plan_model_hit("a", [1] * 10, 10, max_hit=4096) == 2048
+
+
+def test_model_tier_nonempty_answers():
+    assert ph.model_tier_nonempty() is False  # no hook
+    ph.set_prefix_hook(Hook())
+    assert ph.model_tier_nonempty() is True  # a hook that cannot say: ask the model
+
+    class T(Hook):
+        empty = True
+
+        def tier_nonempty(self, salt=None):
+            if self.fail:
+                raise RuntimeError("boom")
+            return not self.empty and salt in (None, "tenant")
+
+    t = T()
+    ph.set_prefix_hook(t)
+    assert ph.model_tier_nonempty() is False
+    t.empty = False
+    assert ph.model_tier_nonempty() is True and ph.model_tier_nonempty("tenant") is True and ph.model_tier_nonempty("other") is False
+    t.fail = True
+    assert ph.model_tier_nonempty() is False  # (a failing hook: treated as empty)
+
+
+def test_reset_model_tiers_with_and_without_a_hook_and_a_failing_hook():
+    assert ph.reset_model_tiers() is True  # no hook
+    ph.set_prefix_hook(Hook())
+    assert ph.reset_model_tiers() is True  # a hook without reset_tiers
+
+    class R(Hook):
+        wipes = 0
+
+        def reset_tiers(self):
+            if self.fail:
+                raise RuntimeError("boom")
+            self.wipes += 1
+
+    r = R()
+    ph.set_prefix_hook(r)
+    assert ph.reset_model_tiers() is True and r.wipes == 1
+    r.fail = True
+    assert ph.reset_model_tiers() is False  # (swallowed, reported: the scheduler keeps the gate shut)

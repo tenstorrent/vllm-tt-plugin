@@ -74,6 +74,7 @@ from vllm_tt_plugin.spec_admission import (
     resolve_speculative_plan,
 )
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_LOGITS
+from vllm_tt_plugin.tier_gate import normalize_pin_extra_args, tier_enabled
 from vllm_tt_plugin.utils.dp_discovery import (
     StandardDPAssignmentT,
     run_standard_dp_visible_device_group_discovery,
@@ -1199,6 +1200,10 @@ def _install_tt_input_processor_patch() -> None:
         ):
             # TT_MM_PREFIX_KEYS=1: the model keys its own prefix chains like vLLM does (image identifiers, cache_salt in the first block): it needs the salt of every request at the worker too
             cloned_params.extra_args = {**(cloned_params.extra_args or {}), "tt_cache_salt": str(request.cache_salt)}
+        if cloned_params is not None and tier_enabled():
+            # DSV41_TIER=1: the pin hint (``vllm_xargs.tt_pin``, or the mirrored ``prompt_cache_retention``) is validated here, on the clone: seconds, capped, or dropped. It stays out of
+            # ``cache_salt`` (the salt enters the block hash). The scheduler reads it for ``plan_hit(pin=)``, the worker as the multimodal kwarg ``mm_pin``.
+            normalize_pin_extra_args(cloned_params)
         if not is_block_output_model or cloned_params is None:
             return request
 

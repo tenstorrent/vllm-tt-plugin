@@ -19,6 +19,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm_tt_plugin.config import (
     get_tt_adaptive_block_max_prompt_tokens,
     get_tt_block_kv_extent_tokens,
+    get_tt_data_parallel_size,
     get_tt_decode_interleave_config,
     get_tt_max_partial_prefills,
     get_tt_output_tokens_per_step,
@@ -45,12 +46,15 @@ from vllm_tt_plugin.prefill_policy import choose as _policy_choose
 from vllm_tt_plugin import admit_tl
 from vllm_tt_plugin.prefix_hooks import (
     cancel_model_hit,
+    model_tier_nonempty,
     peek_model_home,
     plan_model_hit,
     prepare_model_hit,
+    reset_model_tiers,
     take_restarts,
     take_retries,
 )
+from vllm_tt_plugin.tier_gate import TierGateConnector, request_pin, tier_enabled, tier_min_tokens
 from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHOD
 
 if TYPE_CHECKING:
@@ -58,6 +62,7 @@ if TYPE_CHECKING:
 
 logger = init_tt_logger(__name__)
 
+_TIER_MARGIN = 128  # (the model's resume margin: a hit leaves at least this many tokens to compute)
 
 # ``SchedulerOutput`` has no backend metadata field. Like lane step state, this
 # TT-only signal is attached to the mutable output object and therefore follows
@@ -647,6 +652,38 @@ class TTScheduler(AsyncScheduler):
                 "call made by AsyncScheduler._update_request_with_output and "
                 "must disable prefix caching"
             )
+        self._init_tier()
+
+    def _init_tier(self) -> None:
+        """DSV41_TIER=1 (default off; ``tier_gate``): the model's host / SSD prefix tiers reach admission. Needs the model-owned prefix cache (policy ``model``, a resume grid) and
+        one scheduler (not lane-DP: the model hook is one per process). On: ``self.connector`` is the duck-typed ``TierGateConnector`` (``get_kv_connector`` keeps returning None)."""
+        self._tier_on = False
+        self._tier_plan: dict[str, int] = {}  # request id -> the model's planned hit (tokens), from ``_get_local_prefix_cache_hit`` to the connector call of the same admission
+        self._tier_ext: dict[str, int] = {}  # request id -> external (tier) tokens the request was admitted with; dropped when it finishes, is preempted or restarts
+        self._tier_stats = {"asked": 0, "hits": 0, "ext_tokens": 0, "short": 0, "empty": 0, "skipped": 0}
+        self._tier_wipe_failed = False  # (a failed ``reset_model_tiers``: the gate stays shut until a wipe succeeds)
+        self._tier_min = 0
+        if not tier_enabled():
+            return
+        if self._prefix_hit_policy != "model" or not getattr(self, "_prefill_chunk_alignment", 0) or not self.kv_cache_manager.enable_caching:
+            logger.warning("TT scheduler: DSV41_TIER=1 needs the model-owned prefix cache (prefix_cache_hit_policy=model, prefix caching on): the tier gate is off")
+            return
+        if get_tt_data_parallel_size(self.vllm_config) > 1:
+            logger.warning("TT scheduler: DSV41_TIER=1 is not supported with lane-DP (one model hook per process): the tier gate is off")
+            return
+        self._tier_on = True
+        self._tier_min = tier_min_tokens()
+        self.connector = TierGateConnector(self)
+        self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+        if self.log_stats:
+            from vllm.v1.metrics.stats import PrefixCacheStats
+
+            self.connector_prefix_cache_stats = PrefixCacheStats()
+        logger.info("TT scheduler: tiered prefix cache gate on (DSV41_TIER=1; model hits above vLLM's are external tokens; prompts >= %d tokens)", self._tier_min)
+
+    def get_kv_connector(self):
+        """None, also with the tier gate (EngineCore would run the worker handshake of a real connector)."""
+        return None
 
     def set_forced_mode(self, mode: TTSchedulingMode) -> None:
         self._forced_mode = mode
@@ -1052,6 +1089,7 @@ class TTScheduler(AsyncScheduler):
             if request is None or request.is_finished():
                 continue
             cancel_model_hit(rid)
+            self._tier_forget(rid)
             self._no_hit_once.add(rid)
             if request in self.running and request.status == RequestStatus.RUNNING:
                 self.running.remove(request)
@@ -1075,6 +1113,7 @@ class TTScheduler(AsyncScheduler):
             if request is None or request.is_finished():
                 continue
             cancel_model_hit(rid)
+            self._tier_forget(rid)
             if request in self.running and request.status == RequestStatus.RUNNING:
                 self.running.remove(request)
                 self._preempt_request(request, now)
@@ -1193,7 +1232,7 @@ class TTScheduler(AsyncScheduler):
     def _finalize_scheduler_output(
         self, scheduler_output: SchedulerOutput, *, is_decode: bool
     ) -> SchedulerOutput:
-        if getattr(self, "_admit_prehash", False):
+        if getattr(self, "_admit_prehash", False) or getattr(self, "_tier_on", False):
             self._admit_prepare_waiting()
         if admit_tl.ON and scheduler_output.total_num_scheduled_tokens:
             t_in = getattr(self, "_admit_tl_t", None)
@@ -1869,6 +1908,7 @@ class TTScheduler(AsyncScheduler):
             # The model owns the cache: its answer replaces vLLM's hit semantics (``prefix_hooks``). vLLM's own hit is only the upper bound (the blocks it can hand out); no hook, no hit.
             hit = 0
             pre = self._prebound.get(request.request_id) if getattr(self, "_prebound", None) else None
+            tier_ask = pre is None and self._tier_gate_open(request)
             if pre is not None and num_local and pre[0] <= num_local:
                 # the pre-bind's plan (``_maybe_prebind``): the model holds its reservation and the bound store; no second plan_hit (same user, same hit)
                 del self._prebound[request.request_id]
@@ -1878,19 +1918,33 @@ class TTScheduler(AsyncScheduler):
                 # vLLM's own hit vanished (or fell below the pre-bind's after ``_prebind_hold``'s check): cancel through the runner (before this step's forward)
                 # and compute from 0; never plan_hit / cancel a pre-bound request in this thread
                 self._prebind_cancel(request.request_id, "hit_vanished" if not num_local else "replan_late")
-            elif num_local:
+            elif num_local or tier_ask:
                 token_ids = getattr(request, "all_token_ids", None)
+                hook_args = _mm_hook_args(request)
+                if tier_ask:
+                    # DSV41_TIER=1: the model may hold more than vLLM's blocks (host / SSD tier, or a device block whose vLLM hash was evicted): ask for everything it has
+                    max_hit = max(num_local, request.num_tokens - _TIER_MARGIN)
+                    pin = request_pin(request)
+                    if pin:
+                        hook_args["pin"] = pin
+                else:
+                    max_hit = num_local
                 hit = plan_model_hit(
                     request.request_id,
                     token_ids if token_ids is not None else request.prompt_token_ids,
                     request.num_tokens,
-                    max_hit=num_local,
+                    max_hit=max_hit,
                     finished_ids=getattr(self, "finished_req_ids", None),
-                    **_mm_hook_args(request),
+                    **hook_args,
                 )
                 hit = hit // align * align
             else:
                 cancel_model_hit(request.request_id)  # (a reservation of an earlier step that vLLM's own hit no longer backs)
+            if hit > num_local:
+                # (only with the tier gate) the model's hit goes beyond vLLM's blocks: vLLM keeps its own blocks, and the difference is passed to it as external tokens by the
+                # connector call that follows in the same admission (``TierGateConnector.get_num_new_matched_tokens``)
+                self._tier_plan[request.request_id] = hit
+                return blocks, num_local, boundary, diverged
             if hit == num_local:
                 return blocks, num_local, boundary, diverged
             if hit:
@@ -1908,6 +1962,74 @@ class TTScheduler(AsyncScheduler):
         else:
             blocks = self.kv_cache_manager.empty_kv_cache_blocks
         return blocks, rounded, boundary, diverged
+
+    def _tier_closed_why(self, request: Request) -> str | None:
+        """Why the tier gate does not ask the model beyond vLLM's own hit for this request (the ``_tier_stats`` key), None when it does. Pure: the only hook call is the cheap
+        ``tier_nonempty``, and it comes last."""
+        if self._tier_wipe_failed or self._pending_prefix_cache_reset:
+            return "skipped"  # (a pending reset: vLLM's hashes are gone and the model's device reset has not run yet: the tier counts as empty until it has)
+        if request.num_tokens < self._tier_min:
+            return "short"
+        if getattr(request, "skip_reading_prefix_cache", False):
+            return "skipped"
+        if getattr(request, "mm_features", None) and os.environ.get("TT_MM_PREFIX_KEYS", "0") != "1":
+            return "skipped"
+        if not model_tier_nonempty(getattr(request, "cache_salt", None)):
+            return "empty"
+        return None
+
+    def _tier_eligible(self, request: Request) -> bool:
+        return getattr(self, "_tier_on", False) and self._tier_closed_why(request) is None
+
+    def _tier_gate_open(self, request: Request) -> bool:
+        """``_tier_eligible`` with the gate's counters (``_tier_stats``); False at once with the tier off."""
+        if not getattr(self, "_tier_on", False):
+            return False
+        why = self._tier_closed_why(request)
+        self._tier_stats["asked" if why is None else why] += 1
+        return why is None
+
+    def _tier_admitted(self, request: Request, ext: int) -> None:
+        """``TierGateConnector.update_state_after_alloc``: the request got its blocks with ``ext`` external (tier) tokens."""
+        rid = request.request_id
+        self._tier_ext[rid] = ext
+        st = self._tier_stats
+        st["hits"] += 1
+        st["ext_tokens"] += ext
+        if st["hits"] in (1, 10) or st["hits"] % 100 == 0:
+            logger.info(
+                "TT scheduler: tier hit %s: %d of %d prompt tokens external (vLLM local %d); tier counters %s",
+                rid, ext, request.num_tokens, request.num_computed_tokens, dict(st),
+            )  # fmt: skip
+
+    def _tier_forget(self, rid: str) -> None:
+        self._tier_plan.pop(rid, None)
+        self._tier_ext.pop(rid, None)
+
+    def tier_stats(self) -> dict:
+        """The tier gate's counters: asked (model consulted past vLLM's hit), hits / ext_tokens (admitted with external tokens), short / empty / skipped (gate shut)."""
+        return dict(self._tier_stats)
+
+    def _free_request(self, request: Request, *args, **kwargs):
+        if getattr(self, "_tier_on", False):
+            self._tier_forget(request.request_id)
+        return super()._free_request(request, *args, **kwargs)
+
+    def _preempt_request(self, request: Request, *args, **kwargs) -> None:
+        if getattr(self, "_tier_on", False):
+            self._tier_forget(request.request_id)  # (it re-plans at its next admission)
+        return super()._preempt_request(request, *args, **kwargs)
+
+    def has_finished_requests(self) -> bool:
+        if getattr(self, "_tier_on", False):
+            # the base class, with a connector, also reports requests that stay in ``self.requests`` for a delayed connector cleanup: the tier gate has none
+            return bool(self.finished_req_ids)
+        return super().has_finished_requests()
+
+    def _connector_finished(self, request: Request):
+        if getattr(self, "_tier_on", False):
+            return False, None  # (the base class would drop skipped blocks and assert a single KV cache group for a connector that holds nothing)
+        return super()._connector_finished(request)
 
     def _hold_back_partial_prefills(self, partial_prefills: list[Request]) -> list[Request]:
         """Keep a new prompt out of a prefill step that cannot hold all of it.
@@ -2089,9 +2211,12 @@ class TTScheduler(AsyncScheduler):
         if info is None:
             count("skip_no_peek")
             return
-        resident, home, free = info
+        resident, home, free = info[:3]
         if int(resident or 0) < align:
             count("skip_cold")
+            return
+        if self._tier_prebind_skip(head, info):
+            count("skip_tier")  # (a hit beyond vLLM's blocks is admitted through the tier gate, planned at admission)
             return
         if home is None or int(home) < 0 or int(home) >= len(free) or not free[int(home)]:
             count("skip_home_busy")
@@ -2111,8 +2236,12 @@ class TTScheduler(AsyncScheduler):
     def _admit_prepare_waiting(self) -> None:
         """DSV41_ADMIT_PREHASH: hand the model the plan inputs of the first waiting
         requests not yet prepared at their current length (``prepare_model_hit``: a
-        hint computed in the next decode round's wait; no scheduler state reads it)."""
+        hint computed in the next decode round's wait; no scheduler state reads it).
+
+        Also the tier gate's (DSV41_TIER=1): its ``plan_hit`` on a long cold prompt hashes the whole chain, so the hash is prepared here, in a decode round's device wait, instead of
+        on every admission pass; with DSV41_ADMIT_PREHASH off only the requests the gate would ask the model about are handed over."""
         prepared = self._admit_prepared
+        tier_only = not getattr(self, "_admit_prehash", False)
         for rid in [r for r in prepared if r not in self.requests]:
             del prepared[rid]
         for k, r in enumerate(self.waiting):
@@ -2120,6 +2249,8 @@ class TTScheduler(AsyncScheduler):
                 break
             rid = r.request_id
             if r.num_computed_tokens > 0 or prepared.get(rid) == int(r.num_tokens):
+                continue
+            if tier_only and not self._tier_eligible(r):
                 continue
             tokens = getattr(r, "all_token_ids", None)
             if tokens is None:
@@ -2173,8 +2304,10 @@ class TTScheduler(AsyncScheduler):
         )
         if info is None:
             return None
-        resident, home, free = info
+        resident, home, free = info[:3]
         if int(resident or 0) < max(align, self._admit_lead_min):
+            return None
+        if self._tier_prebind_skip(head, info):
             return None
         if home is None or not 0 <= int(home) < len(free) or not free[int(home)]:
             return None
@@ -2228,6 +2361,17 @@ class TTScheduler(AsyncScheduler):
         set_tt_scheduler_output_field(result, _TT_PONE_PREBIND_ATTR, [(rid, -1, int(req.num_computed_tokens), int(req.num_prompt_tokens))])
         self._preunparked = (rid, self._sched_calls)
         count("preunpark_emitted")
+
+    def _tier_prebind_skip(self, head: Request, info) -> bool:
+        """DSV41_TIER=1: a head whose model hit goes beyond vLLM's own blocks (a tier hit, or a device block whose vLLM hash is gone) is not pre-bound: its admission plans it through the
+        tier gate, and a pre-bind above vLLM's hit would only be cancelled (``_prebind_hold``). ``info``: ``peek_model_home``'s answer; a hook that reports a tier hit puts it in a 4th
+        element."""
+        if not getattr(self, "_tier_on", False):
+            return False
+        if len(info) > 3 and info[3]:
+            return True
+        vh = self._prebind_vllm_hit(head)
+        return vh is not None and vh < int(info[0] or 0) and self._tier_eligible(head)
 
     def _prebind_cancel(self, rid: str, why: str) -> None:
         """Cancel a pre-bound request through the runner (model thread): ``(rid, why)`` rides on the next step's output (``_finalize_scheduler_output``) and the
@@ -2364,6 +2508,14 @@ class TTScheduler(AsyncScheduler):
             ok = super().reset_prefix_cache(reset_running_requests, reset_connector)
             if ok:
                 self._pending_prefix_cache_reset = True
+                if getattr(self, "_tier_on", False):
+                    # The model's tiers are wiped HERE, synchronously on the scheduler thread: the device part of the reset only reaches the model with the next step's output, and
+                    # vLLM's hash map is already empty, so without this an admission between now and that step would plan a tier hit against data the caller asked to drop
+                    # (tenant wipe). A failed wipe keeps the gate shut until one succeeds, and the reset reports False (callers retry; vLLM's part is idempotent).
+                    self._tier_plan.clear()
+                    self._tier_ext.clear()
+                    self._tier_wipe_failed = not reset_model_tiers()
+                    ok = not self._tier_wipe_failed
             return ok
         finally:
             for request, frame_count in reset_candidates:
