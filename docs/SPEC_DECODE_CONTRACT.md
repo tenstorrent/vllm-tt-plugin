@@ -761,6 +761,12 @@ this: the model reads its own output, every answer to it arrives as host
 tensors, and the runner cannot tell a drafter-served step from a trace-answered
 one on that path.
 
+A drafter that is still computing the answer need not block the submission. It
+may return an output of its own whose attribute `host_answered` is `True`, with
+no read events; the runner reads it through `process_decode_output_host`, where
+the model waits. Everything above applies to it unchanged, except that the
+drain before the next build then waits for that answer.
+
 ## 4e. Batch changes while a proposal is outstanding
 
 A proposal and the verify that consumes it are separated by a scheduler

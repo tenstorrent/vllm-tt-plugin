@@ -492,6 +492,28 @@ def test_submit_decode_reloads_the_plain_decode_after_a_host_answered_decode():
     ]
 
 
+def test_an_answer_still_being_computed_marks_itself_host_answered():
+    """A drafter need not block the submission until its answer exists.
+
+    An output of the model's own whose ``host_answered`` is True, read without
+    events, is planned over exactly like host ids: the next plain decode
+    reloads. The same output without the mark is an ordinary device output.
+    """
+    for marked in (True, False):
+        controller, model = _host_answering_controller(speculative_tokens=3)
+        _submit_async(controller)
+        model.read_decode_output = lambda out, async_read=False, marked=marked: (
+            SimpleNamespace(host_answered=marked),
+            [],
+        )
+        served = _submit_async(controller)
+        after_served = _submit_async(controller)
+
+        assert served.host_answered is marked
+        assert not isinstance(served.tt_out, torch.Tensor)
+        assert after_served.reload_plan.reload_inputs is marked
+
+
 @pytest.mark.parametrize("chain", ["steady", "host_answered"])
 def test_a_read_the_model_refuses_invalidates_the_chain(chain):
     """A decode the model accepted but whose read raised commits nothing.

@@ -1587,14 +1587,19 @@ class TTAsyncDecodeController:
         # call has the model read its own output, so every answer to one
         # arrives as host tensors and says nothing about the resident inputs.
         # The legacy adapter remains reload-policy owner, so version 0 never
-        # records one.
+        # records one. An answer the drafter is still computing says so itself:
+        # an output whose ``host_answered`` is True, read like any other by
+        # ``process_decode_output_host``. It keeps submission from blocking.
         host_answered = (
             reload_plan is not None
             and requested_spec_mode is None
             and bool(getattr(runner, "_num_speculative_tokens", 0))
             and not read_from_device
             and not read_events
-            and _is_host_decode_output(tt_out)
+            and (
+                _is_host_decode_output(tt_out)
+                or getattr(tt_out, "host_answered", False) is True
+            )
         )
         # Committed once the answer's form is known, because the next step's
         # plan reads it. A read the model refused leaves the chain uncommitted,
