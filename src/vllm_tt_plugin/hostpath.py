@@ -15,7 +15,7 @@ DSV41_HP_DETOK_TAIL=1: the streaming detokenizer starts from the prompt's last t
     trailing U+FFFD: tokenizers 0.22's prefilled DecodeStream then returns the whole prompt text with the completing token, and the
     tail stream would return only the window's text), or any check fails.
     DSV41_HP_DETOK_TAIL_K: window size (default 32 tokens).
-    DSV41_HP_DETOK_VERIFY=1 (diagnostics): each request also runs a stock detokenizer beside the tail one and compares the text after
+    DSV41_HP_DETOK_VERIFY=1 (diagnostics; read at boot: it installs the per-token wrappers, which are absent otherwise): each request also runs a stock detokenizer beside the tail one and compares the text after
     every update; a mismatch is counted and logged, and from then on that request returns the stock text. A line
     'DSV41_HP_DETOK_TAIL stats' every DSV41_HP_STATS_EVERY (100) requests gives requests / tail / fallbacks / verified / mismatches.
 
@@ -244,8 +244,11 @@ def _install_detok_tail() -> None:
     update.__wrapped__ = stock_update
     get_next_output_text.__wrapped__ = stock_get
     K.__init__ = __init__
-    K.update = update
-    K.get_next_output_text = get_next_output_text
+    # (the per-token methods are wrapped only where the shadow comparison can run: without DSV41_HP_DETOK_VERIFY in the environment or a
+    # live directory, the decode path of every request calls vLLM's own update / get_next_output_text, as without the lever)
+    if _LIVE_DIR or _flag("DSV41_HP_DETOK_VERIFY"):
+        K.update = update
+        K.get_next_output_text = get_next_output_text
     logger.info("DSV41_HP_DETOK_TAIL on: detokenizer streams start from the prompt's last %d tokens (ByteLevel, safe start)", k)
 
 

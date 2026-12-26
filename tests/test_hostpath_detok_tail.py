@@ -270,6 +270,47 @@ def test_install_switch(tk, hp, monkeypatch):
         K.__init__, K.update, K.get_next_output_text = saved
 
 
+def test_per_token_methods_are_stock_without_verify(tk, hp, monkeypatch):
+    """the lever patches only __init__ (a stream that starts at the prompt tail); update / get_next_output_text, which run for every
+    token of every request, stay vLLM's own unless DSV41_HP_DETOK_VERIFY or DSV41_HP_LIVE asks for the shadow comparison"""
+    import importlib
+
+    from vllm.v1.engine import detokenizer as dmod
+
+    K = dmod.FastIncrementalDetokenizer
+    saved = (K.__init__, K.update, K.get_next_output_text)
+    stock_update, stock_get = K.update, K.get_next_output_text
+    try:
+        monkeypatch.setenv("DSV41_HP_DETOK_TAIL", "1")
+        monkeypatch.delenv("DSV41_HP_DETOK_VERIFY", raising=False)
+        monkeypatch.delenv("DSV41_HP_LIVE", raising=False)
+        h = importlib.reload(hp)
+        h.install()
+        assert getattr(K.__init__, h._PATCHED_ATTR, False)
+        assert K.update is stock_update and K.get_next_output_text is stock_get
+        r = random.Random(9)
+        ids = corpus_ids(tk, r)
+        e = next(c for c in range(20_000, 22_000) if h.tail_start(tk._tokenizer, ids[:c], hp_k()) is not None)
+        p, outs = ids[:e], ids[e : e + 48]
+        d = K(tk, make_request(p, True, True))
+        ref = K.__new__(K)
+        K.__init__.__wrapped__(ref, tk, make_request(p, True, True))
+        ch = chunking(r, len(outs))
+        assert stream_text(d, outs, ch) == stream_text(ref, outs, ch)
+        assert not hasattr(d, "_hp_shadow")
+        # (with the shadow comparison requested at boot the wrappers are installed)
+        K.__init__, K.update, K.get_next_output_text = saved
+        monkeypatch.setenv("DSV41_HP_DETOK_VERIFY", "1")
+        h = importlib.reload(hp)
+        h.install()
+        assert K.update is not stock_update and K.get_next_output_text is not stock_get
+    finally:
+        K.__init__, K.update, K.get_next_output_text = saved
+        monkeypatch.delenv("DSV41_HP_DETOK_TAIL", raising=False)
+        monkeypatch.delenv("DSV41_HP_DETOK_VERIFY", raising=False)
+        importlib.reload(hp)
+
+
 def hp_k():
     return int(os.environ.get("DSV41_HP_DETOK_TAIL_K", "32"))
 
