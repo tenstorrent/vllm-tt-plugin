@@ -53,12 +53,15 @@ serve speculative decoding within the following execution limits:
 - on a model serving only `argmax_ids`, a request carrying logprobs, structured
   output, `bad_words`, `allowed_token_ids` or a nonzero `min_tokens` is refused
   per request: the greedy walk cannot apply those, so a verify would answer the
-  request without them. In both modes `logit_bias` is refused. vLLM's own
-  request validation refuses `logit_bias`, and a `min_p` above 1e-5, whenever
-  speculation is configured, before the plugin sees the request. vLLM's
-  `build_logitsprocs` builds no min_p processor for a speculating launch, so a
-  smaller `min_p` has no effect, and it refuses custom logits processors
-  (`--logits-processors`) when `TTModelRunner` is constructed.
+  request without them.
+- `logit_bias`, and a `min_p` above 1e-5, are refused in both modes unless the
+  model declares `spec_serves_logit_bias_min_p`; vLLM's own request validation
+  refuses them before the plugin sees the request, and its `build_logitsprocs`
+  builds no min_p processor for a speculating launch, so a smaller `min_p` has
+  no effect. On a declaring model with narrow decode such a request is
+  admitted and decoded without speculation (section 4d, rule 2). Custom logits
+  processors (`--logits-processors`) are refused on every speculating launch,
+  when `TTModelRunner` is constructed.
 - **ordinary decode steps inside a speculating launch**, for a model
   declaring `supports_narrow_decode`: a step with nothing to verify is sent as
   that model's own decode call and can overlap, so configuring speculation does
@@ -113,6 +116,7 @@ launches without `speculative_config`.
 | `spec_hidden_handoff` | `[]` | How the target hidden state reaches a device drafter: `on_device`, `roundtrip`. Required when `speculative_config.method` needs `hidden_feed`. |
 | `output_tokens_per_step` | `1` | Must stay `1`. A value above 1 selects the block-output rail, which cannot be combined with speculation. |
 | `spec_ids_are_sampled` | `False` | On a device-sampled step an `argmax_ids` verify returns the device sampler's draws: for a drafted row one draw per candidate column under the row's own temperature, top-k, top-p and seed, for an undrafted row the plain decode's own draw. The id walk is then exact rejection sampling against the drafts, so a sampled request is speculable on such a step (a penalised one stays plain: the draws carry no penalty history). On a model that serves both modes the device draws take precedence over the host `logits` walk on a device-sampled step: `_spec_mode_for_step` picks `argmax_ids` where it picked `logits` before (section 4d, rule 2). Greedy rows stay the target argmax; a host-sampled step certifies nothing it did not before. |
+| `spec_serves_logit_bias_min_p` | `False` | Requests carrying `logit_bias` or a nonzero `min_p` are admitted. They take no drafts, and every step they are part of is the ordinary decode, sampled as on a launch without speculation (section 4d, rule 2). Takes effect only where the resolved plan keeps `supports_narrow_decode`. |
 | `supports_async_decode` | `False` | Ordinary decode supports split submission/readback and the applicable decode reload contract. The platform disables async scheduling when this capability is absent. |
 | `supports_async_spec_decode` | `False` | Verification output and any hidden handle remain valid through deferred readback and proposal: see section 4c. Required when speculation is configured and async scheduling remains enabled after the ordinary capability check. |
 
@@ -612,7 +616,10 @@ order, and the first one that holds decides.
 2. **A live row's request is not speculable: ordinary decode.**
    `TTModelRunner._request_is_speculable` is false for a request with a
    non-zero temperature or a penalty on a model that does not serve `logits`;
-   on a model that does, every admitted request is speculable (section 4h). A
+   on a model that does, every admitted request is speculable (section 4h)
+   except one carrying `logit_bias` or a nonzero `min_p`, which a model
+   declaring `spec_serves_logit_bias_min_p` has admitted: no accept walk
+   applies those two, in either mode and wherever the step samples. A
    verify in `argmax_ids` mode returns the target argmax for every row, so that
    row would commit the argmax, not a token drawn with its request's
    temperature and penalties. The step is an ordinary decode instead, whatever
@@ -645,6 +652,17 @@ launch uses. `accepted_counts` is sent only when rule 2 overruled rule 4, so a
 live row still has an unresolved commit. `TTModelRunner._prepare_model_inputs`
 then drops each row's `TTModelRunner._req_accepted_counts` entry, because the
 step commits one token per row and the ordinary commit path records no count.
+
+**`logit_bias` and `min_p` are served by rule 2 alone.** With
+`spec_serves_logit_bias_min_p` in effect,
+`_install_tt_spec_logit_bias_min_p_patch` runs vLLM's
+`SamplingParams._validate_spec_decode` on a copy of the request without these
+two, so any other refusal there stands, and `_build_host_logitsprocs` builds
+the logits processors a launch without speculation has. Such a request forces
+host sampling as it does there, except where `device_decode_min_p` or
+`device_prefill_min_p` keeps a `min_p` on the device. The cost is rule 2's: no
+request speculates on a step that such a request shares. vLLM resets `min_p` to
+0 on a greedy request, so a greedy request with `min_p` alone still speculates.
 
 **A sampled or penalized request is never answered by an `argmax_ids`
 verify.** On a model serving `logits`, a verify carrying such a row asks for
@@ -1146,8 +1164,9 @@ penalty history, and `TTModelRunner._request_is_argmax_certifiable` keeps the
 penalty sets out). The token controls of section 4d are unchanged: on a model
 serving only `argmax_ids`, logprobs, structured output, `allowed_token_ids`,
 `bad_words` and a nonzero `min_tokens` are still refused per request, and
-`logit_bias` on every speculative launch. `min_p`, `top_p` and `top_k` never
-ruled a request out and still do not; a `top_k` the device sampler cannot
+`logit_bias` and `min_p` unless the model declares
+`spec_serves_logit_bias_min_p`, which keeps such a request plain. `top_p` and
+`top_k` never ruled a request out and still do not; a `top_k` the device sampler cannot
 serve makes the step host-sampled, which is the next rule.
 
 **Host fallback.** A host-sampled step certifies nothing it did not before:

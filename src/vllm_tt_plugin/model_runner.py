@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import threading
 import time
@@ -51,6 +52,7 @@ from vllm_tt_plugin.config import (
     get_tt_per_lane_max_num_seqs,
     get_tt_seeded_sampling_policy,
     get_tt_spec_plan,
+    get_tt_spec_serves_logit_bias_min_p,
     get_tt_supports_device_grammar,
     get_tt_supports_stage_inputs,
     get_tt_supports_stage_outputs,
@@ -237,6 +239,28 @@ def _step_verifies(
     return _has_unresolved_commit(accepted_counts, num_rows)
 
 
+def _build_host_logitsprocs(
+    vllm_config: VllmConfig, custom_logitsprocs: Sequence
+) -> LogitsProcessors:
+    """vLLM's logits processors for the ordinary decode's host sampler.
+
+    With a speculative config vLLM builds the min_tokens processor alone. A
+    launch serving logit_bias and min_p samples those requests in ordinary
+    steps, so it builds the set a launch without speculation has. Custom
+    processors keep vLLM's refusal on every speculating launch.
+    """
+    if get_tt_spec_serves_logit_bias_min_p(vllm_config) and not custom_logitsprocs:
+        vllm_config = copy.copy(vllm_config)
+        vllm_config.speculative_config = None
+    return build_logitsprocs(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        is_pin_memory=False,
+        is_pooling_model=False,
+        custom_logitsprocs=custom_logitsprocs,
+    )
+
+
 def _coerce_output_block(
     sampled_token_ids: torch.Tensor, num_reqs: int, width: int
 ) -> torch.Tensor:
@@ -386,6 +410,10 @@ class TTModelRunner:
         # drafter that an ordinary decode cannot feed.
         self._spec_supports_narrow_decode = bool(
             spec_plan and spec_plan.supports_narrow_decode
+        )
+        # logit_bias and min_p requests are admitted, and take no drafts.
+        self._spec_serves_logit_bias_min_p = get_tt_spec_serves_logit_bias_min_p(
+            vllm_config
         )
         # What the model's verify can return. ``_spec_mode_for_step`` picks one
         # per step from the rows that step carries.
@@ -543,12 +571,8 @@ class TTModelRunner:
         # Host-side logits processors (min_p, logit_bias, min_tokens, plus any
         # custom logits processors). Used by the host sampler when device
         # sampling isn't supported for a given batch.
-        self._host_logitsprocs: LogitsProcessors = build_logitsprocs(
-            vllm_config=vllm_config,
-            device=torch.device("cpu"),
-            is_pin_memory=False,
-            is_pooling_model=False,
-            custom_logitsprocs=(self.model_config.logits_processors or ()),
+        self._host_logitsprocs = _build_host_logitsprocs(
+            vllm_config, self.model_config.logits_processors or ()
         )
 
     def shutdown(self) -> None:
@@ -1733,7 +1757,15 @@ class TTModelRunner:
         greedy walk exists, which also certifies a sampled request on a model
         declaring ``spec_ids_are_sampled`` when the step samples on the device
         (``device_sampled``; see ``_request_is_argmax_certifiable``).
+
+        No walk applies logit_bias or min_p. A model declaring
+        ``spec_serves_logit_bias_min_p`` has such a request admitted, and every
+        step it is part of runs as the ordinary decode, whose sampler does.
         """
+        if getattr(self, "_spec_serves_logit_bias_min_p", False):
+            params = getattr(self.requests.get(req_id), "sampling_params", None)
+            if params is not None and (params.logit_bias or params.min_p):
+                return False
         if ACCEPT_MODE_LOGITS in getattr(self, "_spec_accept_modes", ()):
             return True
         return self._request_is_argmax_certifiable(req_id, device_sampled)

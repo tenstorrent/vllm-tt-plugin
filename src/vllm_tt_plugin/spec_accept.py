@@ -37,8 +37,11 @@ The target distribution is the one vLLM's ordinary sampler would use, built in
 the ordinary sampler's order: the grammar bitmask, which the runner applies to
 the logits before the sampler sees them; then allowed_token_ids, bad_words and
 min_tokens; then the penalties; then temperature and top-k/top-p. min_p is
-absent because vLLM refuses a min_p above 1e-5 on a speculating launch and
-builds no min_p processor for it. ``accept_sampled_drafts`` applies everything
+absent, and so is logit_bias, because no request carrying either reaches a
+verify: vLLM refuses them on a speculating launch, and a model declaring
+``spec_serves_logit_bias_min_p`` serves them by ordinary decodes. (Without that
+declaration vLLM admits a min_p up to 1e-5 and builds no min_p processor, so it
+is applied nowhere.) ``accept_sampled_drafts`` applies everything
 up to the penalties per candidate column, against column ``j``'s own state: the
 committed output plus the first ``j`` drafts.
 

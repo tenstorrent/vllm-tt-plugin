@@ -7,7 +7,8 @@ modes. A launch whose model serves ``logits`` applies logprobs, structured
 output, ``allowed_token_ids``, ``bad_words`` and ``min_tokens`` in its accept
 walk and admits them. A launch whose model serves only ``argmax_ids`` cannot,
 and refuses each with HTTP 400 rather than answering without it. ``logit_bias``
-is refused on every speculating launch, by vLLM itself before the plugin.
+is refused by vLLM itself before the plugin, because the test model does not
+declare ``spec_serves_logit_bias_min_p``.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ def test_a_control_is_admitted_exactly_when_the_model_serves_logits(
     assert "cannot serve" in str(result.body), result.body
 
 
-def test_logit_bias_is_refused_on_every_speculating_launch(
+def test_logit_bias_is_refused_without_the_declaration(
     spec_server, ascending_prompt, record
 ):
     result = spec_server.complete(

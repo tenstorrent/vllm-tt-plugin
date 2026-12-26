@@ -818,8 +818,10 @@ On an adapter that serves `logits`, logprobs, structured output, `bad_words`,
 applies each of them at every candidate column and returns each committed
 token's logprobs, as upstream's rejection sampler does. On an adapter that
 serves only `argmax_ids`, `TTPlatform.validate_request` rejects those five on
-a speculative launch. `logit_bias` is rejected on every speculative launch,
-and vLLM itself rejects it first. Prompt logprobs remain unsupported for all
+a speculative launch. `logit_bias` and `min_p` are rejected on a speculative
+launch, by vLLM itself first, unless the adapter declares
+`spec_serves_logit_bias_min_p`: such a request then decodes without
+speculation, and so does every request that shares its steps. Prompt logprobs remain unsupported for all
 TT models. Only vLLM's Python frontend runs these checks, so a speculative
 launch with `VLLM_USE_RUST_FRONTEND=1` is refused at startup.
 

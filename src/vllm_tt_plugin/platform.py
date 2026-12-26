@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import copy
 import gc
 import json
 import multiprocessing
@@ -26,12 +27,14 @@ from vllm_tt_plugin.config import (
     get_tt_output_tokens_per_step,
     get_tt_seeded_sampling_policy,
     get_tt_spec_plan,
+    get_tt_spec_serves_logit_bias_min_p,
     is_tt_adaptive_block_output_model,
     is_tt_block_output_model,
     require_tt_output_tokens_per_step,
     resolve_tt_prefix_cache_recurrent_state_in_model,
     resolve_tt_preserve_prefill_state_slots,
     resolve_tt_scheduler_cls,
+    resolve_tt_spec_serves_logit_bias_min_p,
     resolve_tt_supports_original_prompt_lens,
     resolve_tt_supports_stage_outputs,
     store_tt_adaptive_block_max_prompt_tokens,
@@ -1207,6 +1210,38 @@ def _install_tt_input_processor_patch() -> None:
     input_processor.InputProcessor.process_inputs = process_inputs_tt
 
 
+def _install_tt_spec_logit_bias_min_p_patch() -> None:
+    """Let logit_bias and min_p through vLLM's speculative request check.
+
+    ``SamplingParams._validate_spec_decode`` refuses both whenever a
+    speculative config is present, because upstream's rejection sampler applies
+    neither. A model declaring ``spec_serves_logit_bias_min_p`` has such a
+    request decoded without drafts by ordinary steps
+    (``TTModelRunner._request_is_speculable``), whose sampler applies both. The
+    original check still runs, on a copy with these two at their neutral
+    values, so whatever else it refuses stays refused. Installed only for such
+    a launch, and it reads the requesting engine's config, so another engine in
+    the process keeps the unmodified check.
+    """
+    from vllm.sampling_params import SamplingParams
+
+    original = SamplingParams._validate_spec_decode
+    if getattr(original, "_tt_spec_logit_bias_min_p", False):
+        return
+
+    @wraps(original)
+    def validate_spec_decode_tt(self, speculative_config) -> None:
+        vllm_config = TTPlatform._requesting_vllm_config()
+        if vllm_config is not None and get_tt_spec_serves_logit_bias_min_p(vllm_config):
+            self = copy.copy(self)
+            self.min_p = 0.0
+            self.logit_bias = None
+        original(self, speculative_config)
+
+    validate_spec_decode_tt._tt_spec_logit_bias_min_p = True
+    SamplingParams._validate_spec_decode = validate_spec_decode_tt
+
+
 def _install_tt_dp_prefix_cache_routing_patch() -> None:
     """Route a standard-DP request to the engine holding its cached prefix.
 
@@ -1794,6 +1829,15 @@ class TTPlatform(Platform):
     @classmethod
     def _resolve_tt_admission_handle(cls) -> "VllmConfig | None":
         return cls._deref_admission_handle(cls._tt_vllm_config)
+
+    @classmethod
+    def _requesting_vllm_config(cls) -> "VllmConfig | None":
+        """The config of the engine whose request is being validated."""
+        vllm_config = _tt_request_vllm_config.get()
+        if vllm_config is None:
+            # Direct platform callers have no InputProcessor request context.
+            vllm_config = cls._resolve_tt_admission_handle()
+        return vllm_config
 
     # Disable torch.compile on TT platform - the triton version in tt-metal
     # is incompatible with torch's inductor backend.
@@ -2676,6 +2720,10 @@ class TTPlatform(Platform):
                     spec_plan.effective_k
                 )
         store_tt_spec_plan(vllm_config, spec_plan)
+        if resolve_tt_spec_serves_logit_bias_min_p(
+            vllm_config, model_capabilities, model_class, spec_plan
+        ):
+            _install_tt_spec_logit_bias_min_p_patch()
 
         is_lane_mode = uses_tt_lane_coordinator(vllm_config)
         if (
@@ -2847,24 +2895,24 @@ class TTPlatform(Platform):
           section 4d rule 2); a penalty still does.
 
         vLLM itself refuses logit_bias, and a min_p above 1e-5, on a
-        speculating launch before this runs. Refused per request rather than at
-        config time because a launch may mix requests that speculate with
-        requests that cannot.
+        speculating launch before this runs. Where the model declares
+        ``spec_serves_logit_bias_min_p``, both checks admit them and the
+        request decodes without speculation
+        (``_install_tt_spec_logit_bias_min_p_patch``). Refused per request
+        rather than at config time because a launch may mix requests that
+        speculate with requests that cannot.
         """
         from vllm.exceptions import VLLMValidationError
         from vllm.sampling_params import SamplingType
 
-        vllm_config = _tt_request_vllm_config.get()
-        if vllm_config is None:
-            # Direct platform callers have no InputProcessor request context.
-            vllm_config = cls._resolve_tt_admission_handle()
+        vllm_config = cls._requesting_vllm_config()
         spec_plan = None if vllm_config is None else get_tt_spec_plan(vllm_config)
         if spec_plan is None:
             return
         serves_logits = ACCEPT_MODE_LOGITS in spec_plan.accept_modes
 
         unsupported = []
-        if params.logit_bias:
+        if params.logit_bias and not get_tt_spec_serves_logit_bias_min_p(vllm_config):
             unsupported.append("logit_bias")
         # temperature and the penalties are absent: those requests speculate
         # in logits mode, or decode without speculation. ``sampled`` below

@@ -28,6 +28,7 @@ def reset_tt_platform_class_state():
     import vllm.v1.engine.core_client as core_client
     import vllm.v1.engine.input_processor as input_processor
     from vllm.entrypoints.launchers.utils import server_utils
+    from vllm.sampling_params import SamplingParams
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.structured_output import backend_xgrammar
 
@@ -75,6 +76,8 @@ def reset_tt_platform_class_state():
         name: dp_client.__dict__.get(name, unset)
         for name in ("get_core_engine_for_request", "reset_prefix_cache_async")
     }
+    # The logit_bias / min_p admission wraps SamplingParams for the whole process.
+    saved_validate_spec_decode = SamplingParams._validate_spec_decode
     # The prefix-hit clip wraps a vLLM class method for the whole process.
     saved_get_computed_blocks = KVCacheManager.get_computed_blocks
     saved_dp_client_markers = {
@@ -87,6 +90,7 @@ def reset_tt_platform_class_state():
 
     yield
 
+    SamplingParams._validate_spec_decode = saved_validate_spec_decode
     KVCacheManager.get_computed_blocks = saved_get_computed_blocks
     for name, value in saved_dp_client_methods.items():
         if value is unset:

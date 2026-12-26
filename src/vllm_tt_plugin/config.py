@@ -123,6 +123,7 @@ _RESOLVED_LANE_COUNT_KEY = "_tt_resolved_lane_count"
 _OUTPUT_TOKENS_PER_STEP_KEY = "_tt_output_tokens_per_step"
 _SUPPORTS_DEVICE_GRAMMAR_KEY = "_tt_supports_device_grammar"
 _SPEC_PLAN_KEY = "_tt_spec_plan"
+_SPEC_LOGIT_BIAS_MIN_P_KEY = "_tt_spec_serves_logit_bias_min_p"
 _SUPPORTS_STAGE_INPUTS_KEY = "_tt_supports_stage_inputs"
 _SUPPORTS_STAGE_OUTPUTS_KEY = "_tt_supports_stage_outputs"
 
@@ -534,6 +535,40 @@ def store_tt_spec_plan(vllm_config: "VllmConfig", plan: "SpecPlan | None") -> No
         additional = {}
         vllm_config.additional_config = additional
     additional[_SPEC_PLAN_KEY] = None if plan is None else asdict(plan)
+
+
+def resolve_tt_spec_serves_logit_bias_min_p(
+    vllm_config: "VllmConfig",
+    model_capabilities: dict | None,
+    model_class: type,
+    plan: "SpecPlan | None",
+) -> bool:
+    """Validate ``spec_serves_logit_bias_min_p``, then store and return its effect.
+
+    True only on a launch that speculates and keeps ``supports_narrow_decode``:
+    such a request is served by the ordinary decode, which a launch that sends
+    every step as a verify does not have.
+    """
+    declared = (model_capabilities or {}).get("spec_serves_logit_bias_min_p", False)
+    if not isinstance(declared, bool):
+        raise ValueError(
+            f"Model {model_class.__module__}.{model_class.__name__} must declare "
+            "model_capabilities['spec_serves_logit_bias_min_p'] as a boolean, "
+            f"got {declared!r}"
+        )
+    served = declared and plan is not None and plan.supports_narrow_decode
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_SPEC_LOGIT_BIAS_MIN_P_KEY] = served
+    return served
+
+
+def get_tt_spec_serves_logit_bias_min_p(vllm_config: "VllmConfig") -> bool:
+    """Return whether this speculating launch serves logit_bias and min_p."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_SPEC_LOGIT_BIAS_MIN_P_KEY, False))
 
 
 def get_tt_max_batch_size(vllm_config: "VllmConfig") -> int:

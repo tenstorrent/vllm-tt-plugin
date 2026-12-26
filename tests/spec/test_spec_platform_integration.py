@@ -391,7 +391,7 @@ def test_a_model_serving_logits_admits_every_control_the_walk_applies(
 
 
 @pytest.mark.parametrize("modes", [("argmax_ids",), ("argmax_ids", "logits")])
-def test_logit_bias_stays_refused_whatever_the_model_serves(
+def test_logit_bias_stays_refused_whatever_accept_modes_the_model_serves(
     monkeypatch, vllm_config, modes
 ):
     """vLLM refuses it on a speculating launch first; this is the backstop.
