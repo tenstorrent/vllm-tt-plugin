@@ -331,6 +331,8 @@ def test_live_switch_and_verify(tk, hp, monkeypatch, tmp_path):
         h.install()
         K = dmod.FastIncrementalDetokenizer
         stock_init = K.__init__.__wrapped__
+        # (the live-switch path of the freeze-gate A/B keeps the per-token wrappers: the shadow comparison can be switched on by file)
+        assert hasattr(K.update, "__wrapped__") and hasattr(K.get_next_output_text, "__wrapped__")
         r = random.Random(7)
         ids = corpus_ids(tk, r)
         for on, ver in ((0, 0), (1, 0), (1, 1)):
