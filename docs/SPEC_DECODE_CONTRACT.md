@@ -460,6 +460,12 @@ not read, and not range-checked either, so the row may be padded with
 the runner cannot tell that from a real draft and would verify it. Each count
 is checked for dtype, shape and the range `[0, K]` before any of it is used.
 
+A model declaring `model_capabilities["spec_last_positions"] = True` is also
+passed `last_positions`, `[B]` int32: the position of the last token each row's
+request may generate, by its `max_tokens` and `max_model_len`, and -1 for a row
+without one. A drafter that starts work ahead of the next step can use it to
+start none for requests about to finish. It limits nothing by itself.
+
 **What a `DraftOutput` answers for.** `DraftOutput` answers for the step that
 just completed, and for the rows that step ran on. `DraftOutput.num_valid` is
 per row and independent per row: row 3 returning 0 does not shorten row 4's

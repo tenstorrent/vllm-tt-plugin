@@ -1977,12 +1977,16 @@ class TTModelRunner:
             # A verify has authoritative submitted positions. Its physical
             # acceptance count can exceed the prefix retained at max_model_len.
             positions = self._committed_positions(model_input.input_positions, width)
+        extra = {}
+        if get_model_capability_flag(self.model, "spec_last_positions"):
+            extra["last_positions"] = self._last_positions(rows, live_rows, row_req_ids)
         drafted = self.model.propose_draft_tokens(
             num_drafts,
             committed,
             positions,
             counts,
             hidden=hidden,
+            **extra,
         )
         if not isinstance(drafted, DraftOutput):
             raise TypeError(
@@ -2111,6 +2115,26 @@ class TTModelRunner:
                 [int(token) for token in draft_token_ids[row, :usable]],
                 model_input.perform_device_sampling,
             )
+
+    def _last_positions(
+        self, rows: int, live_rows: list[int], row_req_ids: list[str]
+    ) -> torch.Tensor:
+        """Per row, the position of the last token its request may generate.
+
+        Set by ``max_tokens`` and ``max_model_len``, so it never moves while the
+        request lives. -1 for a padding row and for a request already gone.
+        """
+        last = torch.full((rows,), -1, dtype=torch.int32)
+        for row, req_id in zip(live_rows, row_req_ids, strict=True):
+            state = self.requests.get(req_id)
+            if state is None:
+                continue
+            end = int(self.model_config.max_model_len)
+            max_tokens = getattr(state.sampling_params, "max_tokens", None)
+            if max_tokens is not None:
+                end = min(end, int(state.num_prompt_tokens) + int(max_tokens))
+            last[row] = end - 1
+        return last
 
     @staticmethod
     def _committed_positions(input_positions: torch.Tensor, width: int) -> torch.Tensor:

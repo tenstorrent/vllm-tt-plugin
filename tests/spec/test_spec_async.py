@@ -708,6 +708,41 @@ def test_the_published_output_matches_what_the_commit_writes():
     assert runner.requests["a"].output_token_ids == expected
 
 
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_proposer_that_asks_is_told_where_each_request_ends(declared):
+    """``last_positions`` reaches only a model declaring ``spec_last_positions``."""
+    model = DeferredVerifyTarget()
+    model.model_capabilities = {
+        **model.model_capabilities,
+        "spec_last_positions": declared,
+    }
+    runner = _runner(model)
+    runner._spec_drafts_from_model = True
+    _admit(runner, ("a", 11))
+    state = runner.requests["a"]
+    end = state.num_prompt_tokens + state.sampling_params.max_tokens
+    seen, propose = [], model.propose_draft_tokens
+
+    def propose_draft_tokens(*args, **kwargs):
+        seen.append(kwargs.pop("last_positions", None))
+        return propose(*args, **kwargs)
+
+    model.propose_draft_tokens = propose_draft_tokens
+    expected = continuation(*_tail(runner, "a"), DRAFT_LEN + 1)
+    wrapper = _submit_step(runner, "a", drafts={"a": expected[:DRAFT_LEN]})
+    model.release()
+    wrapper.get_output()
+    _drain(runner, "a")
+
+    assert len(seen) == 1
+    if declared:
+        last = seen[0].tolist()
+        assert last[0] == min(end, runner.model_config.max_model_len) - 1
+        assert all(p == -1 for p in last[1:])
+    else:
+        assert seen == [None]
+
+
 @pytest.mark.parametrize("bend", ["all correct", "wrong at the first", "all wrong"])
 def test_acceptance_through_the_async_path_matches_the_target(bend):
     """Zero, partial and full acceptance, deferred.
