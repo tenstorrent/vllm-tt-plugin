@@ -226,7 +226,13 @@ def test_customer_size_prompt_and_speed(tk, hp):
         ids += ids
     stock_init = getattr(FastIncrementalDetokenizer.__init__, "__wrapped__", FastIncrementalDetokenizer.__init__)
     for _ in range(4):
-        e = r.randrange(131_072, len(ids) - 200)
+        # (a window with no safe start keeps the stock stream, on both sides: ``compare`` is False by design there; the corpus has such cuts, a quarter of the random ones. The cases below are cuts WITH a safe start)
+        for _try in range(200):
+            e = r.randrange(131_072, len(ids) - 200)
+            if hp.tail_start(tk._tokenizer, ids[e - 131_072 : e], K) is not None:
+                break
+        else:
+            raise AssertionError("no cut with a safe tail start in 200 tries")
         p, outs = ids[e - 131_072 : e], ids[e : e + 64]
         assert compare(tk, hp, p, outs, chunking(r, len(outs)))
     import tokenizers.decoders
@@ -331,7 +337,9 @@ def test_tail_stream_built_directly(tk, hp, monkeypatch):
         ids = corpus_ids(tk, r)
         while len(ids) < 140_000:
             ids += ids
-        p, outs = ids[:131_072], ids[131_072 : 131_072 + 32]
+        # (the cut must have a safe tail start: with none the stock stream is kept and there is nothing to speed up)
+        cut = next(c for c in range(131_072, 131_072 + 2_000) if h.tail_start(tk._tokenizer, ids[:c], 32) is not None)
+        p, outs = ids[:cut], ids[cut : cut + 32]
         req = make_request(p, True, True)
         t0 = time.perf_counter()
         a = K.__new__(K)
