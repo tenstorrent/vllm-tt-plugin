@@ -56,6 +56,20 @@ logger = init_tt_logger(__name__)
 # (see SamplingParams.__post_init__), so we use -1 as the sentinel.
 SEED_NONE_SENTINEL = -1
 
+
+def stored_seed(seed: int | None) -> int:
+    """A request's seed as the int64 seed row holds it.
+
+    vLLM gives choice ``i`` of an ``n > 1`` request the seed ``seed + i``. The
+    sum can leave the int64 range the API accepts, which the row cannot hold,
+    and it can be -1, which there means "no seed". Wrap the first, and give
+    the second a value of its own, so that every choice stays reproducible.
+    """
+    if seed is None:
+        return SEED_NONE_SENTINEL
+    seed = (seed + 2**63) % 2**64 - 2**63
+    return seed if seed != SEED_NONE_SENTINEL else 2**63 - 1
+
 # Sentinel for logprobs=None (disabled). Can't use 0 because
 # SamplingParams.logprobs=0 means "return the sampled token's logprob".
 # Can't use -1 because SamplingParams.logprobs=-1 means "all vocab logprobs".
@@ -562,11 +576,7 @@ class InputBatch:
         self.sampling.frequency_penalty[req_index] = sampling_params.frequency_penalty
         self.sampling.repetition_penalty[req_index] = sampling_params.repetition_penalty
         # Store seed, using sentinel value for None
-        self.sampling.seed[req_index] = (
-            sampling_params.seed
-            if sampling_params.seed is not None
-            else SEED_NONE_SENTINEL
-        )
+        self.sampling.seed[req_index] = stored_seed(sampling_params.seed)
 
         # Update fast-path bookkeeping sets.
         # NOTE: Use `discard()` because `req_id` can be reused (abort+resubmit)
