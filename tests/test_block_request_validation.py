@@ -1093,3 +1093,10 @@ def test_auto_seeded_policy_leaves_speculative_model_registration_unchanged(
     monkeypatch.setattr("vllm_tt_plugin.platform.register_tt_models", register)
     with pytest.raises(RegistrationReached):
         TTPlatform.check_and_update_config(config)
+
+
+def test_logprob_token_ids_are_refused_without_a_block_contract(monkeypatch):
+    _set_platform_contract(monkeypatch, output_size=1)
+    with pytest.raises(VLLMValidationError, match="logprob_token_ids"):
+        _validate(SamplingParams(max_tokens=16, logprobs=1, logprob_token_ids=[5]))
+    _validate(SamplingParams(max_tokens=16, logprobs=1))

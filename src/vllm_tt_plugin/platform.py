@@ -3005,6 +3005,13 @@ class TTPlatform(Platform):
             cls._reject_unsupported_speculative_request(params)
 
         block_contract = cls._get_block_output_contract()
+        if block_contract is None and isinstance(params, SamplingParams):
+            # The samplers return the top logprobs only; vLLM would index the
+            # requested ids into them. (Block-output models refuse it below.)
+            if params.logprob_token_ids is not None:
+                raise VLLMValidationError(
+                    f"Not yet supporting logprob_token_ids on {dev}"
+                )
         if not isinstance(params, SamplingParams) or block_contract is None:
             return
 
