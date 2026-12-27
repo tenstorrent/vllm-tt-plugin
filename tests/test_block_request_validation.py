@@ -17,6 +17,7 @@ from vllm_tt_plugin.config import (
     get_tt_output_tokens_per_step,
     get_tt_supports_device_grammar,
     store_tt_output_tokens_per_step,
+    store_tt_supports_logprob_token_ids,
 )
 from vllm_tt_plugin.platform import (
     TTPlatform,
@@ -1093,3 +1094,19 @@ def test_auto_seeded_policy_leaves_speculative_model_registration_unchanged(
     monkeypatch.setattr("vllm_tt_plugin.platform.register_tt_models", register)
     with pytest.raises(RegistrationReached):
         TTPlatform.check_and_update_config(config)
+
+
+def test_logprob_token_ids_are_refused_without_a_block_contract(monkeypatch):
+    _set_platform_contract(monkeypatch, output_size=1)
+    with pytest.raises(VLLMValidationError, match="logprob_token_ids"):
+        _validate(SamplingParams(max_tokens=16, logprobs=1, logprob_token_ids=[5]))
+    _validate(SamplingParams(max_tokens=16, logprobs=1))
+
+
+def test_logprob_token_ids_pass_validation_where_the_model_declares_them(monkeypatch):
+    config = _set_platform_contract(monkeypatch, output_size=1)
+    store_tt_supports_logprob_token_ids(config, {"supports_logprob_token_ids": True})
+    _validate(SamplingParams(max_tokens=16, logprobs=1, logprob_token_ids=[5]))
+    store_tt_supports_logprob_token_ids(config, {})
+    with pytest.raises(VLLMValidationError, match="logprob_token_ids"):
+        _validate(SamplingParams(max_tokens=16, logprobs=1, logprob_token_ids=[5]))

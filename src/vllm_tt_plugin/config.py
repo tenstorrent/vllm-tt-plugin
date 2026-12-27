@@ -124,6 +124,7 @@ _OUTPUT_TOKENS_PER_STEP_KEY = "_tt_output_tokens_per_step"
 _SUPPORTS_DEVICE_GRAMMAR_KEY = "_tt_supports_device_grammar"
 _SPEC_PLAN_KEY = "_tt_spec_plan"
 _SPEC_LOGIT_BIAS_MIN_P_KEY = "_tt_spec_serves_logit_bias_min_p"
+_LOGPROB_TOKEN_IDS_KEY = "_tt_supports_logprob_token_ids"
 _SUPPORTS_STAGE_INPUTS_KEY = "_tt_supports_stage_inputs"
 _SUPPORTS_STAGE_OUTPUTS_KEY = "_tt_supports_stage_outputs"
 
@@ -569,6 +570,27 @@ def get_tt_spec_serves_logit_bias_min_p(vllm_config: "VllmConfig") -> bool:
     """Return whether this speculating launch serves logit_bias and min_p."""
     additional = getattr(vllm_config, "additional_config", None) or {}
     return bool(additional.get(_SPEC_LOGIT_BIAS_MIN_P_KEY, False))
+
+
+def store_tt_supports_logprob_token_ids(
+    vllm_config: "VllmConfig", model_capabilities: dict | None
+) -> None:
+    """Store whether the model declares ``supports_logprob_token_ids``.
+
+    Read by ``TTPlatform.validate_request``, which has no model class.
+    """
+    declared = (model_capabilities or {}).get("supports_logprob_token_ids", False)
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_LOGPROB_TOKEN_IDS_KEY] = declared is True
+
+
+def get_tt_supports_logprob_token_ids(vllm_config: "VllmConfig | None") -> bool:
+    """Return whether the model declared ``supports_logprob_token_ids``."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_LOGPROB_TOKEN_IDS_KEY, False))
 
 
 def get_tt_max_batch_size(vllm_config: "VllmConfig") -> int:

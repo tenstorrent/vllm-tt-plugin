@@ -28,6 +28,7 @@ from vllm_tt_plugin.config import (
     get_tt_seeded_sampling_policy,
     get_tt_spec_plan,
     get_tt_spec_serves_logit_bias_min_p,
+    get_tt_supports_logprob_token_ids,
     is_tt_adaptive_block_output_model,
     is_tt_block_output_model,
     require_tt_output_tokens_per_step,
@@ -44,6 +45,7 @@ from vllm_tt_plugin.config import (
     store_tt_output_tokens_per_step,
     store_tt_spec_plan,
     store_tt_supports_device_grammar,
+    store_tt_supports_logprob_token_ids,
     tt_requests_cannot_resume,
     uses_tt_lane_coordinator,
     validate_and_store_tt_supports_stage_inputs,
@@ -2720,6 +2722,7 @@ class TTPlatform(Platform):
                     spec_plan.effective_k
                 )
         store_tt_spec_plan(vllm_config, spec_plan)
+        store_tt_supports_logprob_token_ids(vllm_config, model_capabilities)
         if resolve_tt_spec_serves_logit_bias_min_p(
             vllm_config, model_capabilities, model_class, spec_plan
         ):
@@ -3005,6 +3008,17 @@ class TTPlatform(Platform):
             cls._reject_unsupported_speculative_request(params)
 
         block_contract = cls._get_block_output_contract()
+        # The samplers return the top logprobs only; vLLM would index the
+        # requested ids into them, unless the model declares
+        # supports_logprob_token_ids and the runner gathers the scores on the
+        # host. (Block-output models refuse it below.)
+        if (
+            block_contract is None
+            and isinstance(params, SamplingParams)
+            and params.logprob_token_ids is not None
+            and not get_tt_supports_logprob_token_ids(cls._requesting_vllm_config())
+        ):
+            raise VLLMValidationError(f"Not yet supporting logprob_token_ids on {dev}")
         if not isinstance(params, SamplingParams) or block_contract is None:
             return
 
