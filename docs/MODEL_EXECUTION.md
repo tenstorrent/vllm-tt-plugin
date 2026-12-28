@@ -333,8 +333,10 @@ For an eligible structured decode:
 1. `TTModelRunner.load_model` calls optional `enable_device_grammar()` and
    requires `device_grammar_enabled=True` plus callable `sample_deferred_decode`.
 2. `TTAsyncDecodeController` calls `decode_forward(defer_device_sampling=True,
-   read_from_device=False, ...)` without `sampling_params`. The adapter retains
-   device logits without advancing the sampler.
+   read_from_device=False, ...)` without `sampling_params`. The adapter returns
+   an opaque [deferred decode payload](DEVICE_GRAMMAR_CONTRACT.md#deferred-decode)
+   without sampling. It retains device logits or, for a fused forward and
+   sampler, the inputs and commands needed to run the step once.
 3. After vLLM supplies the grammar, `TTAsyncDecodeController` calls
    `sample_deferred_decode(output, sampling_params=..., grammar_bitmask=...)`.
    The adapter applies the packed int32 grammar mask and returns sampled
