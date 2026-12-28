@@ -23,6 +23,7 @@ rules too.
 |---|---|
 | Model registration, construction, KV storage, execution, lifecycle | [Model interface](docs/MODEL_INTERFACE.md) and its relevant linked contracts |
 | Capability declarations or consumers | [Model capabilities](docs/MODEL_CAPABILITIES.md), [capability rules](CONTRIBUTING.md#model-interface-and-capabilities), and section 3 below |
+| Device grammar bring-up | [Device grammar prompt](.github/prompts/device-grammar.prompt.md) and [contract](docs/DEVICE_GRAMMAR_CONTRACT.md) |
 | Scheduling or execution modes | [Scheduling](docs/SCHEDULING.md) |
 | Installation or dependency changes | [Dependency ownership](docs/INSTALLATION.md#dependency-ownership), [install script](docs/install-vllm-tt.sh), and [dependency overrides](docs/vllm-overrides.txt) |
 | vLLM version bump | [Upgrading vLLM](CONTRIBUTING.md#upgrading-vllm) and the [upgrade assessment prompt](.github/prompts/vllm-upgrade-assessment.prompt.md) |
