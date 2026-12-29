@@ -161,10 +161,14 @@ def spec_lookahead_tokens(plan, num_spec_tokens: int, method: str | None) -> int
     An ngram launch also carries an admitted plan, but its drafts come from the
     plugin and its target verifies them inside the step's own allocation, so it
     reserves nothing here.
+
+    A model whose drafter writes past the anchor plus K drafts declares how far,
+    counted from the end of the step's scheduled tokens like ``K + 1``, in
+    ``SpecPlan.drafter_write_extent_tokens``; the larger of the two wins.
     """
     if plan is None or num_spec_tokens <= 0 or method != MODEL_OWNED_DRAFT_METHOD:
         return 0
-    return num_spec_tokens + 1
+    return max(num_spec_tokens + 1, plan.drafter_write_extent_tokens)
 
 
 class TTDecodeInterleavePolicy:

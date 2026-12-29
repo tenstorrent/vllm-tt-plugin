@@ -16,11 +16,13 @@ implement, is documented in ``docs/SPEC_DECODE_CONTRACT.md``.
 """
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, get_args
 
+from vllm_tt_plugin.exceptions import VTTRuntimeError
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.spec_decode import (
+    ACCEPT_MODE_LOGITS,
     DRAFTER_STATE_PAGED,
     HIDDEN_HANDOFF_ROUNDTRIP,
     HIDDEN_HANDOFFS,
@@ -35,6 +37,9 @@ from vllm_tt_plugin.spec_decode import (
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
+    from vllm.sampling_params import SamplingParams
+
+    from vllm_tt_plugin.model_runner import TTModelRunner
 
 logger = init_tt_logger(__name__)
 
@@ -413,6 +418,189 @@ def validate_spec_device_mask(
     return value
 
 
+# Decode-step capabilities (docs/MODEL_CAPABILITIES.md).
+SPEC_IDS_CARRY_PENALTIES = "spec_ids_carry_penalties"
+SPEC_MASK_EVERY_STEP = "spec_mask_every_step"
+DECODE_RETURNS_IDS_ONLY = "decode_returns_ids_only"
+
+_PENALTIES = {
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
+HOST_SAMPLED_CONTROLS: dict[str, Callable[["SamplingParams"], bool]] = {
+    "logprobs": lambda p: p.logprobs is not None,
+    "logprob_token_ids": lambda p: p.logprob_token_ids is not None,
+    "logit_bias": lambda p: bool(p.logit_bias),
+    "min_p": lambda p: bool(p.min_p),
+    **{
+        name: (lambda p, name=name, neutral=neutral: getattr(p, name) != neutral)
+        for name, neutral in _PENALTIES.items()
+    },
+    "structured_outputs": lambda p: p.structured_outputs is not None,
+    "allowed_token_ids": lambda p: bool(p.allowed_token_ids),
+    "bad_words": lambda p: bool(p.bad_words or p.bad_words_token_ids),
+    "min_tokens": lambda p: bool(p.min_tokens),
+}
+"""Request controls that can make a decode step sample on the host."""
+_TOKEN_CONTROLS = {"structured_outputs", "allowed_token_ids", "bad_words", "min_tokens"}
+
+
+@dataclasses.dataclass(frozen=True)
+class DecodeAdmission:
+    """The decode-step capabilities request admission reads, stored per launch.
+
+    Attributes
+    ----------
+    max_device_top_k
+        The largest sampled ``top_k`` the device takes, or ``None`` for any.
+    supports_device_penalties
+        Whether a step with a penalised row may sample on the device.
+    """
+
+    decode_returns_ids_only: bool = False
+    spec_mask_every_step: bool = False
+    spec_ids_carry_penalties: bool = False
+    max_device_top_k: int | None = None
+    supports_device_penalties: bool = True
+
+    def refusals(
+        self, params: "SamplingParams", *, speculating: bool, masks_every_step: bool
+    ) -> list[str]:
+        """The controls of ``params`` that would make a decode step sample on
+        the host, for a ``decode_returns_ids_only`` model; else none.
+
+        ``min_p`` counts only without speculation, which builds no ``min_p``
+        processor. Penalties count without device penalties, or beside masks
+        the draws do not carry. Token controls count unless
+        ``masks_every_step``, and then only in a mix whose mask may allow no
+        token: a grammar with another control, or an allowlist with
+        ``bad_words`` or ``min_tokens``. A sampled ``top_k`` outside
+        ``1..max_device_top_k`` counts even with the full-vocabulary sampler,
+        which the runner picks per batch.
+        """
+        from vllm.sampling_params import SamplingType
+
+        if not self.decode_returns_ids_only:
+            return []
+        present = [n for n, test in HOST_SAMPLED_CONTROLS.items() if test(params)]
+        masked = _TOKEN_CONTROLS.intersection(present)
+        may_allow_nothing = len(masked) > 1 and bool(
+            masked & {"structured_outputs", "allowed_token_ids"}
+        )
+        penalties_on_host = not self.supports_device_penalties or (
+            masks_every_step and not self.spec_ids_carry_penalties
+        )
+        refused = [
+            name
+            for name in present
+            if name in ("logprobs", "logprob_token_ids", "logit_bias")
+            or (name == "min_p" and not speculating)
+            or (name in _PENALTIES and penalties_on_host)
+            or (name in masked and (not masks_every_step or may_allow_nothing))
+        ]
+        top_k = self.max_device_top_k
+        if (
+            top_k is not None
+            and params.sampling_type != SamplingType.GREEDY
+            and not 1 <= params.top_k <= top_k
+        ):
+            refused.append(f"top_k={params.top_k} (the device takes 1..{top_k})")
+        return refused
+
+
+def resolve_decode_admission(
+    model_capabilities: Mapping[str, Any] | None,
+    model_name: str,
+    *,
+    sample_on_device_mode: str | None = None,
+    seeded_sampling_policy: str | None = None,
+    accept_modes: Sequence[str] = (),
+) -> DecodeAdmission:
+    """Validate the decode-step capabilities against the model and launch.
+
+    Raises
+    ------
+    ValueError
+        If a capability is not a bool, or is ``True`` without its
+        prerequisite (``spec_ids_carry_penalties`` needs
+        ``spec_ids_are_sampled``, ``spec_mask_every_step`` needs
+        ``supports_spec_device_mask``, ``decode_returns_ids_only`` needs
+        ``supports_sample_on_device``); or if a ``decode_returns_ids_only``
+        launch would sample a decode step on the host by construction.
+    """
+    capabilities = model_capabilities or {}
+    declared: dict[str, bool] = {}
+    for key, prerequisite in (
+        (SPEC_IDS_CARRY_PENALTIES, "spec_ids_are_sampled"),
+        (SPEC_MASK_EVERY_STEP, SUPPORTS_SPEC_DEVICE_MASK),
+        (DECODE_RETURNS_IDS_ONLY, "supports_sample_on_device"),
+    ):
+        value = declared[key] = capabilities.get(key, False)
+        if not isinstance(value, bool):
+            raise ValueError(
+                f"TT model {model_name} declares {key}={value!r}, not a bool"
+            )
+        if value and capabilities.get(prerequisite) is not True:
+            raise ValueError(
+                f"TT model {model_name} declares {key} without {prerequisite}"
+            )
+    host_sampled = {
+        f"sample_on_device_mode={sample_on_device_mode!r}": sample_on_device_mode
+        not in ("decode_only", "all"),
+        "seeded_sampling_policy='host'": seeded_sampling_policy == "host",
+        f"the {ACCEPT_MODE_LOGITS!r} accept mode": ACCEPT_MODE_LOGITS in accept_modes,
+    }
+    for setting, conflicts in host_sampled.items():
+        if declared[DECODE_RETURNS_IDS_ONLY] and conflicts:
+            raise ValueError(
+                f"TT model {model_name} declares {DECODE_RETURNS_IDS_ONLY}, so "
+                f"every decode step must sample on the device; {setting} "
+                "samples some on the host"
+            )
+    return DecodeAdmission(
+        **declared,
+        max_device_top_k=capabilities.get("max_device_top_k"),
+        supports_device_penalties=bool(
+            capabilities.get("supports_device_penalties", True)
+        ),
+    )
+
+
+def refuse_host_sampled_decode(
+    runner: "TTModelRunner", row_req_ids: Sequence[str], spec_mode: str | None
+) -> None:
+    """Raise before an ordinary decode or a ``logits`` verify reaches an
+    ids-only model, which has no logits for the host to sample.
+
+    Admission refuses the controls it sees, so this catches the rest (a
+    custom logits processor, a grammar only vLLM tracks), naming each row's
+    ``HOST_SAMPLED_CONTROLS``.
+
+    Raises
+    ------
+    VTTRuntimeError
+        If the runner's model declares ``decode_returns_ids_only``.
+    """
+    # ``model_capabilities`` is optional, and ``model`` is None until loaded.
+    model = getattr(runner, "model", None)
+    capabilities = getattr(model, "model_capabilities", None) or {}
+    if not capabilities.get(DECODE_RETURNS_IDS_ONLY, False):
+        return
+    if spec_mode is not None and spec_mode != ACCEPT_MODE_LOGITS:
+        return
+    controls = {
+        req_id: [n for n, test in HOST_SAMPLED_CONTROLS.items() if test(params)]
+        for req_id in row_req_ids
+        if (params := getattr(runner.requests.get(req_id), "sampling_params", None))
+    }
+    raise VTTRuntimeError(
+        f"TT model {type(model).__name__} declares {DECODE_RETURNS_IDS_ONLY}, "
+        f"but the decode step over {list(row_req_ids)} (spec_mode={spec_mode!r}) "
+        f"would sample on the host. Controls on its rows: {controls}."
+    )
+
+
 SUPPORTS_PREFILL_OVER_PENDING_SPEC = "supports_prefill_over_pending_spec"
 
 
@@ -441,11 +629,18 @@ def validate_prefill_over_pending_spec(
 
 
 __all__ = [
+    "DECODE_RETURNS_IDS_ONLY",
+    "DecodeAdmission",
+    "HOST_SAMPLED_CONTROLS",
+    "SPEC_IDS_CARRY_PENALTIES",
+    "SPEC_MASK_EVERY_STEP",
     "SUPPORTS_CHAINED_SPEC_VERIFY",
     "SUPPORTS_PREFILL_OVER_PENDING_SPEC",
     "SUPPORTS_SPEC_DEVICE_MASK",
     "method_requirements",
+    "refuse_host_sampled_decode",
     "register_tt_speculative_methods",
+    "resolve_decode_admission",
     "resolve_speculative_method",
     "resolve_speculative_plan",
     "validate_chained_spec_verify",

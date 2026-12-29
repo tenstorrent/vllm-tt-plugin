@@ -97,7 +97,10 @@ from vllm_tt_plugin.sample.logits_processor import LogitsProcessors, build_logit
 from vllm_tt_plugin.sample.metadata import SamplingMetadata
 from vllm_tt_plugin.spec_accept import accept_sampled_drafts, spec_sampling_inputs
 from vllm_tt_plugin.spec_admission import (
+    SPEC_IDS_CARRY_PENALTIES,
+    SPEC_MASK_EVERY_STEP,
     method_requirements,
+    refuse_host_sampled_decode,
     resolve_speculative_method,
 )
 from vllm_tt_plugin.spec_chain import (
@@ -215,6 +218,7 @@ def _step_verifies(
     num_valid_drafts: torch.Tensor,
     accepted_counts: torch.Tensor,
     num_rows: int,
+    token_masked: bool = False,
 ) -> bool:
     """Whether a speculating launch sends the model a verify on this step.
 
@@ -236,11 +240,16 @@ def _step_verifies(
     not serve ``logits``,
     ``TTPlatform._reject_unsupported_speculative_request`` keeps every request
     that is not speculable off the launch.
+
+    ``token_masked`` (a ``spec_mask_every_step`` model's step with a masked
+    row) verifies once every row is speculable, even without drafts.
     """
     if not supports_narrow_decode:
         return True
     if not every_row_speculable:
         return False
+    if token_masked:
+        return True
     if bool(num_valid_drafts.any()):
         return True
     return _has_unresolved_commit(accepted_counts, num_rows)
@@ -1855,7 +1864,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         rejection sampling, so on such a step (``device_sampled``) a sampled
         request is certifiable; on a host-sampled step it is not, because the
         ids would be the argmax. A penalised request stays uncertifiable
-        either way: the draws carry no penalty history.
+        either way, because the draws carry no penalty history, unless the
+        model declares ``spec_ids_carry_penalties``.
 
         A greedy request is still not certifiable when a control moves its
         argmax or asks for more than ids: a grammar, an allowlist, a bad word
@@ -1886,17 +1896,21 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # sets has no sampled request to withhold drafts from, so the answer is
         # the same as an empty set -- speculable.
         # Under ``draws_ids`` only the temperature rule is lifted: the draws
-        # follow the row's temperature, top-k, top-p and seed, not a penalty
-        # history, so the three penalty sets keep withholding.
+        # follow the row's temperature, top-k, top-p and seed, and carry the
+        # penalty history only under ``spec_ids_carry_penalties``.
         if not draws_ids and req_id in getattr(batch, "random_reqs", ()):
             return False
-        for attr in (
-            "presence_penalties_reqs",
-            "frequency_penalties_reqs",
-            "repetition_penalties_reqs",
+        if not (
+            draws_ids
+            and self.model.model_capabilities.get(SPEC_IDS_CARRY_PENALTIES, False)
         ):
-            if req_id in getattr(batch, attr, ()):
-                return False
+            for attr in (
+                "presence_penalties_reqs",
+                "frequency_penalties_reqs",
+                "repetition_penalties_reqs",
+            ):
+                if req_id in getattr(batch, attr, ()):
+                    return False
         req_state = getattr(self, "requests", {}).get(req_id)
         params = getattr(req_state, "sampling_params", None)
         if params is None:
@@ -2496,9 +2510,14 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         the mask, the step is an ``argmax_ids`` verify that samples on the
         device (``SpecDecodeRows.token_mask``). An ordinary decode never
         carries a mask, so a row with a token control keeps it on the host.
+        On a ``spec_mask_every_step`` model such a step is a masked verify
+        even without drafts, committing one token.
         """
         if not self._num_speculative_tokens:
             return SpecDecodeRows(input_tokens, input_positions)
+        mask_every_step = bool(mask_sampled) and bool(
+            self.model.model_capabilities.get(SPEC_MASK_EVERY_STEP, False)
+        )
         self._forget_finished_spec_state()
         num_rows = int(input_tokens.shape[0])
         num_live = len(row_req_ids)
@@ -2546,6 +2565,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             )
         if (
             self._spec_supports_narrow_decode
+            and not mask_every_step
             and not any(scheduled_drafts.values())
             and not any(
                 self._req_accepted_counts.get(req_id, 1) > 1 for req_id in row_req_ids
@@ -2596,6 +2616,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             live_num_valid,
             live_counts,
             num_live,
+            token_masked=mask_every_step,
         ):
             spec_mode = self._spec_mode_for_step(row_req_ids, sampled, mask_sampled)
             # Uniformly 1+K wide, so a model needs one verify shape rather
@@ -2987,6 +3008,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         defer_device_sampling = (
             perform_device_sampling and has_scheduled_structured and not is_prompt
         ) or token_mask
+        if not is_prompt and not perform_device_sampling:
+            refuse_host_sampled_decode(self, row_req_ids, spec_mode)
 
         # Populate prompt_tokens and output_tokens if penalties are needed
         # (decode only). Bad words need output_tokens too: the bad-words op

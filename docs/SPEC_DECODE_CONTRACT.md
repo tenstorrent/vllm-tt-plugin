@@ -56,7 +56,10 @@ serve speculative decoding within the following execution limits:
   rule 2). On such a model without `supports_narrow_decode` every decode step
   is a verify, so such a request is refused per request. `min_p`, `top_p` and
   `top_k` alone do not change the argmax, so they do not stop a request
-  speculating. Section 4d.
+  speculating. A penalised request stays plain the same way, except on a
+  model that also declares `spec_ids_carry_penalties`, whose device draws
+  apply the penalties: there it speculates on a device-sampled step like a
+  sampled one (section 4i). Section 4d.
 - on a plan without the `logits` accept mode (`argmax_ids` or `fused_sample`
   only), a request carrying logprobs, structured output, `bad_words`,
   `allowed_token_ids` or a nonzero `min_tokens` is refused per request: such a
@@ -124,8 +127,11 @@ launches without `speculative_config`.
 | `spec_requirements` | `[]` | What the drafter can serve: `device_propose`, `hidden_feed`, `drafter_scores`, `paged_drafter_cache`. |
 | `spec_hidden_handoff` | `[]` | How the target hidden state reaches a device drafter: `on_device`, `roundtrip`. Required when `speculative_config.method` needs `hidden_feed`. |
 | `output_tokens_per_step` | `1` | Must stay `1`. A value above 1 selects the block-output rail, which cannot be combined with speculation. |
-| `spec_ids_are_sampled` | `False` | On a device-sampled step an `argmax_ids` verify returns the device sampler's draws: for a drafted row one draw per candidate column under the row's own temperature, top-k, top-p and seed, for an undrafted row the plain decode's own draw. The id walk is then exact rejection sampling against the drafts, so a sampled request is speculable on such a step (a penalised one stays plain: the draws carry no penalty history). On a model that serves both modes the device draws take precedence over the host `logits` walk on a device-sampled step: `_spec_mode_for_step` picks `argmax_ids` where it picked `logits` before (section 4d, rule 2). Greedy rows stay the target argmax; a host-sampled step certifies nothing it did not before. |
+| `spec_ids_are_sampled` | `False` | On a device-sampled step an `argmax_ids` verify returns the device sampler's draws: for a drafted row one draw per candidate column under the row's own temperature, top-k, top-p and seed, for an undrafted row the plain decode's own draw. The id walk is then exact rejection sampling against the drafts, so a sampled request is speculable on such a step (a penalised one stays plain, because the draws carry no penalty history, unless the model also declares `spec_ids_carry_penalties`). On a model that serves both modes the device draws take precedence over the host `logits` walk on a device-sampled step: `_spec_mode_for_step` picks `argmax_ids` where it picked `logits` before (section 4d, rule 2). Greedy rows stay the target argmax; a host-sampled step certifies nothing it did not before. |
 | `supports_spec_device_mask` | `False` | An `argmax_ids` verify of a device-sampled step may defer its sampling to `sample_tokens` and draw every column of a row from the target masked by a packed token mask: the grammar bitmask with `allowed_token_ids`, `bad_words` and a pending `min_tokens`. Such rows are then certifiable by the id walk, on a plan offering `argmax_ids` (also beside `fused_sample`). Section 4j. |
+| `spec_ids_carry_penalties` | `False` | The device draws of such a verify (`spec_ids_are_sampled`, which it requires) also apply each row's presence, frequency and repetition penalties, at column `j` over the prompt, the committed output and the row's first `j` drafts, so a penalised request is speculable on a device-sampled step. The step's `sampling_params` carry the penalties and `decode_forward` receives `prompt_tokens` and `output_tokens`. Section 4i. |
+| `spec_mask_every_step` | `False` | A step with a live row a token mask constrains is sent as a token-masked `argmax_ids` verify (`supports_spec_device_mask`, which it requires) once every live row is certifiable under the mask, also when no row carries a draft (`num_valid_drafts` 0: the model draws column 0 under the mask and commits one token), instead of an ordinary decode the host samples. Section 4j. |
+| `decode_returns_ids_only` | `False` | `decode_forward` never returns logits, so no decode step may be host-sampled. The platform refuses a launch that would host-sample by construction and, per request, the controls that would make a step host-sampled; a host-sampled step that still reaches the runner raises naming its rows before the model is called. Section 4j. |
 | `supports_async_decode` | `False` | Ordinary decode supports split submission/readback and the applicable decode reload contract. The platform disables async scheduling when this capability is absent. |
 | `supports_async_spec_decode` | `False` | Verification output and any hidden handle remain valid through deferred readback and proposal: see section 4c. Required when speculation is configured and async scheduling remains enabled after the ordinary capability check. |
 
@@ -272,8 +278,17 @@ and per KV token respectively; `accept_modes` names what the verify call
 returns; `drafter_state` says where the drafter's own state lives;
 `drafter_target_cache_requires` carries what a drafter sharing the target's
 caches needs to stay true of them; `supports_narrow_decode` is the
-second-call-shape promise of section 1a; and `k_by_rows` caps the drafts per
-row by the number of live rows.
+second-call-shape promise of section 1a; `k_by_rows` caps the drafts per
+row by the number of live rows; and `drafter_write_extent_tokens` is how many
+KV positions a model-owned drafter writes past the end of a step's own
+scheduled tokens.
+
+`drafter_write_extent_tokens` is optional, a non-negative integer, 0 by
+default. On a `custom_class` launch the scheduler reserves
+`max(effective_k + 1, drafter_write_extent_tokens)` positions past a step's
+own `1 + d` tokens, so a value at or below `effective_k + 1` changes nothing.
+Section 4f gives the resulting write limit, which `max_model_len` also caps,
+and when the page table carries the addresses.
 
 `k_by_rows` is optional. It is a tuple of `(max_rows, k)` entries in strictly
 ascending `max_rows` order. `SpecPlan.draft_cap(R)` returns the `k` of the
@@ -653,7 +668,8 @@ order, and the first one that holds decides.
    `spec_ids_are_sampled`. The step is an ordinary decode instead, whatever
    the other rows carry. On a model declaring `spec_ids_are_sampled` a
    request whose only such control is its temperature (a penalty keeps it
-   plain) is speculable on a step that samples on the device
+   plain, unless the model also declares `spec_ids_carry_penalties`) is
+   speculable on a step that samples on the device
    (`TTModelRunner._decode_device_sampled`, read before the block is built):
    that model's `argmax_ids` verify of such a step returns the device
    sampler's draws, which the id walk accepts as exact rejection sampling, and
@@ -663,8 +679,9 @@ order, and the first one that holds decides.
    pending `min_tokens` is admitted only on a launch whose verifies can carry
    a device token mask (section 4j): it is speculable on a step whose verify
    carries the mask, and any other step it shares is an ordinary decode.
-3. **Some row carries a draft: verify.** `num_valid_drafts` is nonzero
-   somewhere, so there is something to verify. One row is enough: a batch in
+3. **Some row carries a draft, or a masked row on a `spec_mask_every_step`
+   model: verify.** `num_valid_drafts` is nonzero somewhere, or the mask
+   makes the step a verify on its own (section 4j). One row is enough: a batch in
    which one row offers five drafts and every other row offers none is still
    sent as the `[B, 1+K]` candidate block, with the draftless rows padded.
 4. **Some live row's previous step committed more than one token: verify.**
@@ -942,8 +959,8 @@ resolve_speculative_method(speculative_config))`, where
 vLLM for registered custom speculative methods, with
 `speculative_config.method` set to `None`) and falls back to
 `speculative_config.method`. `spec_lookahead_tokens` returns
-`num_spec_tokens + 1` when a `SpecPlan` was admitted, `num_spec_tokens` is
-positive, and the resolved speculative method is `custom_class`. An
+`max(num_spec_tokens + 1, drafter_write_extent_tokens)` when a `SpecPlan` was
+admitted, `num_spec_tokens` is positive, and the resolved speculative method is `custom_class`. An
 `ngram` launch also carries an admitted plan, but its drafts come from the
 plugin and its target verifies them inside the step's own allocation, so
 `spec_lookahead_tokens` returns zero for `ngram`. `TTScheduler.__init__` uses
@@ -964,26 +981,69 @@ the first token that reads them diverges from an ordinary decode.
 
 `K + 1` is the demonstrated bound for the drafter implementation this was
 measured against. It is not a proof about every adapter. An adapter whose
-`propose_draft_tokens` writes K/V past the anchor plus `K` drafted positions,
-for instance one running extra target layers or a deeper candidate tree, will
-write outside the reservation. The plugin offers no way to declare that: there
-is no capability key for a proposal write extent and `SpecPlan` has no field
-for one. An adapter in that position raises it with the plugin owner before it
-is admitted, because nothing detects the overrun at run time.
+drafter writes K/V past the anchor plus `K` drafted positions declares how far
+in `SpecPlan.drafter_write_extent_tokens`, and the reservation becomes
+`max(K + 1, drafter_write_extent_tokens)`. The default, 0, keeps `K + 1`. A
+negative value raises `ValueError` when the plan is built. Nothing detects an
+overrun at run time, so the declared extent must cover every position the
+drafter writes past the end of the step's own scheduled `1 + d` tokens, the
+same point `K + 1` counts from. A `fused_sample` commit past those tokens
+(below) eats into the extent; it does not move its start.
 
-**A `fused_sample` call that commits past its drafts.** On a `custom_class`
-launch the reservation is `effective_k + 1` positions past the step's own
-`1 + d` tokens, where `d` is the drafts the scheduler scheduled for the row
-(its `num_valid_drafts`). With column 0 at position `p`, the allocation ends at
-position `p + d + effective_k + 1`. A call that chains device steps writes K/V
-for every chained verify block and for the drafts its last step proposes, and
-every one of those writes must land at or below that position; nothing checks
-it at run time. Committing at most the block's `1 + effective_k` tokens and
-then proposing at most `d` drafts is enough. The GLM-5.3-Flash stack adapter
-with `GLM53_SPEC_STEPS_PER_CALL=M` fits that way: its drafter offers its `K`
-device drafts, so `d = K`, while its `effective_k` is `M (K + 1) - 1`, and its
-chain of at most `M` steps writes through `p + effective_k + K`, one position
-short of the end. It also shortens the chain where the row's page table stops.
+One example is a model that queues its next round on device before the host
+collects the current one, such as gpt-oss batched DFlash with
+`DFLASH_LANE_EARLY`. The queued round writes one more anchor plus `K` drafts,
+so the model declares `2K + 2`. Without it, after a round that accepts every
+draft up to a block end, the queued round's anchor block is not allocated and
+the model drops the queued round. Asynchronous scheduling also allocates that
+extent. Unchained, it drains each verify before the next step is built, so the
+round can no longer be queued ahead; only a model declaring
+`supports_chained_spec_verify` keeps a verify unread across steps (section 4c).
+
+**The write limit.** On a `custom_class` launch the reservation is
+`L = max(effective_k + 1, drafter_write_extent_tokens)` positions past the
+step's own `1 + d` tokens, where `d` is the drafts the scheduler scheduled for
+the row (its `num_valid_drafts`). With column 0 at position `p`,
+`KVCacheManager.allocate_slots` holds slots for
+`min(p + 1 + d + L, max_model_len)` positions, so the last position the
+model may write during the step is
+
+`min(max_model_len - 1, p + d + max(effective_k + 1, drafter_write_extent_tokens))`.
+
+Near the end of the context the `max_model_len` term binds: at `p = 240`,
+`d = 5`, an extent of 16, 64-token blocks and `max_model_len = 256`, the
+uncapped end would be 261, but the request holds four blocks and position 255
+is the last one with an address. The model writes only through the page table
+it receives with the current call. A position whose block is not in that
+table, or whose entry is the null block, has no address, even when the
+scheduler will allocate it for a later step. Nothing checks either bound at run
+time.
+
+**When new addresses arrive.** The runner adds the blocks a step allocates
+(`new_block_ids` in that step's `SchedulerOutput`) to the row's page table
+before that step's call, so a block reaches the model with the first step whose
+limit covers it. Under synchronous scheduling the scheduler builds the next step
+after the current step's output is processed, from the committed position.
+Under asynchronous scheduling it builds step `N + 1` before step `N`'s output
+arrives, from step `N`'s scheduled end `p + 1 + d`, so step `N + 1` can hold
+blocks past step `N`'s limit; the model sees them only with step `N + 1`'s
+call. Work the model issues while running step `N`, including a round it
+queues on device, stays within step `N`'s limit and page table. For example,
+at `p = 50` with five drafts and 64-token blocks, the default `L = 6` ends step
+`N` at position 61, in block 0, and block 1 arrives with step `N + 1`, which is
+scheduled from position 56. An extent of 12 ends step `N` at position 67, so
+block 1 arrives with step `N`.
+
+**A `fused_sample` call that commits past its drafts.** A call that chains
+device steps writes K/V for every chained verify block and for the drafts its
+last step proposes, and every one of those writes must land within the write
+limit above. Committing at most the block's `1 + effective_k` tokens and then
+proposing at most `d` drafts keeps the writes at or below `p + d + L`. The
+GLM-5.3-Flash stack adapter with `GLM53_SPEC_STEPS_PER_CALL=M` fits that way:
+its drafter offers its `K` device drafts, so `d = K`, while its `effective_k`
+is `M (K + 1) - 1`, and its chain of at most `M` steps writes through
+`p + effective_k + K`, one position short of `p + d + L`. It also shortens the
+chain where the row's page table stops, which covers the `max_model_len` cap.
 An `ngram` launch reserves nothing past the step's own `1 + d` tokens, so there
 a `fused_sample` verify may commit at most `1 + d` tokens.
 
@@ -1256,7 +1316,11 @@ with `supports_sample_on_device`.
 **Boundaries.** Only the temperature rule is lifted. A request with a
 presence, frequency or repetition penalty stays plain (the draws carry no
 penalty history, and `TTModelRunner._request_is_argmax_certifiable` keeps the
-penalty sets out). The token controls of section 4d are unchanged: on a plan
+penalty sets out), unless the model also declares
+`spec_ids_carry_penalties`: its draws then apply each row's penalties, at
+column `j` over the prompt, the committed output and the row's first `j`
+drafts (`decode_forward` receives `prompt_tokens` and `output_tokens`), and a
+penalised request is certifiable on a device-sampled step. The token controls of section 4d are unchanged: on a plan
 without the `logits` accept mode, logprobs, structured output (on a launch
 without narrow decode), `allowed_token_ids`, `bad_words` and a nonzero
 `min_tokens` are still refused per request, and `logit_bias` on every
@@ -1331,6 +1395,28 @@ column (`spec_token_mask.mask_may_allow_nothing`, at the worst case: every bad
 word fires; a structured row with any other control; an allowlist that the
 bad words and a pending `min_tokens` empty). An ordinary decode never carries
 a mask, so a step that does not verify keeps these rows on the host.
+
+**Every step, with `spec_mask_every_step`.** Without it, a step with no
+draft and no unresolved commit is the ordinary decode (section 4d), which
+samples a masked row on the host. A model declaring `spec_mask_every_step`
+takes such a step as the deferred token-masked `argmax_ids` verify below
+whenever `_decode_mask_sampled` holds and every live row is certifiable under
+the mask: a draftless row has `num_valid_drafts` 0, and the model draws its
+column 0 under the mask. A row the mask cannot certify still makes the step
+the ordinary decode; a step without a masked row keeps the plan's own shape.
+
+**A model that returns ids only: `decode_returns_ids_only`.** Such a model
+cannot serve a host-sampled decode. The platform refuses, at configuration
+time, a launch that would host-sample by construction (no
+`sample_on_device_mode` of `decode_only` or `all`,
+`seeded_sampling_policy='host'`, a plan offering `logits`), and per request
+the controls `DecodeAdmission.refusals` names: logprobs, `logit_bias`, a
+sampled `top_k` outside `1..max_device_top_k` (also with the full-vocabulary
+sampler, which the runner picks per batch), penalties the device does not
+apply, and token controls no masked verify carries or whose mask may allow
+nothing. A host-sampled step that still reaches the runner raises
+`VTTRuntimeError` naming its rows before the model is called
+(`spec_admission.refuse_host_sampled_decode`).
 
 **Admission.** A plan with `logits` admits every control (section 4h). On a
 plan without it, `TTPlatform._reject_unsupported_speculative_request` admits
