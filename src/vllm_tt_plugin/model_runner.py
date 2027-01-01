@@ -903,7 +903,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         return self.model.allocate_kv_cache(shape, dtype, len(per_layer_specs))
 
     def _block_tables_per_layer(
-        self, block_tables_per_group: list[torch.Tensor]
+        self, block_tables_per_group: list[torch.Tensor], num_rows: int | None = None
     ) -> list[torch.Tensor] | None:
         """Expand per-group block tables to per-layer using the cached mapping.
 
@@ -914,11 +914,15 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         bridges hand to the underlying TT model so attention layer ``i``
         can index its own paged pool (full vs. sliding-window) without
         knowing how vLLM ordered the groups.
+
+        ``num_rows`` is the row count of the step's other inputs in a decode, which
+        can be a ``tt_supported_decode_batch_sizes`` bucket. ``None`` gives the
+        full ``tt_max_batch_size`` capacity.
         """
         if self._layer_to_group_idx is None:
             return None
         # Pad each group's table to the warmup shape
-        # ``[max_batch, max_num_blocks_per_req]``.
+        # ``[num_rows, max_num_blocks_per_req]``.
         # The model side (``Transformer._page_tables_to_ttnn``) allocates
         # *persistent* ttnn device tensors at this shape during warmup so
         # captured traces can be replayed against stable device addresses;
@@ -930,8 +934,9 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         # The layers of one kv_cache_group get one padded tensor, as they
         # share ``bt`` when no padding is needed: the read-only, one object
         # per group contract of ``TTModelInput.block_tables_per_layer``.
-        max_batch = self.tt_max_batch_size
-        target_shape = (max_batch, self.max_num_blocks_per_req)
+        if num_rows is None:
+            num_rows = self.tt_max_batch_size
+        target_shape = (num_rows, self.max_num_blocks_per_req)
         padded_by_group: dict[int, torch.Tensor | None] = {}
         for g in set(self._layer_to_group_idx):
             bt = block_tables_per_group[g]
@@ -3099,7 +3104,10 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             prompt_lens=prompt_lens,
             block_tables=block_tables,
             block_tables_per_group=block_tables_per_group,
-            block_tables_per_layer=self._block_tables_per_layer(block_tables_per_group),
+            block_tables_per_layer=self._block_tables_per_layer(
+                block_tables_per_group,
+                num_rows=None if is_prompt else decode_pad_to,
+            ),
             unpadded_batch_size=num_reqs,
             row_req_ids=row_req_ids,
             stage_inputs=stage_inputs,
@@ -3262,7 +3270,7 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
                         for r in row_req_ids
                     ],
                     [scheduler_output.num_scheduled_tokens[r] for r in row_req_ids],
-                    self.tt_max_batch_size,
+                    model_input.block_tables_per_layer[0].shape[0],
                     accepted_counts=(
                         None
                         if accepted_counts is None

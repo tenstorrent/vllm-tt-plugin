@@ -413,7 +413,7 @@ def _lane_runner(batch, requests) -> SimpleNamespace:
     """The runner fields a non-speculating lane prefill build reads."""
     runner = SimpleNamespace(
         max_num_blocks_per_req=batch.block_table.block_tables[0].max_num_blocks_per_req,
-        _block_tables_per_layer=lambda _: None,
+        _block_tables_per_layer=lambda _, num_rows=None: None,
         check_perform_device_sampling=lambda **_: True,
         _output_tokens_per_step=1,
         _num_speculative_tokens=0,

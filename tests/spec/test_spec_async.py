@@ -425,7 +425,7 @@ def _runner(model: DeferredVerifyTarget) -> SimpleNamespace:
             logits_processors=None,
         ),
         check_perform_device_sampling=lambda **_: False,
-        _block_tables_per_layer=lambda _: None,
+        _block_tables_per_layer=lambda _, num_rows=None: None,
         _alloc_prefill_state_slots=lambda row_req_ids: list(range(len(row_req_ids))),
         _decode_state_slot_remap=lambda row_req_ids: None,
         # ``finalize_decode`` requires the per-row log-probability flags the

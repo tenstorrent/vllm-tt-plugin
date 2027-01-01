@@ -151,10 +151,10 @@ When vLLM creates multiple KV groups, `TTModelRunner` expands group page tables
 into `page_tables_per_layer`, ordered by attention-layer index. Prefill and
 decode receive `page_tables_per_layer` in addition to group 0's `page_table`
 (with `MambaSpec` groups, `page_table` is the first attention group's table).
-Each per-layer tensor has shape
-`[tt_max_batch_size, max_num_blocks_per_req]`, with unused rows and columns
-zero-padded. The per-layer row capacity can exceed `tokens.shape[0]` during
-prefill or bucketed decode.
+Each per-layer tensor has shape `[rows, max_num_blocks_per_req]`, with unused
+rows and columns zero-padded. In decode, `rows` is `tokens.shape[0]`, including
+in a `tt_supported_decode_batch_sizes` bucket. In prefill, `rows` is
+`tt_max_batch_size`, which can exceed `tokens.shape[0]`.
 A single-group cache omits `page_tables_per_layer`, including a single group
 with heterogeneous per-layer shapes. See [Model execution](MODEL_EXECUTION.md).
 

@@ -86,7 +86,7 @@ def _runner(model: SampledTarget, num_speculative_tokens: int = DRAFT_LEN):
         # The real sampler: the reference arm's tokens have to come from the
         # ordinary host-sampling tail.
         host_sampler=Sampler(),
-        _block_tables_per_layer=lambda _: None,
+        _block_tables_per_layer=lambda _, num_rows=None: None,
         _alloc_prefill_state_slots=lambda row_req_ids: list(range(len(row_req_ids))),
         _decode_state_slot_remap=lambda row_req_ids: None,
         _decode_layout_changed_since_last_decode=False,

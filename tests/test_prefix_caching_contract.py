@@ -225,7 +225,7 @@ def test_lane_dp_prefill_gets_the_same_cached_prefix_inputs():
     runner = _without_speculation(
         SimpleNamespace(
             max_num_blocks_per_req=LANE_MAX_MODEL_LEN // LANE_BLOCK,
-            _block_tables_per_layer=lambda _: None,
+            _block_tables_per_layer=lambda _, num_rows=None: None,
             check_perform_device_sampling=lambda **_: True,
             _output_tokens_per_step=1,
             model_config=SimpleNamespace(is_multimodal_model=False),
