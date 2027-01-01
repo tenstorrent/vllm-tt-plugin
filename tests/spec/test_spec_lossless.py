@@ -111,7 +111,7 @@ def _runner(model: DeterministicTarget, num_speculative_tokens: int) -> SimpleNa
         # The real sampler, because the plain arm's committed token has to come
         # from the ordinary host-sampling tail rather than from a stand-in.
         host_sampler=Sampler(),
-        _block_tables_per_layer=lambda _: None,
+        _block_tables_per_layer=lambda _, num_rows=None: None,
         _alloc_prefill_state_slots=lambda row_req_ids: list(range(len(row_req_ids))),
         _decode_state_slot_remap=lambda row_req_ids: None,
         _sampling_params_for_padded_decode=lambda params, req_indices, n: params,

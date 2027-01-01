@@ -98,7 +98,7 @@ def _runner() -> SimpleNamespace:
             is_multimodal_model=False, max_model_len=MAX_MODEL_LEN
         ),
         check_perform_device_sampling=lambda **_: False,
-        _block_tables_per_layer=lambda _: None,
+        _block_tables_per_layer=lambda _, num_rows=None: None,
         _alloc_prefill_state_slots=lambda row_req_ids: list(range(len(row_req_ids))),
         _decode_state_slot_remap=lambda row_req_ids: None,
         _sampling_params_for_padded_decode=lambda params, req_indices, n: params,

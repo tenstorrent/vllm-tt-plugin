@@ -878,6 +878,89 @@ def test_prefill_and_decode_get_each_rows_state_block_per_group():
     assert _zeroed(model) == [[20, 21, 40]]
 
 
+def _two_group_attention_specs() -> dict:
+    """Full and sliding-window attention layers, which vLLM puts in two groups."""
+    common = dict(
+        block_size=BLOCK_SIZE, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
+    )
+    return {
+        f"model.layers.{i}.self_attn": (
+            FullAttentionSpec(**common)
+            if i % 2
+            else SlidingWindowSpec(**common, sliding_window=2 * BLOCK_SIZE)
+        )
+        for i in range(4)
+    }
+
+
+@pytest.mark.parametrize(
+    "specs",
+    [
+        pytest.param(_two_group_attention_specs(), id="hybrid-attention"),
+        pytest.param(_layer_specs(), id="mamba"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("buckets", "num_live", "expected_rows"),
+    [
+        pytest.param((1, MAX_BATCH), 1, 1, id="smallest-bucket"),
+        pytest.param((1, 8, MAX_BATCH), 3, 8, id="padded-to-middle-bucket"),
+        pytest.param((1, MAX_BATCH), 2, MAX_BATCH, id="full-batch-bucket"),
+        pytest.param(None, 1, MAX_BATCH, id="no-buckets"),
+    ],
+)
+def test_decode_per_layer_inputs_have_the_bucket_row_count(
+    specs: dict, buckets: tuple[int, ...] | None, num_live: int, expected_rows: int
+) -> None:
+    """Every per-row input of one decode call has the bucket's row count.
+
+    A model that captures one decode trace per bucket gets the shapes of that
+    bucket, for hybrid attention and for ``MambaSpec`` groups. Prefill tables
+    keep the full-batch row capacity.
+    """
+    cfg = _vllm_config()
+    cfg.model_config.get_num_layers_by_block_type = lambda *_: len(specs)
+    model = _RecordingModel()
+    if buckets is not None:
+        model.tt_supported_decode_batch_sizes = buckets
+    runner = _live_runner(cfg, specs, model)
+    num_groups = len(runner.kv_cache_config.kv_cache_groups)
+    blocks = {
+        f"r{row}": tuple([10 * (row + 1) + g] for g in range(num_groups))
+        for row in range(num_live)
+    }
+
+    prefill = runner.build_model_input(
+        _step(
+            dict.fromkeys(blocks, 100),
+            new=[_new_request(r, 100, ids) for r, ids in blocks.items()],
+        )
+    )
+    assert {len(t) for t in prefill.block_tables_per_layer} == {MAX_BATCH}
+    runner.submit_prefill(prefill, [num_live])
+
+    decode = runner.build_model_input(
+        _step(dict.fromkeys(blocks, 1), cached=[(r, 100, None) for r in blocks])
+    )
+    runner.async_decode.submit_decode(decode, read_from_device=True)
+
+    name, kwargs = model.calls[-1]
+    assert name == "decode_forward"
+    per_layer = kwargs["page_tables_per_layer"]
+    row_counts = {
+        "tokens": len(kwargs["tokens"]),
+        "start_pos": len(kwargs["start_pos"]),
+        "page_table": len(kwargs["page_table"]),
+        **{f"layer {i}": len(table) for i, table in enumerate(per_layer)},
+    }
+    if "mamba_state" in kwargs:
+        row_counts["mamba_state"] = len(kwargs["mamba_state"].groups[0].windows)
+    assert set(row_counts.values()) == {expected_rows}, row_counts
+    for table, group in zip(per_layer, runner._layer_to_group_idx, strict=True):
+        assert table[:num_live, 0].tolist() == [b[group][0] for b in blocks.values()]
+        assert not table[num_live:].any()
+
+
 def test_page_table_is_the_attention_groups_table():
     """``page_table`` is an attention table although group 0 is a GDN group.
 
